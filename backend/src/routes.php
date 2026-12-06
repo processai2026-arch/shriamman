@@ -49,6 +49,20 @@ $router->post('/auth/login', function () {
         'user' => ['id' => (int)$u['id'], 'name' => $u['name'], 'role' => $u['role']]]);
 }, []);
 
+// Change your own password: the current one is required; every other session is signed out (token_version).
+$router->post('/auth/password', function () {
+    $in = Request::body();
+    $u = DB::one('SELECT * FROM users WHERE id = ?', [Auth::id()]);
+    if (!password_verify((string)($in['current'] ?? ''), $u['password_hash'])) { usleep(400000); throw new HttpError('Current password is wrong', 422); }
+    $new = (string)($in['new'] ?? '');
+    if (mb_strlen($new) < 10) throw new HttpError('Use at least 10 characters', 422);
+    if (hash_equals((string)($in['current'] ?? ''), $new)) throw new HttpError('Choose a password different from the current one', 422);
+    DB::exec('UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?', [password_hash($new, PASSWORD_DEFAULT), $u['id']]);
+    Audit::log('password_change', 'user', (int)$u['id'], null, null, 'screen');
+    $u = DB::one('SELECT * FROM users WHERE id = ?', [$u['id']]);
+    Response::json(['access' => Auth::issue($u), 'refresh' => Auth::issue($u, 'refresh')]);
+});
+
 $router->post('/auth/refresh', function () {
     $p = Auth::verify((string)(Request::body()['refresh'] ?? ''));
     if (!$p || ($p['type'] ?? '') !== 'refresh') throw new HttpError('Please sign in again', 401);

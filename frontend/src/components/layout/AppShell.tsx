@@ -3,8 +3,9 @@ import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
   LayoutDashboard, BellRing, ShoppingCart, Truck, BookOpen, Users, Boxes, Factory, Bot, Wallet, SlidersHorizontal, ScrollText,
   Sparkles, LogOut, Menu, Search, Bell, ArrowLeftRight, ReceiptIndianRupee,
-  Landmark, BarChart3, Mail,
+  Landmark, BarChart3, Mail, KeyRound,
 } from 'lucide-react'
+import { ChangePassword } from './ChangePassword'
 import { useAuth } from '@/contexts/Auth'
 import { api } from '@/lib/api'
 import { ago } from '@/lib/format'
@@ -57,6 +58,7 @@ export function AppShell() {
   const [aiOpen, setAiOpen] = useState(() => new URLSearchParams(window.location.search).has('ai') || (localStorage.getItem('amman_ai_open') !== '0' && window.innerWidth >= 1100))
   const [aiFull, setAiFull] = useState(false)
   const [mobileNav, setMobileNav] = useState(false)
+  const [pwOpen, setPwOpen] = useState(false)
   const [needs, setNeeds] = useState<number | null>(null)
   const [notes, setNotes] = useState<any[]>([])
 
@@ -110,7 +112,9 @@ export function AppShell() {
         <div className="flex items-center gap-2 rounded-nav px-2 py-1.5">
           <span className="grid h-8 w-8 place-items-center rounded-full bg-brand-ink text-xs font-semibold text-brand-ink-foreground">{me?.name?.[0] ?? '?'}</span>
           <div className="min-w-0 flex-1 leading-tight"><div className="truncate text-[13px] font-medium">{me?.name}</div><div className="text-[11px] capitalize text-sidebar-muted">{me?.role?.replace('_', ' ')}</div></div>
+          <button onClick={() => setPwOpen(true)} title="Change password" className="rounded-md p-1.5 text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"><KeyRound className="h-4 w-4" /></button>
           <button onClick={logout} title="Sign out" className="rounded-md p-1.5 text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"><LogOut className="h-4 w-4" /></button>
+          {pwOpen && <ChangePassword onClose={() => setPwOpen(false)} />}
         </div>
       </div>
     </nav>
