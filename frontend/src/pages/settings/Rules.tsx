@@ -3,7 +3,7 @@ import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
 import { useAuth } from '@/contexts/Auth'
-import { Page, PageHeader, Section, Loadable } from '@/components/page'
+import { Page, PageHeader, Section, Loadable, Choice } from '@/components/page'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { BusyLabel } from '@/components/ui/loader'
@@ -24,7 +24,7 @@ function RuleRow({ r, canEdit, onSaved }: { r: any; canEdit: boolean; onSaved: (
     <div className="flex flex-wrap items-center gap-3 border-b px-4 py-3 last:border-b-0">
       <div className="min-w-0 flex-1"><div className="text-sm font-medium">{r.label}</div><div className="text-[11px] text-muted-foreground">{r.key}</div></div>
       {typeof parsed === 'boolean' ? (
-        <select disabled={!canEdit} className="h-9 rounded-md border bg-field px-2 text-sm" value={v} onChange={(e) => setV(e.target.value)}><option value="true">Yes</option><option value="false">No</option></select>
+        <Choice disabled={!canEdit} className="w-28" value={v} onChange={setV} options={[{ value: 'true', label: 'Yes' }, { value: 'false', label: 'No' }]} />
       ) : <Input disabled={!canEdit} className="h-9 w-40" value={v} onChange={(e) => setV(e.target.value)} />}
       {dirty && <Button size="sm" className="h-9" onClick={save} disabled={busy}><BusyLabel busy={busy}>Save</BusyLabel></Button>}
     </div>

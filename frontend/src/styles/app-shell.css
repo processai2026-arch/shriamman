@@ -1,0 +1,121 @@
+/*
+ * The shell's surfaces — the rail and the bar above the page.
+ *
+ * ## Why this is a stylesheet and not an edit
+ *
+ * `AppSidebar.tsx`, `TopNavbar.tsx`, `DashboardLayout.tsx` and `index.css` are
+ * all on the never-touch list in CLAUDE.md, and rightly so: they are the frame
+ * every page hangs in, and a change there is a change everywhere at once. So
+ * the look is applied from the outside, against markup those files already
+ * emit, and any of this can be undone by removing one import.
+ *
+ * The hooks are structural rather than borrowed Tailwind classes:
+ *   [data-sidebar="sidebar"]  the rail's own panel, set by the sidebar
+ *                             primitive for exactly this purpose
+ *   header:has(+ main)        the top bar is the one header immediately
+ *                             followed by the page — a detail page's
+ *                             <header data-profile> lives inside <main> and
+ *                             can never match
+ *
+ * ## The idea
+ *
+ * The rail and the bar were white sheets with a thin border between them and
+ * the page, which is also white — three planes distinguished only by hairlines.
+ * Tinting the two shell surfaces a pale blue makes the page itself read as the
+ * lit surface you are working on, and ties the frame to the brand without
+ * putting saturated colour anywhere near the content.
+ *
+ * The swell at the foot of the rail is the same gesture as the wave behind a
+ * record's identity — the shell and the record pages now share one language.
+ * It is painted as background layers rather than a pseudo-element so it can
+ * never land in front of a nav item: a background cannot outrank its own
+ * content.
+ *
+ * Light only. Dark mode already separates its planes by value and does not
+ * need the tint, so every rule here is guarded by `html:not(.dark)`.
+ */
+
+/* ── The rail ─────────────────────────────────────────────────────────────── */
+
+/*
+ * Light pooling at the foot of the rail — not shapes drawn on it.
+ *
+ * The first attempt used hard colour stops, which gave two circles with visible
+ * edges: bubbles sitting on the sidebar rather than light falling down it. Two
+ * of them overlapping made it worse, because the seam where they crossed drew
+ * an edge of its own.
+ *
+ * It also broke on collapse. Those stops were sized in PERCENTAGES of the
+ * panel, so taking the rail from 16rem to 5.25rem rescaled the geometry: the
+ * circles squashed into ellipses and snapped to a new shape mid-animation.
+ * A gradient cannot be interpolated, so no transition can smooth that — the fix
+ * is to make the shape independent of the width in the first place.
+ *
+ * So: absolute radii, an absolute horizontal anchor, and no hard stops at all.
+ * The pool is the same physical size at either width and is simply cropped by
+ * the narrower rail, which is what makes the collapse read as the panel sliding
+ * over a fixed light source instead of the light itself deforming.
+ */
+html:not(.dark) [data-sidebar="sidebar"] {
+  background:
+    /* The pool, low and to the left, well past the rail's own width so only
+       its inner falloff is ever on screen — an edge you can find is an edge
+       that reads as a bubble. */
+    radial-gradient(26rem 22rem at 3rem 104%, hsl(213 68% 72% / 0.34), hsl(213 68% 72% / 0.12) 45%, transparent 72%),
+    /* A wider, fainter bloom above it, so the pool has a soft ceiling rather
+       than fading out flat. */
+    radial-gradient(34rem 26rem at 9rem 118%, hsl(212 66% 70% / 0.2), transparent 70%),
+    linear-gradient(180deg, hsl(210 55% 98%) 0%, hsl(212 55% 95.5%) 42%, hsl(214 54% 92%) 100%);
+  border-right-color: hsl(214 40% 88%);
+}
+
+/* The groups scroll; the swell must not scroll with them. */
+html:not(.dark) [data-sidebar="content"] {
+  background: transparent;
+}
+
+/* Rules inside a tinted rail read as scratches at full strength. */
+html:not(.dark) [data-sidebar="sidebar"] .bg-sidebar-border {
+  background-color: hsl(214 40% 88%);
+}
+
+/* ── The bar ──────────────────────────────────────────────────────────────── */
+
+html:not(.dark) header:has(+ main) {
+  background: linear-gradient(180deg, hsl(210 55% 97.5%) 0%, hsl(213 55% 94.5%) 100%);
+  border-bottom-color: hsl(214 40% 88%);
+  box-shadow: none;
+}
+
+/*
+ * Both rows go transparent so the header's own wash is the only thing painting.
+ * The first row carried a left-to-right brand gradient and the tab strip a grey
+ * fill; either one on top of the tint would band the bar into stripes.
+ */
+html:not(.dark) header:has(+ main) > div {
+  background: transparent;
+}
+
+html:not(.dark) header:has(+ main) > div + div {
+  border-top-color: hsl(214 40% 90%);
+}
+
+/*
+ * The search box is the one thing on the bar you type into, so it is the one
+ * thing left white — a lit field on a tinted bar, which is what makes it read
+ * as an input rather than as another button.
+ */
+html:not(.dark) header:has(+ main) button[aria-label="Search everything"] {
+  border-radius: 9999px;
+  border-color: hsl(214 40% 89%);
+  background: hsl(0 0% 100%);
+}
+html:not(.dark) header:has(+ main) button[aria-label="Search everything"]:hover {
+  border-color: hsl(var(--primary) / 0.4);
+}
+
+/* The module switcher and the avatar keep their own surfaces, but a white chip
+   on a tinted bar needs its border back to hold an edge. */
+html:not(.dark) header:has(+ main) button[title^="Switch module"] {
+  border-color: hsl(214 40% 89%);
+}

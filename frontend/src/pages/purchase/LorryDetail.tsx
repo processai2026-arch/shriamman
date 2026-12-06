@@ -1,12 +1,17 @@
 import { useRef, useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { toast } from 'sonner'
-import { FileText, Upload, RefreshCw, BookCheck } from 'lucide-react'
+import { FileText, Upload, RefreshCw, BookCheck, Truck, User, ReceiptText, Package, ShieldCheck, Sparkles, Scale, TrendingDown, IndianRupee } from 'lucide-react'
 import { api, fileUrl } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
 import { useAuth } from '@/contexts/Auth'
 import { dateTime, inr, issue, kg, num, words } from '@/lib/format'
-import { Page, PageHeader, Stat, Section, Pill, Loadable } from '@/components/page'
+import { Stat, Section, Pill, Loadable } from '@/components/page'
+import { askAI } from '@/components/layout/AppShell'
+import { RecordDetailPage } from '@/components/shared/RecordDetailPage'
+import { RecordProfileHeader } from '@/components/shared/RecordProfileHeader'
+import { DetailStats } from '@/components/shared/DetailStats'
+import { DetailFieldGrid, InlineField } from '@/components/shared/DetailFieldGrid'
 import { Button } from '@/components/ui/button'
 import { BusyLabel } from '@/components/ui/loader'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -56,24 +61,31 @@ export default function LorryDetail() {
       const open = l.exceptions.filter((e: any) => e.status === 'open')
       const passed = l.checks.filter((c: any) => c.result === 'match').length
       return (
-        <Page>
-          <PageHeader back="/purchase/lorries" title={<span className="flex items-center gap-2">{l.vehicle_no} <Pill s={l.status} /></span>}
-            sub={<>Load {l.load_no} of <Link className="text-primary hover:underline" to={`/purchase/deals/${l.po_id}`}>Ref {l.ref_no}</Link> · {l.party} · bill {l.bill_no ?? '-'}</>}
-            ask={`Lorry ${l.vehicle_no} check pannu, what is wrong?`}
+        <RecordDetailPage>
+          <RecordProfileHeader backTo="/purchase/lorries" backLabel="Lorries" crumb={l.vehicle_no} icon={Truck}
+            eyebrow={`Load ${l.load_no} · Ref ${l.ref_no}`} status={<Pill s={l.status} />} title={l.vehicle_no}
+            subtitle={<><Link className="text-primary hover:underline" to={`/purchase/deals/${l.po_id}`}>Ref {l.ref_no}</Link><span>· {l.party}</span></>}
+            facts={[
+              { icon: User, label: 'Party', value: l.party },
+              { icon: ReceiptText, label: 'Bill number', value: l.bill_no ?? '' },
+              { icon: Package, label: 'Bags', value: l.bags ?? '' },
+              { icon: ShieldCheck, label: 'Checks passed', value: `${passed} of ${l.checks.length}` },
+            ]}
             actions={<>
               <input ref={fileRef} type="file" multiple accept="image/jpeg,image/png,image/webp,application/pdf" className="hidden" onChange={(e) => { upload(e.target.files); e.target.value = '' }} />
-              <Button size="sm" variant="outline" onClick={() => fileRef.current?.click()} disabled={!!busy}><Upload className="h-4 w-4" />Add documents</Button>
-              <Button size="sm" variant="outline" onClick={() => run('check', () => api(`/purchase/lorries/${id}/check`, { method: 'POST' }), 'Checked again')} disabled={!!busy}><BusyLabel busy={busy === 'check'}><RefreshCw className="h-4 w-4" />Check again</BusyLabel></Button>
-              {seesMoney && l.status !== 'posted' && <Button size="sm" onClick={() => run('post', () => api(`/purchase/lorries/${id}/post`, { method: 'POST' }), 'Posted to books')} disabled={!!busy}><BusyLabel busy={busy === 'post'}><BookCheck className="h-4 w-4" />Post to books</BusyLabel></Button>}
+              <Button variant="outline" onClick={() => askAI(`Lorry ${l.vehicle_no} check pannu, what is wrong?`)}><Sparkles className="h-4 w-4 text-primary" />Ask AI</Button>
+              <Button variant="outline" onClick={() => fileRef.current?.click()} disabled={!!busy}><Upload className="h-4 w-4" />Add documents</Button>
+              <Button variant="outline" onClick={() => run('check', () => api(`/purchase/lorries/${id}/check`, { method: 'POST' }), 'Checked again')} disabled={!!busy}><BusyLabel busy={busy === 'check'}><RefreshCw className="h-4 w-4" />Check again</BusyLabel></Button>
+              {seesMoney && l.status !== 'posted' && <Button onClick={() => run('post', () => api(`/purchase/lorries/${id}/post`, { method: 'POST' }), 'Posted to books')} disabled={!!busy}><BusyLabel busy={busy === 'post'}><BookCheck className="h-4 w-4" />Post to books</BusyLabel></Button>}
             </>} />
           {busy === 'upload' && <ActivityLoader kind="reading" />}
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            <Stat label="Origin net weight" value={kg(l.origin_net_kg)} hint={dateTime(l.origin_at)} />
-            <Stat label="Theni net weight" value={kg(l.theni_net_kg)} hint={dateTime(l.theni_at)} />
-            <Stat label="Shortage" value={kg(l.shortage_kg)} tone={Number(l.shortage_kg) > 0 ? 'warn' : undefined} hint={`${l.bags ?? '-'} bags`} />
-            {seesMoney ? <Stat label="Bill amount" value={inr(l.bill_amount)} hint={`₹${l.bill_rate_per_kg ?? '-'} / kg billed · ₹${Number(l.po_rate).toFixed(2)} agreed`} />
-              : <Stat label="Checks passed" value={`${passed} / ${l.checks.length}`} />}
-          </div>
+          <DetailStats>
+            <Stat label="Origin net weight" value={kg(l.origin_net_kg)} icon={Scale} hint={dateTime(l.origin_at)} />
+            <Stat label="Theni net weight" value={kg(l.theni_net_kg)} icon={Scale} tone="good" hint={dateTime(l.theni_at)} />
+            <Stat label="Shortage" value={kg(l.shortage_kg)} icon={TrendingDown} tone={Number(l.shortage_kg) > 0 ? 'warn' : undefined} hint={`${l.bags ?? '-'} bags`} />
+            {seesMoney ? <Stat label="Bill amount" value={inr(l.bill_amount)} icon={IndianRupee} hint={`₹${l.bill_rate_per_kg ?? '-'} / kg billed · ₹${Number(l.po_rate).toFixed(2)} agreed`} />
+              : <Stat label="Checks passed" value={`${passed} / ${l.checks.length}`} icon={ShieldCheck} />}
+          </DetailStats>
           <div className="grid gap-5 lg:grid-cols-5">
             <div className="space-y-5 lg:col-span-3">
               <Section title={`Documents · ${l.documents.length}`}>
@@ -91,11 +103,11 @@ export default function LorryDetail() {
                 )}
               </Section>
               <Section title="Lorry details">
-                <dl className="grid grid-cols-2 gap-x-6 gap-y-2 text-sm sm:grid-cols-3">
+                <DetailFieldGrid cols={3}>
                   {[['Bill no', l.bill_no], ['Proforma', l.proforma_no], ['LR no', l.lr_no], ['Bags', l.bags], ['Freight', seesMoney ? inr(l.freight_amount) : '-'], ['Delivery', l.delivery_place === 'spot' ? 'Spot - our freight' : 'Theni delivery'], ['Bag count from', words(l.bag_count_source)], ['Accepted by', l.accepted_by ?? '-'], ['Bill rate', seesMoney && l.bill_rate_per_kg ? `₹${l.bill_rate_per_kg}/kg` : '-']].map(([k, v]) => (
-                    <div key={k as string}><dt className="text-xs text-muted-foreground">{k}</dt><dd className="font-medium">{v ?? '-'}</dd></div>
+                    <InlineField key={k as string} label={k as string} value={(v ?? '') as string} />
                   ))}
-                </dl>
+                </DetailFieldGrid>
               </Section>
             </div>
             <div className="space-y-5 lg:col-span-2">
@@ -140,7 +152,7 @@ export default function LorryDetail() {
               )}
             </DialogContent>
           </Dialog>
-        </Page>
+        </RecordDetailPage>
       )
     }}</Loadable>
   )

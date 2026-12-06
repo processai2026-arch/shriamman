@@ -1,48 +1,65 @@
-import { useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
-import { Plus } from 'lucide-react'
+import { useNavigate } from 'react-router-dom'
+import { Plus, User } from 'lucide-react'
 import { useApi } from '@/lib/useApi'
 import { useAuth } from '@/contexts/Auth'
 import { date, inr, tonnes } from '@/lib/format'
-import { Page, PageHeader, Section, Pill, Table, td, tdNum, Loadable } from '@/components/page'
+import { Page, PageHeader, Pill, ErrorBox } from '@/components/page'
 import { Button } from '@/components/ui/button'
-import { cn } from '@/lib/utils'
+import { ListShell, type Column } from '@/components/shared/ListShell'
+import { ListTabs } from '@/components/shared/ListTabs'
+import { StackedCell } from '@/components/shared/StackedCell'
+import { FilterSelect } from '@/components/shared/FilterSelect'
+import { useClientList } from '@/hooks/useClientList'
 
 const TABS = [['', 'All'], ['open', 'Open'], ['complete', 'Complete'], ['settled', 'Settled'], ['draft', 'Draft']] as const
 
 export default function Deals() {
-  const [status, setStatus] = useState('')
-  const q = useApi<any[]>(`/purchase/deals${status ? `?status=${status}` : ''}`)
+  const q = useApi<any[]>('/purchase/deals')
   const { seesMoney } = useAuth()
   const nav = useNavigate()
+  const rows = q.data ?? []
+  const list = useClientList(rows, {
+    loading: q.loading && !q.data,
+    search: (r) => [r.ref_no, r.party, r.broker, r.item],
+    filters: { status: (r, v) => r.status === v, party: (r, v) => r.party === v },
+    tabKeys: ['status'],
+    sort: { ref: (r) => Number(r.ref_no), date: (r) => r.order_date, party: (r) => r.party, qty: (r) => Number(r.qty_kg), received: (r) => Number(r.received_kg), billed: (r) => Number(r.billed_amount) },
+    defaultSort: 'date', defaultDir: 'desc',
+    reload: q.reload,
+  })
+  const parties = [...new Set(rows.map((r) => r.party as string))].sort()
+  const count = (s: string) => list.beforeTabs.filter((r) => !s || r.status === s).length
+
+  const columns: Column<any>[] = [
+    { key: 'ref', label: 'Ref', sortKey: 'ref', render: (r) => <span className="font-semibold">{r.ref_no}</span> },
+    { key: 'date', label: 'Date', sortKey: 'date', className: 'whitespace-nowrap', render: (r) => date(r.order_date) },
+    { key: 'party', label: 'Party', sortKey: 'party', render: (r) => <StackedCell primary={r.party} secondary={r.broker ? `Broker ${r.broker}` : undefined} /> },
+    { key: 'item', label: 'Item', render: (r) => r.item },
+    { key: 'qty', label: 'Ordered', sortKey: 'qty', align: 'right', render: (r) => tonnes(r.qty_kg) },
+    { key: 'received', label: 'Received', sortKey: 'received', align: 'right', render: (r) => <StackedCell primary={tonnes(r.received_kg)} secondary={`${r.loads} loads`} /> },
+    { key: 'short', label: 'Short', align: 'right', render: (r) => (Number(r.short_kg) > 0 ? `${Number(r.short_kg)} kg` : '—') },
+    ...(seesMoney ? [
+      { key: 'rate', label: 'Rate / kg', align: 'right', render: (r: any) => <StackedCell primary={`₹${Number(r.rate_per_kg).toFixed(2)}`} secondary={r.rate_unit !== 'kg' ? `₹${r.rate_input}/${r.rate_unit}` : undefined} /> },
+      { key: 'billed', label: 'Billed', sortKey: 'billed', align: 'right', render: (r: any) => inr(r.billed_amount) },
+    ] as Column<any>[] : []),
+    { key: 'issues', label: 'Issues', align: 'right', render: (r) => (r.open_issues > 0 ? <span className="font-semibold text-warning">{r.open_issues}</span> : '—') },
+    { key: 'status', label: 'Status', render: (r) => <Pill s={r.status} /> },
+  ]
+
   return (
     <Page>
       <PageHeader title="Purchase deals" sub="Every deal gets a Ref number and the 12-point checklist. New lorries fill the oldest open deal of that party first."
         ask="Show open deals and what is pending on each"
-        actions={seesMoney && <Button size="sm" onClick={() => nav('/purchase/deals/new')}><Plus className="h-4 w-4" />New deal <kbd className="ml-1 rounded bg-white/20 px-1 text-[10px]">F9</kbd></Button>} />
-      <div className="flex gap-1">
-        {TABS.map(([k, l]) => <button key={k} onClick={() => setStatus(k)} className={cn('rounded-lg px-3 py-1.5 text-sm text-muted-foreground hover:bg-muted', status === k && 'bg-secondary font-medium text-secondary-foreground')}>{l}</button>)}
-      </div>
-      <Loadable loading={q.loading && !q.data} error={q.error}>{() => (
-        <Section flush>
-          <Table head={['Ref', 'Date', 'Party', 'Item', 'Ordered', 'Received', 'Short', ...(seesMoney ? ['Rate / kg', 'Billed'] : []), 'Issues', 'Status']} empty={!q.data!.length}>
-            {q.data!.map((r) => (
-              <tr key={r.id} className="cursor-pointer hover:bg-muted/40" onClick={() => nav(`/purchase/deals/${r.id}`)}>
-                <td className={cn(td, 'font-semibold')}><Link to={`/purchase/deals/${r.id}`} onClick={(e) => e.stopPropagation()}>{r.ref_no}</Link></td>
-                <td className={cn(td, 'whitespace-nowrap')}>{date(r.order_date)}</td>
-                <td className={td}>{r.party}{r.broker && <div className="text-xs text-muted-foreground">Broker {r.broker}</div>}</td>
-                <td className={td}>{r.item}</td>
-                <td className={tdNum}>{tonnes(r.qty_kg)}</td>
-                <td className={tdNum}>{tonnes(r.received_kg)}<div className="text-xs text-muted-foreground">{r.loads} loads</div></td>
-                <td className={tdNum}>{Number(r.short_kg) > 0 ? `${Number(r.short_kg)} kg` : '-'}</td>
-                {seesMoney && <><td className={tdNum}>₹{Number(r.rate_per_kg).toFixed(2)}{r.rate_unit !== 'kg' && <div className="text-xs text-muted-foreground">₹{r.rate_input}/{r.rate_unit}</div>}</td><td className={tdNum}>{inr(r.billed_amount)}</td></>}
-                <td className={tdNum}>{r.open_issues > 0 ? <span className="font-medium text-warning">{r.open_issues}</span> : '-'}</td>
-                <td className={td}><Pill s={r.status} /></td>
-              </tr>
-            ))}
-          </Table>
-        </Section>
-      )}</Loadable>
+        actions={seesMoney && <Button onClick={() => nav('/purchase/deals/new')}><Plus className="h-4 w-4" />New deal <kbd className="ml-1 rounded bg-white/20 px-1 text-[10px]">F9</kbd></Button>} />
+      {q.error ? <ErrorBox>{q.error}</ErrorBox> : (
+        <div>
+          <ListTabs ariaLabel="Deal status" value={list.filters.status ?? ''} onValueChange={(v) => list.setFilter('status', v)}
+            tabs={TABS.map(([v, l]) => ({ value: v, label: l, count: q.data ? count(v) : undefined }))} />
+          <ListShell list={list} columns={columns} itemLabel="deals" searchPlaceholder="Search Ref, party, broker or item"
+            filters={<FilterSelect icon={User} value={list.filters.party ?? ''} onChange={(v) => list.setFilter('party', v)} allLabel="All parties" options={parties.map((p) => ({ value: p, label: p }))} />}
+            rowHref={(r) => `/purchase/deals/${r.id}`} empty="No deals yet" />
+        </div>
+      )}
     </Page>
   )
 }

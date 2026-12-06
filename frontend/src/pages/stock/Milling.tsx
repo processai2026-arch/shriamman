@@ -4,7 +4,7 @@ import { Plus } from 'lucide-react'
 import { api } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
 import { dateTime, num } from '@/lib/format'
-import { Page, PageHeader, Section, Pill, Table, td, tdNum, Loadable } from '@/components/page'
+import { Page, PageHeader, Section, Pill, Table, td, tdNum, Loadable, Choice } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -12,7 +12,6 @@ import { BusyLabel } from '@/components/ui/loader'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
 
-const sel = 'flex h-10 w-full rounded-md border border-input bg-field px-3 text-sm focus:outline-none focus:ring-2 focus:ring-ring'
 
 export default function Milling() {
   const q = useApi<any[]>('/stock/milling')
@@ -82,9 +81,7 @@ export default function Milling() {
           <DialogHeader><DialogTitle>Start milling batch</DialogTitle></DialogHeader>
           <div className="space-y-4">
             <div className="space-y-1.5"><Label>Raw item</Label>
-              <select className={sel} value={f.item ?? ''} onChange={(e) => setF({ ...f, item: e.target.value })}>
-                <option value="">Choose…</option>{raw.map((r: any) => <option key={r.id + r.godown} value={r.id}>{r.name} · {num(r.kg)} kg in {r.godown}</option>)}
-              </select></div>
+              <Choice value={f.item ?? ''} onChange={(v) => setF({ ...f, item: v })} placeholder="Choose raw stock…" options={raw.map((r: any) => ({ value: r.id, label: r.name, meta: `${num(r.kg)} kg in ${r.godown}` }))} /></div>
             <div className="space-y-1.5"><Label>Quantity to mill (kg)</Label><Input inputMode="decimal" value={f.kg ?? ''} onChange={(e) => setF({ ...f, kg: e.target.value })} /></div>
           </div>
           <DialogFooter><Button variant="outline" onClick={() => setStart(false)}>Cancel</Button><Button disabled={busy || !f.item || !f.kg} onClick={doStart}><BusyLabel busy={busy}>Start batch</BusyLabel></Button></DialogFooter>

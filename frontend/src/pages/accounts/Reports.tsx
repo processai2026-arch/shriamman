@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { FileSpreadsheet, Printer } from 'lucide-react'
 import { useApi } from '@/lib/useApi'
 import { date, inr, num } from '@/lib/format'
-import { Page, PageHeader, Section, Stat, Table, td, tdNum } from '@/components/page'
+import { Page, PageHeader, Section, Stat, Table, td, tdNum, Choice } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 
@@ -293,7 +293,7 @@ export default function Reports() {
             <input type="month" className="h-9 rounded-md border bg-field px-2" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} aria-label="Return month" />
           </> : tab === 'tds' ? <>
             <span className="text-muted-foreground">Financial year</span>
-            <select className="h-9 rounded-md border bg-field px-2" value={fy} onChange={(e) => setFy(e.target.value)}>{fys.map((f) => <option key={f}>{f}</option>)}</select>
+            <Choice className="w-32" value={fy} onChange={setFy} options={fys.map((f) => ({ value: f, label: f }))} />
           </> : <>
             {tab !== 'tb' && tab !== 'out' && <><span className="text-muted-foreground">From</span><DateInput v={from} set={setFrom} /></>}
             {tab !== 'out' && <><span className="text-muted-foreground">{tab === 'tb' ? 'As on' : 'to'}</span><DateInput v={to} set={setTo} /></>}

@@ -1,11 +1,15 @@
 import { useMemo, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
-import { Plus, Search } from 'lucide-react'
+import { useNavigate } from 'react-router-dom'
+import { Plus, FolderTree } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
 import { drCr } from '@/lib/format'
-import { Page, PageHeader, Section, Table, td, tdNum, Loadable } from '@/components/page'
+import { Page, PageHeader, ErrorBox, Choice } from '@/components/page'
+import { useAuth } from '@/contexts/Auth'
+import { ListShell, type Column } from '@/components/shared/ListShell'
+import { FilterSelect } from '@/components/shared/FilterSelect'
+import { useClientList } from '@/hooks/useClientList'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Button } from '@/components/ui/button'
@@ -36,9 +40,7 @@ function NewLedger({ onClose, onSaved }: { onClose: () => void; onSaved: (id: nu
         <DialogHeader><DialogTitle>New ledger</DialogTitle></DialogHeader>
         <div className="space-y-3">
           <div className="space-y-1.5"><Label>Under (group)</Label>
-            <select className="flex h-10 w-full rounded-md border bg-field px-3 text-sm" value={f.group} onChange={(e) => setF({ ...f, group: e.target.value })}>
-              {(groups.data ?? []).map((g) => <option key={g.id} value={g.name}>{g.name}</option>)}
-            </select></div>
+            <Choice value={f.group} onChange={(v) => setF({ ...f, group: v })} options={(groups.data ?? []).map((g) => ({ value: g.name, label: g.name, hint: g.nature }))} /></div>
           <div className={cn('grid gap-3', party && 'grid-cols-[120px_1fr]')}>
             {party && <div className="space-y-1.5"><Label>Place</Label><Input value={f.place ?? ''} onChange={(e) => setF({ ...f, place: e.target.value })} placeholder="Madurai" /></div>}
             <div className="space-y-1.5"><Label>{party ? 'Party name' : 'Ledger name'}</Label><Input value={f.name ?? ''} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder={party ? 'Sri Murugan Traders' : 'Bank Charges'} /></div>
@@ -51,7 +53,7 @@ function NewLedger({ onClose, onSaved }: { onClose: () => void; onSaved: (id: nu
           <div className="grid grid-cols-[1fr_90px] gap-3">
             <div className="space-y-1.5"><Label>Opening balance (₹)</Label><Input inputMode="decimal" value={f.opening ?? ''} onChange={(e) => setF({ ...f, opening: e.target.value })} placeholder="0" /></div>
             <div className="space-y-1.5"><Label>Dr / Cr</Label>
-              <select className="flex h-10 w-full rounded-md border bg-field px-3 text-sm" value={f.openingSide ?? 'Dr'} onChange={(e) => setF({ ...f, openingSide: e.target.value })}><option>Dr</option><option>Cr</option></select></div>
+              <Choice value={f.openingSide ?? 'Dr'} onChange={(v) => setF({ ...f, openingSide: v })} options={[{ value: 'Dr', label: 'Dr' }, { value: 'Cr', label: 'Cr' }]} /></div>
           </div>
         </div>
         <DialogFooter><Button variant="outline" onClick={onClose}>Cancel</Button><Button onClick={save} disabled={busy || !(f.name ?? '').trim() || (party && !(f.place ?? '').trim())}><BusyLabel busy={busy}>Create ledger</BusyLabel></Button></DialogFooter>
@@ -62,35 +64,35 @@ function NewLedger({ onClose, onSaved }: { onClose: () => void; onSaved: (id: nu
 
 export default function Ledgers() {
   const q = useApi<any[]>('/masters/ledgers')
-  const [s, setS] = useState('')
-  const [group, setGroup] = useState('')
   const nav = useNavigate()
+  const { seesMoney } = useAuth()
   const [creating, setCreating] = useState(false)
-  const groups = useMemo(() => [...new Set((q.data ?? []).map((l) => l.group_name))].sort(), [q.data])
-  const rows = (q.data ?? []).filter((l) => (!group || l.group_name === group) && (!s || l.name.toLowerCase().includes(s.toLowerCase())))
+  const rows = q.data ?? []
+  const groups = useMemo(() => [...new Set(rows.map((l) => l.group_name as string))].sort(), [rows])
+  const list = useClientList(rows, {
+    loading: q.loading && !q.data,
+    search: (l) => [l.name, l.group_name, l.gstin],
+    filters: { group: (l, v) => l.group_name === v },
+    sort: { name: (l) => l.name, group: (l) => l.group_name, balance: (l) => Number(l.balance ?? 0) },
+    defaultSort: 'name',
+    reload: q.reload,
+  })
+  const columns: Column<any>[] = [
+    { key: 'name', label: 'Ledger', sortKey: 'name', render: (l) => <span className="font-medium">{l.name}{l.is_broker && <span className="ml-1.5 rounded border px-1 text-[10px] font-normal text-muted-foreground">broker</span>}</span> },
+    { key: 'group', label: 'Group', sortKey: 'group', render: (l) => l.group_name },
+    { key: 'gstin', label: 'GSTIN', render: (l) => l.gstin ?? '—' },
+    ...(seesMoney ? [{ key: 'balance', label: 'Closing balance', sortKey: 'balance', align: 'right', render: (l: any) => drCr(l.balance) } as Column<any>] : []),
+  ]
   return (
     <Page>
       <PageHeader title="Ledgers" sub="Tally names: “Place - Party”. Balances are Dr / Cr as in Tally." ask="Which parties do we owe the most?"
-        actions={<Button size="sm" onClick={() => setCreating(true)}><Plus className="h-4 w-4" />New ledger</Button>} />
+        actions={<Button onClick={() => setCreating(true)}><Plus className="h-4 w-4" />New ledger</Button>} />
       {creating && <NewLedger onClose={() => setCreating(false)} onSaved={(id) => { setCreating(false); q.reload(); nav(`/ledgers/${id}`) }} />}
-      <div className="flex flex-wrap gap-2">
-        <div className="relative w-full max-w-xs"><Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" /><Input className="pl-8" placeholder="Search ledger" value={s} onChange={(e) => setS(e.target.value)} /></div>
-        <select className="h-10 rounded-md border bg-field px-3 text-sm" value={group} onChange={(e) => setGroup(e.target.value)}><option value="">All groups</option>{groups.map((g) => <option key={g}>{g}</option>)}</select>
-      </div>
-      <Loadable loading={q.loading && !q.data} error={q.error}>{() => (
-        <Section flush>
-          <Table head={['Ledger', 'Group', 'GSTIN', 'Closing balance']} empty={!rows.length}>
-            {rows.map((l) => (
-              <tr key={l.id} className="cursor-pointer hover:bg-muted/40" onClick={() => nav(`/ledgers/${l.id}`)}>
-                <td className={cn(td, 'font-medium')}><Link to={`/ledgers/${l.id}`} onClick={(e) => e.stopPropagation()}>{l.name}</Link>{l.is_broker && <span className="ml-1.5 rounded bg-muted px-1 text-[10px] text-muted-foreground">broker</span>}</td>
-                <td className={td}>{l.group_name}</td>
-                <td className={cn(td, 'text-xs')}>{l.gstin ?? '-'}</td>
-                <td className={tdNum}>{drCr(l.balance)}</td>
-              </tr>
-            ))}
-          </Table>
-        </Section>
-      )}</Loadable>
+      {q.error ? <ErrorBox>{q.error}</ErrorBox> : (
+        <ListShell list={list} columns={columns} itemLabel="ledgers" searchPlaceholder="Search ledger, group or GSTIN"
+          filters={<FilterSelect icon={FolderTree} value={list.filters.group ?? ''} onChange={(v) => list.setFilter('group', v)} allLabel="All groups" options={groups.map((g) => ({ value: g, label: g }))} />}
+          rowHref={(l) => `/ledgers/${l.id}`} empty="No ledgers yet" />
+      )}
     </Page>
   )
 }

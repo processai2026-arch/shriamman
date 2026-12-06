@@ -1,9 +1,14 @@
 import { Link, useParams } from 'react-router-dom'
-import { Check, AlertTriangle, CircleDashed, Minus } from 'lucide-react'
+import { Check, AlertTriangle, CircleDashed, Minus, ShoppingCart, Package, HandCoins, MapPin, User, Sparkles, Scale, Truck, ReceiptText, TrendingDown } from 'lucide-react'
 import { useApi } from '@/lib/useApi'
 import { useAuth } from '@/contexts/Auth'
 import { date, dateTime, inr, kg, num, words } from '@/lib/format'
-import { Page, PageHeader, Stat, Section, Pill, Table, td, tdNum, Loadable } from '@/components/page'
+import { Stat, Section, Pill, Table, td, tdNum, Loadable } from '@/components/page'
+import { Button } from '@/components/ui/button'
+import { askAI } from '@/components/layout/AppShell'
+import { RecordDetailPage } from '@/components/shared/RecordDetailPage'
+import { RecordProfileHeader } from '@/components/shared/RecordProfileHeader'
+import { DetailStats } from '@/components/shared/DetailStats'
 import { cn } from '@/lib/utils'
 
 const PAY: Record<string, string> = { advance: 'Advance', against_lr: 'Against LR', cad: 'Cash against documents', credit: 'Credit' }
@@ -21,16 +26,23 @@ export default function DealDetail() {
       const po = q.data
       const pct = Number(po.qty_kg) > 0 ? Math.min(100, (Number(po.received_kg) / Number(po.qty_kg)) * 100) : 0
       return (
-        <Page>
-          <PageHeader back="/purchase/deals" title={<span className="flex items-center gap-2">Ref {po.ref_no} · {po.party} <Pill s={po.status} /></span>}
-            sub={`${po.item} · ${date(po.order_date)} · ${PAY[po.payment_terms] ?? po.payment_terms} · ${po.delivery_place === 'spot' ? `Spot${po.spot_location ? ' - ' + po.spot_location : ''}` : 'Theni delivery'}${po.broker ? ' · Broker ' + po.broker : ''}`}
-            ask={`Ref ${po.ref_no} full status and clearance kanakku`} />
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            <Stat label="Ordered" value={kg(po.qty_kg)} hint={seesMoney ? `₹${Number(po.rate_per_kg).toFixed(2)} / kg${po.rate_unit !== 'kg' ? ` (₹${po.rate_input}/${po.rate_unit})` : ''}` : undefined} />
-            <Stat label="Received at Theni" value={kg(po.received_kg)} hint={`${po.loads} loads · ${num(pct, 1)}% of the deal`} />
-            <Stat label="Billed weight" value={kg(po.billed_kg)} hint="Billing is on origin net weight" />
-            <Stat label="Shortage" value={kg(po.short_kg)} tone={Number(po.short_kg) > 0 ? 'warn' : undefined} hint="Origin minus Theni weighbridge" />
-          </div>
+        <RecordDetailPage>
+          <RecordProfileHeader backTo="/purchase/deals" backLabel="Purchase deals" crumb={`Ref ${po.ref_no}`} icon={ShoppingCart}
+            eyebrow={`Ref ${po.ref_no} · ${date(po.order_date)}`} status={<Pill s={po.status} />} title={po.party}
+            subtitle={<span>{po.item}{po.broker ? ` · Broker ${po.broker}` : ''}</span>}
+            facts={[
+              { icon: Package, label: 'Commodity', value: po.item },
+              { icon: HandCoins, label: 'Payment terms', value: PAY[po.payment_terms] ?? po.payment_terms },
+              { icon: MapPin, label: 'Delivery', value: po.delivery_place === 'spot' ? `Spot${po.spot_location ? ' - ' + po.spot_location : ''}` : 'Theni delivery' },
+              { icon: User, label: 'Broker', value: po.broker ?? '' },
+            ]}
+            actions={<Button variant="outline" onClick={() => askAI(`Ref ${po.ref_no} full status and clearance kanakku`)}><Sparkles className="h-4 w-4 text-primary" />Ask AI</Button>} />
+          <DetailStats>
+            <Stat label="Ordered" value={kg(po.qty_kg)} icon={Scale} hint={seesMoney ? `₹${Number(po.rate_per_kg).toFixed(2)} / kg${po.rate_unit !== 'kg' ? ` (₹${po.rate_input}/${po.rate_unit})` : ''}` : undefined} />
+            <Stat label="Received at Theni" value={kg(po.received_kg)} icon={Truck} tone="good" hint={`${po.loads} loads · ${num(pct, 1)}% of the deal`} />
+            <Stat label="Billed weight" value={kg(po.billed_kg)} icon={ReceiptText} hint="Billing is on origin net weight" />
+            <Stat label="Shortage" value={kg(po.short_kg)} icon={TrendingDown} tone={Number(po.short_kg) > 0 ? 'warn' : undefined} hint="Origin minus Theni weighbridge" />
+          </DetailStats>
           <div className="h-2 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary transition-all" style={{ width: `${pct}%` }} /></div>
 
           <div className="grid gap-5 lg:grid-cols-5">
@@ -89,7 +101,7 @@ export default function DealDetail() {
               {po.note && <Section title="Note"><p className="whitespace-pre-wrap text-sm">{po.note}</p><p className="mt-1 text-xs text-muted-foreground">Source: {words(po.source)}</p></Section>}
             </div>
           </div>
-        </Page>
+        </RecordDetailPage>
       )
     }}</Loadable>
   )

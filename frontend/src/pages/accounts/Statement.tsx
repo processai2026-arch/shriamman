@@ -1,11 +1,15 @@
 import { useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { toast } from 'sonner'
-import { IndianRupee } from 'lucide-react'
+import { IndianRupee, BookUser, FolderTree, BadgeIndianRupee, Phone, MapPin, Sparkles, BookOpen, ArrowDownLeft, ArrowUpRight, Scale } from 'lucide-react'
 import { api } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
 import { date, drCr, inr } from '@/lib/format'
-import { Page, PageHeader, Stat, Section, Table, td, tdNum, Loadable } from '@/components/page'
+import { Stat, Section, Table, td, tdNum, Loadable, Choice } from '@/components/page'
+import { askAI } from '@/components/layout/AppShell'
+import { RecordDetailPage } from '@/components/shared/RecordDetailPage'
+import { RecordProfileHeader } from '@/components/shared/RecordProfileHeader'
+import { DetailStats } from '@/components/shared/DetailStats'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -31,14 +35,27 @@ export default function Statement() {
     <Loadable loading={q.loading && !q.data} error={q.error}>{() => {
       const s = q.data
       return (
-        <Page>
-          <PageHeader back="/ledgers" title={s.ledger.name} sub={`${s.ledger.group_name}${s.ledger.gstin ? ' · GSTIN ' + s.ledger.gstin : ''}`} ask={`${s.ledger.name} ledger balance and pending bills`}
-            actions={<Button size="sm" onClick={() => setPay(true)}><IndianRupee className="h-4 w-4" />Payment <kbd className="ml-1 rounded bg-white/20 px-1 text-[10px]">F5</kbd></Button>} />
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
-            <Stat label="Opening" value={drCr(s.opening)} />
-            <Stat label="Closing" value={drCr(s.closing)} tone={Number(s.closing) < 0 ? 'warn' : undefined} hint={Number(s.closing) < 0 ? 'We owe them' : Number(s.closing) > 0 ? 'They owe us' : 'Settled'} />
-          </div>
-          <Section flush>
+        <RecordDetailPage>
+          <RecordProfileHeader backTo="/ledgers" backLabel="Ledgers" crumb={s.ledger.name} icon={BookUser}
+            eyebrow={s.ledger.group_name} title={s.ledger.name}
+            subtitle={s.ledger.gstin ? <span>GSTIN {s.ledger.gstin}</span> : undefined}
+            facts={[
+              { icon: FolderTree, label: 'Group', value: s.ledger.group_name },
+              { icon: BadgeIndianRupee, label: 'GSTIN', value: s.ledger.gstin ?? '' },
+              { icon: Phone, label: 'Phone', value: s.ledger.phone ?? '', href: s.ledger.phone ? `tel:${s.ledger.phone}` : undefined },
+              { icon: MapPin, label: 'State', value: s.ledger.state_name ?? '' },
+            ]}
+            actions={<>
+              <Button variant="outline" onClick={() => askAI(`${s.ledger.name} ledger balance and pending bills`)}><Sparkles className="h-4 w-4 text-primary" />Ask AI</Button>
+              <Button onClick={() => setPay(true)}><IndianRupee className="h-4 w-4" />Payment <kbd className="ml-1 rounded bg-white/20 px-1 text-[10px]">F5</kbd></Button>
+            </>} />
+          <DetailStats>
+            <Stat label="Opening" value={drCr(s.opening)} icon={BookOpen} />
+            <Stat label="Debits" value={inr(s.rows.reduce((t: number, r: any) => t + Math.max(0, Number(r.amount)), 0), 2)} icon={ArrowDownLeft} />
+            <Stat label="Credits" value={inr(s.rows.reduce((t: number, r: any) => t + Math.max(0, -Number(r.amount)), 0), 2)} icon={ArrowUpRight} />
+            <Stat label="Closing" value={drCr(s.closing)} icon={Scale} tone={Number(s.closing) < 0 ? 'warn' : 'good'} hint={Number(s.closing) < 0 ? 'We owe them' : Number(s.closing) > 0 ? 'They owe us' : 'Settled'} />
+          </DetailStats>
+          <Section title="Statement" flush>
             <Table head={['Date', 'Type', 'No', 'Narration', 'Bill ref', 'Debit', 'Credit', 'Balance']} empty={!s.rows.length}>
               {s.rows.map((r: any, i: number) => (
                 <tr key={i} className="hover:bg-muted/40">
@@ -55,8 +72,7 @@ export default function Statement() {
               <DialogHeader><DialogTitle>Payment to {s.ledger.name}</DialogTitle></DialogHeader>
               <div className="space-y-3">
                 <div className="space-y-1.5"><Label>From bank</Label>
-                  <select className="flex h-10 w-full rounded-md border bg-field px-3 text-sm" value={f.bank ?? ''} onChange={(e) => setF({ ...f, bank: e.target.value })}>
-                    <option value="">Choose…</option>{(banks.data ?? []).map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}</select></div>
+                  <Choice value={f.bank ?? ''} onChange={(v) => setF({ ...f, bank: v })} placeholder="Choose bank…" options={(banks.data ?? []).map((b) => ({ value: b.id, label: b.name }))} /></div>
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1.5"><Label>Amount (₹)</Label><Input inputMode="decimal" value={f.amount ?? ''} onChange={(e) => setF({ ...f, amount: e.target.value })} /></div>
                   <div className="space-y-1.5"><Label>Date</Label><Input type="date" value={f.date} onChange={(e) => setF({ ...f, date: e.target.value })} /></div>
@@ -68,7 +84,7 @@ export default function Statement() {
               <DialogFooter><Button variant="outline" onClick={() => setPay(false)}>Cancel</Button><Button disabled={busy || !f.bank || !f.amount} onClick={submit}><BusyLabel busy={busy}>Save payment</BusyLabel></Button></DialogFooter>
             </DialogContent>
           </Dialog>
-        </Page>
+        </RecordDetailPage>
       )
     }}</Loadable>
   )

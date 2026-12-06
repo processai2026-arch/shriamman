@@ -1,3 +1,5 @@
+import '@/styles/app-shell.css'
+import '@/styles/enterprise.css'
 import { lazy, Suspense } from 'react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { AuthProvider, useAuth } from '@/contexts/Auth'

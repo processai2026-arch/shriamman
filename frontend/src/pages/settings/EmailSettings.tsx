@@ -4,7 +4,7 @@ import { Mail, Plus, RotateCw, Send, X } from 'lucide-react'
 import { api } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
 import { dateTime } from '@/lib/format'
-import { Page, PageHeader, Section, Pill, Table, td, Loadable } from '@/components/page'
+import { Page, PageHeader, Section, Pill, Table, td, Loadable, Choice } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -85,9 +85,7 @@ export default function EmailSettings() {
               <div className="space-y-1.5"><Label htmlFor="host">Mail server (SMTP)</Label><Input id="host" value={f.smtp_host ?? ''} onChange={(e) => set({ smtp_host: e.target.value })} placeholder="smtp.gmail.com" /></div>
               <div className="space-y-1.5"><Label htmlFor="port">Port</Label><Input id="port" inputMode="numeric" value={f.smtp_port} onChange={(e) => set({ smtp_port: Number(e.target.value) || 587 })} /></div>
               <div className="space-y-1.5"><Label htmlFor="sec">Security</Label>
-                <select id="sec" className="flex h-10 w-full rounded-md border bg-field px-3 text-sm" value={f.smtp_secure} onChange={(e) => set({ smtp_secure: e.target.value as Settings['smtp_secure'] })}>
-                  <option value="tls">TLS (587)</option><option value="ssl">SSL (465)</option><option value="none">None</option>
-                </select></div>
+                <Choice id="sec" value={f.smtp_secure} onChange={(v) => set({ smtp_secure: v as Settings['smtp_secure'] })} options={[{ value: 'tls', label: 'TLS (587)' }, { value: 'ssl', label: 'SSL (465)' }, { value: 'none', label: 'None' }]} /></div>
             </div>
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1.5"><Label htmlFor="user">Username</Label><Input id="user" autoComplete="off" value={f.smtp_user ?? ''} onChange={(e) => set({ smtp_user: e.target.value })} placeholder="accounts@ammandhall.in" /></div>

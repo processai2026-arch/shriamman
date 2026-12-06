@@ -5,7 +5,7 @@ import { Upload, Check, X, RefreshCw } from 'lucide-react'
 import { api } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
 import { date, inr } from '@/lib/format'
-import { Page, PageHeader, Section, Stat, Pill, Table, td, tdNum } from '@/components/page'
+import { Page, PageHeader, Section, Stat, Pill, Table, td, tdNum, Choice } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -59,10 +59,7 @@ function PostLine({ line, onClose, onSaved }: { line: Line; onClose: () => void;
         <p className="text-sm text-muted-foreground">{date(line.line_date)} · {line.description}</p>
         <div className="space-y-3">
           <div className="space-y-1.5"><Label>{isIn ? 'Received from' : 'Paid to'} (ledger)</Label>
-            <select className="flex h-10 w-full rounded-md border bg-field px-3 text-sm" value={ledger} onChange={(e) => { setLedger(e.target.value); setRef('') }}>
-              <option value="">Choose…</option>
-              {options.map((l) => <option key={l.id} value={l.id}>{l.name} · {l.group_name}</option>)}
-            </select>
+            <Choice value={ledger} onChange={(v) => { setLedger(v); setRef('') }} placeholder="Choose ledger…" options={options.map((l) => ({ value: l.id, label: l.name, meta: l.group_name }))} />
             {s.name && <p className="text-xs text-muted-foreground">Suggested from the narration: {s.name}</p>}
           </div>
           <div className="space-y-1.5"><Label>Against bill (optional)</Label>
@@ -118,9 +115,7 @@ export default function Bank() {
       <PageHeader title="Bank reconciliation" sub="Upload the bank statement (Excel or CSV). Lines are matched to vouchers already in the books; post the rest in one click."
         ask="Which bank lines are still not matched?"
         actions={<>
-          <select className="h-9 rounded-md border bg-field px-2 text-sm" value={bankId} onChange={(e) => setBank(e.target.value)}>
-            {(banks.data ?? []).map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
-          </select>
+          <Choice className="w-56" value={bankId} onChange={setBank} placeholder="Choose bank…" options={(banks.data ?? []).map((b) => ({ value: b.id, label: b.name }))} />
           <Button size="sm" variant="outline" disabled={busy || !bankId} onClick={rematch} title="Match open lines to vouchers entered since the upload"><RefreshCw className="h-4 w-4" />Match again</Button>
           <input ref={fileRef} type="file" accept=".xlsx,.xls,.csv" className="hidden" onChange={(e) => upload(e.target.files?.[0])} />
           <Button size="sm" disabled={busy || !bankId} onClick={() => fileRef.current?.click()}><BusyLabel busy={busy}><Upload className="h-4 w-4" />Upload statement</BusyLabel></Button>

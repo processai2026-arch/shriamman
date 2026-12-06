@@ -1,15 +1,19 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Plus } from 'lucide-react'
+import { Plus, Waypoints } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
 import { date, inr, num, words } from '@/lib/format'
-import { Page, PageHeader, Section, Pill, Table, td, tdNum, Loadable } from '@/components/page'
+import { Page, PageHeader, Pill, ErrorBox, DateRange } from '@/components/page'
+import { ListShell, type Column } from '@/components/shared/ListShell'
+import { ListTabs } from '@/components/shared/ListTabs'
+import { FilterSelect } from '@/components/shared/FilterSelect'
+import { SegmentedTabs } from '@/components/shared/SegmentedTabs'
+import { useClientList } from '@/hooks/useClientList'
 import { Button } from '@/components/ui/button'
 import { BusyLabel, SectionLoader } from '@/components/ui/loader'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { cn } from '@/lib/utils'
 
 const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 function fyStart(now = new Date()) { return new Date(now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1, 3, 1) }
@@ -31,36 +35,47 @@ export default function DayBook() {
     setBusy(true)
     try { await api(`/vouchers/${openId}/cancel`, { method: 'POST', body: {} }); toast.success('Cancelled'); setOpenId(null); q.reload() } catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
   }
+  const rows = q.data ?? []
+  const list = useClientList(rows, {
+    loading: q.loading && !q.data,
+    search: (r) => [r.voucher_no, r.party, r.narration, r.type],
+    filters: { type: (r, v) => r.type === v, via: (r, v) => r.via === v },
+    tabKeys: ['type'],
+    sort: { date: (r) => r.voucher_date, no: (r) => Number(r.voucher_no) || r.voucher_no, party: (r) => r.party ?? '', amount: (r) => Number(r.amount ?? 0) },
+    defaultSort: 'date', defaultDir: 'desc',
+    reload: q.reload,
+  })
+  const types = [...new Set(rows.map((r) => r.type as string))].sort()
+  const vias = [...new Set(rows.map((r) => r.via as string))].sort()
+  const columns: Column<any>[] = [
+    { key: 'date', label: 'Date', sortKey: 'date', className: 'whitespace-nowrap', render: (r) => date(r.voucher_date) },
+    { key: 'type', label: 'Type', render: (r) => <span className="font-medium">{r.type}</span> },
+    { key: 'no', label: 'No', sortKey: 'no', render: (r) => r.voucher_no },
+    { key: 'party', label: 'Party', sortKey: 'party', render: (r) => r.party ?? '—' },
+    { key: 'narration', label: 'Narration', className: 'max-w-xs truncate text-muted-foreground', render: (r) => r.narration || '—' },
+    { key: 'amount', label: 'Amount', sortKey: 'amount', align: 'right', render: (r) => (r.amount ? inr(r.amount, 2) : '—') },
+    { key: 'via', label: 'Via', className: 'capitalize', render: (r) => r.via },
+    { key: 'status', label: 'Status', render: (r) => <Pill s={r.status} /> },
+  ]
   return (
     <Page>
-      <PageHeader title="Day Book" sub="Every voucher in Tally terms. 'via' shows whether it came from a screen, Kynetropo Agent or an import." ask="Summarise today's vouchers"
-        actions={<Button size="sm" asChild><Link to="/vouchers/new"><Plus className="h-4 w-4" />New voucher</Link></Button>} />
+      <PageHeader title="Day Book" sub="Every voucher in Tally terms. 'Via' shows whether it came from a screen, Kynetropo Agent or an import." ask="Summarise today's vouchers"
+        actions={<Button asChild><Link to="/vouchers/new"><Plus className="h-4 w-4" />New voucher</Link></Button>} />
       <div className="flex flex-wrap items-center gap-2">
-        {PRESETS.map(([label, fn]) => { const r = fn(); const on = r[0] === range[0] && r[1] === range[1]
-          return <button key={label} onClick={() => setRange(r)} className={cn('rounded-lg px-3 py-1.5 text-sm text-muted-foreground hover:bg-muted', on && 'bg-secondary font-medium text-secondary-foreground')}>{label}</button> })}
-        <input type="date" className="h-9 rounded-md border bg-field px-2 text-sm" value={range[0]} onChange={(e) => setRange([e.target.value, range[1]])} />
-        <span className="text-sm text-muted-foreground">to</span>
-        <input type="date" className="h-9 rounded-md border bg-field px-2 text-sm" value={range[1]} onChange={(e) => setRange([range[0], e.target.value])} />
-        <span className="ml-auto text-xs text-muted-foreground">{q.data ? `${q.data.length} vouchers` : ''}</span>
+        <SegmentedTabs value={PRESETS.find(([, fn]) => { const r = fn(); return r[0] === range[0] && r[1] === range[1] })?.[0] ?? ''}
+          onChange={(v) => { const p = PRESETS.find(([l]) => l === v); if (p) setRange(p[1]()) }}
+          tabs={PRESETS.map(([l]) => ({ value: l, label: l }))} />
+        <DateRange from={range[0]} to={range[1]} onChange={(f, t) => setRange([f, t])} />
       </div>
-      <Loadable loading={q.loading && !q.data} error={q.error}>{() => (
-        <Section flush>
-          <Table head={['Date', 'Type', 'No', 'Party', 'Narration', 'Amount', 'Via', 'Status']} empty={!q.data!.length}>
-            {q.data!.map((r) => (
-              <tr key={r.id} className="cursor-pointer hover:bg-muted/40" onClick={() => setOpenId(r.id)}>
-                <td className={cn(td, 'whitespace-nowrap')}>{date(r.voucher_date)}</td>
-                <td className={cn(td, 'font-medium')}>{r.type}</td>
-                <td className={td}>{r.voucher_no}</td>
-                <td className={td}>{r.party ?? '-'}</td>
-                <td className={cn(td, 'max-w-xs truncate text-muted-foreground')}>{r.narration}</td>
-                <td className={tdNum}>{r.amount ? inr(r.amount, 2) : '-'}</td>
-                <td className={cn(td, 'text-xs capitalize')}>{r.via}</td>
-                <td className={td}><Pill s={r.status} /></td>
-              </tr>
-            ))}
-          </Table>
-        </Section>
-      )}</Loadable>
+      {q.error ? <ErrorBox>{q.error}</ErrorBox> : (
+        <div>
+          <ListTabs ariaLabel="Voucher type" value={list.filters.type ?? ''} onValueChange={(v) => list.setFilter('type', v)}
+            tabs={[{ value: '', label: 'All', count: q.data ? list.beforeTabs.length : undefined }, ...types.map((t) => ({ value: t, label: t, count: list.beforeTabs.filter((r) => r.type === t).length }))]} />
+          <ListShell list={list} columns={columns} itemLabel="vouchers" searchPlaceholder="Search number, party or narration"
+            filters={<FilterSelect icon={Waypoints} value={list.filters.via ?? ''} onChange={(v) => list.setFilter('via', v)} allLabel="Any source" options={vias.map((v) => ({ value: v, label: v.charAt(0).toUpperCase() + v.slice(1) }))} />}
+            onRowClick={(r) => setOpenId(r.id)} empty="No vouchers in these dates" />
+        </div>
+      )}
       <Dialog open={!!openId} onOpenChange={(o) => !o && setOpenId(null)}>
         <DialogContent className="max-w-2xl">
           <DialogHeader><DialogTitle>{v.data ? `${v.data.type} · No ${v.data.voucher_no} · ${date(v.data.voucher_date)}` : 'Voucher'}</DialogTitle></DialogHeader>

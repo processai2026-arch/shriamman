@@ -4,6 +4,7 @@ import { Check, X, AlertTriangle, FileText, ArrowUpRight, CircleDashed, Pencil, 
 import { Button } from '@/components/ui/button'
 import { BusyLabel } from '@/components/ui/loader'
 import { cn } from '@/lib/utils'
+import { NativeSelect as Choice } from '@/components/shared/Field'
 import { inr, issue, kg, num, words } from '@/lib/format'
 import { api } from '@/lib/api'
 
@@ -260,33 +261,23 @@ function PoFormCard({ c, act }: { c: Card; act: CardActions }) {
       <div className={head}><span className="inline-flex items-center gap-1.5"><Pencil className="h-3.5 w-3.5" />Purchase deal · draft{c.source ? ` from ${c.source}` : ''}</span></div>
       <div className="grid grid-cols-2 gap-2 px-3 py-2">
         <label className="col-span-2 space-y-0.5"><span className={lab}>Party</span>
-          <select className={field} value={f.party_ledger_id ?? ''} onChange={(e) => set('party_ledger_id', e.target.value ? Number(e.target.value) : null)} disabled={done}>
-            <option value="">Choose party…</option>{(opts.parties ?? []).map((p: any) => <option key={p.id} value={p.id}>{p.name}</option>)}
-          </select></label>
+          <Choice className="h-9 text-[13px]" value={f.party_ledger_id ?? ''} onChange={(v) => set('party_ledger_id', v ? Number(v) : null)} disabled={done} placeholder="Choose party…" options={(opts.parties ?? []).map((p: any) => ({ value: p.id, label: p.name }))} /></label>
         {c.fields?.new_party && !f.party_ledger_id && !done && (
           <NewParty name={c.fields.new_party} onCreated={(p) => { setOpts((o: any) => ({ ...o, parties: [...(o.parties ?? []), p] })); set('party_ledger_id', p.id) }} />
         )}
         <label className="col-span-2 space-y-0.5"><span className={lab}>Commodity</span>
-          <select className={field} value={f.item_id ?? ''} onChange={(e) => set('item_id', e.target.value ? Number(e.target.value) : null)} disabled={done}>
-            <option value="">Choose item…</option>{(opts.items ?? []).map((p: any) => <option key={p.id} value={p.id}>{p.name}</option>)}
-          </select></label>
+          <Choice className="h-9 text-[13px]" value={f.item_id ?? ''} onChange={(v) => set('item_id', v ? Number(v) : null)} disabled={done} placeholder="Choose item…" options={(opts.items ?? []).map((p: any) => ({ value: p.id, label: p.name }))} /></label>
         <label className="space-y-0.5"><span className={lab}>Quantity (kg)</span><input className={field} inputMode="decimal" value={f.qty_kg ?? ''} onChange={(e) => set('qty_kg', e.target.value)} disabled={done} /></label>
         <label className="space-y-0.5"><span className={lab}>Rate</span>
           <span className="flex gap-1"><input className={field} inputMode="decimal" value={f.rate_input ?? ''} onChange={(e) => set('rate_input', e.target.value)} disabled={done} />
-            <select className={cn(field, 'w-20')} value={f.rate_unit} onChange={(e) => set('rate_unit', e.target.value)} disabled={done}><option value="kg">/kg</option><option value="qtl">/Qtl</option><option value="mt">/MT</option></select></span></label>
+            <Choice className="h-9 w-24 text-[13px]" value={f.rate_unit} onChange={(v) => set('rate_unit', v)} disabled={done} options={[{ value: 'kg', label: '/kg' }, { value: 'qtl', label: '/Qtl' }, { value: 'mt', label: '/MT' }]} /></span></label>
         <label className="space-y-0.5"><span className={lab}>Payment</span>
-          <select className={field} value={f.payment_terms ?? ''} onChange={(e) => set('payment_terms', e.target.value)} disabled={done}>
-            <option value="">Choose…</option>{(opts.payment_terms ?? Object.keys(PAY)).map((p: string) => <option key={p} value={p}>{PAY[p] ?? p}</option>)}
-          </select></label>
+          <Choice className="h-9 text-[13px]" value={f.payment_terms ?? ''} onChange={(v) => set('payment_terms', v)} disabled={done} placeholder="Choose…" options={(opts.payment_terms ?? Object.keys(PAY)).map((p: string) => ({ value: p, label: PAY[p] ?? p }))} /></label>
         <label className="space-y-0.5"><span className={lab}>Delivery</span>
-          <select className={field} value={f.delivery_place ?? ''} onChange={(e) => set('delivery_place', e.target.value)} disabled={done}>
-            <option value="">Choose…</option><option value="theni">Theni delivery</option><option value="spot">Spot (we pay freight)</option>
-          </select></label>
+          <Choice className="h-9 text-[13px]" value={f.delivery_place ?? ''} onChange={(v) => set('delivery_place', v)} disabled={done} placeholder="Choose…" options={[{ value: 'theni', label: 'Theni delivery' }, { value: 'spot', label: 'Spot (we pay freight)' }]} /></label>
         <label className="space-y-0.5"><span className={lab}>Cash discount %</span><input className={field} inputMode="decimal" value={f.cd_percent ?? ''} onChange={(e) => set('cd_percent', e.target.value)} disabled={done} /></label>
         <label className="space-y-0.5"><span className={lab}>Broker</span>
-          <select className={field} value={f.broker_ledger_id ?? ''} onChange={(e) => set('broker_ledger_id', e.target.value ? Number(e.target.value) : null)} disabled={done}>
-            <option value="">No broker</option>{(opts.brokers ?? []).map((p: any) => <option key={p.id} value={p.id}>{p.name}</option>)}
-          </select></label>
+          <Choice className="h-9 text-[13px]" value={f.broker_ledger_id ?? ''} onChange={(v) => set('broker_ledger_id', v ? Number(v) : null)} disabled={done} placeholder="No broker" options={(opts.brokers ?? []).map((p: any) => ({ value: p.id, label: p.name }))} /></label>
       </div>
       {err && <div className="mx-3 mb-2 rounded-md bg-destructive/10 px-2 py-1.5 text-xs text-destructive">{err}</div>}
       <div className="flex items-center justify-between gap-2 border-t px-3 py-2">

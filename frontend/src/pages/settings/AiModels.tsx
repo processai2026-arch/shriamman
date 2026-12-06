@@ -4,7 +4,7 @@ import { ArrowDown, ArrowUp, KeyRound, X, Plus } from 'lucide-react'
 import { api } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
 import { num } from '@/lib/format'
-import { Page, PageHeader, Section, Pill, Table, td, tdNum, Loadable } from '@/components/page'
+import { Page, PageHeader, Section, Pill, Table, td, tdNum, Loadable, Choice } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { BusyLabel } from '@/components/ui/loader'
@@ -47,9 +47,7 @@ function RouteRow({ r, models, onSaved }: { r: any; models: any[]; onSaved: () =
           </li>
         ))}
         <li>
-          <select className="h-7 rounded-md border bg-field px-1.5 text-xs" value="" onChange={(e) => e.target.value && setChain((c) => [...c, Number(e.target.value)])}>
-            <option value="">+ add model</option>{models.filter((m) => m.is_active && !chain.includes(m.id)).map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
-          </select>
+          <Choice className="h-8 w-40 text-xs" value="" placeholder="+ add model" onChange={(v) => v && setChain((c) => [...c, Number(v)])} options={models.filter((m) => m.is_active && !chain.includes(m.id)).map((m) => ({ value: m.id, label: m.label }))} />
         </li>
       </ol>
     </div>
@@ -127,7 +125,7 @@ export default function AiModels() {
               <DialogHeader><DialogTitle>Add a model</DialogTitle></DialogHeader>
               <div className="grid grid-cols-2 gap-3 text-sm">
                 <label className="col-span-2 space-y-1"><span className="text-xs text-muted-foreground">Provider</span>
-                  <select className="h-10 w-full rounded-md border bg-field px-3" value={m.provider} onChange={(e) => setM({ ...m, provider: e.target.value })}>{d.providers.filter((p: any) => p.kind !== 'scripted').map((p: any) => <option key={p.key} value={p.key}>{p.label}</option>)}</select></label>
+                  <Choice value={m.provider} onChange={(v) => setM({ ...m, provider: v })} options={d.providers.filter((p: any) => p.kind !== 'scripted').map((p: any) => ({ value: p.key, label: p.label }))} /></label>
                 <label className="space-y-1"><span className="text-xs text-muted-foreground">Model id</span><Input value={m.model_id ?? ''} onChange={(e) => setM({ ...m, model_id: e.target.value })} /></label>
                 <label className="space-y-1"><span className="text-xs text-muted-foreground">Name shown</span><Input value={m.label ?? ''} onChange={(e) => setM({ ...m, label: e.target.value })} /></label>
                 <label className="space-y-1"><span className="text-xs text-muted-foreground">Input $ / 1M</span><Input inputMode="decimal" value={m.in_usd ?? ''} onChange={(e) => setM({ ...m, in_usd: e.target.value })} /></label>

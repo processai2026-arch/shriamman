@@ -61,3 +61,70 @@ export function inWords(amount: number): string {
   if (rest) parts.push(three(rest))
   return `Rupees ${parts.join(' ')}${paise ? ` and ${two(paise)} Paise` : ''} Only`
 }
+
+// ── From the Diamond Fencing kit (shared components use these) ──
+export type DateInput = string | Date | null | undefined
+
+export const DASH = '—'
+
+export function parseDate(value: DateInput): Date | null {
+  if (!value) return null
+  const d = value instanceof Date ? value : new Date(value)
+  return Number.isNaN(d.getTime()) ? null : d
+}
+
+/** 30-09-2026 */
+export function formatDate(value: DateInput): string {
+  const d = parseDate(value)
+  if (!d) return DASH
+  return d.toLocaleDateString('en-IN', { day: '2-digit', month: '2-digit', year: 'numeric' }).replace(/\//g, '-')
+}
+
+/** 30-09-2026, 02:15 pm */
+export function formatDateTime(value: DateInput): string {
+  const d = parseDate(value)
+  if (!d) return DASH
+  return d
+    .toLocaleString('en-IN', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true })
+    .replace(/\//g, '-')
+}
+
+/**
+ * A time the Indian way, 12-hour with am/pm: "14:05", "14:05:00" or "2026-10-18 14:05:00" → "2:05 pm".
+ * The server's times are already Indian time; a timestamp with a zone is shown in Indian time.
+ */
+export function formatTime(value: DateInput): string {
+  if (!value) return DASH
+  if (typeof value === 'string' && !/(z|[+-]\d{2}:?\d{2})$/i.test(value)) {
+    const m = value.match(/^(?:\d{4}-\d{2}-\d{2}[ T])?(\d{1,2}):(\d{2})/)
+    if (m) { const h = Number(m[1]); return `${h % 12 || 12}:${m[2]} ${h < 12 ? 'am' : 'pm'}` }
+  }
+  const d = parseDate(value)
+  if (!d) return DASH
+  return d.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Asia/Kolkata' })
+}
+
+/** A plain date shows as a date; a timestamp keeps its time. */
+export function formatWhen(value: DateInput): string {
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return formatDate(value)
+  return formatDateTime(value)
+}
+
+export function dash(value: string | number | null | undefined): string {
+  return value === null || value === undefined || value === '' ? DASH : String(value)
+}
+
+/** `sale_order_created` → "Sale Order Created" */
+export function humanise(value: string | null | undefined): string {
+  if (!value) return DASH
+  return value
+    .replace(/[_-]+/g, ' ')
+    .trim()
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+}
+
+/** Today as the yyyy-mm-dd a date input gives, in local time. */
+export function todayIso(): string {
+  const d = new Date()
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
