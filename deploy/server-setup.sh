@@ -192,7 +192,7 @@ cat > /usr/local/sbin/amman-backup <<'BACKUP'
 set -euo pipefail
 D=/var/www/sites/amman.kynetropo.com; B=$D/backups; TS=$(date +%Y%m%d-%H%M%S)
 sudo -u postgres pg_dump -Fc amman > $B/nightly-db-$TS.dump
-sudo -u postgres pg_restore -l $B/nightly-db-$TS.dump > /dev/null   # fails if the dump is unreadable
+pg_restore -l $B/nightly-db-$TS.dump > /dev/null   # fails if the dump is unreadable (runs as root: the folder is root-only)
 tar czf $B/nightly-storage-$TS.tgz -C $D storage
 chmod 600 $B/nightly-*-$TS.*
 ls -t $B/nightly-db-*.dump | tail -n +15 | xargs -r rm -f
