@@ -1,0 +1,35 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Core;
+
+/**
+ * One place for alerts: the bell (notifications) always, and email to the recipients chosen on Settings → Email
+ * for the alert kinds ticked there. Email never blocks or breaks the alert itself.
+ */
+final class Notify
+{
+    public const KINDS = [
+        'needs_you' => 'A lorry or batch needs your decision',
+        'morning_checklist' => 'Morning checklist',
+        'evening_report' => 'Evening report (today at the mill)',
+        'po_watch' => 'A deal has gone quiet',
+        'wallet_low' => 'AI wallet is low',
+    ];
+
+    public static function send(string $kind, string $title, string $body, string $severity = 'info', ?string $link = null, string $role = 'owner'): void
+    {
+        DB::insert('notifications', ['role' => $role, 'kind' => $kind, 'title' => $title, 'body' => $body, 'severity' => $severity, 'link' => $link]);
+        try {
+            $c = Mailer::cfg();
+            if (!$c['alert_emails'] || !in_array($kind, $c['alert_kinds'], true)) return;
+            $html = '<div style="font-family:Arial,sans-serif;font-size:14px;color:#1e293b"><h2 style="color:#2ea0da;font-size:18px">' . htmlspecialchars($title) . '</h2><p>'
+                  . nl2br(htmlspecialchars($body)) . '</p><p style="color:#64748b;font-size:12px">Kynetropo Agent · Shri Amman Dhall Mill ERP</p></div>';
+            // Inside a transaction only queue (the worker sends it); otherwise try at once.
+            $now = !DB::pdo()->inTransaction();
+            foreach ($c['alert_emails'] as $to) Mailer::queue($to, $title, $html, 'alert', null, $now);
+        } catch (\Throwable) {
+            // the bell alert is already saved; email is best effort
+        }
+    }
+}

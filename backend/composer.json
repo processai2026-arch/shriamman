@@ -1,0 +1,14 @@
+{
+  "name": "kynetropo/amman-erp",
+  "description": "Shri Amman Dhall Mill ERP + AI secretary - PHP API",
+  "type": "project",
+  "require": {
+    "php": ">=8.3",
+    "ext-curl": "*",
+    "ext-mbstring": "*",
+    "ext-pdo_pgsql": "*",
+    "anthropic-ai/sdk": "^1.17"
+  },
+  "autoload": { "psr-4": { "App\\": "src/" } },
+  "config": { "optimize-autoloader": true, "sort-packages": true }
+}

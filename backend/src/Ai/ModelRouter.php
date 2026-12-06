@@ -1,0 +1,94 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Ai;
+
+use App\Ai\Providers\AnthropicProvider;
+use App\Ai\Providers\GeminiProvider;
+use App\Ai\Providers\OpenAiCompatProvider;
+use App\Ai\Providers\Provider;
+use App\Ai\Providers\ProviderError;
+use App\Ai\Providers\ScriptedProvider;
+use App\Core\DB;
+use App\Core\Fmt;
+use App\Core\HttpError;
+
+/**
+ * Task -> model routing from the ai_routes table. No model is named in code: the owner changes models on the
+ * AI models screen. Tries the chain in order; skips models in cooldown (429), without a key, missing a needed
+ * capability, or paid while the wallet is empty. Logs every call and charges the wallet.
+ */
+final class ModelRouter
+{
+    /** @param array $need e.g. ['vision' => true] */
+    public static function call(string $task, array $req, array $need = [], ?int $conversationId = null, ?int $userId = null): array
+    {
+        $route = DB::one('SELECT * FROM ai_routes WHERE task = ?', [$task]) ?? throw new HttpError("No AI route for $task", 500);
+        $ids = array_map('intval', explode(',', trim($route['model_ids'], '{}')));
+        $req['task'] = $task;
+        $req['max_tokens'] ??= (int)$route['max_tokens'];
+        $errors = [];
+        $walletOk = Wallet::canSpend();
+
+        foreach ($ids as $mid) {
+            $m = DB::one('SELECT m.*, p.key AS provider_key, p.kind, p.base_url, p.api_keys_enc, p.is_active AS provider_active
+                            FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id WHERE m.id = ?', [$mid]);
+            if (!$m || !$m['is_active'] || !$m['provider_active']) continue;
+            foreach ($need as $cap => $want) if ($want && empty($m[$cap]) ) { $errors[] = "{$m['label']}: no $cap"; continue 2; }
+            if (DB::value('SELECT 1 FROM ai_cooldowns WHERE model_id = ? AND until_at > now()', [$mid])) { $errors[] = "{$m['label']}: resting after rate limit"; continue; }
+            $paid = (float)$m['in_usd'] > 0 || (float)$m['out_usd'] > 0;
+            if ($paid && !$walletOk) { $errors[] = "{$m['label']}: wallet empty"; continue; }
+            $keys = self::keys($m);
+            if ($m['kind'] !== 'scripted' && !$keys) { $errors[] = "{$m['label']}: no API key"; continue; }
+
+            foreach ($m['kind'] === 'scripted' ? [''] : $keys as $key) {
+                $t0 = microtime(true);
+                try {
+                    $res = self::provider($m)->chat($m, $req, $key);
+                    $ms = (int)((microtime(true) - $t0) * 1000);
+                    $cost = Wallet::costUsd($m, $res['usage']);
+                    $callId = DB::insert('ai_model_calls', ['task' => $task, 'model_id' => $mid, 'conversation_id' => $conversationId, 'user_id' => $userId,
+                        'input_tokens' => $res['usage']['in'], 'output_tokens' => $res['usage']['out'], 'cache_read_tokens' => $res['usage']['cache_read'],
+                        'cache_write_tokens' => $res['usage']['cache_write'], 'cost_usd' => $cost, 'ms' => $ms, 'ok' => true]);
+                    $res['charge_inr'] = Wallet::charge($callId, $cost, "$task - {$m['label']}");
+                    $res['model'] = ['id' => $mid, 'label' => $m['label'], 'kind' => $m['kind'], 'context_tokens' => (int)$m['context_tokens']];
+                    $res['fallback_notes'] = $errors;
+                    return $res;
+                } catch (ProviderError $e) {
+                    DB::insert('ai_model_calls', ['task' => $task, 'model_id' => $mid, 'conversation_id' => $conversationId, 'user_id' => $userId,
+                        'ms' => (int)((microtime(true) - $t0) * 1000), 'ok' => false, 'error' => mb_substr($e->getMessage(), 0, 500)]);
+                    $errors[] = "{$m['label']}: " . mb_substr($e->getMessage(), 0, 120);
+                    if ($e->isRateLimit()) continue; // next key, same model
+                    break; // other errors: next model
+                }
+            }
+            $last = end($errors) ?: '';
+            $slow = str_contains($last, 'timed out') || str_contains($last, 'Timeout');
+            if (str_contains($last, 'HTTP 429') || $slow) {
+                // Rate-limited or too slow: rest this model so the next requests go straight to the next one.
+                DB::exec('INSERT INTO ai_cooldowns (model_id, until_at, reason) VALUES (?, now() + make_interval(secs => ?), ?) ON CONFLICT (model_id) DO UPDATE SET until_at = EXCLUDED.until_at, reason = EXCLUDED.reason',
+                    [$mid, $slow ? 300 : 60, $slow ? 'too slow' : 'rate limit']);
+            }
+        }
+        throw new HttpError('No AI model could answer right now. ' . implode(' | ', array_slice($errors, -4)), 503, ['ai_errors' => $errors]);
+    }
+
+    private static function provider(array $m): Provider
+    {
+        return match ($m['kind']) {
+            'gemini' => new GeminiProvider($m['base_url'] ?: 'https://generativelanguage.googleapis.com/v1beta'),
+            'openai_compat' => new OpenAiCompatProvider((string)$m['base_url']),
+            'anthropic' => new AnthropicProvider(),
+            default => new ScriptedProvider(),
+        };
+    }
+
+    /** Keys saved (encrypted) on the AI models screen; a dev machine may use env GEMINI_API_KEY etc. */
+    private static function keys(array $m): array
+    {
+        $keys = json_decode(Fmt::decrypt($m['api_keys_enc']) ?? '[]', true) ?: [];
+        $env = env(strtoupper($m['provider_key']) . '_API_KEY');
+        if ($env) $keys[] = $env;
+        return array_values(array_unique(array_filter($keys)));
+    }
+}

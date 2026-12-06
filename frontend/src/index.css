@@ -1,0 +1,337 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    /* Raw Kynetropo portfolio color tokens — mirror the marketing site's @theme.
+       Needed because the migrated marketing components reference these via inline
+       style={{ ... var(--color-sky) ... }} (RoiCalculator slider track, ValueCards
+       left-border + icon accents). The Tailwind utilities (bg-sky, text-ink, …) come
+       from tailwind.config.ts; these CSS vars cover the inline-style usages. */
+    --color-ink: #0f1729;
+    --color-ink-deep: #0f1729;
+    --color-sky: #2ea0da;
+    --color-sky-dark: #1f7fb3;
+    --color-sky-light: #6cc3ec;
+    --color-flare: #ff1f5a;
+    --color-surface: #ffffff;
+    --color-surface-tint: #f3f8fc;
+    --color-muted: #f8fafc;
+
+    --background: 0 0% 100%;
+    --foreground: 222 47% 11%;
+
+    --card: 0 0% 100%;
+    --card-foreground: 222 47% 11%;
+
+    --popover: 0 0% 100%;
+    --popover-foreground: 222 47% 11%;
+
+    --primary: 200 70% 52%;
+    --primary-foreground: 0 0% 100%;
+
+    --secondary: 200 45% 96%;
+    --secondary-foreground: 200 70% 40%;
+
+    --muted: 210 20% 96%;
+    --muted-foreground: 215 15% 50%;
+
+    --accent: 200 45% 96%;
+    --accent-foreground: 200 70% 40%;
+
+    --destructive: 344 100% 56%;
+    --destructive-foreground: 0 0% 100%;
+
+    /* Dashboard chart series — a pair validated for colour-blind separation on the light and dark surfaces. */
+    --viz-1: #2a78d6;
+    --viz-2: #eb6834;
+
+    /*
+     * The system could say "bad" and not "good".
+     *
+     * With only --destructive, every success state in the app — Approved,
+     * Reimbursed, Paid, Day complete, GPS on — had nowhere token-side to land
+     * and was written as a raw emerald, one shade per author. Same for the
+     * amber half of a warning pair, which left the red half on a token and its
+     * sibling raw inside the same control.
+     *
+     * Hues match the status-badge map in src/components/StatusBadge.tsx (emerald-600 /
+     * amber-500), so adding these changes nothing on screen — it gives the
+     * existing colours a name.
+     */
+    --success: 158 64% 40%;
+    --success-foreground: 0 0% 100%;
+    --warning: 38 92% 50%;
+    --warning-foreground: 0 0% 100%;
+
+    --border: 214 20% 90%;
+    --input: 214 20% 90%;
+
+    /*
+     * The surface of a form field.
+     *
+     * --background and --card are BOTH pure white here, and inputs were
+     * painted bg-background while forms sit on bg-card — so every field was
+     * white on white, distinguishable only by a 1px border. This gives the
+     * field its own surface so the eye finds it before the border does.
+     * Matches --muted, which is already the app's "recessed surface" value.
+     */
+    --field: 210 20% 96%;
+    --ring: 200 70% 52%;
+
+    --radius: 0.75rem;
+
+    --sidebar-bg: 204 56% 97%;
+    --sidebar-fg: 222 47% 11%;
+    --sidebar-active: 200 70% 52%;
+    --sidebar-hover: 200 45% 92%;
+
+    --status-delivered: 152 60% 40%;
+    --status-processing: 45 90% 50%;
+    --status-shipped: 210 70% 55%;
+    --status-pending: 220 10% 60%;
+    --status-confirmed: 240 60% 55%;
+    --status-out-for-delivery: 30 90% 52%;
+    --status-cancelled: 0 72% 51%;
+    --status-returned: 280 55% 52%;
+
+    /* Kynetropo sky/navy sidebar palette (sidebar-scoped tokens only) */
+    /* The navy the rail used to be. Kept as its own token because the header
+       avatar borrowed the rail's colours: once the rail can go light, reading
+       --sidebar-* there would repaint the header too. */
+    --brand-ink: 220 44% 12%;
+    --brand-ink-foreground: 210 25% 86%;
+
+    --sidebar-background: 204 56% 97%;
+    --sidebar-foreground: 222 47% 11%;
+    --sidebar-primary: 200 70% 52%;
+    --sidebar-primary-foreground: 0 0% 100%;
+    --sidebar-primary-icon: 0 0% 100%;
+    --sidebar-muted: 215 15% 50%;
+    --sidebar-accent: 200 45% 92%;
+    --sidebar-accent-foreground: 200 70% 36%;
+    --sidebar-border: 204 35% 88%;
+    --sidebar-ring: 200 70% 52%;
+  }
+
+  .dark {
+    --background: 222 47% 11%;
+    --foreground: 210 40% 98%;
+    --card: 222 40% 14%;
+    --card-foreground: 210 40% 98%;
+    --popover: 222 40% 14%;
+    --popover-foreground: 210 40% 98%;
+    --primary: 200 70% 52%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 217 33% 20%;
+    --secondary-foreground: 200 85% 72%;
+    --muted: 217 33% 18%;
+    --muted-foreground: 215 20% 68%;
+    --accent: 217 33% 20%;
+    --accent-foreground: 200 85% 72%;
+    --destructive: 344 100% 56%;
+    --destructive-foreground: 0 0% 100%;
+    /* The same two hues stepped for the dark surface. */
+    --viz-1: #3987e5;
+    --viz-2: #d95926;
+    /* Lifted against the dark surface: emerald-600 and amber-500 sit too close
+       to the background at 40%/50% lightness to read as a status. */
+    --success: 158 58% 52%;
+    --success-foreground: 222 47% 9%;
+    --warning: 38 90% 60%;
+    --warning-foreground: 222 47% 9%;
+    --border: 217 28% 24%;
+    --input: 217 28% 24%;
+    --field: 217 33% 18%;
+    --ring: 200 70% 52%;
+    --sidebar-bg: 222 47% 9%;
+    --sidebar-fg: 210 40% 98%;
+    --sidebar-active: 200 70% 52%;
+    --sidebar-hover: 217 33% 20%;
+    --brand-ink: 222 47% 8%;
+    --brand-ink-foreground: 210 40% 92%;
+    --sidebar-background: 222 47% 9%;
+    --sidebar-foreground: 210 40% 98%;
+    --sidebar-primary: 200 70% 52%;
+    --sidebar-primary-foreground: 0 0% 100%;
+    --sidebar-primary-icon: 0 0% 100%;
+    --sidebar-muted: 215 15% 50%;
+    --sidebar-accent: 217 33% 20%;
+    --sidebar-accent-foreground: 200 85% 72%;
+    --sidebar-border: 217 28% 24%;
+    --sidebar-ring: 200 70% 52%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground font-sans;
+  }
+
+  /* On a phone the app does not zoom, like an installed app: no pinch zoom, no double-tap zoom,
+     and text boxes at 16px so iPhones do not zoom in when one is tapped. */
+  html {
+    touch-action: pan-x pan-y;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+  @media (max-width: 767px) {
+    input, select, textarea { font-size: 16px !important; }
+  }
+
+  /* The second scrollbar, fixed at its actual source.
+     
+     DashboardLayout clamps its own wrapper to `h-svh overflow-hidden`, and that
+     is correct — but it was never the leak. `<main>` is a scroll container
+     sized to 843px, and its content still propagated to the viewport: with
+     html and body both `overflow: visible`, the used overflow of the viewport
+     is taken from them, and the document grew to the form's full 2292px while
+     every ancestor of <main> measured exactly 900. The window scrolled by the
+     difference, so a long form drew a window scrollbar beside <main>'s own —
+     two bars for one axis, the outer one moving nothing the eye can follow.
+     
+     Clamping html and body ends the propagation at the root, which is the only
+     place it can be ended. <main> stays the single scroll container in the app.
+     Do not remove this to "let the page grow" — pages scroll <main>, not the
+     window. */
+  html,
+  body {
+    height: 100%;
+    overflow: hidden;
+  }
+}
+
+/* Floating scrollbar bar — webkit custom thumb.
+   Both axes: ScrollableX mirrors a table horizontally, FloatingScrollbarY
+   mirrors a dialog vertically, and both use this class. Each mirror hides the
+   axis it does not own, so declaring both dimensions here is safe. */
+.eco-float-scroll::-webkit-scrollbar        { height: 8px; width: 8px; }
+.eco-float-scroll::-webkit-scrollbar-track  { background: transparent; }
+.eco-float-scroll::-webkit-scrollbar-thumb  {
+  /* currentColor tracks the theme: a fixed black thumb was invisible against
+     a dark surface, which is the whole failure mode a floating bar has. */
+  background: color-mix(in srgb, currentColor 35%, transparent);
+  border-radius: 9999px;
+}
+.eco-float-scroll::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, currentColor 55%, transparent);
+}
+
+/* The workspace tab strip scrolls sideways when many pages are open. It sits in
+   a 44px-tall row, so a visible scrollbar would eat a quarter of it — hidden
+   here, and the strip stays reachable by wheel, trackpad and keyboard. */
+.eco-tabstrip {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.eco-tabstrip::-webkit-scrollbar { height: 0; display: none; }
+
+/* A table inside ScrollableX already gets the floating bar pinned to the bottom
+   of the viewport. Its own native bar sat directly under the table as a second,
+   near-identical control for the same axis — two scrollbars stacked, and no way
+   to tell which one you were meant to use. This hides the native one; the
+   floating bar is the only horizontal control. */
+.eco-noscrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.eco-noscrollbar::-webkit-scrollbar { height: 0; width: 0; display: none; }
+
+/* Figures that line up in columns should share a digit width, or the eye can't
+   compare them down the column. Matters most on the recharge follow-up and the
+   §10 reports, where amounts stack. */
+.eco-nums { font-variant-numeric: tabular-nums; }
+
+/* Numbers in the app font with even-width digits, so columns of bill numbers line up. */
+@layer utilities {
+  .font-mono { font-variant-numeric: tabular-nums; letter-spacing: 0; }
+}
+
+/* The shared loader (components/ui/loader.tsx), always three spans in the theme's primary colour.
+   Phone apps and the sign-in page (no data-ui): three dots in a row that stay put while the light
+   passes along them. ERP screens (data-ui="enterprise"): three dots jumping corner to corner round a
+   triangle. Sizes are % of the box, so both scale with every Loader size. */
+.df-loader {
+  --loader-color: hsl(var(--primary));
+  position: relative;
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+.df-loader > span[aria-hidden] {
+  position: absolute;
+  top: 40%;
+  width: 20%;
+  height: 20%;
+  border-radius: 50%;
+  background: var(--loader-color);
+  opacity: 0.2;
+  animation: df-fade 1.2s ease-in-out infinite;
+}
+.df-loader > span:nth-child(1) { left: 0; }
+.df-loader > span:nth-child(2) { left: 40%; animation-delay: 0.2s; }
+.df-loader > span:nth-child(3) { left: 80%; animation-delay: 0.4s; }
+@keyframes df-fade {
+  0%, 70%, 100% { opacity: 0.2; }
+  30%           { opacity: 1; }
+}
+
+[data-ui="enterprise"] .df-loader > span[aria-hidden] {
+  left: 0;
+  top: 0;
+  width: 22%;
+  height: 22%;
+  opacity: 1;
+  animation: df-tri 1.8s ease-in-out infinite;
+}
+[data-ui="enterprise"] .df-loader > span:nth-child(1) { animation-delay: 0s; }
+[data-ui="enterprise"] .df-loader > span:nth-child(2) { animation-delay: -0.6s; }
+[data-ui="enterprise"] .df-loader > span:nth-child(3) { animation-delay: -1.2s; }
+@keyframes df-tri {
+  0%, 20%  { transform: translate(177.27%, 27.27%); }
+  33%, 53% { transform: translate(327.27%, 318.18%); }
+  66%, 86% { transform: translate(27.27%, 318.18%); }
+  100%     { transform: translate(177.27%, 27.27%); }
+}
+
+/* On a solid coloured button the brand colour would vanish: use the button's text colour. */
+:is(.bg-primary, .bg-destructive, .text-primary-foreground, .text-destructive-foreground, .text-white) .df-loader {
+  --loader-color: currentColor;
+}
+
+/* One moving loader per screen: while a page, section or table loader is on screen, a loader inside
+   a button holds still and dim (loader.tsx adds .df-loader-still), so only one thing moves. */
+.df-loader.df-loader-still > span[aria-hidden] { animation: none; opacity: 0.45; }
+[data-ui="enterprise"] .df-loader.df-loader-still > span:nth-child(1) { transform: translate(177.27%, 27.27%); }
+[data-ui="enterprise"] .df-loader.df-loader-still > span:nth-child(2) { transform: translate(327.27%, 318.18%); }
+[data-ui="enterprise"] .df-loader.df-loader-still > span:nth-child(3) { transform: translate(27.27%, 318.18%); }
+
+/* Reduced motion: the row of dots only fades, slower; the triangle dots stay in their corners and fade in turn. */
+@media (prefers-reduced-motion: reduce) {
+  .df-loader > span[aria-hidden] { animation-duration: 1.8s; }
+  [data-ui="enterprise"] .df-loader > span[aria-hidden] { opacity: 0.2; animation: df-fade 1.8s ease-in-out infinite; }
+  [data-ui="enterprise"] .df-loader > span:nth-child(1) { transform: translate(177.27%, 27.27%); animation-delay: 0s; }
+  [data-ui="enterprise"] .df-loader > span:nth-child(2) { transform: translate(327.27%, 318.18%); animation-delay: 0.3s; }
+  [data-ui="enterprise"] .df-loader > span:nth-child(3) { transform: translate(27.27%, 318.18%); animation-delay: 0.6s; }
+  .df-loader.df-loader-still > span[aria-hidden] { animation: none; opacity: 0.45; }
+}
+
+/* The empty state (components/ui/empty-state.tsx): the blob breathes, the magnifier searches. */
+.df-empty-art { animation: df-empty-in 0.45s ease-out both; }
+.df-empty-blob { transform-box: fill-box; transform-origin: center; animation: df-empty-breathe 5s ease-in-out infinite; }
+.df-empty-glass { transform-box: view-box; animation: df-empty-search 4s ease-in-out infinite; }
+@keyframes df-empty-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes df-empty-breathe { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.05) rotate(-2deg); } }
+@keyframes df-empty-search {
+  0%, 100% { transform: translate(0, 0); }
+  25%      { transform: translate(-14px, -8px); }
+  50%      { transform: translate(-22px, 10px); }
+  75%      { transform: translate(-6px, 14px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .df-empty-art, .df-empty-blob, .df-empty-glass { animation: none; }
+}

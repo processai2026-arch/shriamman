@@ -1,0 +1,81 @@
+import { lazy, Suspense } from 'react'
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
+import { AuthProvider, useAuth } from '@/contexts/Auth'
+import { AppShell } from '@/components/layout/AppShell'
+import { PageLoader } from '@/components/ui/loader'
+import { Toaster } from '@/components/ui/sonner'
+import Login from '@/pages/Login'
+import Dashboard from '@/pages/Dashboard'
+
+const NeedsYou = lazy(() => import('@/pages/NeedsYou'))
+const Deals = lazy(() => import('@/pages/purchase/Deals'))
+const DealForm = lazy(() => import('@/pages/purchase/DealForm'))
+const DealDetail = lazy(() => import('@/pages/purchase/DealDetail'))
+const Lorries = lazy(() => import('@/pages/purchase/Lorries'))
+const LorryDetail = lazy(() => import('@/pages/purchase/LorryDetail'))
+const Stock = lazy(() => import('@/pages/stock/Stock'))
+const Milling = lazy(() => import('@/pages/stock/Milling'))
+const DayBook = lazy(() => import('@/pages/accounts/DayBook'))
+const Ledgers = lazy(() => import('@/pages/accounts/Ledgers'))
+const BankPage = lazy(() => import('@/pages/accounts/Bank'))
+const Reports = lazy(() => import('@/pages/accounts/Reports'))
+const VoucherEntry = lazy(() => import('@/pages/accounts/VoucherEntry'))
+const EmailSettings = lazy(() => import('@/pages/settings/EmailSettings'))
+const Statement = lazy(() => import('@/pages/accounts/Statement'))
+const AiModels = lazy(() => import('@/pages/settings/AiModels'))
+const WalletPage = lazy(() => import('@/pages/settings/WalletPage'))
+const Rules = lazy(() => import('@/pages/settings/Rules'))
+const Audit = lazy(() => import('@/pages/settings/Audit'))
+const ImportExport = lazy(() => import('@/pages/settings/ImportExport'))
+const VoucherPrint = lazy(() => import('@/pages/accounts/VoucherPrint'))
+const Sales = lazy(() => import('@/pages/sales/Sales'))
+const InvoiceForm = lazy(() => import('@/pages/sales/InvoiceForm'))
+
+function Gate() {
+  const { me, ready } = useAuth()
+  if (!ready) return <PageLoader fullScreen />
+  if (!me) return <Routes><Route path="*" element={<Login />} /></Routes>
+  return (
+    <Routes>
+        <Route path="vouchers/:id/print" element={<Suspense fallback={<PageLoader fullScreen />}><VoucherPrint /></Suspense>} />
+        <Route element={<AppShell />}>
+          <Route index element={<Dashboard />} />
+          <Route path="needs-you" element={<NeedsYou />} />
+          <Route path="purchase/deals" element={<Deals />} />
+          <Route path="purchase/deals/new" element={<DealForm />} />
+          <Route path="purchase/deals/:id" element={<DealDetail />} />
+          <Route path="purchase/lorries" element={<Lorries />} />
+          <Route path="purchase/lorries/:id" element={<LorryDetail />} />
+          <Route path="sales" element={<Sales />} />
+          <Route path="sales/new" element={<InvoiceForm />} />
+          <Route path="stock" element={<Stock />} />
+          <Route path="milling" element={<Milling />} />
+          <Route path="vouchers" element={<DayBook />} />
+          <Route path="vouchers/new" element={<VoucherEntry />} />
+          <Route path="ledgers" element={<Ledgers />} />
+          <Route path="bank" element={<BankPage />} />
+          <Route path="reports" element={<Reports />} />
+          <Route path="ledgers/:id" element={<Statement />} />
+          <Route path="settings/ai" element={<AiModels />} />
+          <Route path="settings/wallet" element={<WalletPage />} />
+          <Route path="settings/rules" element={<Rules />} />
+          <Route path="settings/email" element={<EmailSettings />} />
+          <Route path="settings/audit" element={<Audit />} />
+          <Route path="settings/import-export" element={<ImportExport />} />
+          <Route path="login" element={<Navigate to="/" replace />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Route>
+    </Routes>
+  )
+}
+
+export default function App() {
+  return (
+    <AuthProvider>
+      <BrowserRouter>
+        <Gate />
+        <Toaster position="bottom-center" />
+      </BrowserRouter>
+    </AuthProvider>
+  )
+}

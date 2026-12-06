@@ -1,0 +1,38 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Core;
+
+final class Request
+{
+    private static ?array $body = null;
+
+    public static function body(): array
+    {
+        if (self::$body !== null) return self::$body;
+        $ct = $_SERVER['CONTENT_TYPE'] ?? '';
+        if (str_starts_with($ct, 'multipart/form-data')) return self::$body = $_POST;
+        $raw = file_get_contents('php://input') ?: '';
+        $data = $raw === '' ? [] : json_decode($raw, true);
+        if (!is_array($data)) throw new HttpError('Invalid JSON body', 400);
+        return self::$body = $data;
+    }
+
+    public static function query(string $key, ?string $default = null): ?string
+    {
+        $v = $_GET[$key] ?? null;
+        return is_string($v) && $v !== '' ? $v : $default;
+    }
+
+    public static function method(): string
+    {
+        return strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
+    }
+
+    public static function path(): string
+    {
+        $p = (string)parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
+        $p = preg_replace('#^/api#', '', $p);
+        return rtrim($p, '/') ?: '/';
+    }
+}

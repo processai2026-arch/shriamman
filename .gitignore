@@ -1,0 +1,14 @@
+# client documents contain Aadhaar/PAN/bank numbers - never commit
+client-docs/
+_notes/
+.dev/
+*.pdf
+*.mp4
+node_modules/
+vendor/
+frontend/dist/
+.env
+.env.*
+!.env.example
+backend/storage/
+*.tsbuildinfo

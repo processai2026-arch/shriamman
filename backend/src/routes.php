@@ -1,0 +1,508 @@
+<?php
+declare(strict_types=1);
+
+/** @var \App\Core\Router $router */
+
+use App\Ai\Agent;
+use App\Ai\DataSets;
+use App\Ai\Documents;
+use App\Ai\Masker;
+use App\Ai\Wallet;
+use App\Core\Audit;
+use App\Core\Auth;
+use App\Core\DB;
+use App\Core\Fmt;
+use App\Core\HttpError;
+use App\Core\Request;
+use App\Core\Response;
+use App\Core\V;
+use App\Domain\Books;
+use App\Domain\Loads;
+use App\Domain\Purchase;
+use App\Domain\Stock;
+
+const OWNER = ['owner'];
+const MONEY = ['manager', 'accountant'];
+const PURCHASE_ROLES = ['manager', 'accountant', 'mill', 'store'];
+
+// ── Auth ──────────────────────────────────────────────────────────────────────
+$router->get('/health', fn() => Response::json(['ok' => true, 'db' => (bool)DB::value('SELECT 1'), 'time' => date('c')]), []);
+
+$router->post('/auth/login', function () {
+    $in = Request::body();
+    $login = V::str($in, 'login', true, 60);
+    $pass = (string)($in['password'] ?? '');
+    $ip = (string)($_SERVER['REMOTE_ADDR'] ?? '');
+    DB::exec("DELETE FROM login_failures WHERE at < now() - interval '1 day'");
+    $recent = DB::one("SELECT COUNT(*) FILTER (WHERE lower(login) = lower(?)) AS by_login, COUNT(*) FILTER (WHERE ip = ?) AS by_ip
+                         FROM login_failures WHERE at > now() - interval '15 minutes'", [$login, $ip]);
+    if ((int)$recent['by_login'] >= 8 || (int)$recent['by_ip'] >= 20) throw new HttpError('Too many wrong tries. Wait 15 minutes and try again.', 429);
+    $u = DB::one('SELECT * FROM users WHERE lower(login) = lower(?)', [$login]);
+    if (!$u || !$u['is_active'] || !password_verify($pass, $u['password_hash'])) {
+        DB::insert('login_failures', ['login' => mb_substr($login, 0, 60), 'ip' => $ip ?: null]);
+        usleep(400000);
+        throw new HttpError('Wrong login or password', 401);
+    }
+    DB::exec('DELETE FROM login_failures WHERE lower(login) = lower(?)', [$login]);
+    Audit::log('login', 'user', (int)$u['id'], null, null, 'screen');
+    Response::json(['access' => Auth::issue($u), 'refresh' => Auth::issue($u, 'refresh'),
+        'user' => ['id' => (int)$u['id'], 'name' => $u['name'], 'role' => $u['role']]]);
+}, []);
+
+$router->post('/auth/refresh', function () {
+    $p = Auth::verify((string)(Request::body()['refresh'] ?? ''));
+    if (!$p || ($p['type'] ?? '') !== 'refresh') throw new HttpError('Please sign in again', 401);
+    $u = DB::one('SELECT * FROM users WHERE id = ?', [(int)$p['uid']]);
+    if (!$u || !$u['is_active'] || (int)$u['token_version'] !== (int)$p['tv']) throw new HttpError('Please sign in again', 401);
+    Response::json(['access' => Auth::issue($u), 'refresh' => Auth::issue($u, 'refresh')]);
+}, []);
+
+$router->get('/me', fn() => Response::json(Auth::user() + ['file_token' => Auth::issue(Auth::user(), 'file'), 'company' => DB::one('SELECT name, address, gstin, pan, state_name, state_code, phone, email FROM company WHERE id = 1')]));
+
+// ── Dashboard ────────────────────────────────────────────────────────────────
+$router->get('/dashboard', function () {
+    $needs = DataSets::needsYouFor();
+    Response::json([
+        'open_deals' => (int)DB::value("SELECT COUNT(*) FROM purchase_orders WHERE status = 'open'"),
+        'open_deals_parties' => DB::all("SELECT DISTINCT l.name FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id WHERE p.status = 'open' LIMIT 3"),
+        'lorries_week' => DB::one("SELECT COUNT(*) AS n, COALESCE(SUM(theni_net_kg),0) AS kg FROM loads WHERE created_at > date_trunc('week', now())"),
+        'checks_passed' => (int)DB::value("SELECT COUNT(*) FROM cross_checks WHERE result = 'match' AND checked_at > now() - interval '7 days'"),
+        'accepted_silently' => DB::one("SELECT COUNT(*) AS loads, COALESCE((SELECT COUNT(*) FROM cross_checks c JOIN loads l ON l.id = c.load_id WHERE l.accepted_by = 'auto' AND c.check_key = 'lorry_number'),0) AS lorry_numbers FROM loads WHERE accepted_by = 'auto'"),
+        'needs_you' => $needs,
+        'stock' => Stock::summary()['totals'],
+        'wallet' => Auth::is('owner') ? Wallet::state() : null,
+    ]);
+});
+
+// ── Masters (Tally terms) ────────────────────────────────────────────────────
+$router->get('/masters/ledgers', function () {
+    $group = Request::query('group'); $q = Request::query('q', '');
+    // Mill and store staff pick parties by name; balances are for owner, manager and accountant only.
+    $hide = fn(array $rows, bool $money) => $money ? $rows : array_map(fn($r) => array_diff_key($r, ['balance' => 1]), $rows);
+    Response::json($hide(DB::all("SELECT l.id, l.name, l.place, l.party_name, g.name AS group_name, l.gstin, l.pan, l.phone, l.is_broker, COALESCE(b.balance,0) AS balance
+                              FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id LEFT JOIN ledger_balances b ON b.ledger_id = l.id
+                             WHERE l.is_active AND (?::text IS NULL OR g.name = ?::text) AND (?::text = '' OR l.name ILIKE '%' || ? || '%')
+                             ORDER BY l.name LIMIT 500", [$group, $group, $q, $q]), Auth::seesMoney()));
+});
+$router->post('/masters/ledgers', function () {
+    $in = Request::body();
+    $name = V::str($in, 'name', true, 120);
+    $group = DB::value('SELECT id FROM ledger_groups WHERE name = ?', [V::str($in, 'group', true)]) ?? throw new HttpError('Unknown group', 422);
+    [$place, $party] = str_contains($name, ' - ') ? array_map('trim', explode(' - ', $name, 2)) : [null, $name];
+    $id = DB::insert('ledgers', ['name' => $name, 'group_id' => $group, 'place' => $place, 'party_name' => $party, 'gstin' => V::str($in, 'gstin', false, 15),
+        'pan' => V::str($in, 'pan', false, 10), 'phone' => V::str($in, 'phone', false, 20), 'email' => V::str($in, 'email', false),
+        'is_broker' => !empty($in['is_broker']), 'opening_balance' => V::num($in, 'opening_balance', false) ?? 0]);
+    Audit::log('create', 'ledger', $id, null, $in);
+    Response::json(DB::one('SELECT * FROM ledgers WHERE id = ?', [$id]), 201);
+}, MONEY);
+$router->get('/masters/ledger-groups', fn() => Response::json(DB::all('SELECT id, name, nature FROM ledger_groups ORDER BY name')));
+$router->get('/masters/items', fn() => Response::json(DB::all('SELECT i.*, u.symbol AS unit FROM stock_items i JOIN units u ON u.id = i.unit_id WHERE i.is_active ORDER BY i.kind, i.name')));
+$router->post('/masters/items', function () {
+    $in = Request::body();
+    $id = DB::insert('stock_items', ['name' => V::str($in, 'name', true, 120), 'kind' => V::oneOf($in, 'kind', ['raw', 'finished', 'byproduct', 'packing', 'trading']),
+        'commodity' => V::str($in, 'commodity', true, 40), 'grade' => V::str($in, 'grade', false, 40), 'brand' => V::str($in, 'brand', false, 40),
+        'pack_kg' => V::num($in, 'pack_kg', false, 0), 'unit_id' => DB::value("SELECT id FROM units WHERE symbol = 'Bag'"),
+        'alt_unit_id' => DB::value("SELECT id FROM units WHERE symbol = 'kgs'"), 'hsn' => V::str($in, 'hsn', false, 10), 'gst_rate' => V::num($in, 'gst_rate', false, 0) ?? 0]);
+    Audit::log('create', 'stock_item', $id, null, $in);
+    Response::json(DB::one('SELECT * FROM stock_items WHERE id = ?', [$id]), 201);
+}, ['manager']);
+$router->get('/masters/godowns', fn() => Response::json(DB::all('SELECT * FROM godowns WHERE is_active ORDER BY name')));
+$router->get('/masters/voucher-types', fn() => Response::json(DB::all('SELECT * FROM voucher_types WHERE is_active ORDER BY name')));
+
+// ── Purchase deals and lorries ───────────────────────────────────────────────
+$router->get('/purchase/deals', function () {
+    $status = Request::query('status');
+    $rows = DB::all("SELECT p.id, p.ref_no, p.order_date, p.status, p.source, l.name AS party, b.name AS broker, i.name AS item, p.qty_kg, p.rate_per_kg, p.rate_input, p.rate_unit,
+                            p.payment_terms, p.delivery_place, p.cd_percent, pg.loads, pg.billed_kg, pg.received_kg, pg.short_kg, pg.billed_amount, p.last_activity_at,
+                            (SELECT COUNT(*) FROM exceptions e WHERE e.po_id = p.id AND e.status = 'open') AS open_issues
+                       FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id LEFT JOIN ledgers b ON b.id = p.broker_ledger_id
+                       JOIN stock_items i ON i.id = p.item_id JOIN po_progress pg ON pg.po_id = p.id
+                      WHERE (?::text IS NULL OR p.status = ?::text) ORDER BY p.ref_no DESC LIMIT 300", [$status, $status]);
+    if (!Auth::seesMoney()) foreach ($rows as &$r) unset($r['rate_per_kg'], $r['rate_input'], $r['billed_amount']);
+    Response::json($rows);
+}, PURCHASE_ROLES);
+$router->post('/purchase/deals', fn() => Response::json(Purchase::create(Request::body(), (string)(Request::body()['source'] ?? 'form')), 201), MONEY);
+$router->get('/purchase/deals/{id}', fn($p) => Response::json(Purchase::get((int)$p['id'])), PURCHASE_ROLES);
+$router->put('/purchase/deals/{id}', fn($p) => Response::json(Purchase::update((int)$p['id'], Request::body(), Request::body()['reason'] ?? null)), MONEY);
+$router->get('/purchase/deals/{id}/clearance', fn($p) => Response::json(Purchase::clearance((int)$p['id'])), MONEY);
+$router->post('/purchase/deals/{id}/loads', fn($p) => Response::json(Loads::create((int)$p['id'], Request::body()), 201), PURCHASE_ROLES);
+
+$router->get('/purchase/lorries', fn() => Response::json(DB::all("SELECT ld.id, ld.load_no, ld.vehicle_no, ld.status, ld.bags, ld.origin_net_kg, ld.theni_net_kg, ld.shortage_kg, ld.bill_no,
+        ld.created_at, p.ref_no, p.id AS po_id, l.name AS party, (SELECT COUNT(*) FROM documents d WHERE d.load_id = ld.id) AS docs,
+        (SELECT COUNT(*) FROM cross_checks c WHERE c.load_id = ld.id AND c.result IN ('mismatch')) AS mismatches
+        FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id JOIN ledgers l ON l.id = p.party_ledger_id ORDER BY ld.id DESC LIMIT 300")), PURCHASE_ROLES);
+$router->get('/purchase/lorries/{id}', fn($p) => Response::json(Loads::get((int)$p['id'])), PURCHASE_ROLES);
+$router->put('/purchase/lorries/{id}', function ($p) {
+    $in = Request::body();
+    $row = array_filter(['bags' => V::int($in, 'bags', false), 'origin_net_kg' => V::num($in, 'origin_net_kg', false, 0), 'theni_net_kg' => V::num($in, 'theni_net_kg', false, 0),
+        'bill_no' => V::str($in, 'bill_no', false), 'bill_rate_per_kg' => V::num($in, 'bill_rate_per_kg', false, 0), 'bill_amount' => V::num($in, 'bill_amount', false, 0),
+        'freight_amount' => V::num($in, 'freight_amount', false, 0), 'lr_no' => V::str($in, 'lr_no', false)], fn($v) => $v !== null);
+    $before = Loads::get((int)$p['id']);
+    if ($before['status'] === 'posted') throw new HttpError('Posted lorries change through a Debit Note or by cancelling the voucher', 409);
+    DB::update('loads', (int)$p['id'], $row);
+    Audit::log('update', 'load', (int)$p['id'], array_intersect_key($before, $row), $row);
+    Response::json(Loads::crossCheck((int)$p['id']));
+}, PURCHASE_ROLES);
+$router->post('/purchase/lorries/{id}/check', fn($p) => Response::json(Loads::crossCheck((int)$p['id'])), PURCHASE_ROLES);
+$router->post('/purchase/lorries/{id}/post', fn($p) => Response::json(Loads::post((int)$p['id'])), MONEY);
+
+$router->get('/exceptions', fn() => Response::json(DataSets::needsYouFor()));
+$router->post('/exceptions/{id}/decide', function ($p) {
+    $in = Request::body();
+    Response::json(Loads::decide((int)$p['id'], (string)($in['decision'] ?? ''), $in['alter'] ?? null, $in['note'] ?? null));
+}, MONEY);
+
+// ── Documents ────────────────────────────────────────────────────────────────
+$router->post('/documents', function () {
+    if (empty($_FILES['file'])) throw new HttpError('Choose a file', 422);
+    $load = isset($_POST['load_id']) && $_POST['load_id'] !== '' ? (int)$_POST['load_id'] : null;
+    $po = isset($_POST['po_id']) && $_POST['po_id'] !== '' ? (int)$_POST['po_id'] : null;
+    Response::json(Documents::upload($_FILES['file'], $load, $po, (string)($_POST['source'] ?? 'upload')), 201);
+}, PURCHASE_ROLES);
+$router->get('/documents', fn() => Response::json(DB::all("SELECT d.id, d.doc_type, d.original_name, d.mime, d.status, d.source, d.created_at, d.load_id, ld.vehicle_no, p.ref_no
+        FROM documents d LEFT JOIN loads ld ON ld.id = d.load_id LEFT JOIN purchase_orders p ON p.id = COALESCE(d.po_id, ld.po_id)
+        WHERE d.parent_id IS NULL ORDER BY d.id DESC LIMIT 100")), PURCHASE_ROLES);
+$router->get('/documents/{id}', fn($p) => Response::json(Documents::get((int)$p['id'])), PURCHASE_ROLES);
+$router->post('/documents/{id}/read', fn($p) => Response::json(Documents::read((int)$p['id'])), PURCHASE_ROLES);
+$router->post('/documents/{id}/transcribe', fn($p) => Response::json(Documents::transcribe((int)$p['id'])), PURCHASE_ROLES);
+$router->get('/documents/{id}/file', function ($p) {
+    [$abs, $mime, $name] = Documents::path((int)$p['id']);
+    if (!is_file($abs)) throw new HttpError('File missing', 404);
+    header('Content-Type: ' . $mime);
+    header('Content-Disposition: inline; filename="' . preg_replace('/[^\w.\-]/', '_', (string)$name) . '"');
+    header('Cache-Control: private, max-age=3600');
+    readfile($abs);
+    exit;
+}, PURCHASE_ROLES);
+
+// ── Stock and milling ────────────────────────────────────────────────────────
+$router->get('/stock', function () {
+    $st = Stock::summary(Request::query('all') === '1');
+    if (!Auth::seesMoney()) { // quantities for everyone, values for money roles only
+        array_walk_recursive($st, function (&$v, $k) { if (in_array($k, ['value', 'rate_per_kg', 'avg_rate'], true)) $v = null; });
+    }
+    Response::json($st);
+});
+$router->get('/stock/milling', fn() => Response::json(DB::all("SELECT b.*, i.name AS item, (SELECT json_agg(o) FROM milling_outputs o WHERE o.batch_id = b.id) AS outputs
+                                                                FROM milling_batches b JOIN stock_items i ON i.id = b.input_item_id ORDER BY b.id DESC LIMIT 50")));
+$router->post('/stock/milling', fn() => Response::json(Stock::startMilling(Request::body()), 201), ['manager', 'mill']);
+$router->post('/stock/milling/{id}/finish', fn($p) => Response::json(Stock::finishMilling((int)$p['id'], (array)(Request::body()['outputs'] ?? []))), ['manager', 'mill']);
+$router->post('/stock/repack', function () {
+    $in = Request::body();
+    Response::json(Stock::repack(V::int($in, 'from_item_id'), V::num($in, 'from_bags', true, 0.01), V::int($in, 'to_item_id')), 201);
+}, ['manager', 'mill', 'store']);
+$router->get('/yield-standards', fn() => Response::json(DB::all('SELECT y.*, i.name AS item FROM yield_standards y LEFT JOIN stock_items i ON i.id = y.item_id ORDER BY pct DESC')));
+
+// ── Accounts ─────────────────────────────────────────────────────────────────
+$router->get('/vouchers', function () {
+    $from = Request::query('from', date('Y-m-01')); $to = Request::query('to', date('Y-m-d'));
+    Response::json(DB::all("SELECT v.id, v.voucher_no, v.voucher_date, t.name AS type, t.base_type, l.name AS party, v.narration, v.status, v.via,
+                                   (SELECT SUM(e.amount) FROM voucher_entries e WHERE e.voucher_id = v.id AND e.amount > 0) AS amount
+                              FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id LEFT JOIN ledgers l ON l.id = v.party_ledger_id
+                             WHERE v.voucher_date BETWEEN ? AND ? ORDER BY v.voucher_date DESC, v.id DESC LIMIT 500", [$from, $to]));
+}, MONEY);
+$router->get('/vouchers/{id}', function ($p) {
+    $v = DB::one('SELECT v.*, t.name AS type, t.base_type, l.name AS party, l.gstin AS party_gstin, l.address AS party_address, l.state_name AS party_state, l.email AS party_email, p.ref_no
+                    FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id LEFT JOIN ledgers l ON l.id = v.party_ledger_id
+                    LEFT JOIN purchase_orders p ON p.id = v.po_id WHERE v.id = ?', [(int)$p['id']]) ?? throw new HttpError('Not found', 404);
+    $v['entries'] = DB::all('SELECT e.*, l.name AS ledger FROM voucher_entries e JOIN ledgers l ON l.id = e.ledger_id WHERE voucher_id = ? ORDER BY sort', [(int)$p['id']]);
+    $v['moves'] = DB::all('SELECT m.*, i.name AS item, g.name AS godown FROM stock_moves m JOIN stock_items i ON i.id = m.item_id JOIN godowns g ON g.id = m.godown_id WHERE voucher_id = ?', [(int)$p['id']]);
+    $v['lines'] = DB::all('SELECT s.*, i.name AS item, i.pack_kg FROM sales_lines s JOIN stock_items i ON i.id = s.item_id WHERE s.voucher_id = ? ORDER BY s.sort', [(int)$p['id']]);
+    Response::json($v);
+}, MONEY);
+$router->post('/vouchers/{id}/email', fn($p) => Response::json(\App\Domain\VoucherMail::send((int)$p['id'], V::str(Request::body(), 'to', false, 120))), MONEY);
+$router->get('/settings/email', function () {
+    $r = DB::one('SELECT * FROM email_settings WHERE id = 1');
+    Response::json(['smtp_host' => $r['smtp_host'], 'smtp_port' => (int)$r['smtp_port'], 'smtp_secure' => $r['smtp_secure'], 'smtp_user' => $r['smtp_user'],
+        'has_password' => (bool)$r['smtp_pass_enc'], 'from_addr' => $r['from_addr'], 'from_name' => $r['from_name'], 'reply_to' => $r['reply_to'],
+        'alert_emails' => DB::arrOut($r['alert_emails']), 'alert_kinds' => DB::arrOut($r['alert_kinds']), 'kinds' => \App\Core\Notify::KINDS,
+        'configured' => \App\Core\Mailer::configured(), 'updated_at' => $r['updated_at']]);
+}, OWNER);
+$router->put('/settings/email', function () {
+    $in = Request::body();
+    $email = function (?string $v, string $what) { $v = trim((string)$v); if ($v !== '' && !filter_var($v, FILTER_VALIDATE_EMAIL)) throw new HttpError("$what is not a valid email address", 422); return $v ?: null; };
+    $host = V::str($in, 'smtp_host', false, 120);
+    if ($host !== null && !preg_match('/^[A-Za-z0-9.-]+$/', $host)) throw new HttpError('Mail server should look like smtp.gmail.com', 422);
+    $secure = (string)($in['smtp_secure'] ?? 'tls');
+    if (!in_array($secure, ['ssl', 'tls', 'none'], true)) throw new HttpError('Security must be SSL, TLS or none', 422);
+    $alerts = array_values(array_unique(array_filter(array_map(fn($e) => trim((string)$e), (array)($in['alert_emails'] ?? [])))));
+    if (count($alerts) > 10) throw new HttpError('Up to 10 alert recipients', 422);
+    foreach ($alerts as $a) $email($a, $a);
+    $kinds = array_values(array_intersect((array)($in['alert_kinds'] ?? []), array_keys(\App\Core\Notify::KINDS)));
+    $row = ['smtp_host' => $host, 'smtp_port' => (int)V::num($in, 'smtp_port', false, 1) ?: 587, 'smtp_secure' => $secure,
+        'smtp_user' => V::str($in, 'smtp_user', false, 120), 'from_addr' => $email($in['from_addr'] ?? null, 'Send-from address'),
+        'from_name' => V::str($in, 'from_name', false, 80) ?? 'Shri Amman Dhall Mill', 'reply_to' => $email($in['reply_to'] ?? null, 'Reply-to address'),
+        'alert_emails' => DB::arr($alerts), 'alert_kinds' => DB::arr($kinds), 'updated_by' => Auth::id()];
+    $pass = (string)($in['smtp_pass'] ?? '');
+    $sql = 'UPDATE email_settings SET ' . implode(', ', array_map(fn($k) => "$k = ?", array_keys($row))) . ', updated_at = now()'
+         . ($pass !== '' ? ', smtp_pass_enc = ?' : '') . (!empty($in['clear_password']) ? ', smtp_pass_enc = NULL' : '') . ' WHERE id = 1';
+    DB::exec($sql, array_merge(array_values($row), $pass !== '' ? [\App\Core\Fmt::crypt($pass)] : []));
+    Audit::log('update', 'email_settings', 1, null, array_diff_key($in, ['smtp_pass' => 1]) + ['password_changed' => $pass !== '']);
+    Response::json(['ok' => true, 'configured' => \App\Core\Mailer::configured()]);
+}, OWNER);
+$router->get('/email/status', fn() => Response::json(['configured' => \App\Core\Mailer::configured(),
+    'recent' => DB::all('SELECT id, to_addr, subject, kind, status, attempts, last_error, created_at, sent_at FROM email_outbox ORDER BY id DESC LIMIT 30')]), MONEY);
+$router->post('/email/test', function () {
+    $to = V::str(Request::body(), 'to', true, 120);
+    Response::json(\App\Core\Mailer::queue($to, 'Test email from Shri Amman Dhall Mill ERP', '<p style="font-family:Arial">Email is working. Debit Notes, invoices and the daily briefs will arrive like this.</p>', 'test'));
+}, OWNER);
+$router->post('/email/{id}/retry', function ($p) {
+    DB::exec("UPDATE email_outbox SET status = 'queued', attempts = 0 WHERE id = ? AND status <> 'sent'", [(int)$p['id']]);
+    Response::json(['sent' => \App\Core\Mailer::deliver((int)$p['id'])]);
+}, MONEY);
+$router->post('/vouchers/{id}/cancel', function ($p) {
+    DB::tx(fn() => Books::cancel((int)$p['id'], (string)(Request::body()['reason'] ?? '')));
+    Response::json(['ok' => true]);
+}, OWNER);
+// Accounting voucher entry as in Tally: Payment, Receipt, Contra, Journal with any number of Dr / Cr lines.
+$router->post('/vouchers', function () {
+    $in = Request::body();
+    $type = V::str($in, 'type', true, 20);
+    if (!in_array($type, ['Payment', 'Receipt', 'Contra', 'Journal'], true)) throw new HttpError('Voucher type must be Payment, Receipt, Contra or Journal', 422);
+    $lines = array_values(array_filter((array)($in['lines'] ?? []), fn($l) => !empty($l['ledger_id']) && (round((float)($l['dr'] ?? 0), 2) != 0 || round((float)($l['cr'] ?? 0), 2) != 0)));
+    if (count($lines) < 2 || count($lines) > 50) throw new HttpError('A voucher needs at least one debit and one credit line', 422);
+    $ids = array_map(fn($l) => (int)$l['ledger_id'], $lines);
+    $info = [];
+    foreach (DB::all('SELECT l.id, l.is_active, g.name AS grp FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id WHERE l.id IN (' . implode(',', $ids) . ')') as $r) $info[(int)$r['id']] = $r;
+    $cash = fn(int $id) => in_array($info[$id]['grp'] ?? '', ['Bank Accounts', 'Bank OD A/c', 'Cash-in-Hand'], true);
+    $entries = []; $party = null; $hasCashDr = false; $hasCashCr = false;
+    foreach ($lines as $l) {
+        $id = (int)$l['ledger_id'];
+        if (empty($info[$id]['is_active'])) throw new HttpError('One of the ledgers is not found or not active', 422);
+        $dr = round((float)($l['dr'] ?? 0), 2); $cr = round((float)($l['cr'] ?? 0), 2);
+        if ($dr < 0 || $cr < 0 || ($dr && $cr)) throw new HttpError('Each line is either a debit or a credit, not both', 422);
+        $amt = $dr ?: -$cr;
+        if ($cash($id)) { $amt > 0 ? $hasCashDr = true : $hasCashCr = true; }
+        elseif ($type === 'Contra') throw new HttpError('Contra is only between cash and bank ledgers', 422);
+        if (!$party && in_array($info[$id]['grp'], ['Sundry Debtors', 'Sundry Creditors'], true)) $party = $id;
+        $ref = V::str($l, 'ref_no', false, 40);
+        $entries[] = [$id, $amt, $ref ? (in_array($l['ref_kind'] ?? '', ['new', 'agst', 'advance'], true) ? $l['ref_kind'] : 'agst') : null, $ref];
+    }
+    if ($type === 'Payment' && !$hasCashCr) throw new HttpError('A Payment must credit a cash or bank ledger', 422);
+    if ($type === 'Receipt' && !$hasCashDr) throw new HttpError('A Receipt must debit a cash or bank ledger', 422);
+    $id = DB::tx(fn() => Books::post(['type' => $type, 'date' => V::date($in, 'date', false) ?? date('Y-m-d'), 'party_ledger_id' => $party,
+        'narration' => V::str($in, 'narration', false, 300), 'created_by' => Auth::id()], $entries));
+    Response::json(['voucher_id' => $id, 'voucher_no' => DB::value('SELECT voucher_no FROM vouchers WHERE id = ?', [$id])], 201);
+}, MONEY);
+$router->post('/vouchers/payment', function () {
+    $in = Request::body();
+    $party = V::int($in, 'party_ledger_id'); $bank = V::int($in, 'bank_ledger_id'); $amount = V::num($in, 'amount', true, 0.01);
+    $id = DB::tx(fn() => Books::post(['type' => 'Payment', 'date' => V::date($in, 'date', false) ?? date('Y-m-d'), 'party_ledger_id' => $party,
+        'po_id' => V::int($in, 'po_id', false), 'narration' => V::str($in, 'narration', false), 'created_by' => Auth::id()],
+        [[$party, $amount, V::str($in, 'agst_ref', false) ? 'agst' : 'on_account', V::str($in, 'agst_ref', false)], [$bank, -$amount]]));
+    Response::json(['voucher_id' => $id], 201);
+}, MONEY);
+$router->get('/ledgers/{id}/statement', function ($p) {
+    $id = (int)$p['id'];
+    $l = DB::one('SELECT l.*, g.name AS group_name FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id WHERE l.id = ?', [$id]) ?? throw new HttpError('Not found', 404);
+    $rows = DB::all("SELECT v.id AS voucher_id, v.voucher_date, t.name AS type, v.voucher_no, v.narration, e.amount, e.bill_ref_no
+                       FROM voucher_entries e JOIN vouchers v ON v.id = e.voucher_id JOIN voucher_types t ON t.id = v.voucher_type_id
+                      WHERE e.ledger_id = ? AND v.status = 'active' ORDER BY v.voucher_date, v.id", [$id]);
+    $run = (float)$l['opening_balance'];
+    foreach ($rows as &$r) { $run += (float)$r['amount']; $r['running'] = round($run, 2); }
+    Response::json(['ledger' => $l, 'opening' => (float)$l['opening_balance'], 'rows' => $rows, 'closing' => round($run, 2)]);
+}, MONEY);
+
+// ── AI agent ─────────────────────────────────────────────────────────────────
+$router->post('/agent/message', function () {
+    $in = Request::body();
+    $text = V::str($in, 'text', true, 4000);
+    Response::json(Agent::message(isset($in['conversation_id']) ? (int)$in['conversation_id'] : null, $text, array_map('intval', (array)($in['attachments'] ?? [])), $in['screen'] ?? null));
+});
+$router->post('/agent/execute', function () {
+    $in = Request::body();
+    Response::json(Agent::execute(V::str($in, 'token', true, 64), (array)($in['edits'] ?? [])));
+});
+$router->get('/agent/conversations', fn() => Response::json(DB::all('SELECT id, title, updated_at, approval_mode, tokens_in_context FROM ai_conversations WHERE user_id = ? AND NOT archived ORDER BY updated_at DESC LIMIT 100', [Auth::id()])));
+$router->get('/agent/conversations/{id}', function ($p) {
+    $c = DB::one('SELECT * FROM ai_conversations WHERE id = ? AND user_id = ?', [(int)$p['id'], Auth::id()]) ?? throw new HttpError('Not found', 404);
+    $msgs = DB::all("SELECT id, role, content, cards, steps, feedback, created_at FROM ai_messages WHERE conversation_id = ? AND role IN ('user','assistant') ORDER BY id", [(int)$p['id']]);
+    foreach ($msgs as &$m) { $m['cards'] = $m['cards'] ? json_decode($m['cards'], true) : []; $m['steps'] = $m['steps'] ? json_decode($m['steps'], true) : []; }
+    Response::json(['conversation' => $c, 'messages' => $msgs]);
+});
+$router->put('/agent/conversations/{id}', function ($p) {
+    $in = Request::body();
+    $row = array_filter(['title' => V::str($in, 'title', false, 80), 'approval_mode' => V::oneOf($in, 'approval_mode', ['auto', 'manual']),
+                         'archived' => isset($in['archived']) ? (bool)$in['archived'] : null], fn($v) => $v !== null);
+    DB::exec('UPDATE ai_conversations SET ' . implode(',', array_map(fn($k) => "$k = ?", array_keys($row))) . ' WHERE id = ? AND user_id = ?',
+        [...array_map(fn($v) => is_bool($v) ? ($v ? 't' : 'f') : $v, array_values($row)), (int)$p['id'], Auth::id()]);
+    Response::json(['ok' => true]);
+});
+$router->post('/agent/conversations/{id}/compact', function ($p) {
+    $c = DB::one('SELECT * FROM ai_conversations WHERE id = ? AND user_id = ?', [(int)$p['id'], Auth::id()]) ?? throw new HttpError('Not found', 404);
+    $steps = [];
+    Agent::compactIfNeeded($c, $steps, true);
+    Response::json(['steps' => $steps, 'pinned_memory' => DB::value('SELECT pinned_memory FROM ai_conversations WHERE id = ?', [(int)$p['id']])]);
+});
+$router->post('/agent/messages/{id}/feedback', function ($p) {
+    $v = (int)(Request::body()['value'] ?? 0);
+    DB::exec('UPDATE ai_messages m SET feedback = ? FROM ai_conversations c WHERE m.id = ? AND c.id = m.conversation_id AND c.user_id = ?', [$v === 1 ? 1 : -1, (int)$p['id'], Auth::id()]);
+    Response::json(['ok' => true]);
+});
+$router->get('/agent/privacy', function () {
+    $cid = (int)(Request::query('conversation_id') ?? DB::value('SELECT id FROM ai_conversations WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1', [Auth::id()]) ?? 0);
+    if ($cid && !DB::value('SELECT 1 FROM ai_conversations WHERE id = ? AND user_id = ?', [$cid, Auth::id()])) throw new HttpError('Not found', 404);
+    Response::json(['conversation_id' => $cid, 'map' => $cid ? (new Masker($cid))->map() : []]);
+});
+
+// ── AI models, routing, wallet (owner) ───────────────────────────────────────
+$router->get('/ai/models', fn() => Response::json([
+    'providers' => array_map(fn($p) => ['key' => $p['key'], 'label' => $p['label'], 'kind' => $p['kind'], 'base_url' => $p['base_url'], 'is_active' => $p['is_active'],
+        'keys' => count(json_decode(Fmt::decrypt($p['api_keys_enc']) ?? '[]', true) ?: [])], DB::all('SELECT * FROM ai_providers ORDER BY id')),
+    'models' => DB::all('SELECT m.*, p.key AS provider FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id ORDER BY p.id, m.id'),
+    'routes' => DB::all('SELECT * FROM ai_routes ORDER BY task'),
+    'calls_today' => DB::all("SELECT m.label, COUNT(*) AS calls, SUM(CASE WHEN ok THEN 0 ELSE 1 END) AS failed, SUM(c.input_tokens) AS input, SUM(c.cache_read_tokens) AS cached
+                               FROM ai_model_calls c LEFT JOIN ai_models m ON m.id = c.model_id WHERE c.at > date_trunc('day', now()) GROUP BY m.label"),
+]), OWNER);
+$router->put('/ai/providers/{key}/keys', function ($p) {
+    $keys = array_values(array_filter(array_map('trim', (array)(Request::body()['keys'] ?? []))));
+    DB::exec('UPDATE ai_providers SET api_keys_enc = ? WHERE key = ?', [$keys ? Fmt::crypt(json_encode($keys)) : null, $p['key']]);
+    Audit::log('set_keys', 'ai_provider', null, null, ['provider' => $p['key'], 'count' => count($keys)]);
+    Response::json(['ok' => true, 'keys' => count($keys)]);
+}, OWNER);
+$router->put('/ai/routes/{task}', function ($p) {
+    $in = Request::body();
+    $ids = array_values(array_map('intval', (array)($in['model_ids'] ?? [])));
+    if (!$ids) throw new HttpError('Pick at least one model', 422);
+    DB::exec('UPDATE ai_routes SET model_ids = ?, max_tokens = COALESCE(?, max_tokens), mode = COALESCE(?, mode), updated_at = now() WHERE task = ?',
+        [DB::arr($ids), V::int($in, 'max_tokens', false), V::oneOf($in, 'mode', ['test', 'production']), $p['task']]);
+    Audit::log('route', 'ai_route', null, null, ['task' => $p['task'], 'model_ids' => $ids]);
+    Response::json(DB::one('SELECT * FROM ai_routes WHERE task = ?', [$p['task']]));
+}, OWNER);
+$router->post('/ai/models', function () {
+    $in = Request::body();
+    $prov = DB::value('SELECT id FROM ai_providers WHERE key = ?', [V::str($in, 'provider')]) ?? throw new HttpError('Unknown provider', 422);
+    $id = DB::insert('ai_models', ['provider_id' => $prov, 'model_id' => V::str($in, 'model_id', true, 120), 'label' => V::str($in, 'label', true, 80),
+        'vision' => !empty($in['vision']), 'audio' => !empty($in['audio']), 'tools' => !isset($in['tools']) || $in['tools'], 'cache' => !empty($in['cache']),
+        'context_tokens' => V::int($in, 'context_tokens', false) ?? 128000, 'in_usd' => V::num($in, 'in_usd', false, 0) ?? 0, 'out_usd' => V::num($in, 'out_usd', false, 0) ?? 0,
+        'cache_write_usd' => V::num($in, 'cache_write_usd', false, 0) ?? 0, 'cache_read_usd' => V::num($in, 'cache_read_usd', false, 0) ?? 0]);
+    Response::json(DB::one('SELECT * FROM ai_models WHERE id = ?', [$id]), 201);
+}, OWNER);
+
+$router->get('/wallet', fn() => Response::json(Wallet::state() + ['topups' => DB::all('SELECT * FROM wallet_topups ORDER BY id DESC LIMIT 20')]), OWNER);
+$router->get('/wallet/usage', fn() => Response::json(Wallet::usage((int)(Request::query('days') ?? 30))), OWNER);
+$router->post('/wallet/topup', function () {
+    if (Auth::user()['role'] !== 'super_admin') throw new HttpError('Manual top-ups are entered by Kynetropo', 403);
+    $in = Request::body();
+    Response::json(Wallet::credit(V::num($in, 'amount', true, 1), 'manual', V::str($in, 'receipt_no', true, 60)), 201);
+}, ['super_admin']);
+
+// ── Sales ────────────────────────────────────────────────────────────────────
+$router->get('/sales/invoices', function () {
+    $from = V::date(['d' => Request::query('from')], 'd', false) ?? date('Y-m-01'); $to = V::date(['d' => Request::query('to')], 'd', false) ?? date('Y-m-d');
+    Response::json(\App\Domain\Sales::list($from, $to));
+}, MONEY);
+$router->post('/sales/invoices', fn() => Response::json(\App\Domain\Sales::create(Request::body()), 201), MONEY);
+$router->get('/sales/dues', fn() => Response::json(\App\Domain\Sales::dues()), MONEY);
+$router->post('/vouchers/receipt', fn() => Response::json(\App\Domain\Sales::receipt(Request::body()), 201), MONEY);
+
+// ── Reports ──────────────────────────────────────────────────────────────────
+$router->get('/reports/trial-balance', fn() => Response::json(\App\Domain\Reports::trialBalance(V::date(['d' => Request::query('to') ?: date('Y-m-d')], 'd'))), MONEY);
+$router->get('/reports/register/{kind}', function ($p) {
+    $base = $p['kind'] === 'sales' ? 'Sales' : ($p['kind'] === 'purchase' ? 'Purchase' : throw new HttpError('Unknown register', 404));
+    Response::json(\App\Domain\Reports::register($base, V::date(['d' => Request::query('from') ?: date('Y-04-01')], 'd'), V::date(['d' => Request::query('to') ?: date('Y-m-d')], 'd')));
+}, MONEY);
+$router->get('/reports/tds-194q', function () {
+    $fy = (string)(Request::query('fy') ?: \App\Domain\Books::fy(date('Y-m-d')));
+    if (!preg_match('/^\d{4}-\d{2}$/', $fy)) throw new HttpError('Financial year looks like 2026-27', 422);
+    Response::json(\App\Domain\Reports::tds194q($fy));
+}, MONEY);
+$router->get('/reports/outstandings/{kind}', fn($p) => Response::json(\App\Domain\Reports::outstandings($p['kind'] === 'payables' ? 'payables' : 'receivables')), MONEY);
+$router->get('/reports/gstr1', fn() => Response::json(\App\Domain\Gst::gstr1(V::date(['d' => Request::query('from') ?: date('Y-m-01')], 'd'), V::date(['d' => Request::query('to') ?: date('Y-m-t')], 'd'))), MONEY);
+$router->get('/reports/gstr3b', fn() => Response::json(\App\Domain\Gst::gstr3b(V::date(['d' => Request::query('from') ?: date('Y-m-01')], 'd'), V::date(['d' => Request::query('to') ?: date('Y-m-t')], 'd'))), MONEY);
+$router->get('/reports/stock-movement', fn() => Response::json(\App\Domain\Reports::stockMovement(V::date(['d' => Request::query('from') ?: date('Y-04-01')], 'd'), V::date(['d' => Request::query('to') ?: date('Y-m-d')], 'd'))), MONEY);
+
+// ── Bank statements ──────────────────────────────────────────────────────────
+$router->post('/bank/import', function () {
+    $in = Request::body();
+    if (count((array)($in['rows'] ?? [])) > 10000) throw new HttpError('Up to 10,000 lines at a time', 422);
+    Response::json(\App\Domain\Bank::import(V::int($in, 'bank_ledger_id'), (array)($in['rows'] ?? [])), 201);
+}, MONEY);
+$router->post('/bank/rematch', function () {
+    $bank = V::int(Request::body(), 'bank_ledger_id');
+    $t = ['matched' => 0, 'suggested' => 0];
+    DB::tx(function () use ($bank, &$t) {
+        foreach (DB::all('SELECT id FROM bank_statements WHERE bank_ledger_id = ?', [$bank]) as $st) {
+            $m = \App\Domain\Bank::autoMatch((int)$st['id']);
+            $t['matched'] += $m['matched']; $t['suggested'] += $m['suggested'];
+        }
+    });
+    Response::json($t);
+}, MONEY);
+$router->get('/bank/lines', fn() => Response::json(\App\Domain\Bank::lines(Request::query('bank_ledger_id') ? (int)Request::query('bank_ledger_id') : null)), MONEY);
+$router->post('/bank/lines/{id}/post', fn($p) => Response::json(\App\Domain\Bank::post((int)$p['id'], Request::body()), 201), MONEY);
+$router->post('/bank/lines/{id}/ignore', function ($p) {
+    DB::exec("UPDATE bank_lines SET status = 'ignored' WHERE id = ? AND status <> 'matched'", [(int)$p['id']]);
+    Response::json(['ok' => true]);
+}, MONEY);
+
+// ── Tally import / export ────────────────────────────────────────────────────
+$download = function (string $body, string $name, string $mime): void {
+    header("Content-Type: $mime; charset=utf-8");
+    header('Content-Disposition: attachment; filename="' . $name . '"');
+    header('Cache-Control: no-store');
+    echo $body;
+    exit;
+};
+$range = fn() => [V::date(['d' => Request::query('from')], 'd', false) ?? date('Y-04-01', strtotime(date('n') >= 4 ? 'now' : '-1 year')), V::date(['d' => Request::query('to')], 'd', false) ?? date('Y-m-d')];
+$router->get('/export/vouchers.xml', function () use ($download, $range) { [$f, $t] = $range(); $download(\App\Domain\TallyIO::vouchersXml($f, $t), "daybook-$f-to-$t.xml", 'application/xml'); }, MONEY);
+$router->get('/export/vouchers.csv', function () use ($download, $range) {
+    [$f, $t] = $range();
+    $rows = array_map('array_values', \App\Domain\TallyIO::dayBookRows($f, $t));
+    $download(\App\Domain\TallyIO::csv(['Date', 'Voucher Type', 'Vch No', 'Ledger', 'Debit', 'Credit', 'Bill Ref', 'Narration', 'Entered via'], $rows), "daybook-$f-to-$t.csv", 'text/csv');
+}, MONEY);
+$router->get('/export/ledgers.xml', fn() => $download(\App\Domain\TallyIO::ledgersXml(), 'ledgers.xml', 'application/xml'), MONEY);
+$router->get('/export/ledgers.csv', function () use ($download) {
+    $rows = DB::all("SELECT l.name, g.name AS grp, l.gstin, l.pan, l.phone, l.state_name, COALESCE(b.balance,0) AS bal FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
+                      LEFT JOIN ledger_balances b ON b.ledger_id = l.id WHERE l.is_active ORDER BY g.name, l.name");
+    $download(\App\Domain\TallyIO::csv(['Name', 'Under', 'GSTIN', 'PAN', 'Phone', 'State', 'Closing Balance', 'Dr/Cr'],
+        array_map(fn($r) => [$r['name'], $r['grp'], $r['gstin'], $r['pan'], $r['phone'], $r['state_name'], abs((float)$r['bal']), (float)$r['bal'] < 0 ? 'Cr' : 'Dr'], $rows)), 'ledgers.csv', 'text/csv');
+}, MONEY);
+$router->get('/export/stock.csv', function () use ($download) {
+    $s = Stock::summary(true);
+    $download(\App\Domain\TallyIO::csv(['Item', 'State', 'Godown', 'Bags', 'Kg', 'Value'], array_map(fn($r) => [$r['name'], $r['state'], $r['godown'], $r['bags'], $r['kg'], $r['value']], $s['rows'])), 'stock-summary.csv', 'text/csv');
+}, MONEY);
+$router->post('/import/ledgers', function () {
+    $in = Request::body();
+    $rows = isset($in['xml']) ? \App\Domain\TallyIO::parseLedgersXml((string)$in['xml']) : (array)($in['rows'] ?? []);
+    if (!$rows) throw new HttpError('No rows found in that file', 422);
+    if (count($rows) > 5000) throw new HttpError('Up to 5,000 rows at a time', 422);
+    Response::json(\App\Domain\TallyIO::importLedgers($rows, !empty($in['apply'])));
+}, MONEY);
+$router->post('/import/items', function () {
+    $in = Request::body();
+    $rows = (array)($in['rows'] ?? []);
+    if (!$rows) throw new HttpError('No rows found in that file', 422);
+    if (count($rows) > 5000) throw new HttpError('Up to 5,000 rows at a time', 422);
+    Response::json(\App\Domain\TallyIO::importItems($rows, !empty($in['apply'])));
+}, MONEY);
+
+// ── Automations (the jobs worker runs these; the AI panel's Jobs tab lists them) ──
+$router->get('/jobs', function () {
+    $defs = [
+        ['kind' => 'po_watch', 'title' => 'Deal watch', 'when' => 'Every hour', 'what' => 'Flags any open deal with no lorry, document or payment for ' . (int)\App\Core\Rules::num('po_inactivity_hours', 24) . ' hours'],
+        ['kind' => 'morning_checklist', 'title' => 'Morning checklist', 'when' => 'Daily ' . date('g:i A', strtotime((string)\App\Core\Rules::get('morning_checklist_time', '07:30'))), 'what' => 'What needs you today: open issues, lorries due, payments due'],
+        ['kind' => 'evening_report', 'title' => 'Evening report', 'when' => 'Daily ' . date('g:i A', strtotime((string)\App\Core\Rules::get('evening_report_time', '20:00'))), 'what' => 'Lorries received, stock, milling output and cash for the day'],
+        ['kind' => 'wallet_low', 'title' => 'AI wallet watch', 'when' => 'After every AI call', 'what' => 'Alerts the owner when the AI wallet falls below the low mark'],
+    ];
+    foreach ($defs as &$d) {
+        $d['last'] = DB::one("SELECT status, finished_at, created_at, last_error FROM jobs WHERE kind = ? ORDER BY id DESC LIMIT 1", [$d['kind']]);
+    }
+    Response::json(['automations' => $defs, 'recent' => DB::all('SELECT id, kind, status, attempts, run_after, finished_at, last_error FROM jobs ORDER BY id DESC LIMIT 30')]);
+}, MONEY);
+
+// ── Rules, notifications, audit ──────────────────────────────────────────────
+$router->get('/rules', fn() => Response::json(DB::all('SELECT key, value, label, updated_at FROM rules ORDER BY key')), MONEY);
+$router->put('/rules/{key}', function ($p) {
+    $v = Request::body()['value'] ?? throw new HttpError('value is required', 422);
+    $before = DB::one('SELECT value FROM rules WHERE key = ?', [$p['key']]) ?? throw new HttpError('Unknown rule', 404);
+    DB::exec('UPDATE rules SET value = ?, updated_by = ?, updated_at = now() WHERE key = ?', [json_encode($v), Auth::id(), $p['key']]);
+    Audit::log('update', 'rule', null, ['key' => $p['key'], 'value' => $before['value']], ['value' => $v]);
+    Response::json(['ok' => true]);
+}, OWNER);
+$router->get('/notifications', fn() => Response::json(DB::all('SELECT * FROM notifications WHERE (user_id = ? OR role = ?) ORDER BY id DESC LIMIT 50', [Auth::id(), Auth::user()['role']])));
+$router->post('/notifications/read', function () {
+    DB::exec('UPDATE notifications SET read_at = now() WHERE read_at IS NULL AND (user_id = ? OR role = ?)', [Auth::id(), Auth::user()['role']]);
+    Response::json(['ok' => true]);
+});
+$router->get('/audit', fn() => Response::json(DB::all('SELECT a.id, a.at, a.via, a.action, a.entity, a.entity_id, a.note, u.name AS user_name FROM audit_log a LEFT JOIN users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT 200')), OWNER);

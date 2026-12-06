@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Amman ERP</string>
+    <string name="title_activity_main">Amman ERP</string>
+    <string name="package_name">com.kynetropo.amman</string>
+    <string name="custom_url_scheme">com.kynetropo.amman</string>
+</resources>
