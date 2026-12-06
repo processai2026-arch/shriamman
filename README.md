@@ -38,17 +38,20 @@ Design and decisions: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 To reset the demo: drop and re-create the database, then run steps 3 again.
 
-## Deploy (Kynetropo VPS)
+## Deploy (live at https://amman.kynetropo.com)
 
-1. `npm run build` in `frontend/` and serve `frontend/dist` as static files; send `/api/*` to PHP-FPM with
-   `backend/public/index.php` as the front controller. Unknown paths fall back to `index.html` (client routes).
-2. HTTPS is required for the installable app (service worker) and the microphone (voice notes).
-3. `APP_ENV=production`, its own database user and password, `STORAGE_DIR` outside the web root, `CORS_ORIGIN` set to
-   the site address.
-4. Cron: `*/5 * * * * php /path/backend/scripts/worker.php` (PO watch, morning and evening briefs).
-5. Email: set the `SMTP_*` values in `.env` (see `backend/.env.example`) and the company email in the database.
-   Until then, emails are only queued; the worker sends them once SMTP is set.
-6. Back up the database nightly (`pg_dump -Fc`) and the storage folder (uploaded bills, photos, voice notes).
+Runs on the shared Kynetropo VPS (Ubuntu, Apache, PHP 8.5-FPM, PostgreSQL 18), set up like the other sites there:
+its own Linux user `site_amman` and PHP pool, code in `/var/www/sites/amman.kynetropo.com/app` (outside the web root),
+uploads in `storage/`, the web app in `public_html/`.
+
+- **First-time setup** (done 2026-12-07): `deploy/server-setup.sh`, run as root on the server. It installs PostgreSQL,
+  creates the database with generated passwords and keys (written only to `app/.env`), the PHP pool, Apache config,
+  Let's Encrypt certificate, the 5-minute worker cron and the nightly backup (`/usr/local/sbin/amman-backup`, 14 kept).
+- **Each release**: commit, then from the project root in Git Bash run `bash deploy/deploy.sh`. It builds, uploads,
+  backs up the live copy, swaps it in, runs migrations, checks `/api/health` and rolls back if the check fails.
+- **New logins**: `sudo -u site_amman php app/scripts/create_user.php <login> "<name>" <role> <file>` writes a generated
+  password to a file only its owner can read; nothing is printed. Users change it from the key icon next to Sign out.
+- **Email and AI keys** are entered in the app (Settings → Email, Settings → AI models), not in files.
 
 ## What is in the app
 
