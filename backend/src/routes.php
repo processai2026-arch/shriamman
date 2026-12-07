@@ -75,17 +75,69 @@ $router->get('/me', fn() => Response::json(Auth::user() + ['file_token' => Auth:
 
 // ── Dashboard ────────────────────────────────────────────────────────────────
 $router->get('/dashboard', function () {
-    $needs = DataSets::needsYouFor();
-    Response::json([
-        'open_deals' => (int)DB::value("SELECT COUNT(*) FROM purchase_orders WHERE status = 'open'"),
-        'open_deals_parties' => DB::all("SELECT DISTINCT l.name FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id WHERE p.status = 'open' LIMIT 3"),
-        'lorries_week' => DB::one("SELECT COUNT(*) AS n, COALESCE(SUM(theni_net_kg),0) AS kg FROM loads WHERE created_at > date_trunc('week', now())"),
-        'checks_passed' => (int)DB::value("SELECT COUNT(*) FROM cross_checks WHERE result = 'match' AND checked_at > now() - interval '7 days'"),
-        'accepted_silently' => DB::one("SELECT COUNT(*) AS loads, COALESCE((SELECT COUNT(*) FROM cross_checks c JOIN loads l ON l.id = c.load_id WHERE l.accepted_by = 'auto' AND c.check_key = 'lorry_number'),0) AS lorry_numbers FROM loads WHERE accepted_by = 'auto'"),
-        'needs_you' => $needs,
+    // The figures over the dates chosen (default this month); balances, stock and counts are as of now.
+    $from = V::date(['d' => Request::query('from')], 'd', false) ?? date('Y-m-01');
+    $to = V::date(['d' => Request::query('to')], 'd', false) ?? date('Y-m-d');
+    $money = Auth::seesMoney();
+    // The party's side of each voucher of a base type in the dates: what the bill, payment or receipt was for.
+    $party = fn(string $base) => "SELECT v.id, v.voucher_date AS d, l.id AS party_id, l.name AS party, abs(e.amount) AS amount
+          FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id JOIN voucher_entries e ON e.voucher_id = v.id AND e.ledger_id = v.party_ledger_id
+          JOIN ledgers l ON l.id = v.party_ledger_id WHERE t.base_type = '$base' AND v.status = 'active' AND v.voucher_date BETWEEN ? AND ?";
+    $byDay = fn(string $sql) => DB::all("SELECT d, SUM(amount) AS total FROM ($sql) x GROUP BY d ORDER BY d", [$from, $to]);
+    $top = fn(string $sql) => DB::all("SELECT party_id AS id, party AS name, SUM(amount) AS total, COUNT(*) AS n FROM ($sql) x GROUP BY party_id, party ORDER BY total DESC LIMIT 7", [$from, $to]);
+    $sum = fn(string $sql) => DB::one("SELECT COALESCE(SUM(amount),0) AS total, COUNT(*) AS n FROM ($sql) x", [$from, $to]);
+
+    $out = [
+        'from' => $from, 'to' => $to,
+        'received' => DB::one("SELECT COUNT(*) AS n, COALESCE(SUM(theni_net_kg),0) AS kg, COALESCE(SUM(shortage_kg),0) AS short_kg FROM loads
+                                WHERE theni_net_kg IS NOT NULL AND COALESCE(theni_at, created_at)::date BETWEEN ? AND ?", [$from, $to]),
+        'received_by_day' => DB::all("SELECT COALESCE(theni_at, created_at)::date AS d, SUM(theni_net_kg) AS total FROM loads
+                                       WHERE theni_net_kg IS NOT NULL AND COALESCE(theni_at, created_at)::date BETWEEN ? AND ? GROUP BY 1 ORDER BY 1", [$from, $to]),
+        'milled' => DB::one("SELECT COUNT(*) AS n, COALESCE(SUM(input_kg),0) AS kg, COALESCE(SUM((SELECT kg FROM milling_outputs o WHERE o.batch_id = b.id AND o.output_kind = 'dal')),0) AS dal_kg
+                              FROM milling_batches b WHERE status = 'done' AND ended_at::date BETWEEN ? AND ?", [$from, $to]),
         'stock' => Stock::summary()['totals'],
+        'stock_by_item' => DB::all("SELECT i.id, i.name, SUM(b.kg) AS total FROM stock_balances b JOIN stock_items i ON i.id = b.item_id
+                                     WHERE b.kg > 0 GROUP BY i.id, i.name ORDER BY total DESC LIMIT 7"),
+        'counts' => [
+            'needs_you' => $money ? (int)(DataSets::needsYouFor()['count'] ?? 0) : null,
+            'open_deals' => (int)DB::value("SELECT COUNT(*) FROM purchase_orders WHERE status = 'open'"),
+            'draft_deals' => (int)DB::value("SELECT COUNT(*) FROM purchase_orders WHERE status = 'draft'"),
+            'lorries_waiting' => (int)DB::value("SELECT COUNT(*) FROM loads WHERE status IN ('arriving','reading','accepted')"),
+            'milling_running' => (int)DB::value("SELECT COUNT(*) FROM milling_batches WHERE status = 'running'"),
+            'bank_unmatched' => $money ? (int)DB::value("SELECT COUNT(*) FROM bank_lines WHERE status IN ('unmatched','suggested')") : null,
+        ],
+        'recent_lorries' => DB::all("SELECT ld.id, ld.vehicle_no, ld.status, ld.theni_net_kg, p.ref_no, l.name AS party FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id
+                                      JOIN ledgers l ON l.id = p.party_ledger_id ORDER BY ld.id DESC LIMIT 6"),
         'wallet' => Auth::is('owner') ? Wallet::state() : null,
-    ]);
+    ];
+    if ($money) {
+        $dues = \App\Domain\Sales::dues();
+        $owing = [];
+        foreach ($dues as $d) {
+            $owing[$d['ledger_id']] ??= ['id' => $d['ledger_id'], 'name' => $d['party'], 'balance' => 0, 'bills' => 0];
+            $owing[$d['ledger_id']]['balance'] += (float)$d['pending']; $owing[$d['ledger_id']]['bills']++;
+        }
+        usort($owing, fn($a, $b) => $b['balance'] <=> $a['balance']);
+        $expense = "SELECT v.id, v.voucher_date AS d, el.name AS head, e.amount FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
+                     JOIN voucher_entries e ON e.voucher_id = v.id AND e.amount > 0 JOIN ledgers el ON el.id = e.ledger_id
+                    WHERE t.base_type = 'Payment' AND v.party_ledger_id IS NULL AND v.status = 'active' AND v.voucher_date BETWEEN ? AND ?";
+        $out += [
+            'purchases' => $sum($party('Purchase')), 'purchases_by_day' => $byDay($party('Purchase')), 'top_suppliers' => $top($party('Purchase')),
+            'sales' => $sum($party('Sales')), 'sales_by_day' => $byDay($party('Sales')), 'top_buyers' => $top($party('Sales')),
+            'collected' => $sum($party('Receipt')), 'paid_suppliers' => $sum($party('Payment')),
+            'expenses' => DB::one("SELECT COALESCE(SUM(amount),0) AS total, COUNT(*) AS n FROM ($expense) x", [$from, $to]),
+            'expenses_by_head' => DB::all("SELECT head AS name, SUM(amount) AS total FROM ($expense) x GROUP BY head ORDER BY total DESC LIMIT 7", [$from, $to]),
+            'to_collect' => ['total' => array_sum(array_map(fn($d) => (float)$d['pending'], $dues)), 'bills' => count($dues),
+                             'overdue' => count(array_filter($dues, fn($d) => ($d['days_overdue'] ?? 0) > 0))],
+            'owing' => array_slice($owing, 0, 7),
+            'payable' => (float)DB::value("SELECT COALESCE(-SUM(b.balance),0) FROM ledger_balances b JOIN ledgers l ON l.id = b.ledger_id JOIN ledger_groups g ON g.id = l.group_id
+                                            WHERE g.name = 'Sundry Creditors' AND b.balance < 0"),
+            'recent_invoices' => DB::all("SELECT v.id, v.voucher_no, v.voucher_date, v.status, l.name AS party, e.amount AS total FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
+                                           LEFT JOIN ledgers l ON l.id = v.party_ledger_id LEFT JOIN voucher_entries e ON e.voucher_id = v.id AND e.ledger_id = v.party_ledger_id
+                                          WHERE t.base_type = 'Sales' ORDER BY v.voucher_date DESC, v.id DESC LIMIT 6"),
+        ];
+    }
+    Response::json($out);
 });
 
 // ── Masters (Tally terms) ────────────────────────────────────────────────────
