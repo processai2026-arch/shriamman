@@ -1,0 +1,190 @@
+import { useState } from 'react'
+import { Link } from 'react-router-dom'
+import { toast } from 'sonner'
+import { Bot, CheckCircle2, ChevronDown, CircleAlert, ExternalLink, KeyRound, Sparkles, Trash2, Wallet, Zap, Gem, Crown } from 'lucide-react'
+import { api } from '@/lib/api'
+import { useApi } from '@/lib/useApi'
+import { inr, num } from '@/lib/format'
+import { Page, PageHeader, Section, Stat, Loadable } from '@/components/page'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { BusyLabel } from '@/components/ui/loader'
+import { cn } from '@/lib/utils'
+import { AiAdvanced } from './AiModels'
+
+/*
+ * The AI assistant, set up in three steps: paste a key, test it, pick Free or Best quality.
+ * The task-by-task routing and the model price list are folded under Advanced.
+ */
+
+const PROVIDERS: { key: string; name: string; tag: string; tagTone: 'free' | 'paid'; what: string; link: string; linkLabel: string; icon: any }[] = [
+  { key: 'gemini', name: 'Google Gemini', tag: 'Recommended · free', tagTone: 'free', icon: Gem,
+    what: 'Chat, reading bills and weighment slips, and Tamil or English voice notes.', link: 'https://aistudio.google.com/apikey', linkLabel: 'Get a free key' },
+  { key: 'groq', name: 'Groq', tag: 'Backup · free', tagTone: 'free', icon: Zap,
+    what: 'Answers when Gemini is busy. Text only.', link: 'https://console.groq.com/keys', linkLabel: 'Get a free key' },
+  { key: 'anthropic', name: 'Claude', tag: 'Paid · for go-live', tagTone: 'paid', icon: Crown,
+    what: 'The most careful answers for real work. Charged to the AI wallet.', link: 'https://console.anthropic.com/settings/keys', linkLabel: 'Get a key' },
+]
+
+const hasKey = (p: any) => Number(p?.keys ?? 0) > 0 || !!p?.server_key
+const idsOf = (v: string | number[]) => (Array.isArray(v) ? v : String(v).replace(/[{}]/g, '').split(',').filter(Boolean).map(Number))
+
+function ProviderCard({ p, provider, onSaved }: { p: (typeof PROVIDERS)[number]; provider: any; onSaved: () => void }) {
+  const [key, setKey] = useState('')
+  const [busy, setBusy] = useState<string | null>(null)
+  const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null)
+  const keys = Number(provider?.keys ?? 0)
+  const serverKey = !!provider?.server_key
+  const save = async () => {
+    setBusy('save'); setResult(null)
+    try {
+      await api(`/ai/providers/${p.key}/keys`, { method: 'PUT', body: { keys: [key.trim()], append: true } })
+      setKey(''); onSaved()
+      // Check the new key straight away, so a wrong paste shows now and not in the middle of work.
+      const t = await api<any>(`/ai/providers/${p.key}/test`, { method: 'POST', body: {} })
+      setResult(t.ok ? { ok: true, text: `Key saved and working. ${t.model} answered in ${(t.ms / 1000).toFixed(1)} s.` } : { ok: false, text: `Key saved, but the test failed: ${t.message}` })
+    } catch (e: any) { toast.error(e.message) } finally { setBusy(null) }
+  }
+  const test = async () => {
+    setBusy('test'); setResult(null)
+    try {
+      const t = await api<any>(`/ai/providers/${p.key}/test`, { method: 'POST', body: {} })
+      setResult(t.ok ? { ok: true, text: `Working. ${t.model} answered in ${(t.ms / 1000).toFixed(1)} s${t.keys > 1 ? ` (key ${t.key_no} of ${t.keys})` : ''}.` } : { ok: false, text: t.message })
+    } catch (e: any) { toast.error(e.message) } finally { setBusy(null) }
+  }
+  const remove = async () => {
+    if (!confirm(`Remove the saved ${p.name} key${keys > 1 ? 's' : ''}? The assistant moves to the next AI in line.`)) return
+    setBusy('remove'); setResult(null)
+    try { await api(`/ai/providers/${p.key}/keys`, { method: 'PUT', body: { keys: [] } }); toast.success(`${p.name} key removed`); onSaved() } catch (e: any) { toast.error(e.message) } finally { setBusy(null) }
+  }
+  return (
+    <div className="flex flex-col rounded-xl border bg-card p-5 shadow-sm">
+      <div className="flex items-start gap-3">
+        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"><p.icon className="h-5 w-5" /></span>
+        <div className="min-w-0">
+          <div className="font-semibold">{p.name}</div>
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className={cn('rounded-full px-2 py-0.5 text-[11px] font-medium', p.tagTone === 'free' ? 'bg-emerald-50 text-emerald-700' : 'bg-violet-50 text-violet-700')}>{p.tag}</span>
+            {keys > 0 || serverKey
+              ? <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700"><CheckCircle2 className="h-3.5 w-3.5" />Connected{keys > 1 ? ` · ${keys} keys` : !keys ? ' (server key)' : ''}</span>
+              : <span className="text-xs text-muted-foreground">Not connected</span>}
+          </div>
+        </div>
+      </div>
+      <p className="mt-3 text-sm text-muted-foreground">{p.what}</p>
+      <div className="mt-4 flex gap-2">
+        <Input type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && key.trim() && save()}
+          placeholder={keys ? 'Paste another key (optional)' : 'Paste the key here'} aria-label={`${p.name} key`} />
+        <Button onClick={save} disabled={!key.trim() || !!busy}><BusyLabel busy={busy === 'save'}>Save</BusyLabel></Button>
+      </div>
+      {result && (
+        <p className={cn('mt-3 flex items-start gap-1.5 rounded-md px-3 py-2 text-xs', result.ok ? 'bg-emerald-50 text-emerald-800' : 'bg-rose-50 text-rose-800')}>
+          {result.ok ? <CheckCircle2 className="mt-px h-3.5 w-3.5 shrink-0" /> : <CircleAlert className="mt-px h-3.5 w-3.5 shrink-0" />}{result.text}
+        </p>
+      )}
+      <div className="mt-auto flex flex-wrap items-center gap-x-3 gap-y-1 pt-4 text-sm">
+        <a href={p.link} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 font-medium text-primary hover:underline">{p.linkLabel}<ExternalLink className="h-3.5 w-3.5" /></a>
+        {(keys > 0 || serverKey) && <>
+          <span className="text-muted-foreground">·</span>
+          <button onClick={test} disabled={!!busy} className="font-medium text-foreground hover:underline disabled:opacity-50">{busy === 'test' ? 'Testing…' : 'Test'}</button>
+          {keys > 0 && <span className="text-muted-foreground">·</span>}
+          {keys > 0 && <button onClick={remove} disabled={!!busy} className="inline-flex items-center gap-1 text-muted-foreground hover:text-destructive disabled:opacity-50"><Trash2 className="h-3.5 w-3.5" />Remove</button>}
+        </>}
+      </div>
+    </div>
+  )
+}
+
+function ModeCard({ active, title, sub, icon: Icon, warn, onPick, busy }: { active: boolean; title: string; sub: string; icon: any; warn?: string; onPick: () => void; busy: boolean }) {
+  return (
+    <button onClick={onPick} disabled={busy || active} aria-pressed={active}
+      className={cn('flex w-full items-start gap-3 rounded-xl border p-4 text-left transition-colors', active ? 'border-primary bg-primary/5 ring-1 ring-primary' : 'bg-card hover:bg-muted/40')}>
+      <span className={cn('mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-2', active ? 'border-primary' : 'border-muted-foreground/40')}>
+        {active && <span className="h-2.5 w-2.5 rounded-full bg-primary" />}
+      </span>
+      <span className="min-w-0">
+        <span className="flex items-center gap-1.5 font-semibold"><Icon className="h-4 w-4 text-primary" />{title}</span>
+        <span className="mt-1 block text-sm text-muted-foreground">{sub}</span>
+        {warn && <span className="mt-2 flex items-center gap-1 text-xs text-amber-700"><CircleAlert className="h-3.5 w-3.5" />{warn}</span>}
+      </span>
+    </button>
+  )
+}
+
+export default function AiSettings() {
+  const q = useApi<any>('/ai/models')
+  const w = useApi<any>('/wallet')
+  const u = useApi<any>('/wallet/usage?days=30')
+  const [busy, setBusy] = useState(false)
+  const [advanced, setAdvanced] = useState(false)
+  const pick = async (preset: 'free' | 'quality') => {
+    setBusy(true)
+    try { await api('/ai/preset', { method: 'PUT', body: { preset } }); toast.success(preset === 'free' ? 'Using the free AI for testing' : 'Using the best-quality AI'); q.reload() }
+    catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
+  }
+  return (
+    <Loadable loading={q.loading && !q.data} error={q.error}>{() => {
+      const d = q.data
+      const prov = Object.fromEntries(d.providers.map((p: any) => [p.key, p]))
+      const byId = Object.fromEntries(d.models.map((m: any) => [m.id, m]))
+      const chat = d.routes.find((r: any) => r.task === 'agent_chat')
+      const quality = chat?.mode === 'production'
+      // Who answers a chat now: the first model in line whose provider has a key (the built-in one needs none).
+      const answering = chat ? idsOf(chat.model_ids).map((id) => byId[id]).find((m: any) => m && (m.provider === 'scripted' || hasKey(prov[m.provider]))) : null
+      const live = answering && answering.provider !== 'scripted'
+      const spent = (u.data?.by_day ?? []).reduce((a: number, x: any) => a + Number(x.inr), 0)
+      const calls = (u.data?.by_day ?? []).reduce((a: number, x: any) => a + Number(x.calls), 0)
+      return (
+        <Page className="max-w-5xl">
+          <PageHeader back="/settings" title="AI assistant" sub="Connect an AI, test it, and choose free or best quality. That is all the assistant needs." />
+
+          <div className={cn('flex items-start gap-3 rounded-xl border p-4', live ? 'border-emerald-200 bg-emerald-50' : 'border-amber-200 bg-amber-50')}>
+            {live ? <Sparkles className="mt-0.5 h-5 w-5 shrink-0 text-emerald-700" /> : <Bot className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />}
+            <div className="text-sm">
+              {live ? <>
+                <div className="font-semibold text-emerald-900">The assistant is on: {answering.label} answers first</div>
+                <div className="text-emerald-800">If it is busy or out of free quota, the next connected AI answers, so work never stops.</div>
+              </> : <>
+                <div className="font-semibold text-amber-900">No AI connected yet: the assistant gives built-in test replies</div>
+                <div className="text-amber-800">Get a free Google Gemini key (2 minutes, no card needed) and paste it below.</div>
+              </>}
+            </div>
+          </div>
+
+          <Section title={<span className="inline-flex items-center gap-2"><KeyRound className="h-4 w-4" />1. Connect an AI</span>}>
+            <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+              {PROVIDERS.map((p) => <ProviderCard key={p.key} p={p} provider={prov[p.key]} onSaved={q.reload} />)}
+            </div>
+            <p className="mt-4 text-xs text-muted-foreground">Keys are encrypted on the server and never shown again. Free keys have a daily limit; paste a second key to add more room.</p>
+          </Section>
+
+          <Section title={<span className="inline-flex items-center gap-2"><Sparkles className="h-4 w-4" />2. Choose how it answers</span>}>
+            <div className="grid gap-3 md:grid-cols-2">
+              <ModeCard active={!quality} busy={busy} onPick={() => pick('free')} icon={Gem} title="Free (testing)"
+                sub="Gemini first, Groq as backup. No cost. Free plans may use what you send to improve their AI, so use this with sample data." />
+              <ModeCard active={quality} busy={busy} onPick={() => pick('quality')} icon={Crown} title="Best quality (paid)"
+                sub="Claude for chat and decisions, Gemini for photos and voice. Each answer is charged to the AI wallet."
+                warn={!hasKey(prov.anthropic) ? 'Connect Claude above first; until then Gemini answers.' : undefined} />
+            </div>
+          </Section>
+
+          <Section title={<span className="inline-flex items-center gap-2"><Wallet className="h-4 w-4" />AI wallet</span>}
+            actions={<Button asChild variant="outline" size="sm"><Link to="/settings/wallet">Usage details</Link></Button>}>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <Stat label="Balance" value={w.data ? inr(w.data.available_inr, 2) : undefined} tone={w.data?.low ? 'warn' : 'good'} hint={w.data?.low ? 'Low: ask Kynetropo to top up' : 'Free AI costs nothing'} />
+              <Stat label="Spent, last 30 days" value={u.data ? inr(spent, 2) : undefined} />
+              <Stat label="AI answers, last 30 days" value={u.data ? num(calls) : undefined} />
+            </div>
+          </Section>
+
+          <div>
+            <button onClick={() => setAdvanced((a) => !a)} className="inline-flex items-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-foreground" aria-expanded={advanced}>
+              <ChevronDown className={cn('h-4 w-4 transition-transform', advanced && 'rotate-180')} />Advanced: AI per task and model prices (for Kynetropo support)
+            </button>
+            {advanced && <div className="mt-4"><AiAdvanced d={d} reload={q.reload} /></div>}
+          </div>
+        </Page>
+      )
+    }}</Loadable>
+  )
+}

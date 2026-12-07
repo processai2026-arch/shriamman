@@ -35,7 +35,8 @@ const MillingDetail = lazy(() => import('@/pages/stock/MillingDetail'))
 const VoucherEntry = lazy(() => import('@/pages/accounts/VoucherEntry'))
 const EmailSettings = lazy(() => import('@/pages/settings/EmailSettings'))
 const Statement = lazy(() => import('@/pages/accounts/Statement'))
-const AiModels = lazy(() => import('@/pages/settings/AiModels'))
+const AiSettings = lazy(() => import('@/pages/settings/AiSettings'))
+const SettingsHome = lazy(() => import('@/pages/settings/SettingsHome'))
 const WalletPage = lazy(() => import('@/pages/settings/WalletPage'))
 const Rules = lazy(() => import('@/pages/settings/Rules'))
 const Audit = lazy(() => import('@/pages/settings/Audit'))
@@ -87,7 +88,8 @@ function Gate() {
           <Route path="reports" element={<Reports />} />
           <Route path="reports/:key" element={<ReportView />} />
           <Route path="ledgers/:id" element={<Statement />} />
-          <Route path="settings/ai" element={<AiModels />} />
+          <Route path="settings" element={<SettingsHome />} />
+          <Route path="settings/ai" element={<AiSettings />} />
           <Route path="settings/wallet" element={<WalletPage />} />
           <Route path="settings/rules" element={<Rules />} />
           <Route path="settings/email" element={<EmailSettings />} />

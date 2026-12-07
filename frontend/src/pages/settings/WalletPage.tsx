@@ -8,7 +8,7 @@ export default function WalletPage() {
   return (
     <Loadable loading={(w.loading && !w.data) || (u.loading && !u.data)} error={w.error ?? u.error}>{() => (
       <Page>
-        <PageHeader title="AI wallet" sub={`Pay as you go. Each AI call costs the model's price × ₹${Number(w.data.usd_to_inr)} per $ + ${Number(w.data.margin_pct)}%. Free-tier models cost nothing. Cached context is billed at the cheaper cache rate.`} />
+        <PageHeader back="/settings/ai" title="AI wallet" sub={`Pay as you go. Each AI call costs the model's price × ₹${Number(w.data.usd_to_inr)} per $ + ${Number(w.data.margin_pct)}%. Free-tier models cost nothing. Cached context is billed at the cheaper cache rate.`} />
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
           <Stat label="Balance" value={inr(w.data.available_inr, 2)} tone={w.data.low ? 'warn' : 'good'} hint={w.data.low ? 'Low: please top up' : `Alert below ${inr(w.data.low_alert_inr)}`} />
           <Stat label="Spent, 30 days" value={inr(u.data.by_day.reduce((a: number, d: any) => a + Number(d.inr), 0), 2)} hint={`${u.data.by_day.reduce((a: number, d: any) => a + Number(d.calls), 0)} AI calls`} />

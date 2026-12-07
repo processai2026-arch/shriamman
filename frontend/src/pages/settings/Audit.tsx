@@ -27,7 +27,7 @@ export default function Audit() {
   ]
   return (
     <Page>
-      <PageHeader title="Audit log" sub="Who did what, and whether it came from a screen, Kynetropo Agent or an automatic check." />
+      <PageHeader back="/settings" title="Audit log" sub="Who did what, and whether it came from a screen, Kynetropo Agent or an automatic check." />
       {q.error ? <ErrorBox>{q.error}</ErrorBox> : (
         <ListShell list={list} columns={columns} itemLabel="entries" searchPlaceholder="Search person, action or note"
           filters={<FilterSelect icon={Waypoints} value={list.filters.via ?? ''} onChange={(v) => list.setFilter('via', v)} allLabel="Any source" options={vias.map((v) => ({ value: v, label: v.charAt(0).toUpperCase() + v.slice(1) }))} />}

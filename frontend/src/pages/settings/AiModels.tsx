@@ -2,9 +2,8 @@ import { useState } from 'react'
 import { toast } from 'sonner'
 import { ArrowDown, ArrowUp, KeyRound, X, Plus } from 'lucide-react'
 import { api } from '@/lib/api'
-import { useApi } from '@/lib/useApi'
 import { num } from '@/lib/format'
-import { Page, PageHeader, Section, Pill, Table, td, tdNum, Loadable, Choice } from '@/components/page'
+import { Section, Pill, Table, td, tdNum, Choice } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { BusyLabel } from '@/components/ui/loader'
@@ -54,8 +53,8 @@ function RouteRow({ r, models, onSaved }: { r: any; models: any[]; onSaved: () =
   )
 }
 
-export default function AiModels() {
-  const q = useApi<any>('/ai/models')
+/** The full routing and model tables: kept for Kynetropo support, folded away under Advanced on the AI page. */
+export function AiAdvanced({ d, reload }: { d: any; reload: () => void }) {
   const [keysFor, setKeysFor] = useState<any | null>(null)
   const [keys, setKeys] = useState<string[]>([''])
   const [addModel, setAddModel] = useState(false)
@@ -63,21 +62,18 @@ export default function AiModels() {
   const [busy, setBusy] = useState(false)
   const saveKeys = async () => {
     setBusy(true)
-    try { const r = await api<any>(`/ai/providers/${keysFor.key}/keys`, { method: 'PUT', body: { keys: keys.filter((k) => k.trim()) } }); toast.success(`${r.keys} key(s) saved, encrypted`); setKeysFor(null); setKeys(['']); q.reload() }
+    try { const r = await api<any>(`/ai/providers/${keysFor.key}/keys`, { method: 'PUT', body: { keys: keys.filter((k) => k.trim()) } }); toast.success(`${r.keys} key(s) saved, encrypted`); setKeysFor(null); setKeys(['']); reload() }
     catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
   }
   const saveModel = async () => {
     setBusy(true)
-    try { await api('/ai/models', { body: { ...m, context_tokens: Number(m.context_tokens), in_usd: Number(m.in_usd || 0), out_usd: Number(m.out_usd || 0), cache_read_usd: Number(m.cache_read_usd || 0) } }); toast.success('Model added'); setAddModel(false); q.reload() }
+    try { await api('/ai/models', { body: { ...m, context_tokens: Number(m.context_tokens), in_usd: Number(m.in_usd || 0), out_usd: Number(m.out_usd || 0), cache_read_usd: Number(m.cache_read_usd || 0) } }); toast.success('Model added'); setAddModel(false); reload() }
     catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
   }
   return (
-    <Loadable loading={q.loading && !q.data} error={q.error}>{() => {
-      const d = q.data
-      return (
-        <Page>
-          <PageHeader title="AI models & routing" sub="Each task tries its models in order. A model that is rate-limited rests for a minute and the next one answers. The built-in model needs no key and always answers last." />
-          <Section title="Routing by task" flush>{d.routes.map((r: any) => <RouteRow key={r.task} r={r} models={d.models} onSaved={q.reload} />)}</Section>
+        <div className="space-y-6">
+          <p className="text-sm text-muted-foreground">Each task tries its models in order. A model that is rate-limited rests for a minute and the next one answers. The built-in model needs no key and always answers last.</p>
+          <Section title="Routing by task" flush>{d.routes.map((r: any) => <RouteRow key={r.task} r={r} models={d.models} onSaved={reload} />)}</Section>
           <Section title="Providers and keys" flush>
             <Table head={['Provider', 'Kind', 'Keys', '']}>
               {d.providers.map((p: any) => (
@@ -137,8 +133,6 @@ export default function AiModels() {
               <DialogFooter><Button variant="outline" onClick={() => setAddModel(false)}>Cancel</Button><Button onClick={saveModel} disabled={busy || !m.model_id || !m.label}><BusyLabel busy={busy}>Add</BusyLabel></Button></DialogFooter>
             </DialogContent>
           </Dialog>
-        </Page>
-      )
-    }}</Loadable>
+        </div>
   )
 }

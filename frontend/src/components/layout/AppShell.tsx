@@ -67,9 +67,9 @@ const MODULES: Module[] = [
     { to: '/reports/receivables', label: 'Outstandings', icon: HandCoins, money: true },
   ] },
   { label: 'Settings', icon: Settings, items: [
-    { to: '/settings/ai', label: 'AI models & routing', icon: Bot, owner: true },
-    { to: '/settings/wallet', label: 'AI wallet', icon: Wallet, owner: true },
-    { to: '/settings/rules', label: 'Rules & tolerances', icon: SlidersHorizontal, money: true },
+    { to: '/settings', label: 'All settings', icon: Settings, money: true },
+    { to: '/settings/ai', label: 'AI assistant', icon: Bot, owner: true },
+    { to: '/settings/rules', label: 'Checks & limits', icon: SlidersHorizontal, money: true },
     { to: '/settings/email', label: 'Email', icon: Mail, owner: true },
     { to: '/settings/import-export', label: 'Import / Export', icon: ArrowLeftRight, money: true },
     { to: '/settings/audit', label: 'Audit log', icon: ScrollText, owner: true },

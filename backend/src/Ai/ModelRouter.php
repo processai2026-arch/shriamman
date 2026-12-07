@@ -91,4 +91,32 @@ final class ModelRouter
         if ($env) $keys[] = $env;
         return array_values(array_unique(array_filter($keys)));
     }
+
+    /**
+     * Settings → AI: "Test" sends one short message to the provider's first working model with each saved
+     * key and says whether it answered. Nothing is charged to the wallet for this.
+     */
+    public static function test(string $providerKey): array
+    {
+        $models = DB::all('SELECT m.*, p.key AS provider_key, p.kind, p.base_url, p.api_keys_enc FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id
+                            WHERE p.key = ? AND m.is_active ORDER BY m.is_free_tier DESC, m.in_usd, m.id', [$providerKey]);
+        if (!$models) throw new HttpError('This provider has no models yet', 422);
+        $keys = self::keys($models[0]);
+        if (!$keys && $models[0]['kind'] !== 'scripted') return ['ok' => false, 'message' => 'No key saved yet'];
+        $req = ['system' => [['text' => 'Reply with the single word OK.', 'cache' => false]], 'messages' => [['role' => 'user', 'parts' => [['text' => 'Say OK']]]],
+                'tools' => [], 'max_tokens' => 16, 'task' => 'test'];
+        $last = '';
+        foreach ($models as $m) {
+            foreach ($m['kind'] === 'scripted' ? [''] : $keys as $n => $key) {
+                $t0 = microtime(true);
+                try {
+                    self::provider($m)->chat($m, $req, $key);
+                    return ['ok' => true, 'model' => $m['label'], 'ms' => (int)((microtime(true) - $t0) * 1000), 'keys' => count($keys), 'key_no' => $n + 1];
+                } catch (ProviderError $e) {
+                    $last = "{$m['label']}: " . mb_substr($e->getMessage(), 0, 160);
+                }
+            }
+        }
+        return ['ok' => false, 'message' => $last ?: 'No answer'];
+    }
 }

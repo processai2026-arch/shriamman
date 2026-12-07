@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
-import { Mail, Plus, RotateCw, Send, X } from 'lucide-react'
+import { ChevronDown, Mail, Plus, RotateCw, Send, X } from 'lucide-react'
 import { api } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
 import { dateTime } from '@/lib/format'
@@ -22,7 +22,7 @@ const PRESETS: { name: string; host: string; port: number; secure: 'ssl' | 'tls'
   { name: 'Gmail / Google Workspace', host: 'smtp.gmail.com', port: 587, secure: 'tls', note: 'Use an app password (Google account → Security → App passwords), not the normal password.' },
   { name: 'Outlook / Microsoft 365', host: 'smtp.office365.com', port: 587, secure: 'tls', note: 'SMTP sending must be allowed for the mailbox in Microsoft 365.' },
   { name: 'Zoho Mail', host: 'smtp.zoho.in', port: 465, secure: 'ssl', note: 'Use smtp.zoho.com if the account is not on the India data centre.' },
-  { name: 'Hostinger email', host: 'smtp.hostinger.com', port: 465, secure: 'ssl', note: 'The full email address is the username.' },
+  { name: 'Hostinger', host: 'smtp.hostinger.com', port: 465, secure: 'ssl', note: 'The full email address is the username.' },
 ]
 
 export default function EmailSettings() {
@@ -34,6 +34,7 @@ export default function EmailSettings() {
   const [testTo, setTestTo] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
   const [note, setNote] = useState('')
+  const [advanced, setAdvanced] = useState(false)
   useEffect(() => { if (q.data) setF(q.data) }, [q.data])
 
   const set = (patch: Partial<Settings>) => setF((s) => (s ? { ...s, ...patch } : s))
@@ -67,36 +68,55 @@ export default function EmailSettings() {
   }
 
   return (
-    <Loadable loading={!f} error={q.error}>{() => f && (
+    <Loadable loading={!f} error={q.error}>{() => f && (() => { const preset = PRESETS.find((p) => p.host === f.smtp_host); return (
       <Page className="max-w-4xl">
-        <PageHeader title="Email" sub="The account that sends Debit Notes, invoices and payment advice to parties, and who gets the mill's alerts by email." />
+        <PageHeader back="/settings" title="Email" sub="The account that sends Debit Notes, invoices and payment advice to parties, and who gets the mill's alerts by email." />
 
         <Section title={<span className="inline-flex items-center gap-2"><Mail className="h-4 w-4" />Send customer mail from</span>}
           actions={<Pill s={f.configured ? 'ok' : 'pending'} label={f.configured ? 'Ready to send' : 'Not set up'} />}>
-          <div className="space-y-4">
-            <div className="flex flex-wrap gap-2">
-              {PRESETS.map((p) => (
-                <button key={p.name} onClick={() => { set({ smtp_host: p.host, smtp_port: p.port, smtp_secure: p.secure }); setNote(p.note) }}
-                  className={cn('rounded-md border px-3 py-1.5 text-xs', f.smtp_host === p.host ? 'border-primary bg-primary/10 text-primary' : 'hover:bg-muted')}>{p.name}</button>
-              ))}
+          <div className="space-y-5">
+            <div>
+              <div className="mb-2 text-sm font-medium">1. Where is the mill's email?</div>
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+                {PRESETS.map((p) => (
+                  <button key={p.name} onClick={() => { set({ smtp_host: p.host, smtp_port: p.port, smtp_secure: p.secure }); setNote(p.note) }}
+                    className={cn('rounded-lg border px-3 py-2.5 text-left text-sm font-medium', f.smtp_host === p.host ? 'border-primary bg-primary/10 text-primary ring-1 ring-primary' : 'hover:bg-muted')}>{p.name}</button>
+                ))}
+                <button onClick={() => { setAdvanced(true); setNote('Enter the mail server details from your email provider under Advanced.') }}
+                  className={cn('rounded-lg border px-3 py-2.5 text-left text-sm font-medium', f.smtp_host && !preset ? 'border-primary bg-primary/10 text-primary ring-1 ring-primary' : 'hover:bg-muted')}>Other</button>
+              </div>
+              {(note || preset) && <p className="mt-2 rounded-md bg-sky-50 px-3 py-2 text-xs text-sky-900">{note || preset?.note}</p>}
             </div>
-            {note && <p className="rounded-md bg-sky-50 px-3 py-2 text-xs text-sky-900">{note}</p>}
-            <div className="grid gap-3 sm:grid-cols-[1fr_110px_130px]">
-              <div className="space-y-1.5"><Label htmlFor="host">Mail server (SMTP)</Label><Input id="host" value={f.smtp_host ?? ''} onChange={(e) => set({ smtp_host: e.target.value })} placeholder="smtp.gmail.com" /></div>
-              <div className="space-y-1.5"><Label htmlFor="port">Port</Label><Input id="port" inputMode="numeric" value={f.smtp_port} onChange={(e) => set({ smtp_port: Number(e.target.value) || 587 })} /></div>
-              <div className="space-y-1.5"><Label htmlFor="sec">Security</Label>
-                <Choice id="sec" value={f.smtp_secure} onChange={(v) => set({ smtp_secure: v as Settings['smtp_secure'] })} options={[{ value: 'tls', label: 'TLS (587)' }, { value: 'ssl', label: 'SSL (465)' }, { value: 'none', label: 'None' }]} /></div>
+            <div>
+              <div className="mb-2 text-sm font-medium">2. Sign in to it</div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5"><Label htmlFor="from">Email address</Label>
+                  <Input id="from" type="email" autoComplete="off" value={f.from_addr ?? ''} placeholder="accounts@ammandhall.in"
+                    onChange={(e) => set({ from_addr: e.target.value, ...(!f.smtp_user || f.smtp_user === f.from_addr ? { smtp_user: e.target.value } : {}) })} /></div>
+                <div className="space-y-1.5"><Label htmlFor="pass">Password</Label>
+                  <Input id="pass" type="password" autoComplete="new-password" value={pass} onChange={(e) => setPass(e.target.value)} placeholder={f.has_password ? 'Saved (type to change)' : 'App password'} />
+                  <p className="text-[11px] text-muted-foreground">Stored encrypted. It is never shown again.</p></div>
+              </div>
             </div>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-1.5"><Label htmlFor="user">Username</Label><Input id="user" autoComplete="off" value={f.smtp_user ?? ''} onChange={(e) => set({ smtp_user: e.target.value })} placeholder="accounts@ammandhall.in" /></div>
-              <div className="space-y-1.5"><Label htmlFor="pass">Password</Label>
-                <Input id="pass" type="password" autoComplete="new-password" value={pass} onChange={(e) => setPass(e.target.value)} placeholder={f.has_password ? 'Saved (type to change)' : 'App password'} />
-                <p className="text-[11px] text-muted-foreground">Stored encrypted. It is never shown again.</p></div>
-            </div>
-            <div className="grid gap-3 sm:grid-cols-3">
-              <div className="space-y-1.5"><Label htmlFor="from">Send from (email)</Label><Input id="from" type="email" value={f.from_addr ?? ''} onChange={(e) => set({ from_addr: e.target.value })} placeholder="accounts@ammandhall.in" /></div>
-              <div className="space-y-1.5"><Label htmlFor="fname">Sender name</Label><Input id="fname" value={f.from_name} onChange={(e) => set({ from_name: e.target.value })} /></div>
-              <div className="space-y-1.5"><Label htmlFor="reply">Replies go to (optional)</Label><Input id="reply" type="email" value={f.reply_to ?? ''} onChange={(e) => set({ reply_to: e.target.value })} placeholder="owner@ammandhall.in" /></div>
+            <div>
+              <button onClick={() => setAdvanced((a) => !a)} aria-expanded={advanced} className="inline-flex items-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-foreground">
+                <ChevronDown className={cn('h-4 w-4 transition-transform', advanced && 'rotate-180')} />Advanced: mail server, sender name, replies
+              </button>
+              {advanced && (
+                <div className="mt-3 space-y-3 rounded-lg border bg-muted/20 p-4">
+                  <div className="grid gap-3 sm:grid-cols-[1fr_110px_130px]">
+                    <div className="space-y-1.5"><Label htmlFor="host">Mail server (SMTP)</Label><Input id="host" value={f.smtp_host ?? ''} onChange={(e) => set({ smtp_host: e.target.value })} placeholder="smtp.gmail.com" /></div>
+                    <div className="space-y-1.5"><Label htmlFor="port">Port</Label><Input id="port" inputMode="numeric" value={f.smtp_port} onChange={(e) => set({ smtp_port: Number(e.target.value) || 587 })} /></div>
+                    <div className="space-y-1.5"><Label htmlFor="sec">Security</Label>
+                      <Choice id="sec" value={f.smtp_secure} onChange={(v) => set({ smtp_secure: v as Settings['smtp_secure'] })} options={[{ value: 'tls', label: 'TLS (587)' }, { value: 'ssl', label: 'SSL (465)' }, { value: 'none', label: 'None' }]} /></div>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div className="space-y-1.5"><Label htmlFor="user">Login name, if not the address</Label><Input id="user" autoComplete="off" value={f.smtp_user ?? ''} onChange={(e) => set({ smtp_user: e.target.value })} /></div>
+                    <div className="space-y-1.5"><Label htmlFor="fname">Sender name</Label><Input id="fname" value={f.from_name} onChange={(e) => set({ from_name: e.target.value })} /></div>
+                    <div className="space-y-1.5"><Label htmlFor="reply">Replies go to (optional)</Label><Input id="reply" type="email" value={f.reply_to ?? ''} onChange={(e) => set({ reply_to: e.target.value })} placeholder="owner@ammandhall.in" /></div>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </Section>
@@ -150,6 +170,6 @@ export default function EmailSettings() {
           </Table>
         </Section>
       </Page>
-    )}</Loadable>
+    ) })()}</Loadable>
   )
 }

@@ -65,7 +65,7 @@ export default function ImportExport() {
 
   return (
     <Page className="max-w-5xl">
-      <PageHeader title="Import / Export" sub="Move data to and from Tally or Excel at any time. Names, groups and voucher types stay in Tally terms." />
+      <PageHeader back="/settings" title="Import / Export" sub="Move data to and from Tally or Excel at any time. Names, groups and voucher types stay in Tally terms." />
       <Section title="Export">
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-2 text-sm">

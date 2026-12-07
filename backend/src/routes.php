@@ -446,7 +446,9 @@ $router->get('/agent/privacy', function () {
 // ── AI models, routing, wallet (owner) ───────────────────────────────────────
 $router->get('/ai/models', fn() => Response::json([
     'providers' => array_map(fn($p) => ['key' => $p['key'], 'label' => $p['label'], 'kind' => $p['kind'], 'base_url' => $p['base_url'], 'is_active' => $p['is_active'],
-        'keys' => count(json_decode(Fmt::decrypt($p['api_keys_enc']) ?? '[]', true) ?: [])], DB::all('SELECT * FROM ai_providers ORDER BY id')),
+        'keys' => count(json_decode(Fmt::decrypt($p['api_keys_enc']) ?? '[]', true) ?: []),
+        // Only whether the server has its own key for this provider, never the key.
+        'server_key' => (bool)env(strtoupper($p['key']) . '_API_KEY')], DB::all('SELECT * FROM ai_providers ORDER BY id')),
     'models' => DB::all('SELECT m.*, p.key AS provider FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id ORDER BY p.id, m.id'),
     'routes' => DB::all('SELECT * FROM ai_routes ORDER BY task'),
     'calls_today' => DB::all("SELECT m.label, COUNT(*) AS calls, SUM(CASE WHEN ok THEN 0 ELSE 1 END) AS failed, SUM(c.input_tokens) AS input, SUM(c.cache_read_tokens) AS cached
@@ -454,9 +456,35 @@ $router->get('/ai/models', fn() => Response::json([
 ]), OWNER);
 $router->put('/ai/providers/{key}/keys', function ($p) {
     $keys = array_values(array_filter(array_map('trim', (array)(Request::body()['keys'] ?? []))));
+    $old = DB::one('SELECT api_keys_enc FROM ai_providers WHERE key = ?', [$p['key']]) ?? throw new HttpError('Unknown provider', 404);
+    // "append" adds a key next to the saved ones (a second free key for when the first hits its limit).
+    if (!empty(Request::body()['append'])) $keys = array_values(array_unique([...(json_decode(Fmt::decrypt($old['api_keys_enc']) ?? '[]', true) ?: []), ...$keys]));
     DB::exec('UPDATE ai_providers SET api_keys_enc = ? WHERE key = ?', [$keys ? Fmt::crypt(json_encode($keys)) : null, $p['key']]);
     Audit::log('set_keys', 'ai_provider', null, null, ['provider' => $p['key'], 'count' => count($keys)]);
     Response::json(['ok' => true, 'keys' => count($keys)]);
+}, OWNER);
+$router->post('/ai/providers/{key}/test', fn($p) => Response::json(\App\Ai\ModelRouter::test((string)$p['key'])), OWNER);
+// One switch for the owner instead of editing each task: "free" for testing, "quality" for real work.
+$router->put('/ai/preset', function () {
+    $preset = V::oneOf(Request::body(), 'preset', ['free', 'quality']);
+    $chains = $preset === 'free' ? [
+        'agent_chat' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'], 'extract_entities' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'],
+        'ocr_document' => ['gemini-3.5-flash', 'gemini-3.5-flash-lite'], 'voice_transcribe' => ['gemini-3.5-flash', 'gemini-3.5-flash-lite'],
+        'digest' => ['gemini-3.5-flash-lite', 'openai/gpt-oss-120b'], 'bank_categorise' => ['gemini-3.5-flash-lite', 'openai/gpt-oss-120b'], 'compact' => ['gemini-3.5-flash-lite', 'openai/gpt-oss-120b'],
+    ] : [
+        'agent_chat' => ['claude-sonnet-5-5', 'claude-haiku-5-5', 'gemini-3.5-flash'], 'extract_entities' => ['claude-haiku-5-5', 'gemini-3.5-flash'],
+        'ocr_document' => ['gemini-3.5-flash', 'claude-sonnet-5-5'], 'voice_transcribe' => ['gemini-3.5-flash'],
+        'digest' => ['claude-haiku-5-5', 'gemini-3.5-flash-lite'], 'bank_categorise' => ['claude-haiku-5-5', 'gemini-3.5-flash-lite'], 'compact' => ['claude-haiku-5-5', 'gemini-3.5-flash-lite'],
+    ];
+    DB::tx(function () use ($chains, $preset) {
+        foreach ($chains as $task => $models) {
+            // The built-in model always answers last, so the app never goes silent.
+            $ids = DB::all("SELECT m.id FROM unnest(?::text[]) WITH ORDINALITY u(mid, ord) JOIN ai_models m ON m.model_id = u.mid ORDER BY u.ord", [DB::arr([...$models, 'scripted-v1'])]);
+            DB::exec('UPDATE ai_routes SET model_ids = ?, mode = ?, updated_at = now() WHERE task = ?', [DB::arr(array_map(fn($r) => (int)$r['id'], $ids)), $preset === 'free' ? 'test' : 'production', $task]);
+        }
+    });
+    Audit::log('route', 'ai_route', null, null, ['preset' => $preset]);
+    Response::json(['ok' => true, 'preset' => $preset]);
 }, OWNER);
 $router->put('/ai/routes/{task}', function ($p) {
     $in = Request::body();
