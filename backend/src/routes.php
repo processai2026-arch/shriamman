@@ -120,6 +120,24 @@ $router->post('/masters/items', function () {
     Audit::log('create', 'stock_item', $id, null, $in);
     Response::json(DB::one('SELECT * FROM stock_items WHERE id = ?', [$id]), 201);
 }, ['manager']);
+// One stock item: where it sits now and every movement in and out.
+$router->get('/masters/items/{id}', function ($p) {
+    $id = (int)$p['id'];
+    $item = DB::one('SELECT i.*, u.symbol AS unit FROM stock_items i JOIN units u ON u.id = i.unit_id WHERE i.id = ?', [$id]) ?? throw new HttpError('Not found', 404);
+    $bal = DB::all('SELECT g.name AS godown, b.state, b.bags, b.kg, b.value FROM stock_balances b JOIN godowns g ON g.id = b.godown_id
+                     WHERE b.item_id = ? AND b.kg <> 0 ORDER BY g.name, b.state', [$id]);
+    $moves = DB::all("SELECT m.id, v.id AS voucher_id, v.voucher_date, t.name AS type, v.voucher_no, v.narration, g.name AS godown, m.state, m.direction,
+                             m.bags, m.kg, m.rate_per_kg, m.value
+                        FROM stock_moves m JOIN vouchers v ON v.id = m.voucher_id JOIN voucher_types t ON t.id = v.voucher_type_id JOIN godowns g ON g.id = m.godown_id
+                       WHERE m.item_id = ? AND v.status = 'active' ORDER BY v.voucher_date DESC, m.id DESC LIMIT 300", [$id]);
+    if (!Auth::seesMoney()) {
+        foreach ($bal as &$b) $b['value'] = null;
+        unset($b);
+        foreach ($moves as &$m) { $m['value'] = null; $m['rate_per_kg'] = null; }
+        unset($m);
+    }
+    Response::json(['item' => $item, 'balances' => $bal, 'moves' => $moves]);
+});
 $router->get('/masters/godowns', fn() => Response::json(DB::all('SELECT * FROM godowns WHERE is_active ORDER BY name')));
 $router->get('/masters/voucher-types', fn() => Response::json(DB::all('SELECT * FROM voucher_types WHERE is_active ORDER BY name')));
 
@@ -199,6 +217,20 @@ $router->get('/stock', function () {
 });
 $router->get('/stock/milling', fn() => Response::json(DB::all("SELECT b.*, i.name AS item, (SELECT json_agg(o) FROM milling_outputs o WHERE o.batch_id = b.id) AS outputs
                                                                 FROM milling_batches b JOIN stock_items i ON i.id = b.input_item_id ORDER BY b.id DESC LIMIT 50")));
+// One milling batch: input, outturn against the standard, the lorries milled and its vouchers.
+$router->get('/stock/milling/{id}', function ($p) {
+    $id = (int)$p['id'];
+    $b = DB::one('SELECT b.*, i.name AS item, g.name AS godown, u.name AS started_by FROM milling_batches b JOIN stock_items i ON i.id = b.input_item_id
+                   LEFT JOIN godowns g ON g.id = b.input_godown_id LEFT JOIN users u ON u.id = b.created_by WHERE b.id = ?', [$id]) ?? throw new HttpError('Not found', 404);
+    $b['outputs'] = DB::all('SELECT y.output_kind, y.label, y.pct, y.tolerance_pct, o.kg, i.name AS item FROM yield_standards y
+                              LEFT JOIN milling_outputs o ON o.output_kind = y.output_kind AND o.batch_id = ? LEFT JOIN stock_items i ON i.id = COALESCE(o.item_id, y.item_id)
+                             ORDER BY y.pct DESC', [$id]);
+    $b['loads'] = DB::all('SELECT ld.id, ld.load_no, ld.vehicle_no, ld.theni_net_kg, ld.bags, p.ref_no, p.id AS po_id, l.name AS party FROM loads ld
+                            JOIN purchase_orders p ON p.id = ld.po_id JOIN ledgers l ON l.id = p.party_ledger_id WHERE ld.id = ANY(?::bigint[]) ORDER BY ld.id', [$b['load_ids']]);
+    $b['vouchers'] = DB::all('SELECT v.id, v.voucher_no, v.voucher_date, t.name AS type, v.status FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
+                               WHERE v.id IN (?, ?) ORDER BY v.id', [$b['issue_voucher_id'] ?? 0, $b['output_voucher_id'] ?? 0]);
+    Response::json($b);
+});
 $router->post('/stock/milling', fn() => Response::json(Stock::startMilling(Request::body()), 201), ['manager', 'mill']);
 $router->post('/stock/milling/{id}/finish', fn($p) => Response::json(Stock::finishMilling((int)$p['id'], (array)(Request::body()['outputs'] ?? []))), ['manager', 'mill']);
 $router->post('/stock/repack', function () {
@@ -519,4 +551,10 @@ $router->post('/notifications/read', function () {
     DB::exec('UPDATE notifications SET read_at = now() WHERE read_at IS NULL AND (user_id = ? OR role = ?)', [Auth::id(), Auth::user()['role']]);
     Response::json(['ok' => true]);
 });
+// What happened to one record, newest first: the Activity tab of its page.
+$router->get('/audit/{entity}/{id}', function ($p) {
+    $entity = V::oneOf($p, 'entity', ['purchase_order', 'load', 'voucher', 'milling_batch', 'ledger', 'stock_item']);
+    Response::json(DB::all('SELECT a.id, a.at, a.via, a.action, a.note, u.name AS user_name FROM audit_log a LEFT JOIN users u ON u.id = a.user_id
+                             WHERE a.entity = ? AND a.entity_id = ? ORDER BY a.id DESC LIMIT 100', [$entity, (int)$p['id']]));
+}, MONEY);
 $router->get('/audit', fn() => Response::json(DB::all('SELECT a.id, a.at, a.via, a.action, a.entity, a.entity_id, a.note, u.name AS user_name FROM audit_log a LEFT JOIN users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT 200')), OWNER);

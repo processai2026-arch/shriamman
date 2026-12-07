@@ -114,7 +114,7 @@ export default function Sales() {
           <ListShell list={invList} columns={invCols} itemLabel="invoices" searchPlaceholder="Search invoice, party or lorry"
             toolbar={<DateRange from={from} to={to} onChange={(f, t) => { setFrom(f); setTo(t) }} />}
             rowActions={(r) => <DropdownMenuItem onSelect={() => window.open(`/vouchers/${r.id}/print`, '_blank')}><Printer className="h-4 w-4" />Print invoice</DropdownMenuItem>}
-            rowLabel={(r) => `invoice ${r.voucher_no}`} empty="No invoices in these dates" />
+            rowHref={(r) => `/vouchers/${r.id}`} rowLabel={(r) => `invoice ${r.voucher_no}`} empty="No invoices in these dates" />
         )) : (dues.error ? <ErrorBox>{dues.error}</ErrorBox> : (
           <ListShell list={dueList} columns={dueCols} itemLabel="bills" searchPlaceholder="Search party or invoice"
             filters={<FilterSelect icon={AlarmClock} value={dueList.filters.age ?? ''} onChange={(v) => dueList.setFilter('age', v)} allLabel="Any age"

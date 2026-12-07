@@ -70,8 +70,8 @@ export default function VoucherList({ kind }: { kind: Kind }) {
           toolbar={<DateRange from={from} to={to} onChange={(f, t) => setRange([f, t])} />}
           filters={<FilterSelect icon={Waypoints} value={list.filters.via ?? ''} onChange={(v) => list.setFilter('via', v)} allLabel="Any source"
             options={vias.map((v) => ({ value: v, label: v.charAt(0).toUpperCase() + v.slice(1) }))} />}
-          onRowClick={(r) => window.open(`/vouchers/${r.id}/print`, '_blank')}
-          rowActions={(r) => <DropdownMenuItem onSelect={() => window.open(`/vouchers/${r.id}/print`, '_blank')}><Printer className="h-4 w-4" />Open / print</DropdownMenuItem>}
+          rowHref={(r) => `/vouchers/${r.id}`}
+          rowActions={(r) => <DropdownMenuItem onSelect={() => window.open(`/vouchers/${r.id}/print`, '_blank')}><Printer className="h-4 w-4" />Print</DropdownMenuItem>}
           rowLabel={(r) => `${r.type} ${r.voucher_no}`} empty={`No ${k.item} in these dates`} />
       )}
     </Page>

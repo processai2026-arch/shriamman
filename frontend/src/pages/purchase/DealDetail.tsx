@@ -1,4 +1,5 @@
 import { Link, useParams } from 'react-router-dom'
+import { ListChecks, FileText, History } from 'lucide-react'
 import { Check, AlertTriangle, CircleDashed, Minus, ShoppingCart, Package, HandCoins, MapPin, User, Sparkles, Scale, Truck, ReceiptText, TrendingDown } from 'lucide-react'
 import { useApi } from '@/lib/useApi'
 import { useAuth } from '@/contexts/Auth'
@@ -10,6 +11,9 @@ import { RecordDetailPage } from '@/components/shared/RecordDetailPage'
 import { RecordProfileHeader } from '@/components/shared/RecordProfileHeader'
 import { DetailStats } from '@/components/shared/DetailStats'
 import { cn } from '@/lib/utils'
+import { fileUrl } from '@/lib/api'
+import { SectionLoader } from '@/components/ui/loader'
+import { RecordTabs, ActivityTab, useTab } from '@/components/record'
 
 const PAY: Record<string, string> = { advance: 'Advance', against_lr: 'Against LR', cad: 'Cash against documents', credit: 'Credit' }
 const CL_ICON: Record<string, JSX.Element> = {
@@ -21,9 +25,12 @@ export default function DealDetail() {
   const { seesMoney } = useAuth()
   const q = useApi<any>(`/purchase/deals/${id}`)
   const cl = useApi<any>(seesMoney ? `/purchase/deals/${id}/clearance` : null)
+  const docsQ = useApi<any[]>('/documents')
+  const [tab, setTab] = useTab('loads', ['loads', 'clearance', 'checklist', 'documents', 'activity'] as const)
   return (
     <Loadable loading={q.loading && !q.data} error={q.error}>{() => {
       const po = q.data
+      const docs = (docsQ.data ?? []).filter((d) => d.ref_no === po.ref_no)
       const pct = Number(po.qty_kg) > 0 ? Math.min(100, (Number(po.received_kg) / Number(po.qty_kg)) * 100) : 0
       return (
         <RecordDetailPage>
@@ -45,8 +52,14 @@ export default function DealDetail() {
           </DetailStats>
           <div className="h-2 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary transition-all" style={{ width: `${pct}%` }} /></div>
 
-          <div className="grid gap-5 lg:grid-cols-5">
-            <div className="space-y-5 lg:col-span-3">
+          <RecordTabs value={tab} onChange={setTab} tabs={[
+            { value: 'loads', label: 'Loads', icon: Truck, count: po.loads_list.length },
+            { value: 'clearance', label: 'Clearance', icon: HandCoins, hidden: !seesMoney },
+            { value: 'checklist', label: 'Checklist', icon: ListChecks, count: po.checklist.length },
+            { value: 'documents', label: 'Documents', icon: FileText, count: docs.length },
+            { value: 'activity', label: 'Activity', icon: History, hidden: !seesMoney },
+          ]}>
+            {tab === 'loads' && <>
               <Section title="Loads" flush>
                 <Table head={['Load', 'Lorry', 'Bill', 'Bags', 'Origin kg', 'Theni kg', 'Short', ...(seesMoney ? ['Amount'] : []), 'Status']} empty={!po.loads_list.length}>
                   {po.loads_list.map((l: any) => (
@@ -64,6 +77,9 @@ export default function DealDetail() {
                   ))}
                 </Table>
               </Section>
+              {po.note && <Section title="Note"><p className="whitespace-pre-wrap text-sm">{po.note}</p><p className="mt-1 text-xs text-muted-foreground">Source: {words(po.source)}</p></Section>}
+            </>}
+            {tab === 'clearance' && <>
               {seesMoney && cl.data && (
                 <Section title="Clearance (Tally Agst Ref)">
                   <dl className="space-y-1.5 text-sm">
@@ -80,8 +96,9 @@ export default function DealDetail() {
                   </dl>
                 </Section>
               )}
-            </div>
-            <div className="space-y-5 lg:col-span-2">
+              {seesMoney && !cl.data && <SectionLoader label="Working out the clearance" />}
+            </>}
+            {tab === 'checklist' && <>
               <Section title="Permanent checklist" flush>
                 <ol className="divide-y">
                   {po.checklist.map((c: any, i: number) => (
@@ -93,14 +110,23 @@ export default function DealDetail() {
                   ))}
                 </ol>
               </Section>
-              {po.revisions.length > 0 && (
-                <Section title="Changes" flush>
-                  <ul className="divide-y text-sm">{po.revisions.map((r: any) => <li key={r.id} className="px-4 py-2"><div>{r.reason ?? 'Changed'}</div><div className="text-xs text-muted-foreground">{dateTime(r.created_at)}</div></li>)}</ul>
-                </Section>
-              )}
-              {po.note && <Section title="Note"><p className="whitespace-pre-wrap text-sm">{po.note}</p><p className="mt-1 text-xs text-muted-foreground">Source: {words(po.source)}</p></Section>}
-            </div>
-          </div>
+            </>}
+            {tab === 'documents' && (
+              <Section title="Documents" flush>
+                <Table head={['Document', 'Lorry', 'Status', 'Source', 'Received']} empty={!docsQ.loading && !docs.length}>
+                  {docs.map((d: any) => (
+                    <tr key={d.id} className="hover:bg-muted/40">
+                      <td className={td}><a href={fileUrl(d.id)} target="_blank" rel="noreferrer" className="font-medium capitalize text-primary hover:underline">{words(d.doc_type)}</a><div className="text-xs text-muted-foreground">{d.original_name}</div></td>
+                      <td className={td}>{d.load_id ? <Link className="hover:underline" to={`/purchase/lorries/${d.load_id}`}>{d.vehicle_no}</Link> : '—'}</td>
+                      <td className={td}><Pill s={d.status} /></td><td className={cn(td, 'capitalize')}>{words(d.source)}</td><td className={cn(td, 'whitespace-nowrap')}>{dateTime(d.created_at)}</td>
+                    </tr>
+                  ))}
+                </Table>
+              </Section>
+            )}
+            {tab === 'activity' && <ActivityTab entity="purchase_order" id={po.id}
+              extra={po.revisions.map((r: any) => ({ at: r.created_at, title: `Changed${r.reason ? ` · ${r.reason}` : ''}` }))} />}
+          </RecordTabs>
         </RecordDetailPage>
       )
     }}</Loadable>

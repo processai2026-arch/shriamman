@@ -1,1 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#2ea0da"/><text x="16" y="22" font-family="Inter,Arial" font-size="16" font-weight="700" fill="#fff" text-anchor="middle">A</text></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 168 168" role="img" aria-label="Kynetropo">
+  <title>Kynetropo</title>
+  <g stroke-linecap="round" stroke-width="12">
+    <path d="M44 16H138" stroke="#4F78C8"/>
+    <path d="M22 40H108" stroke="#4F78C8"/>
+    <path d="M12 63H56" stroke="#4F78C8"/>
+    <path d="M14 88H108" stroke="#3A4A6E"/>
+    <path d="M40 112H154" stroke="#3A4A6E"/>
+    <path d="M57 135H138" stroke="#3A4A6E"/>
+    <path d="M97 158H114" stroke="#3A4A6E"/>
+  </g>
+</svg>

@@ -63,7 +63,7 @@ export default function Parties({ kind }: { kind: keyof typeof KIND }) {
             <FilterSelect icon={MapPin} value={list.filters.place ?? ''} onChange={(v) => list.setFilter('place', v)} allLabel="All places" options={places.map((p) => ({ value: p, label: p }))} />
             <FilterSelect icon={BadgeCheck} value={list.filters.gst ?? ''} onChange={(v) => list.setFilter('gst', v)} allLabel="Any GST" options={[{ value: 'yes', label: 'Registered' }, { value: 'no', label: 'Unregistered' }]} />
           </>}
-          rowHref={(l) => (seesMoney ? `/ledgers/${l.id}` : null)} empty={`No ${kind} yet`} />
+          rowHref={(l) => (seesMoney ? `/${kind === 'suppliers' ? 'purchase/suppliers' : 'sales/customers'}/${l.id}` : null)} empty={`No ${kind} yet`} />
       )}
     </Page>
   )

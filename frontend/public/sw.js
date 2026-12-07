@@ -1,6 +1,6 @@
 /* Amman ERP service worker: makes the app installable and opens the shell when the network drops.
    Business data (/api, documents) is never cached: figures on screen always come from the server. */
-const SHELL = 'amman-shell-v2'
+const SHELL = 'amman-shell-v3'
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(SHELL).then((c) => c.addAll(['/', '/manifest.webmanifest', '/favicon.svg', '/app-icons/icon-192.png'])).then(() => self.skipWaiting()))
 })

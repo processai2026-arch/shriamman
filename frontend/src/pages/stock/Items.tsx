@@ -94,7 +94,7 @@ export default function Items() {
               ...Object.entries(KIND).filter(([v]) => rows.some((i) => i.kind === v)).map(([v, l]) => ({ value: v, label: l, count: list.beforeTabs.filter((i) => i.kind === v).length }))]} />
           <ListShell list={list} columns={columns} itemLabel="items" searchPlaceholder="Search item, brand, grade or HSN"
             filters={<FilterSelect icon={Layers} value={list.filters.commodity ?? ''} onChange={(v) => list.setFilter('commodity', v)} allLabel="All commodities" options={commodities.map((c) => ({ value: c, label: c }))} />}
-            empty="No items yet" />
+            rowHref={(i) => `/inventory/items/${i.id}`} empty="No items yet" />
         </div>
       )}
     </Page>

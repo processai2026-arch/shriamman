@@ -1,3 +1,5 @@
+import { Gavel, History } from 'lucide-react'
+import { RecordTabs, ActivityTab, useTab } from '@/components/record'
 import { useRef, useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -29,6 +31,7 @@ export default function LorryDetail() {
   const { id } = useParams()
   const { seesMoney } = useAuth()
   const q = useApi<any>(`/purchase/lorries/${id}`)
+  const [tab, setTab] = useTab('documents', ['documents', 'checks', 'decisions', 'details', 'activity'] as const)
   const [busy, setBusy] = useState<string | null>(null)
   const [doc, setDoc] = useState<any | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
@@ -86,8 +89,14 @@ export default function LorryDetail() {
             {seesMoney ? <Stat label="Bill amount" value={inr(l.bill_amount)} icon={IndianRupee} hint={`₹${l.bill_rate_per_kg ?? '-'} / kg billed · ₹${Number(l.po_rate).toFixed(2)} agreed`} />
               : <Stat label="Checks passed" value={`${passed} / ${l.checks.length}`} icon={ShieldCheck} />}
           </DetailStats>
-          <div className="grid gap-5 lg:grid-cols-5">
-            <div className="space-y-5 lg:col-span-3">
+          <RecordTabs value={tab} onChange={setTab} tabs={[
+            { value: 'documents', label: 'Documents', icon: FileText, count: l.documents.length },
+            { value: 'checks', label: 'Cross-checks', icon: ShieldCheck, count: l.checks.length },
+            { value: 'decisions', label: 'Decisions', icon: Gavel, count: l.exceptions.length, hidden: !seesMoney },
+            { value: 'details', label: 'Details', icon: ReceiptText },
+            { value: 'activity', label: 'Activity', icon: History, hidden: !seesMoney },
+          ]}>
+            {tab === 'documents' && <>
               <Section title={`Documents · ${l.documents.length}`}>
                 {l.documents.length === 0 ? <p className="text-sm text-muted-foreground">No documents yet. Add the bill, both weighbridge slips, LR, RC, 194C declaration and the GPS unloading photo.</p> : (
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -102,18 +111,13 @@ export default function LorryDetail() {
                   </div>
                 )}
               </Section>
-              <Section title="Lorry details">
-                <DetailFieldGrid cols={3}>
-                  {[['Bill no', l.bill_no], ['Proforma', l.proforma_no], ['LR no', l.lr_no], ['Bags', l.bags], ['Freight', seesMoney ? inr(l.freight_amount) : '-'], ['Delivery', l.delivery_place === 'spot' ? 'Spot - our freight' : 'Theni delivery'], ['Bag count from', words(l.bag_count_source)], ['Accepted by', l.accepted_by ?? '-'], ['Bill rate', seesMoney && l.bill_rate_per_kg ? `₹${l.bill_rate_per_kg}/kg` : '-']].map(([k, v]) => (
-                    <InlineField key={k as string} label={k as string} value={(v ?? '') as string} />
-                  ))}
-                </DetailFieldGrid>
-              </Section>
-            </div>
-            <div className="space-y-5 lg:col-span-2">
+            </>}
+            {tab === 'checks' && <>
               <Section title={`Cross-checks · ${passed} of ${l.checks.length} passed`}>
                 <ul className="divide-y">{l.checks.map((c: any) => <CheckRow key={c.check_key} c={c} />)}</ul>
               </Section>
+            </>}
+            {tab === 'decisions' && <>
               {seesMoney && open.length > 0 && (
                 <Section title="Needs you" flush>
                   <ul className="divide-y">
@@ -131,8 +135,19 @@ export default function LorryDetail() {
                   <ul className="divide-y text-sm">{l.exceptions.filter((e: any) => e.status !== 'open').map((e: any) => <li key={e.id} className="flex justify-between px-4 py-2"><span>{issue(e.kind)}</span><span className="flex items-center gap-2">{e.amount ? inr(e.amount) : ''}<Pill s={e.status} /></span></li>)}</ul>
                 </Section>
               )}
-            </div>
-          </div>
+              {l.exceptions.length === 0 && <Section title="Decisions"><p className="text-sm text-muted-foreground">Every check passed: nothing needed your decision.</p></Section>}
+            </>}
+            {tab === 'details' && <>
+              <Section title="Lorry details">
+                <DetailFieldGrid cols={3}>
+                  {[['Bill no', l.bill_no], ['Proforma', l.proforma_no], ['LR no', l.lr_no], ['Bags', l.bags], ['Freight', seesMoney ? inr(l.freight_amount) : '-'], ['Delivery', l.delivery_place === 'spot' ? 'Spot - our freight' : 'Theni delivery'], ['Bag count from', words(l.bag_count_source)], ['Accepted by', l.accepted_by ?? '-'], ['Bill rate', seesMoney && l.bill_rate_per_kg ? `₹${l.bill_rate_per_kg}/kg` : '-']].map(([k, v]) => (
+                    <InlineField key={k as string} label={k as string} value={(v ?? '') as string} />
+                  ))}
+                </DetailFieldGrid>
+              </Section>
+            </>}
+            {tab === 'activity' && <ActivityTab entity="load" id={l.id} />}
+          </RecordTabs>
           <Dialog open={!!doc} onOpenChange={(o) => !o && setDoc(null)}>
             <DialogContent className="max-w-3xl">
               <DialogHeader><DialogTitle className="capitalize">{doc && words(doc.doc_type)}</DialogTitle></DialogHeader>

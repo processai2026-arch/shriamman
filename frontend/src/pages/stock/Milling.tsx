@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 import { Plus } from 'lucide-react'
 import { api } from '@/lib/api'
@@ -15,6 +16,7 @@ import { cn } from '@/lib/utils'
 
 export default function Milling() {
   const q = useApi<any[]>('/stock/milling')
+  const nav = useNavigate()
   const std = useApi<any[]>('/yield-standards')
   const stock = useApi<any>('/stock')
   const [start, setStart] = useState(false)
@@ -60,7 +62,7 @@ export default function Milling() {
               const outs: any[] = typeof b.outputs === 'string' ? JSON.parse(b.outputs) : b.outputs ?? []
               const dal = outs.find((o) => o.output_kind === 'dal')
               return (
-                <tr key={b.id} className="hover:bg-muted/40">
+                <tr key={b.id} className="cursor-pointer hover:bg-muted/40" onClick={() => nav(`/milling/${b.id}`)}>
                   <td className={cn(td, 'font-medium')}>{b.batch_no}</td>
                   <td className={td}>{b.item}</td>
                   <td className={tdNum}>{num(b.input_kg)}</td>
@@ -68,7 +70,7 @@ export default function Milling() {
                   <td className={cn(td, 'whitespace-nowrap')}>{dateTime(b.ended_at)}</td>
                   <td className={td}>{dal ? <>Dal {num(dal.kg)} kg <span className="text-xs text-muted-foreground">({num((Number(dal.kg) / Number(b.input_kg)) * 100, 1)}%)</span></> : '-'}</td>
                   <td className={td}><Pill s={b.status} /></td>
-                  <td className={td}>{b.status === 'running' && <Button size="sm" variant="outline" className="h-8" onClick={() => openFinish(b)}>Finish</Button>}</td>
+                  <td className={td}>{b.status === 'running' && <Button size="sm" variant="outline" className="h-8" onClick={(e) => { e.stopPropagation(); openFinish(b) }}>Finish</Button>}</td>
                 </tr>
               )
             })}

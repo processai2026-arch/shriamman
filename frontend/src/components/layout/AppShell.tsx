@@ -1,8 +1,8 @@
 import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
   LayoutDashboard, BellRing, ShoppingCart, Truck, BookOpen, Users, Boxes, Factory, Bot, Wallet, SlidersHorizontal, ScrollText,
-  Sparkles, LogOut, Search, Bell, ArrowLeftRight, ReceiptIndianRupee, Landmark, BarChart3, Mail, KeyRound, ChevronDown,
+  Sparkles, LogOut, Search, Bell, ArrowLeftRight, ReceiptIndianRupee, Landmark, BarChart3, Mail, KeyRound, ChevronDown, ChevronRight,
   Maximize2, Minimize2, Settings, Calculator, FileText, HandCoins, Package, Warehouse, PackageOpen, Gauge, AlarmClock, Percent, Scale,
 } from 'lucide-react'
 import { ChangePassword } from './ChangePassword'
@@ -11,7 +11,10 @@ import { api } from '@/lib/api'
 import { ago } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { AgentPanel } from '@/components/agent/AgentPanel'
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { UpdateBar } from './UpdateBar'
+import { AskBar } from './AskBar'
 import { PageLoader } from '@/components/ui/loader'
 import { NavLink } from '@/components/shared/NavLink'
 import {
@@ -107,6 +110,12 @@ function AppSidebar({ needs }: { needs: number | null }) {
   useEffect(() => { setOpened(undefined) }, [here])
   const openLabel = opened === undefined ? here : opened
   const done = () => { if (isMobile) setOpenMobile(false) }
+  // Collapsed rail: the module whose pages show beside it while the mouse rests on it.
+  const [flyout, setFlyout] = useState<string | null>(null)
+  const timer = useRef<number>(0)
+  const hover = (label: string) => { if (!collapsed || isMobile) return; window.clearTimeout(timer.current); timer.current = window.setTimeout(() => setFlyout(label), 60) }
+  const leave = () => { window.clearTimeout(timer.current); timer.current = window.setTimeout(() => setFlyout(null), 150) }
+  useEffect(() => { setFlyout(null) }, [pathname, collapsed])
 
   const badge = (i: Item) => i.badge === 'needs' && needs
     ? <span className="ml-auto rounded-full bg-destructive px-1.5 text-[10px] font-semibold leading-4 text-white group-data-[collapsible=icon]:absolute group-data-[collapsible=icon]:right-2 group-data-[collapsible=icon]:top-1">{needs}</span>
@@ -143,19 +152,48 @@ function AppSidebar({ needs }: { needs: number | null }) {
         {modules.map((m) => {
           const open = openLabel === m.label
           const press = () => {
-            if (collapsed) { toggleSidebar(); setOpened(m.label); return }
+            if (collapsed) { setFlyout(null); toggleSidebar(); setOpened(m.label); return }
             setOpened(open ? null : m.label)
           }
           return (
             <SidebarGroup key={m.label} className="py-0 group-data-[collapsible=icon]:px-1">
-              <button type="button" onClick={press} aria-expanded={collapsed ? undefined : open} title={collapsed ? m.label : undefined}
-                className={cn('flex w-full items-center gap-3 rounded-nav px-3 py-2.5 text-left text-[15px] font-bold text-sidebar-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground',
-                  'group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:gap-1 group-data-[collapsible=icon]:px-1 group-data-[collapsible=icon]:py-2',
-                  collapsed ? m.label === here && 'bg-sidebar-accent text-sidebar-primary' : open && 'text-sidebar-primary')}>
-                <span className="hidden h-8 w-8 shrink-0 place-items-center group-data-[collapsible=icon]:grid"><m.icon className="h-[18px] w-[18px]" /></span>
-                <span className={COLLAPSED_LABEL}>{m.label}</span>
-                <ChevronDown aria-hidden className={cn('ml-auto h-4 w-4 shrink-0 text-sidebar-muted transition-transform group-data-[collapsible=icon]:hidden', open && 'rotate-180')} />
-              </button>
+              {collapsed && !isMobile ? (
+                <Popover open={flyout === m.label} onOpenChange={(o) => !o && setFlyout((f) => (f === m.label ? null : f))}>
+                  <PopoverAnchor asChild>
+                  <button type="button" onClick={press} aria-expanded={collapsed ? undefined : open} onMouseEnter={() => hover(m.label)} onMouseLeave={leave}
+                    className={cn('flex w-full items-center gap-3 rounded-nav px-3 py-2.5 text-left text-[15px] font-bold text-sidebar-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground',
+                      'group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:gap-1 group-data-[collapsible=icon]:px-1 group-data-[collapsible=icon]:py-2',
+                      collapsed ? (m.label === here || flyout === m.label) && 'bg-sidebar-accent text-sidebar-primary' : open && 'text-sidebar-primary')}>
+                    <span className="hidden h-8 w-8 shrink-0 place-items-center group-data-[collapsible=icon]:grid"><m.icon className="h-[18px] w-[18px]" /></span>
+                    <span className={COLLAPSED_LABEL}>{m.label}</span>
+                    <ChevronDown aria-hidden className={cn('ml-auto h-4 w-4 shrink-0 text-sidebar-muted transition-transform group-data-[collapsible=icon]:hidden', open && 'rotate-180')} />
+                  </button>
+                  </PopoverAnchor>
+                  {/* Collapsed rail: resting the mouse on a module shows its pages beside the rail. */}
+                  <PopoverContent side="right" align="start" sideOffset={10} collisionPadding={12} onMouseEnter={() => hover(m.label)} onMouseLeave={leave}
+                    onOpenAutoFocus={(e) => e.preventDefault()} className="w-60 rounded-xl p-2">
+                    <div className="px-2.5 pb-1.5 pt-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{m.label}</div>
+                    <nav aria-label={m.label} className="flex flex-col gap-0.5">
+                      {m.items.map((i) => (
+                        <Link key={i.to} to={i.to} onClick={() => setFlyout(null)} aria-current={i.to === active ? 'page' : undefined}
+                          className={cn('flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors',
+                            i.to === active ? 'bg-sidebar-primary font-semibold text-sidebar-primary-foreground' : 'text-foreground/80 hover:bg-muted hover:text-foreground')}>
+                          <i.icon className="h-4 w-4 shrink-0" /><span className="truncate">{i.label}</span>
+                        </Link>
+                      ))}
+                    </nav>
+                  </PopoverContent>
+                </Popover>
+              ) : (
+                <button type="button" onClick={press} aria-expanded={collapsed ? undefined : open} 
+                  className={cn('flex w-full items-center gap-3 rounded-nav px-3 py-2.5 text-left text-[15px] font-bold text-sidebar-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground',
+                    'group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:gap-1 group-data-[collapsible=icon]:px-1 group-data-[collapsible=icon]:py-2',
+                    collapsed ? m.label === here && 'bg-sidebar-accent text-sidebar-primary' : open && 'text-sidebar-primary')}>
+                  <span className="hidden h-8 w-8 shrink-0 place-items-center group-data-[collapsible=icon]:grid"><m.icon className="h-[18px] w-[18px]" /></span>
+                  <span className={COLLAPSED_LABEL}>{m.label}</span>
+                  <ChevronDown aria-hidden className={cn('ml-auto h-4 w-4 shrink-0 text-sidebar-muted transition-transform group-data-[collapsible=icon]:hidden', open && 'rotate-180')} />
+                </button>
+              )}
               {open && !collapsed && (
                 <SidebarGroupContent>
                   <SidebarMenu className="mb-1 ml-4 mr-2 w-auto gap-0.5 border-l border-sidebar-border pl-2">
@@ -193,25 +231,43 @@ function TopNavbar({ notes, aiOpen, onToggleAi }: { notes: any[]; aiOpen: boolea
   const toggleFull = () => { if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {}); else void document.exitFullscreen() }
   const initials = ((me?.name ?? '').replace(/[^\p{L}\s]/gu, ' ').trim().split(/\s+/).filter(Boolean).map((p) => p[0]).join('').slice(0, 2) || '?').toUpperCase()
 
+  const { pathname } = useLocation()
+  const { seesMoney, isOwner } = useAuth()
+  const crumb = useMemo(() => {
+    const items = [...TOP, ...MODULES.flatMap((m) => m.items)].filter((i) => (!i.money || seesMoney) && (!i.owner || isOwner))
+    const hit = bestMatch(pathname, items.map((i) => i.to))
+    const mod = MODULES.find((m) => m.items.some((i) => i.to === hit))
+    const page = items.find((i) => i.to === hit)
+    return { mod, page }
+  }, [pathname, seesMoney, isOwner])
+  const iconBtn = 'relative grid h-9 w-9 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground'
+  const tip = (label: string, node: React.ReactNode) => (
+    <Tooltip><TooltipTrigger asChild>{node}</TooltipTrigger><TooltipContent side="bottom">{label}</TooltipContent></Tooltip>
+  )
+
   return (
     <header className="shrink-0 border-b bg-card shadow-sm">
       <div className="flex h-14 items-center justify-between gap-2 bg-gradient-to-r from-primary/[0.09] via-primary/[0.03] to-transparent px-3 md:px-6">
-        <div className="flex min-w-0 items-center gap-2"><SidebarTrigger className="shrink-0 lg:hidden" /></div>
-        <div className="flex flex-1 justify-center px-1 md:px-4">
-          <button type="button" aria-label="Search everything" onClick={() => window.dispatchEvent(new CustomEvent('amman-ai'))}
-            className="flex h-9 w-full max-w-xl items-center gap-2 rounded-lg border bg-muted px-3 text-left text-sm text-muted-foreground transition-colors">
-            <Search className="h-4 w-4 shrink-0" />
-            <span className="truncate"><span className="sm:hidden">Ask or find…</span><span className="hidden sm:inline">Ask or find anything… a lorry number, Ref, party</span></span>
-            <kbd className="ml-auto hidden rounded border bg-background px-1.5 text-[10px] sm:inline">Alt J</kbd>
-          </button>
+        <div className="flex min-w-0 items-center gap-2">
+          <SidebarTrigger className="shrink-0 lg:hidden" />
+          {/* Where you are, as plain text: module › page. */}
+          <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1.5 text-sm">
+            {crumb.mod && <><crumb.mod.icon className="h-4 w-4 shrink-0 text-primary" /><span className="hidden truncate font-medium text-muted-foreground sm:inline">{crumb.mod.label}</span><ChevronRight className="hidden h-3.5 w-3.5 shrink-0 text-muted-foreground sm:block" /></>}
+            {!crumb.mod && crumb.page && <crumb.page.icon className="h-4 w-4 shrink-0 text-primary" />}
+            <span className="truncate font-semibold text-foreground">{crumb.page?.label ?? ''}</span>
+          </nav>
         </div>
-        <div className="flex shrink-0 items-center gap-1 md:gap-2">
+        <div className="flex shrink-0 items-center gap-0.5 md:gap-1">
+          {tip('Search: a lorry, Ref, party or anything (Alt J)',
+            <button type="button" aria-label="Search everything" onClick={() => window.dispatchEvent(new CustomEvent('amman-ai'))} className={iconBtn}><Search className="h-5 w-5" /></button>)}
           <Popover>
-            <PopoverTrigger asChild>
-              <button className="relative rounded-lg p-2 text-muted-foreground transition-colors hover:bg-muted" aria-label="Notifications">
-                <Bell className="h-5 w-5" />{unread > 0 && <span className="absolute right-1 top-1 grid h-4 min-w-4 place-items-center rounded-full bg-destructive px-1 text-[10px] font-semibold text-white">{unread}</span>}
-              </button>
-            </PopoverTrigger>
+            <Tooltip><TooltipTrigger asChild>
+              <PopoverTrigger asChild>
+                <button className={iconBtn} aria-label="Notifications">
+                  <Bell className="h-5 w-5" />{unread > 0 && <span className="absolute right-0.5 top-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-destructive px-1 text-[10px] font-semibold text-white">{unread}</span>}
+                </button>
+              </PopoverTrigger>
+            </TooltipTrigger><TooltipContent side="bottom">Notifications</TooltipContent></Tooltip>
             <PopoverContent align="end" className="w-80 p-0">
               <div className="border-b px-3 py-2 text-sm font-semibold">Notifications</div>
               <ul className="max-h-80 divide-y overflow-y-auto">
@@ -220,12 +276,14 @@ function TopNavbar({ notes, aiOpen, onToggleAi }: { notes: any[]; aiOpen: boolea
               </ul>
             </PopoverContent>
           </Popover>
-          <button type="button" onClick={toggleFull} aria-label={full ? 'Exit fullscreen' : 'Enter fullscreen'} title={full ? 'Exit fullscreen' : 'Enter fullscreen'} className="hidden rounded-lg p-2 transition-colors hover:bg-muted sm:block">
-            {full ? <Minimize2 className="h-5 w-5 text-muted-foreground" /> : <Maximize2 className="h-5 w-5 text-muted-foreground" />}
-          </button>
-          <button type="button" onClick={onToggleAi} className={cn('inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-sm font-medium transition-colors', aiOpen ? 'bg-primary/10 text-primary' : 'bg-primary text-primary-foreground hover:bg-primary/90')}>
-            <Sparkles className="h-4 w-4" /><span className="hidden md:inline">Kynetropo Agent</span>
-          </button>
+          {tip(full ? 'Exit fullscreen' : 'Fullscreen',
+            <button type="button" onClick={toggleFull} aria-label={full ? 'Exit fullscreen' : 'Enter fullscreen'} className={cn(iconBtn, 'hidden sm:grid')}>
+              {full ? <Minimize2 className="h-5 w-5" /> : <Maximize2 className="h-5 w-5" />}
+            </button>)}
+          {tip(aiOpen ? 'Close Kynetropo Agent (Alt J)' : 'Kynetropo Agent (Alt J)',
+            <button type="button" onClick={onToggleAi} aria-label="Kynetropo Agent" aria-pressed={aiOpen} className={cn(iconBtn, aiOpen && 'bg-primary/10 text-primary')}>
+              <Sparkles className="h-5 w-5" />
+            </button>)}
           <div className="hidden h-6 w-px shrink-0 bg-border md:block" />
           <Popover open={account} onOpenChange={setAccount}>
             <PopoverTrigger asChild>
@@ -291,13 +349,10 @@ export function AppShell() {
         <AppSidebar needs={needs} />
         <div className="flex min-w-0 flex-1 flex-col">
           <TopNavbar notes={notes} aiOpen={aiOpen} onToggleAi={() => setAiOpen((o) => !o)} />
-          <main ref={mainRef} className="flex-1 overflow-auto p-4 md:p-6"><Suspense fallback={<PageLoader />}><Outlet /></Suspense></main>
+          <main ref={mainRef} className={cn('flex-1 overflow-auto p-4 md:p-6', !aiOpen && 'pb-24 md:pb-24')}><Suspense fallback={<PageLoader />}><Outlet /></Suspense></main>
         </div>
-        {!aiOpen && (
-          <button onClick={() => setAiOpen(true)} className="fixed bottom-5 right-5 z-30 grid h-14 w-14 place-items-center rounded-full bg-primary text-primary-foreground shadow-lg sm:hidden" aria-label="Kynetropo Agent">
-            <Sparkles className="h-6 w-6" />
-          </button>
-        )}
+        {!aiOpen && <AskBar onOpen={() => setAiOpen(true)} onAsk={askAI} />}
+        <UpdateBar path={loc.pathname} />
         <AgentPanel open={aiOpen} onClose={() => { setAiOpen(false); setAiFull(false) }} full={aiFull} onToggleFull={() => setAiFull((f) => !f)} />
       </div>
     </SidebarProvider>

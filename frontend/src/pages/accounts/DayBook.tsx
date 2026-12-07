@@ -73,7 +73,7 @@ export default function DayBook() {
             tabs={[{ value: '', label: 'All', count: q.data ? list.beforeTabs.length : undefined }, ...types.map((t) => ({ value: t, label: t, count: list.beforeTabs.filter((r) => r.type === t).length }))]} />
           <ListShell list={list} columns={columns} itemLabel="vouchers" searchPlaceholder="Search number, party or narration"
             filters={<FilterSelect icon={Waypoints} value={list.filters.via ?? ''} onChange={(v) => list.setFilter('via', v)} allLabel="Any source" options={vias.map((v) => ({ value: v, label: v.charAt(0).toUpperCase() + v.slice(1) }))} />}
-            onRowClick={(r) => setOpenId(r.id)} empty="No vouchers in these dates" />
+            rowHref={(r) => `/vouchers/${r.id}`} empty="No vouchers in these dates" />
         </div>
       )}
       <Dialog open={!!openId} onOpenChange={(o) => !o && setOpenId(null)}>

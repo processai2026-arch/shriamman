@@ -55,7 +55,7 @@ export default function Stock() {
             tabs={[{ value: '', label: 'All', count: s ? list.beforeTabs.length : undefined }, ...Object.entries(STATE).map(([v, l]) => ({ value: v, label: l, count: s ? list.beforeTabs.filter((r) => r.state === v).length : undefined }))]} />
           <ListShell list={list} columns={columns} itemLabel="lines" searchPlaceholder="Search item, brand or godown"
             filters={<FilterSelect icon={Warehouse} value={list.filters.godown ?? ''} onChange={(v) => list.setFilter('godown', v)} allLabel="All godowns" options={godowns.map((g) => ({ value: g, label: g }))} />}
-            empty="No stock" />
+            rowHref={(r) => `/inventory/items/${r.item_id}`} empty="No stock" />
         </div>
       </>}
     </Page>
