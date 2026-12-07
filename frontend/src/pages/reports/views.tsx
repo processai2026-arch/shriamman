@@ -1,24 +1,19 @@
 import { Fragment, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { FileSpreadsheet, Printer } from 'lucide-react'
+import { FileSpreadsheet } from 'lucide-react'
 import { useApi } from '@/lib/useApi'
 import { date, inr, num } from '@/lib/format'
-import { Page, PageHeader, Section, Stat, Table, td, tdNum, Choice } from '@/components/page'
+import { Section, Stat, Table, td, tdNum } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 
-const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-const fyOf = (d = new Date()) => { const y = d.getMonth() >= 3 ? d.getFullYear() : d.getFullYear() - 1; return `${y}-${String((y + 1) % 100).padStart(2, '0')}` }
-const fyStart = () => `${fyOf().slice(0, 4)}-04-01`
+export const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+export const fyOf = (d = new Date()) => { const y = d.getMonth() >= 3 ? d.getFullYear() : d.getFullYear() - 1; return `${y}-${String((y + 1) % 100).padStart(2, '0')}` }
+export const fyStart = () => `${fyOf().slice(0, 4)}-04-01`
 
-type Tab = 'tb' | 'out' | 'purchase' | 'sales' | 'gst' | 'tds' | 'stock'
-const TABS: { k: Tab; label: string }[] = [
-  { k: 'tb', label: 'Trial Balance' }, { k: 'out', label: 'Outstandings' }, { k: 'purchase', label: 'Purchase Register' }, { k: 'sales', label: 'Sales Register' },
-  { k: 'gst', label: 'GST returns' }, { k: 'tds', label: 'TDS 194Q' }, { k: 'stock', label: 'Stock movement' },
-]
 
 /** Plain rows to a CSV file (UTF-8 with BOM so Excel shows ₹ and Tamil names correctly). */
-function saveCsv(name: string, head: string[], rows: (string | number | null)[][]) {
+export function saveCsv(name: string, head: string[], rows: (string | number | null)[][]) {
   // Text starting with = + - @ would run as a formula in Excel: prefix it with ' (numbers stay numbers).
   const esc = (v: string | number | null) => {
     let s = v === null || v === undefined ? '' : String(v)
@@ -30,9 +25,8 @@ function saveCsv(name: string, head: string[], rows: (string | number | null)[][
   setTimeout(() => URL.revokeObjectURL(a.href), 2000)
 }
 
-const DateInput = ({ v, set }: { v: string; set: (s: string) => void }) => <input type="date" className="h-9 rounded-md border bg-field px-2 text-sm" value={v} onChange={(e) => set(e.target.value)} />
 
-function TrialBalance({ to }: { to: string }) {
+export function TrialBalance({ to }: { to: string }) {
   const r = useApi<any>(`/reports/trial-balance?to=${to}`)
   const d = r.data
   const exportCsv = () => d && saveCsv(`trial-balance-${to}.csv`, ['Group', 'Ledger', 'Debit', 'Credit'],
@@ -65,8 +59,7 @@ function TrialBalance({ to }: { to: string }) {
   )
 }
 
-function Outstandings() {
-  const [kind, setKind] = useState<'receivables' | 'payables'>('receivables')
+export function Outstandings({ kind }: { kind: 'receivables' | 'payables' }) {
   const [open, setOpen] = useState<Record<number, boolean>>({})
   const r = useApi<any>(`/reports/outstandings/${kind}`)
   const d = r.data
@@ -76,11 +69,10 @@ function Outstandings() {
   const word = kind === 'receivables' ? 'to receive' : 'to pay'
   return (
     <>
-      <div className="flex rounded-md border p-0.5 text-sm w-fit">
-        {(['receivables', 'payables'] as const).map((k) => <button key={k} onClick={() => setKind(k)} className={cn('rounded px-3 py-1.5 capitalize', kind === k ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground')}>{k}</button>)}
-      </div>
       {d && <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
-        <Stat label={`Net ${word}`} value={inr(d.total)} hint={d.buckets.advances ? `After advances of ${inr(Math.abs(d.buckets.advances))}` : undefined} />
+        {d.total < 0
+          ? <Stat label={kind === 'receivables' ? 'Buyers paid in advance' : 'Advances with suppliers'} value={inr(Math.abs(d.total))} tone="good" hint="Advances are more than the open bills" />
+          : <Stat label={`Net ${word}`} value={inr(d.total)} hint={d.buckets.advances ? `After advances of ${inr(Math.abs(d.buckets.advances))}` : undefined} />}
         <Stat label="Bills 0-30 days" value={inr(d.buckets['0-30'])} />
         <Stat label="31-60 days" value={inr(d.buckets['31-60'])} />
         <Stat label="61-90 days" value={inr(d.buckets['61-90'])} tone={d.buckets['61-90'] > 0 ? 'warn' : undefined} />
@@ -115,7 +107,7 @@ function Outstandings() {
   )
 }
 
-function Register({ kind, from, to }: { kind: 'purchase' | 'sales'; from: string; to: string }) {
+export function Register({ kind, from, to }: { kind: 'purchase' | 'sales'; from: string; to: string }) {
   const r = useApi<any[]>(`/reports/register/${kind}?from=${from}&to=${to}`)
   const rows = r.data ?? []
   const sum = (k: string) => rows.reduce((s, x) => s + Number(x[k]), 0)
@@ -149,11 +141,11 @@ function Register({ kind, from, to }: { kind: 'purchase' | 'sales'; from: string
   )
 }
 
-const monthKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+export const monthKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
 const monthRange = (m: string) => { const [y, mo] = m.split('-').map(Number); return [`${m}-01`, iso(new Date(y, mo, 0))] }
 
 /** GSTR-1 sections and the GSTR-3B summary for a month, ready to copy into the GST portal or offline tool. */
-function GstReturns({ month }: { month: string }) {
+export function GstReturns({ month, part }: { month: string; part: 'gstr1' | 'gstr3b' }) {
   const [from, to] = monthRange(month)
   const g1 = useApi<any>(`/reports/gstr1?from=${from}&to=${to}`)
   const g3 = useApi<any>(`/reports/gstr3b?from=${from}&to=${to}`)
@@ -169,7 +161,7 @@ function GstReturns({ month }: { month: string }) {
         <Stat label="Tax to pay (cash)" value={inr(b.total_payable)} tone={b.total_payable > 0 ? 'warn' : 'good'} hint="Before interest and late fee" />
       </div>}
       {d?.warnings?.length > 0 && <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">{d.warnings.map((w: string) => <div key={w}>{w}</div>)}</div>}
-      {b && <Section title="GSTR-3B summary">
+      {part === 'gstr3b' && b && <Section title="GSTR-3B summary">
         <Table head={['Section', 'Taxable value', 'IGST', 'CGST', 'SGST']}>
           <tr><td className={td}>3.1(a) Outward taxable supplies</td>{taxCells(b.outward_taxable)}</tr>
           <tr><td className={td}>3.1(c) Nil rated and exempted outward</td><td className={tdNum}>{inr(b.outward_nil_exempt, 2)}</td><td className={tdNum}>-</td><td className={tdNum}>-</td><td className={tdNum}>-</td></tr>
@@ -178,7 +170,7 @@ function GstReturns({ month }: { month: string }) {
           <tr className="font-semibold"><td className={td}>6.1 Tax payable in cash</td><td className={tdNum}>{inr(b.total_payable, 2)}</td>{(['igst', 'cgst', 'sgst'] as const).map((t) => <td key={t} className={tdNum}>{inr(b.tax_payable[t], 2)}</td>)}</tr>
         </Table>
       </Section>}
-      {d && <>
+      {part === 'gstr1' && d && <>
         <Section title={`GSTR-1 · B2B invoices (${d.b2b.length})`} flush actions={csvBtn('gstr1-b2b', ['GSTIN', 'Receiver', 'Invoice No', 'Invoice date', 'Invoice value', 'Place of supply', 'Rate', 'Taxable value', 'IGST', 'CGST', 'SGST'],
           d.b2b.map((r: any) => [r.gstin, r.party, r.invoice_no, r.invoice_date, r.invoice_value, r.pos, r.rate, r.taxable, r.igst, r.cgst, r.sgst]))}>
           <Table head={['GSTIN / receiver', 'Invoice', 'Place of supply', 'Rate', 'Taxable', 'IGST', 'CGST', 'SGST']} empty={!d.b2b.length}>
@@ -217,7 +209,7 @@ function GstReturns({ month }: { month: string }) {
   )
 }
 
-function Tds({ fy }: { fy: string }) {
+export function Tds({ fy }: { fy: string }) {
   const r = useApi<any>(`/reports/tds-194q?fy=${fy}`)
   const d = r.data
   const rows: any[] = d?.rows ?? []
@@ -249,7 +241,7 @@ function Tds({ fy }: { fy: string }) {
   )
 }
 
-function StockMovement({ from, to }: { from: string; to: string }) {
+export function StockMovement({ from, to }: { from: string; to: string }) {
   const r = useApi<any[]>(`/reports/stock-movement?from=${from}&to=${to}`)
   const rows = r.data ?? []
   const exportCsv = () => saveCsv(`stock-movement-${from}-to-${to}.csv`, ['Item', 'Opening kg', 'Opening value', 'Inward kg', 'Inward value', 'Outward kg', 'Outward value', 'Closing kg', 'Closing value'],
@@ -271,41 +263,3 @@ function StockMovement({ from, to }: { from: string; to: string }) {
   )
 }
 
-export default function Reports() {
-  const [tab, setTab] = useState<Tab>('tb')
-  const [from, setFrom] = useState(fyStart())
-  const [to, setTo] = useState(iso(new Date()))
-  const [fy, setFy] = useState(fyOf())
-  const [month, setMonth] = useState(monthKey())
-  const fys = [0, 1, 2].map((n) => fyOf(new Date(new Date().getFullYear() - n, new Date().getMonth(), 1)))
-  return (
-    <Page>
-      <PageHeader title="Reports" sub="Tally-style reports from the same books. Every report exports to Excel."
-        ask="Summarise this year's purchases, sales and TDS for me"
-        actions={<Button size="sm" variant="outline" onClick={() => window.print()}><Printer className="h-4 w-4" />Print</Button>} />
-      <div className="flex flex-wrap items-center gap-3">
-        <div className="flex flex-wrap rounded-md border p-0.5 text-sm">
-          {TABS.map((t) => <button key={t.k} onClick={() => setTab(t.k)} className={cn('rounded px-3 py-1.5', tab === t.k ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground')}>{t.label}</button>)}
-        </div>
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          {tab === 'gst' ? <>
-            <span className="text-muted-foreground">Return period</span>
-            <input type="month" className="h-9 rounded-md border bg-field px-2" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} aria-label="Return month" />
-          </> : tab === 'tds' ? <>
-            <span className="text-muted-foreground">Financial year</span>
-            <Choice className="w-32" value={fy} onChange={setFy} options={fys.map((f) => ({ value: f, label: f }))} />
-          </> : <>
-            {tab !== 'tb' && tab !== 'out' && <><span className="text-muted-foreground">From</span><DateInput v={from} set={setFrom} /></>}
-            {tab !== 'out' && <><span className="text-muted-foreground">{tab === 'tb' ? 'As on' : 'to'}</span><DateInput v={to} set={setTo} /></>}
-          </>}
-        </div>
-      </div>
-      {tab === 'tb' && <TrialBalance to={to} />}
-      {tab === 'out' && <Outstandings />}
-      {(tab === 'purchase' || tab === 'sales') && <Register kind={tab} from={from} to={to} />}
-      {tab === 'gst' && <GstReturns month={month} />}
-      {tab === 'tds' && <Tds fy={fy} />}
-      {tab === 'stock' && <StockMovement from={from} to={to} />}
-    </Page>
-  )
-}

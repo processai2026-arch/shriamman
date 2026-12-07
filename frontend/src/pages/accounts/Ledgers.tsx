@@ -20,9 +20,9 @@ import { cn } from '@/lib/utils'
 const PARTY = ['Sundry Creditors', 'Sundry Debtors']
 
 /** Create a ledger under a Tally group. Parties are named "Place - Party" as in their Tally. */
-function NewLedger({ onClose, onSaved }: { onClose: () => void; onSaved: (id: number) => void }) {
+export function NewLedger({ onClose, onSaved, group = 'Indirect Expenses' }: { onClose: () => void; onSaved: (id: number) => void; group?: string }) {
   const groups = useApi<{ id: number; name: string; nature: string }[]>('/masters/ledger-groups')
-  const [f, setF] = useState<Record<string, string>>({ group: 'Indirect Expenses' })
+  const [f, setF] = useState<Record<string, string>>({ group })
   const [busy, setBusy] = useState(false)
   const party = PARTY.includes(f.group)
   const name = party && f.place ? `${f.place.trim()} - ${(f.name ?? '').trim()}` : (f.name ?? '').trim()

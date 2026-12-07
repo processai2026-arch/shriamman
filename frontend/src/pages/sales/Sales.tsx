@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 import { Plus, Printer, ReceiptIndianRupee, IndianRupee, Wallet, AlarmClock, HandCoins } from 'lucide-react'
 import { api } from '@/lib/api'
@@ -55,7 +55,9 @@ function Receive({ due, onClose, onSaved }: { due: any; onClose: () => void; onS
 
 export default function Sales() {
   const nav = useNavigate()
-  const [tab, setTab] = useState<'invoices' | 'dues'>('invoices')
+  const { pathname } = useLocation()
+  const tab = pathname.startsWith('/sales/dues') ? 'dues' : 'invoices'
+  const setTab = (t: 'invoices' | 'dues') => nav(t === 'dues' ? '/sales/dues' : '/sales')
   const [from, setFrom] = useState(fyStart())
   const [to, setTo] = useState(iso(new Date()))
   const inv = useApi<any[]>(`/sales/invoices?from=${from}&to=${to}`)

@@ -1,3 +1,4 @@
+import { useMemo } from 'react'
 import { Boxes, Factory, PackageCheck, IndianRupee, AlertTriangle, Warehouse } from 'lucide-react'
 import { useApi } from '@/lib/useApi'
 import { useAuth } from '@/contexts/Auth'
@@ -15,7 +16,8 @@ export default function Stock() {
   const q = useApi<any>('/stock')
   const { seesMoney } = useAuth()
   const s = q.data
-  const rows: any[] = s?.rows ?? []
+  // One line per item, stage and godown: the item id alone repeats, so the row key adds the other two.
+  const rows: any[] = useMemo(() => (s?.rows ?? []).map((r: any) => ({ ...r, item_id: r.id, id: `${r.id}-${r.state}-${r.godown}` })), [s])
   const list = useClientList(rows, {
     loading: q.loading && !q.data,
     search: (r) => [r.name, r.brand, r.godown],

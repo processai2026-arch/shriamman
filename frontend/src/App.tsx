@@ -20,7 +20,15 @@ const Milling = lazy(() => import('@/pages/stock/Milling'))
 const DayBook = lazy(() => import('@/pages/accounts/DayBook'))
 const Ledgers = lazy(() => import('@/pages/accounts/Ledgers'))
 const BankPage = lazy(() => import('@/pages/accounts/Bank'))
-const Reports = lazy(() => import('@/pages/accounts/Reports'))
+const Reports = lazy(() => import('@/pages/reports/Reports'))
+const ReportView = lazy(() => import('@/pages/reports/ReportView'))
+const VoucherList = lazy(() => import('@/pages/accounts/VoucherList'))
+const Parties = lazy(() => import('@/pages/accounts/Parties'))
+const Items = lazy(() => import('@/pages/stock/Items'))
+const Godowns = lazy(() => import('@/pages/stock/Godowns'))
+const Movement = lazy(() => import('@/pages/stock/Movement'))
+const Repack = lazy(() => import('@/pages/stock/Repack'))
+const YieldStandards = lazy(() => import('@/pages/stock/YieldStandards'))
 const VoucherEntry = lazy(() => import('@/pages/accounts/VoucherEntry'))
 const EmailSettings = lazy(() => import('@/pages/settings/EmailSettings'))
 const Statement = lazy(() => import('@/pages/accounts/Statement'))
@@ -48,15 +56,28 @@ function Gate() {
           <Route path="purchase/deals/:id" element={<DealDetail />} />
           <Route path="purchase/lorries" element={<Lorries />} />
           <Route path="purchase/lorries/:id" element={<LorryDetail />} />
+          <Route path="purchase/bills" element={<VoucherList key="pb" kind="purchase-bills" />} />
+          <Route path="purchase/payments" element={<VoucherList key="sp" kind="supplier-payments" />} />
+          <Route path="purchase/suppliers" element={<Parties key="sup" kind="suppliers" />} />
           <Route path="sales" element={<Sales />} />
+          <Route path="sales/dues" element={<Sales />} />
           <Route path="sales/new" element={<InvoiceForm />} />
+          <Route path="sales/receipts" element={<VoucherList key="rc" kind="receipts" />} />
+          <Route path="sales/customers" element={<Parties key="cus" kind="customers" />} />
           <Route path="stock" element={<Stock />} />
+          <Route path="inventory/movement" element={<Movement />} />
+          <Route path="inventory/items" element={<Items />} />
+          <Route path="inventory/godowns" element={<Godowns />} />
           <Route path="milling" element={<Milling />} />
+          <Route path="production/repack" element={<Repack />} />
+          <Route path="production/yield" element={<YieldStandards />} />
+          <Route path="accounts/expenses" element={<VoucherList key="ex" kind="expenses" />} />
           <Route path="vouchers" element={<DayBook />} />
           <Route path="vouchers/new" element={<VoucherEntry />} />
           <Route path="ledgers" element={<Ledgers />} />
           <Route path="bank" element={<BankPage />} />
           <Route path="reports" element={<Reports />} />
+          <Route path="reports/:key" element={<ReportView />} />
           <Route path="ledgers/:id" element={<Statement />} />
           <Route path="settings/ai" element={<AiModels />} />
           <Route path="settings/wallet" element={<WalletPage />} />

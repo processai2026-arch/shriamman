@@ -3,7 +3,7 @@ import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
   LayoutDashboard, BellRing, ShoppingCart, Truck, BookOpen, Users, Boxes, Factory, Bot, Wallet, SlidersHorizontal, ScrollText,
   Sparkles, LogOut, Search, Bell, ArrowLeftRight, ReceiptIndianRupee, Landmark, BarChart3, Mail, KeyRound, ChevronDown,
-  Maximize2, Minimize2, Settings, Calculator, Wheat,
+  Maximize2, Minimize2, Settings, Calculator, FileText, HandCoins, Package, Warehouse, PackageOpen, Gauge, AlarmClock, Percent, Scale,
 } from 'lucide-react'
 import { ChangePassword } from './ChangePassword'
 import { useAuth } from '@/contexts/Auth'
@@ -30,19 +30,38 @@ const MODULES: Module[] = [
   { label: 'Purchase', icon: ShoppingCart, items: [
     { to: '/purchase/deals', label: 'Deals', icon: ShoppingCart },
     { to: '/purchase/lorries', label: 'Lorries & documents', icon: Truck },
+    { to: '/purchase/bills', label: 'Purchase bills', icon: FileText, money: true },
+    { to: '/purchase/payments', label: 'Supplier payments', icon: HandCoins, money: true },
+    { to: '/purchase/suppliers', label: 'Suppliers', icon: Users },
+  ] },
+  { label: 'Inventory', icon: Boxes, items: [
+    { to: '/stock', label: 'Stock summary', icon: Boxes },
+    { to: '/inventory/movement', label: 'Stock movement', icon: ArrowLeftRight, money: true },
+    { to: '/inventory/items', label: 'Items', icon: Package },
+    { to: '/inventory/godowns', label: 'Godowns', icon: Warehouse },
+  ] },
+  { label: 'Production', icon: Factory, items: [
+    { to: '/milling', label: 'Milling batches', icon: Factory },
+    { to: '/production/repack', label: 'Repack', icon: PackageOpen },
+    { to: '/production/yield', label: 'Yield standards', icon: Gauge },
   ] },
   { label: 'Sales', icon: ReceiptIndianRupee, items: [
-    { to: '/sales', label: 'Invoices & dues', icon: ReceiptIndianRupee, money: true },
+    { to: '/sales', label: 'Invoices', icon: ReceiptIndianRupee, money: true },
+    { to: '/sales/dues', label: 'Dues', icon: AlarmClock, money: true },
+    { to: '/sales/receipts', label: 'Receipts', icon: HandCoins, money: true },
+    { to: '/sales/customers', label: 'Customers', icon: Users, money: true },
   ] },
   { label: 'Accounts', icon: Calculator, items: [
     { to: '/vouchers', label: 'Day Book', icon: BookOpen, money: true },
+    { to: '/accounts/expenses', label: 'Expenses', icon: Wallet, money: true },
     { to: '/ledgers', label: 'Ledgers', icon: Users, money: true },
     { to: '/bank', label: 'Bank reconciliation', icon: Landmark, money: true },
-    { to: '/reports', label: 'Reports', icon: BarChart3, money: true },
   ] },
-  { label: 'Stock & milling', icon: Wheat, items: [
-    { to: '/stock', label: 'Stock summary', icon: Boxes },
-    { to: '/milling', label: 'Milling', icon: Factory },
+  { label: 'Reports', icon: BarChart3, items: [
+    { to: '/reports', label: 'All reports', icon: BarChart3 },
+    { to: '/reports/gstr1', label: 'GST returns', icon: Percent, money: true },
+    { to: '/reports/trial-balance', label: 'Trial balance', icon: Scale, money: true },
+    { to: '/reports/receivables', label: 'Outstandings', icon: HandCoins, money: true },
   ] },
   { label: 'Settings', icon: Settings, items: [
     { to: '/settings/ai', label: 'AI models & routing', icon: Bot, owner: true },
