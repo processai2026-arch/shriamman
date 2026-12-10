@@ -7,7 +7,7 @@ namespace App\Ai\Providers;
 final class GeminiProvider implements Provider
 {
     /** Seconds before giving up and letting the next model in the chain answer. */
-    private const TIMEOUT = 25;
+    private const TIMEOUT = 60;
     private const AUDIO_TIMEOUT = 150;
     // Base64 expands the bytes by a third. Leave room for the rest of the 20 MB request.
     public const INLINE_AUDIO_BYTES = 14 * 1024 * 1024;

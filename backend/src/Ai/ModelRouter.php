@@ -55,10 +55,18 @@ final class ModelRouter
                 continue;
             }
 
+            if ($m['kind'] === 'scripted') $req['fallback_notes'] = $errors;
             foreach ($m['kind'] === 'scripted' ? [''] : $keys as $key) {
                 $t0 = microtime(true);
                 try {
-                    $res = self::provider($m)->chat($m, $req, $key);
+                    try {
+                        $res = self::provider($m)->chat($m, $req, $key);
+                    } catch (ProviderError $busy) {
+                        // Google's "high demand" (503) and other brief server errors usually clear within seconds: try once more.
+                        if (!in_array($busy->status, [500, 502, 503, 504], true)) throw $busy;
+                        usleep(1500000);
+                        $res = self::provider($m)->chat($m, $req, $key);
+                    }
                     $ms = (int)((microtime(true) - $t0) * 1000);
                     $cost = Wallet::costUsd($m, $res['usage']);
                     $callId = DB::insert('ai_model_calls', ['task' => $task, 'model_id' => $mid, 'conversation_id' => $conversationId, 'user_id' => $userId,

@@ -47,6 +47,10 @@ final class ScriptedProvider implements Provider
         if (preg_match('/open (deal|order)s?|pending deal|open pos?/u', $t)) return $call('read_data', ['dataset' => 'open_deals']);
         if (preg_match('/need|pending|approve|morning|today|checklist|இன்று/u', $t)) return $call('read_data', ['dataset' => 'needs_you']);
         if (preg_match('/ref\s*#?\s*(\d{4})/i', $text, $m)) return $call('read_data', ['dataset' => 'deal', 'filters' => ['ref_no' => (int)$m[1]]]);
+        if (!empty($req['fallback_notes'])) {
+            return ['text' => "The AI models are busy or not answering right now, so only the built-in replies are working. Try again in a minute. "
+                . "If it keeps happening, check Settings → AI assistant → Test.", 'tool_calls' => [], 'usage' => $usage];
+        }
         return ['text' => "I'm running in test mode without an AI key, so I understand a few things: a new purchase (\"120 ton FAQ urad 90.50 from …\"), a lorry arrival (\"TN30BS3659 arrived\"), stock, open deals, what needs you today, and party balances. Add a Gemini or Groq key in Settings → AI models for full answers.", 'tool_calls' => [], 'usage' => $usage];
     }
 
