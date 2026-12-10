@@ -5,8 +5,11 @@ declare(strict_types=1);
 
 use App\Ai\Agent;
 use App\Ai\DataSets;
+use App\Ai\DocumentPrivacy;
 use App\Ai\Documents;
+use App\Ai\Drafts;
 use App\Ai\Masker;
+use App\Ai\ModelRouter;
 use App\Ai\Wallet;
 use App\Core\Audit;
 use App\Core\Auth;
@@ -267,22 +270,43 @@ $router->post('/exceptions/{id}/decide', function ($p) {
 
 // ── Documents ────────────────────────────────────────────────────────────────
 $router->post('/documents', function () {
-    if (empty($_FILES['file'])) throw new HttpError('Choose a file', 422);
+    if (empty($_FILES['file'])) {
+        if ((int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 100 * 1024 * 1024) throw new HttpError('Choose audio up to 100 MB or a photo or PDF up to 15 MB.', 413);
+        throw new HttpError('Choose a file to upload.', 422);
+    }
     $load = isset($_POST['load_id']) && $_POST['load_id'] !== '' ? (int)$_POST['load_id'] : null;
     $po = isset($_POST['po_id']) && $_POST['po_id'] !== '' ? (int)$_POST['po_id'] : null;
-    Response::json(Documents::upload($_FILES['file'], $load, $po, (string)($_POST['source'] ?? 'upload')), 201);
+    Response::json(Documents::upload($_FILES['file'], $load, $po, (string)($_POST['source'] ?? 'upload'),
+        V::str($_POST, 'category', false, 30), ($_POST['send_once'] ?? '') === '1'), 201);
 }, PURCHASE_ROLES);
-$router->get('/documents', fn() => Response::json(DB::all("SELECT d.id, d.doc_type, d.original_name, d.mime, d.status, d.source, d.created_at, d.load_id, ld.vehicle_no, p.ref_no
+$router->get('/documents/reading-mode', fn() => Response::json(['mode' => DocumentPrivacy::settings()['mode']]), PURCHASE_ROLES);
+$router->get('/documents/draft-options', fn() => Response::json(Drafts::options()), MONEY);
+$router->post('/documents/draft-duplicates', function () {
+    $rows = Request::body()['rows'] ?? [];
+    if (!is_array($rows)) throw new HttpError('Choose register rows to check for duplicates.', 422);
+    Response::json(array_map(fn($row) => is_array($row) ? Drafts::duplicate($row) : null, $rows));
+}, MONEY);
+$router->get('/documents', fn() => Response::json(DB::all("SELECT d.id, d.doc_type, d.original_name, d.mime, d.status, d.source, d.created_at, d.load_id,
+        d.page_no, d.upload_category, ld.vehicle_no, p.ref_no
         FROM documents d LEFT JOIN loads ld ON ld.id = d.load_id LEFT JOIN purchase_orders p ON p.id = COALESCE(d.po_id, ld.po_id)
-        WHERE d.parent_id IS NULL ORDER BY d.id DESC LIMIT 100")), PURCHASE_ROLES);
+        WHERE CASE WHEN ? = 'purchase_register' THEN (d.doc_type = 'purchase_register' OR d.upload_category = 'purchase_register')
+                   ELSE d.parent_id IS NULL END
+        ORDER BY d.id DESC LIMIT 100", [Request::query('kind') ?? ''])), PURCHASE_ROLES);
 $router->get('/documents/unmatched', fn() => Response::json(Documents::unmatched()), PURCHASE_ROLES);
 $router->get('/documents/{id}', fn($p) => Response::json(Documents::get((int)$p['id'])), PURCHASE_ROLES);
 $router->post('/documents/{id}/assign', function ($p) {
     $in = Request::body();
     Response::json(Documents::assign((int)$p['id'], V::int($in, 'po_id'), V::int($in, 'load_id', false)));
 }, PURCHASE_ROLES);
-$router->post('/documents/{id}/read', fn($p) => Response::json(Documents::read((int)$p['id'])), PURCHASE_ROLES);
+$router->post('/documents/{id}/read', fn($p) => Response::json(Documents::read((int)$p['id'],
+    V::str(Request::body(), 'category', false, 30), (Request::body()['send_once'] ?? false) === true)), PURCHASE_ROLES);
 $router->post('/documents/{id}/transcribe', fn($p) => Response::json(Documents::transcribe((int)$p['id'])), PURCHASE_ROLES);
+$router->post('/documents/{id}/deal-review', fn($p) => Response::json(Drafts::fromDocument((int)$p['id'])), MONEY);
+$router->post('/documents/{id}/draft-deals', function ($p) {
+    $rows = Request::body()['rows'] ?? null;
+    if (!is_array($rows)) throw new HttpError('Select the rows to save as draft deals.', 422);
+    Response::json(Drafts::save((int)$p['id'], $rows), 201);
+}, MONEY);
 $router->get('/documents/{id}/file', function ($p) {
     [$abs, $mime, $name] = Documents::path((int)$p['id']);
     if (!is_file($abs)) throw new HttpError('File missing', 404);
@@ -510,6 +534,8 @@ $router->get('/agent/privacy', function () {
 });
 
 // ── AI models, routing, wallet (owner) ───────────────────────────────────────
+$router->get('/ai/document-privacy', fn() => Response::json(DocumentPrivacy::settings()), OWNER);
+$router->put('/ai/document-privacy', fn() => Response::json(DocumentPrivacy::save(Request::body())), OWNER);
 $router->get('/ai/models', fn() => Response::json([
     'providers' => array_map(fn($p) => ['key' => $p['key'], 'label' => $p['label'], 'kind' => $p['kind'], 'base_url' => $p['base_url'], 'is_active' => $p['is_active'],
         'keys' => count(json_decode(Fmt::decrypt($p['api_keys_enc']) ?? '[]', true) ?: []),
@@ -529,7 +555,7 @@ $router->put('/ai/providers/{key}/keys', function ($p) {
     Audit::log('set_keys', 'ai_provider', null, null, ['provider' => $p['key'], 'count' => count($keys)]);
     Response::json(['ok' => true, 'keys' => count($keys)]);
 }, OWNER);
-$router->post('/ai/providers/{key}/test', fn($p) => Response::json(\App\Ai\ModelRouter::test((string)$p['key'])), OWNER);
+$router->post('/ai/providers/{key}/test', fn($p) => Response::json(ModelRouter::test((string)$p['key'])), OWNER);
 // One switch for the owner instead of editing each task: "free" for testing, "quality" for real work.
 $router->put('/ai/preset', function () {
     $preset = V::oneOf(Request::body(), 'preset', ['free', 'quality']);
@@ -545,7 +571,10 @@ $router->put('/ai/preset', function () {
     DB::tx(function () use ($chains, $preset) {
         foreach ($chains as $task => $models) {
             // The built-in model always answers last, so the app never goes silent.
-            $ids = DB::all("SELECT m.id FROM unnest(?::text[]) WITH ORDINALITY u(mid, ord) JOIN ai_models m ON m.model_id = u.mid ORDER BY u.ord", [DB::arr([...$models, 'scripted-v1'])]);
+            $ids = DB::all("SELECT m.id FROM unnest(?::text[]) WITH ORDINALITY u(mid, ord)
+                JOIN ai_models m ON m.model_id = u.mid JOIN ai_providers p ON p.id = m.provider_id
+                WHERE p.key <> 'gemini_paid' OR (? = 'quality' AND ? IN ('ocr_document', 'voice_transcribe'))
+                ORDER BY u.ord, (p.key = 'gemini_paid') DESC", [DB::arr([...$models, 'scripted-v1']), $preset, $task]);
             DB::exec('UPDATE ai_routes SET model_ids = ?, mode = ?, updated_at = now() WHERE task = ?', [DB::arr(array_map(fn($r) => (int)$r['id'], $ids)), $preset === 'free' ? 'test' : 'production', $task]);
         }
     });
@@ -688,8 +717,9 @@ $router->get('/jobs', function () {
 }, MONEY);
 
 // ── Rules, notifications, audit ──────────────────────────────────────────────
-$router->get('/rules', fn() => Response::json(DB::all('SELECT key, value, label, updated_at FROM rules ORDER BY key')), MONEY);
+$router->get('/rules', fn() => Response::json(DB::all("SELECT key, value, label, updated_at FROM rules WHERE key <> 'document_ai_privacy' ORDER BY key")), MONEY);
 $router->put('/rules/{key}', function ($p) {
+    if ($p['key'] === 'document_ai_privacy') throw new HttpError('Change document reading in Settings under AI assistant.', 403);
     $v = Request::body()['value'] ?? throw new HttpError('value is required', 422);
     $before = DB::one('SELECT value FROM rules WHERE key = ?', [$p['key']]) ?? throw new HttpError('Unknown rule', 404);
     DB::exec('UPDATE rules SET value = ?, updated_by = ?, updated_at = now() WHERE key = ?', [json_encode($v), Auth::id(), $p['key']]);

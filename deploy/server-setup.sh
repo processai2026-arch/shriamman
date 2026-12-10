@@ -83,8 +83,9 @@ pm.process_idle_timeout = 15s
 pm.max_requests = 500
 request_terminate_timeout = 300s
 php_admin_value[memory_limit] = 256M
-php_admin_value[upload_max_filesize] = 20M
-php_admin_value[post_max_size] = 22M
+php_admin_value[upload_max_filesize] = 100M
+php_admin_value[post_max_size] = 110M
+php_admin_value[max_input_time] = 300
 php_admin_value[max_execution_time] = 300
 php_admin_flag[log_errors] = on
 php_admin_flag[display_errors] = off
@@ -94,7 +95,14 @@ POOLCONF
   php-fpm8.5 -t
   systemctl reload php8.5-fpm
 else
-  echo "pool exists"
+  sed -i -E '/^[[:space:]]*php_admin_value\[(upload_max_filesize|post_max_size|max_input_time)\][[:space:]]*=/d' "$POOL"
+  cat >> "$POOL" <<'POOLUPLOAD'
+php_admin_value[upload_max_filesize] = 100M
+php_admin_value[post_max_size] = 110M
+php_admin_value[max_input_time] = 300
+POOLUPLOAD
+  php-fpm8.5 -t
+  systemctl reload php8.5-fpm
 fi
 
 step "Apache (HTTP, for the certificate and the redirect)"
@@ -131,6 +139,8 @@ if [ ! -f $VH/$DOM-ssl.conf ]; then
   cat > $VH/$DOM-ssl.conf <<APACHE
 <VirtualHost *:443>
     ServerName $DOM
+    LimitRequestBody 115343360
+    ProxyTimeout 300
     SSLEngine on
     SSLCertificateFile /etc/letsencrypt/live/$DOM/fullchain.pem
     SSLCertificateKeyFile /etc/letsencrypt/live/$DOM/privkey.pem
@@ -178,6 +188,10 @@ if [ ! -f $VH/$DOM-ssl.conf ]; then
 </VirtualHost>
 APACHE
   a2ensite -q $DOM-ssl.conf
+  apache2ctl configtest
+  systemctl reload apache2
+else
+  sed -i -E '/^[[:space:]]*(LimitRequestBody|ProxyTimeout)[[:space:]]/d; /<VirtualHost \*:443>/a\    LimitRequestBody 115343360\n    ProxyTimeout 300' "$VH/$DOM-ssl.conf"
   apache2ctl configtest
   systemctl reload apache2
 fi

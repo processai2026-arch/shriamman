@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Ai;
 
+use App\Ai\Providers\GeminiProvider;
 use App\Core\Audit;
 use App\Core\Auth;
 use App\Core\DB;
@@ -21,27 +22,76 @@ final class Documents
 {
     private const TYPES = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp', 'application/pdf' => 'pdf',
         'audio/ogg' => 'ogg', 'audio/mpeg' => 'mp3', 'audio/mp4' => 'm4a', 'audio/wav' => 'wav', 'audio/webm' => 'webm'];
-    private const MAX_BYTES = 15 * 1024 * 1024;
+    private const MAX_DOCUMENT_BYTES = 15 * 1024 * 1024;
+    private const MAX_AUDIO_BYTES = 100 * 1024 * 1024;
+    private const UPLOAD_CATEGORIES = ['general', 'bank_page', 'rc', 'purchase_register', 'store_only'];
 
-    public static function upload(array $file, ?int $loadId, ?int $poId, string $source = 'upload'): array
+    public static function upload(array $file, ?int $loadId, ?int $poId, string $source = 'upload', ?string $category = null, bool $sendOnce = false): array
     {
-        if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) throw new HttpError('Upload failed', 422);
-        if ($file['size'] > self::MAX_BYTES) throw new HttpError('File is larger than 15 MB', 422);
-        $mime = self::sniff($file['tmp_name']);
-        if (!isset(self::TYPES[$mime])) throw new HttpError('Only photos (JPG, PNG, WebP), PDF files and voice notes (OGG, OPUS, M4A, MP3, WAV, WebM)', 422);
-        $sha = hash_file('sha256', $file['tmp_name']);
-        if ($dup = DB::one('SELECT id, load_id FROM documents WHERE sha256 = ? AND page_no IS NULL', [$sha])) {
-            return ['duplicate' => true] + self::get((int)$dup['id']);
-        }
-        $rel = 'docs/' . date('Y/m') . "/$sha." . self::TYPES[$mime];
-        $abs = storage_path($rel);
-        if (!is_dir(dirname($abs))) mkdir(dirname($abs), 0750, true);
-        if (!move_uploaded_file($file['tmp_name'], $abs) && !rename($file['tmp_name'], $abs)) throw new HttpError('Could not store the file', 500);
+        [$mime, $bytes] = self::validateUpload($file);
+        if (!in_array($source, ['upload', 'share', 'camera', 'email', 'agent'], true)) throw new HttpError('Upload this file again from the Documents screen.', 422);
         $audio = str_starts_with($mime, 'audio/');
-        $id = DB::insert('documents', ['load_id' => $loadId, 'po_id' => $poId, 'file_path' => $rel, 'original_name' => mb_substr((string)$file['name'], 0, 200),
-            'mime' => $mime, 'size_bytes' => (int)$file['size'], 'sha256' => $sha, 'source' => $source, 'uploaded_by' => Auth::id()] + ($audio ? ['doc_type' => 'voice_note'] : []));
-        Audit::log('upload', 'document', $id, null, ['name' => $file['name'], 'mime' => $mime]);
+        $category = $audio ? null : self::uploadCategory($category);
+        $sha = hash_file('sha256', $file['tmp_name']);
+        [$id, $duplicate] = DB::tx(function () use ($file, $loadId, $poId, $source, $category, $audio, $mime, $bytes, $sha) {
+            DB::value('SELECT pg_advisory_xact_lock(hashtext(?))', ["document-upload:$sha"]);
+            $existing = DB::value('SELECT id FROM documents WHERE sha256 = ? AND page_no IS NULL', [$sha]);
+            if ($existing) return [(int)$existing, true];
+            $rel = 'docs/' . date('Y/m') . "/$sha." . self::TYPES[$mime];
+            $abs = storage_path($rel);
+            $dir = dirname($abs);
+            if (!is_dir($dir) && !@mkdir($dir, 0750, true) && !is_dir($dir)) {
+                throw new HttpError('Could not prepare document storage. Try uploading again.', 500);
+            }
+            if (!move_uploaded_file($file['tmp_name'], $abs) && !(PHP_SAPI === 'cli' && rename($file['tmp_name'], $abs))) {
+                throw new HttpError('Could not store the file. Try uploading it again.', 500);
+            }
+            try {
+                $id = DB::insert('documents', ['load_id' => $loadId, 'po_id' => $poId, 'file_path' => $rel,
+                    'original_name' => mb_substr((string)$file['name'], 0, 200), 'mime' => $mime, 'size_bytes' => $bytes, 'sha256' => $sha,
+                    'source' => $source, 'uploaded_by' => Auth::id(), 'upload_category' => $category,
+                    'doc_type' => $audio ? 'voice_note' : (in_array($category, ['bank_page', 'rc', 'purchase_register'], true) ? $category : 'unknown')]);
+                Audit::log('upload', 'document', $id, null, ['name' => $file['name'], 'mime' => $mime]);
+                return [$id, false];
+            } catch (\Throwable $e) {
+                @unlink($abs);
+                throw $e;
+            }
+        });
+        if ($duplicate) {
+            $existing = self::get($id);
+            if ($category && $category !== 'store_only' && ($existing['status'] !== 'read'
+                || ($category === 'purchase_register' && $existing['doc_type'] !== 'purchase_register'))) {
+                return ['duplicate' => true] + self::read($id, $category, $sendOnce);
+            }
+            if ($audio && ($existing['status'] !== 'read' || empty($existing['fields']['transcript']))) {
+                return ['duplicate' => true] + self::transcribe($id);
+            }
+            if ($audio && $source === 'agent' && DocumentPrivacy::settings()['mode'] === 'off') {
+                $existing['fields'] = null;
+                $existing['error'] = 'Reading documents with AI is off. The recording is stored on the server.';
+            }
+            return ['duplicate' => true] + $existing;
+        }
+        if (($category === null && !$audio) || $category === 'store_only') return self::get($id);
         return $audio ? self::transcribe($id) : self::read($id);
+    }
+
+    public static function validateUpload(array $file): array
+    {
+        $error = $file['error'] ?? UPLOAD_ERR_NO_FILE;
+        if (in_array($error, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)) {
+            throw new HttpError('Choose audio up to 100 MB or a photo or PDF up to 15 MB.', 413);
+        }
+        if ($error !== UPLOAD_ERR_OK) throw new HttpError('The upload failed. Choose the file again.', 422);
+        $mime = self::sniff($file['tmp_name']);
+        if (!isset(self::TYPES[$mime])) throw new HttpError('Choose a JPG, PNG, WebP, PDF, OGG, OPUS, M4A, MP3, WAV or WebM file.', 422);
+        $bytes = filesize($file['tmp_name']);
+        $audio = str_starts_with($mime, 'audio/');
+        if (!$bytes || $bytes > ($audio ? self::MAX_AUDIO_BYTES : self::MAX_DOCUMENT_BYTES)) {
+            throw new HttpError($audio ? 'Choose an audio recording up to 100 MB.' : 'Choose a photo or PDF up to 15 MB.', 413);
+        }
+        return [$mime, $bytes];
     }
 
     private const VOICE_PROMPT = <<<TXT
@@ -58,27 +108,31 @@ TXT;
     {
         $doc = DB::one('SELECT * FROM documents WHERE id = ?', [$id]) ?? throw new HttpError('Not found', 404);
         if (!str_starts_with((string)$doc['mime'], 'audio/')) throw new HttpError('Not a voice note', 422);
-        if ($doc['status'] === 'read' && !empty($doc['fields'])) return self::get($id);
-        DB::exec("UPDATE documents SET status = 'reading' WHERE id = ?", [$id]);
+        if ($doc['status'] === 'read' && !empty(json_decode($doc['fields'] ?? 'null', true)['transcript'])) return self::get($id);
+        if (!self::startReading($id, $doc['status'])) return self::get($id);
         try {
+            $path = storage_path($doc['file_path']);
+            $bytes = @filesize($path);
+            if (!$bytes) throw new HttpError('The recording is missing. Upload it again.', 404);
             $res = ModelRouter::call('voice_transcribe', [
                 'system' => [['text' => self::VOICE_PROMPT, 'cache' => true]],
                 'messages' => [['role' => 'user', 'parts' => [
-                    ['audio' => ['mime' => $doc['mime'] === 'audio/webm' ? 'audio/webm' : $doc['mime'], 'b64' => base64_encode((string)file_get_contents(storage_path($doc['file_path'])))]],
-                    ['text' => 'Transcribe this. File name: ' . $doc['original_name']],
+                    ['audio' => ['mime' => $doc['mime'], 'path' => $path, 'bytes' => $bytes]],
+                    ['text' => 'Transcribe the full recording.'],
                 ]]],
-                'meta' => ['file_name' => (string)$doc['original_name'], 'sha256' => $doc['sha256']],
+                'long_audio' => $bytes > GeminiProvider::INLINE_AUDIO_BYTES,
             ], ['audio' => true], null, Auth::id());
+            if (trim($res['text']) === '') throw new HttpError('No transcript was returned. Check the recording and the connected audio model.', 422);
         } catch (HttpError $e) {
             DB::exec("UPDATE documents SET status = 'failed', error = ? WHERE id = ?", [$e->getMessage(), $id]);
-            throw $e;
+            return self::get($id);
         }
         $text = trim((string)$res['text']);
         $deal = null;
         if (preg_match('/^[\s*_#>-]*DEAL[\s*_]*:[\s*_]*(.+)$/mi', $text, $m)) { $deal = trim($m[1], " *_	"); $text = trim(preg_replace('/^[\s*_#>-]*DEAL[\s*_]*:.*$/mi', '', $text)); }
         if (strtolower((string)$deal) === 'none') $deal = null;
         DB::exec("UPDATE documents SET status = 'read', error = NULL, fields = ? WHERE id = ?",
-            [json_encode(['transcript' => $text, 'deal' => $deal, 'model' => $res['model']['label'] ?? null], JSON_UNESCAPED_UNICODE), $id]);
+            [json_encode(self::redact(['transcript' => $text, 'deal' => $deal, 'model' => $res['model']['label'] ?? null]), JSON_UNESCAPED_UNICODE), $id]);
         return self::get($id);
     }
 
@@ -103,46 +157,98 @@ TXT;
     public static function get(int $id): array
     {
         $d = DB::one('SELECT id, po_id, load_id, doc_type, original_name, mime, status, fields, confidence, error, page_no, parent_id, created_at,
-            match_status, match_reason FROM documents WHERE id = ?', [$id])
+            match_status, match_reason, upload_category FROM documents WHERE id = ?', [$id])
             ?? throw new HttpError('Document not found', 404);
         $d['fields'] = $d['fields'] ? json_decode($d['fields'], true) : null;
+        if ($d['doc_type'] === 'other') {
+            $d['children'] = DB::all('SELECT id, doc_type, page_no, load_id FROM documents WHERE parent_id = ? ORDER BY page_no', [$id]);
+        }
         return Auth::seesMoney() ? $d : Purchase::withoutMoney($d);
     }
 
     public static function path(int $id): array
     {
-        $d = DB::one('SELECT file_path, mime, original_name FROM documents WHERE id = ?', [$id]) ?? throw new HttpError('Document not found', 404);
+        $d = DB::one('SELECT file_path, mime, original_name, doc_type, upload_category FROM documents WHERE id = ?', [$id])
+            ?? throw new HttpError('Document not found', 404);
+        if (!Auth::seesMoney() && (in_array($d['doc_type'], ['voice_note', 'purchase_register'], true) || $d['upload_category'] === 'purchase_register')) {
+            throw new HttpError('Ask the accounts team to open this file.', 403);
+        }
         return [storage_path($d['file_path']), $d['mime'], $d['original_name']];
     }
 
     /** OCR one stored file (a PDF bundle becomes one child document per page). */
-    public static function read(int $id): array
+    public static function read(int $id, ?string $category = null, bool $sendOnce = false): array
     {
         $doc = DB::one('SELECT * FROM documents WHERE id = ?', [$id]) ?? throw new HttpError('Document not found', 404);
         if (str_starts_with((string)$doc['mime'], 'audio/')) return self::transcribe($id);
-        DB::exec("UPDATE documents SET status = 'reading' WHERE id = ?", [$id]);
+        if (!self::startReading($id, $doc['status'])) return self::get($id);
         $abs = storage_path($doc['file_path']);
         try {
+            $declared = self::uploadCategory($category);
+            $known = $doc['upload_category'];
+            $root = (int)($doc['parent_id'] ?? $id);
+            $bank = $known === 'bank_page' || $declared === 'bank_page' || (bool)DB::value(
+                "SELECT 1 FROM documents WHERE (id = ? OR parent_id = ?)
+                    AND (upload_category = 'bank_page' OR doc_type IN ('bank_page', 'bank_statement')) LIMIT 1", [$root, $root]);
+            $rc = $known === 'rc' || $declared === 'rc' || (bool)DB::value(
+                "SELECT 1 FROM documents WHERE (id = ? OR parent_id = ?) AND doc_type = 'rc' LIMIT 1", [$root, $root]);
+            $category = $bank ? 'bank_page' : ($rc ? 'rc' : ($declared ?? $known));
+            $policy = ['bank_page' => $bank, 'owner_send_once' => $sendOnce && Auth::is()];
+            $privacy = DocumentPrivacy::forTask('ocr_document', $policy);
+            if ($category === null || $category === 'store_only') {
+                throw new HttpError('Choose the document type and confirm any personal details before reading this file.', 422);
+            }
+            if (($bank || $rc) && $category !== $known && $category !== $declared) {
+                throw new HttpError('Choose the bank or registration document type and review the personal details notice before reading this file.', 422);
+            }
+            if ($known !== $category) DB::update('documents', $id, ['upload_category' => $category]);
+            if ($bank && $privacy['mode'] === 'paid') Audit::log('allow AI reading', 'document', $id);
+            $contents = @file_get_contents($abs);
+            if ($contents === false) throw new HttpError('The document is missing. Upload it again.', 404);
             $res = ModelRouter::call('ocr_document', [
-                'system' => [['text' => self::PROMPT, 'cache' => true]],
+                'system' => [['text' => $category === 'purchase_register' ? self::REGISTER_PROMPT : self::PROMPT, 'cache' => true]],
                 'messages' => [['role' => 'user', 'parts' => [
-                    ['image' => ['mime' => $doc['mime'], 'b64' => base64_encode((string)file_get_contents($abs))]],
-                    ['text' => 'Read this. File name: ' . $doc['original_name']],
+                    ['image' => ['mime' => $doc['mime'], 'b64' => base64_encode($contents)]],
+                    ['text' => 'Read this document.'],
                 ]]],
                 'json' => true,
                 'meta' => ['file_name' => (string)$doc['original_name'], 'sha256' => $doc['sha256']],
-            ], ['vision' => true], null, Auth::id());
+            ] + $policy, ['vision' => true], null, Auth::id());
         } catch (HttpError $e) {
             DB::exec("UPDATE documents SET status = 'failed', error = ? WHERE id = ?", [$e->getMessage(), $id]);
             return self::get($id);
         }
         $json = json_decode(preg_match('/\{.*\}/s', $res['text'], $m) ? $m[0] : $res['text'], true);
-        $docs = $json['documents'] ?? (isset($json['doc_type']) ? [$json] : []);
+        $docs = array_values(array_filter((array)($json['documents'] ?? (isset($json['doc_type']) ? [$json] : [])), 'is_array'));
+        if ($category === 'purchase_register') {
+            $docs = array_values(array_filter($docs, fn($d) => ($d['doc_type'] ?? '') === 'purchase_register'));
+        }
         if (!$docs) {
-            DB::exec("UPDATE documents SET status = 'failed', error = 'Could not read this document' WHERE id = ?", [$id]);
+            DB::exec("UPDATE documents SET status = 'failed', error = ? WHERE id = ?", ['Try a clearer file or enter the figures by hand.', $id]);
+            return self::get($id);
+        }
+        if (($res['model']['kind'] ?? '') === 'scripted' && ($docs[0]['doc_type'] ?? '') === 'unknown') {
+            DB::exec("UPDATE documents SET status = 'failed', error = ? WHERE id = ?",
+                ['Ask the owner to connect AI for document reading, or enter the figures by hand.', $id]);
             return self::get($id);
         }
         return DB::tx(fn() => self::saveRead($doc, $docs, $res['model']['label'] ?? null));
+    }
+
+    private static function startReading(int $id, string $status): bool
+    {
+        // Reclaim interrupted processing after the PHP-FPM request timeout has passed.
+        return DB::exec("UPDATE documents SET status = 'reading', reading_started_at = now(), error = NULL
+            WHERE id = ? AND status = ? AND (status <> 'reading' OR reading_started_at IS NULL OR reading_started_at < now() - interval '6 minutes')",
+            [$id, $status]) > 0;
+    }
+
+    private static function uploadCategory(?string $category): ?string
+    {
+        if ($category !== null && !in_array($category, self::UPLOAD_CATEGORIES, true)) {
+            throw new HttpError('Choose the type of document before uploading it.', 422);
+        }
+        return $category;
     }
 
     private static function saveRead(array $doc, array $docs, ?string $model): array
@@ -151,14 +257,16 @@ TXT;
         $first = true;
         $pages = [];
         foreach ($docs as $i => $d) {
-            $fields = self::redact(self::normalise((array)($d['fields'] ?? [])));
             $type = in_array($d['doc_type'] ?? '', self::DOC_TYPES, true) ? $d['doc_type'] : 'other';
+            $fields = self::redact($type === 'purchase_register'
+                ? ['rows' => Drafts::registerRows((array)($d['fields']['rows'] ?? []))]
+                : self::normalise((array)($d['fields'] ?? [])));
             if ($first && count($docs) === 1) {
                 DB::exec("UPDATE documents SET doc_type = ?, fields = ?, confidence = ?, status = 'read', error = NULL WHERE id = ?",
                     [$type, json_encode($fields, JSON_UNESCAPED_UNICODE), (float)($d['confidence'] ?? 0.8), $id]);
                 $targetId = $id;
             } else {
-                if ($first) DB::exec("UPDATE documents SET status = 'read', doc_type = 'other', fields = NULL, match_status = NULL, match_reason = NULL WHERE id = ?", [$id]);
+                    if ($first) DB::exec("UPDATE documents SET status = 'read', doc_type = 'other', fields = NULL, error = NULL, match_status = NULL, match_reason = NULL WHERE id = ?", [$id]);
                 $page = (int)($d['page'] ?? $i + 1);
                 $targetId = DB::value('SELECT id FROM documents WHERE parent_id = ? AND page_no = ?', [$id, $page]);
                 $row = ['doc_type' => $type, 'status' => 'read', 'fields' => $fields, 'confidence' => (float)($d['confidence'] ?? 0.8)];
@@ -178,6 +286,7 @@ TXT;
         usort($pages, fn($a, $b) => ($priority[$a['type']] ?? 2) <=> ($priority[$b['type']] ?? 2));
         $touched = [];
         foreach ($pages as $page) {
+            if ($page['type'] === 'purchase_register') continue;
             $loadId = self::matchRead($page['id']);
             if ($loadId) {
                 $touched[$loadId] = true;
@@ -195,7 +304,7 @@ TXT;
         return DB::tx(function () use ($id) {
             $doc = DB::one('SELECT id, load_id, po_id, doc_type, fields, status FROM documents WHERE id = ? FOR UPDATE', [$id])
                 ?? throw new HttpError('Document not found', 404);
-            if ($doc['status'] !== 'read' || $doc['fields'] === null) return null;
+            if ($doc['status'] !== 'read' || $doc['fields'] === null || $doc['doc_type'] === 'purchase_register') return null;
             if ($doc['load_id']) {
                 $load = DB::one('SELECT id, po_id FROM loads WHERE id = ? FOR UPDATE', [$doc['load_id']]);
                 self::link($id, (int)$load['po_id'], (int)$load['id'], 'auto');
@@ -346,12 +455,21 @@ TXT;
         return $f;
     }
 
-    /** Aadhaar never stored; bank account kept as last 4 only. */
+    /** Remove Aadhaar and PAN and mask bank account numbers in extracted fields. */
     private static function redact(array $f): array
     {
-        unset($f['aadhaar'], $f['aadhaar_no']);
-        foreach (['bank_account', 'account_no', 'acct_no'] as $k) if (!empty($f[$k])) $f[$k] = 'XXXX' . substr(preg_replace('/\D/', '', (string)$f[$k]), -4);
-        array_walk_recursive($f, function (&$v) { if (is_string($v)) $v = preg_replace('/\b\d{4}\s?\d{4}\s?\d{4}\b/', 'XXXX XXXX XXXX', $v); });
+        foreach ($f as $key => &$value) {
+            if (is_string($key) && preg_match('/aadhaar|aadhar|^pan(?:_|$)|_pan$/i', $key)) {
+                unset($f[$key]);
+            } elseif (is_string($key) && preg_match('/account_(?:no|number)|bank_account|acct_no/i', $key)) {
+                $value = is_scalar($value) ? 'XXXX' . substr(preg_replace('/\D/', '', (string)$value), -4) : null;
+            } elseif (is_array($value)) {
+                $value = self::redact($value);
+            } elseif (is_string($value)) {
+                $value = preg_replace('/\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b|\b[A-Z]{5}\d{4}[A-Z]\b/i', '[redacted]', $value);
+                $value = preg_replace('/\b((?:bank\s+)?account(?:\s+(?:number|no\.?))?|a\/c)\s*[:#-]?\s*(?:\d[ -]?){9,18}\b/i', '$1 [redacted]', $value);
+            }
+        }
         return $f;
     }
 
@@ -376,7 +494,20 @@ For bills and proformas, also include seller, seller_gstin, broker and grade whe
 - bank_page: holder, bank, ifsc, account_no
 - material_report: date, bill_no, party, material_from, vehicle_no, origin_kg, theni_kg, mesh6_g, mesh4_g, mesh_size_alt, moisture_pct, quality_notes, outturn_min, outturn_max
   Keep both sample weights. When the printed 4-mesh size is struck out or changed, put the size actually used (e.g. 5) in mesh_size_alt and keep that row's weight in mesh4_g.
-- settlement_sheet / purchase_register / other: key figures you can read
+- purchase_register: fields.rows, one row per handwritten entry, with date (YYYY-MM-DD), delivery_time, payment_time,
+  party, commodity, grade, rate, rate_unit, qty, qty_unit, broker, cancelled (true for struck-through entries).
+- settlement_sheet / other: key figures you can read
 Numbers without commas. Never return Aadhaar numbers. Leave out what you cannot read; do not guess.
+TXT;
+
+    private const REGISTER_PROMPT = <<<TXT
+Read the handwritten daily purchase register for a dal mill. The handwriting may be in English or Tamil.
+Return only JSON with this shape: {"documents":[{"page":1,"doc_type":"purchase_register","confidence":0.0,
+"fields":{"rows":[{"date":"YYYY-MM-DD","delivery_time":"","payment_time":"","party":"","commodity":"","grade":"",
+"rate":null,"rate_unit":null,"qty":null,"qty_unit":null,"broker":"","cancelled":false}]}}]}.
+Include each entry in row order, including struck-through entries. Mark cancelled true if the entry is struck through.
+Use the date shown above a group for its entries. Copy the delivery and payment timing words as written.
+For units use kg, qtl or mt for rates, and kg, qtl, ton, box or bag for quantities; preserve other units as written.
+Keep the quantity and rate numbers as written. Omit unreadable fields and do not infer private identity numbers.
 TXT;
 }

@@ -12,6 +12,7 @@ import Dashboard from '@/pages/Dashboard'
 const NeedsYou = lazy(() => import('@/pages/NeedsYou'))
 const Deals = lazy(() => import('@/pages/purchase/Deals'))
 const DealForm = lazy(() => import('@/pages/purchase/DealForm'))
+const DealCapture = lazy(() => import('@/pages/purchase/DealCapture'))
 const DealDetail = lazy(() => import('@/pages/purchase/DealDetail'))
 const Lorries = lazy(() => import('@/pages/purchase/Lorries'))
 const LorryDetail = lazy(() => import('@/pages/purchase/LorryDetail'))
@@ -59,6 +60,8 @@ function Gate() {
           <Route path="needs-you" element={<NeedsYou />} />
           <Route path="purchase/deals" element={<Deals />} />
           <Route path="purchase/deals/new" element={<DealForm />} />
+          <Route path="purchase/deals/capture/:kind" element={<DealCapture />} />
+          <Route path="purchase/deals/:id/edit" element={<DealForm />} />
           <Route path="purchase/deals/:id" element={<DealDetail />} />
           <Route path="purchase/lorries" element={<Lorries />} />
           <Route path="purchase/lorries/:id" element={<LorryDetail />} />

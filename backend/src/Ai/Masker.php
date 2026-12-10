@@ -15,8 +15,9 @@ final class Masker
     private array $toReal = [];    // token => real
     private static ?array $parties = null;
 
-    public function __construct(private int $conversationId)
+    public function __construct(private ?int $conversationId)
     {
+        if ($conversationId === null) return;
         foreach (DB::all('SELECT token, kind, real_value FROM ai_mask_map WHERE conversation_id = ?', [$conversationId]) as $r) {
             $this->toToken[$r['kind'] . '|' . $r['real_value']] = $r['token'];
             $this->toReal[$r['token']] = $r['real_value'];
@@ -74,7 +75,9 @@ final class Masker
         if (isset($this->toToken[$key])) return $this->toToken[$key];
         $n = 1 + count(array_filter(array_keys($this->toReal), fn($t) => str_starts_with($t, $kind . '_')));
         $token = sprintf('%s_%02d', $kind, $n);
-        DB::exec('INSERT INTO ai_mask_map (conversation_id, token, kind, real_value) VALUES (?,?,?,?) ON CONFLICT DO NOTHING', [$this->conversationId, $token, $kind, $real]);
+        if ($this->conversationId !== null) {
+            DB::exec('INSERT INTO ai_mask_map (conversation_id, token, kind, real_value) VALUES (?,?,?,?) ON CONFLICT DO NOTHING', [$this->conversationId, $token, $kind, $real]);
+        }
         $this->toToken[$key] = $token;
         $this->toReal[$token] = $real;
         return $token;

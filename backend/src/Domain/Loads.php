@@ -58,7 +58,7 @@ final class Loads
     public static function get(int $id): array
     {
         $l = self::row($id);
-        $l['documents'] = DB::all('SELECT id, doc_type, original_name, mime, status, fields, confidence, page_no, created_at FROM documents WHERE load_id = ? ORDER BY id', [$id]);
+        $l['documents'] = DB::all('SELECT id, doc_type, original_name, mime, status, error, fields, confidence, page_no, created_at FROM documents WHERE load_id = ? ORDER BY id', [$id]);
         foreach ($l['documents'] as &$d) $d['fields'] = $d['fields'] ? json_decode($d['fields'], true) : null;
         $l['checks'] = DB::all('SELECT check_key, found, result, detail FROM cross_checks WHERE load_id = ? ORDER BY id', [$id]);
         foreach ($l['checks'] as &$c) $c['detail'] = $c['detail'] ? json_decode($c['detail'], true) : null;

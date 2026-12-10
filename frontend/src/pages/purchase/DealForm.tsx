@@ -1,24 +1,40 @@
 import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
 import { inr } from '@/lib/format'
 import { ShoppingCart, Wheat, HandCoins } from 'lucide-react'
-import { Choice, Field } from '@/components/page'
+import { Choice, Field, ErrorBox } from '@/components/page'
+import { useAuth } from '@/contexts/Auth'
 import { RecordFormPage, FormSectionCard } from '@/components/shared/RecordFormPage'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
-import { BusyLabel } from '@/components/ui/loader'
+import { BusyLabel, SectionLoader } from '@/components/ui/loader'
 
 const PER = { kg: 1, qtl: 100, mt: 1000 } as Record<string, number>
 
 export default function DealForm() {
+  const { id } = useParams()
+  const { seesMoney } = useAuth()
+  const draft = useApi<Record<string, any>>(id && seesMoney ? `/purchase/deals/${id}` : null)
+  if (!seesMoney) return <ErrorBox>Ask the accounts team to edit purchase deals.</ErrorBox>
+  if (!id) return <DealEditor />
+  if (draft.error) return <ErrorBox>{draft.error}</ErrorBox>
+  if (!draft.data || String(draft.data.id) !== id) return <SectionLoader label="Loading draft deal" />
+  if (draft.data.status !== 'draft' || !draft.data.capture_document_id) return <ErrorBox>Choose a captured draft deal to edit.</ErrorBox>
+  return <DealEditor key={id} draft={draft.data} />
+}
+
+function DealEditor({ draft }: { draft?: Record<string, any> }) {
   const nav = useNavigate()
   const parties = useApi<any[]>('/masters/ledgers')
   const items = useApi<any[]>('/masters/items')
-  const [f, setF] = useState<Record<string, any>>({ rate_unit: 'kg', delivery_place: 'theni', payment_terms: 'advance', cd_percent: '0', order_date: new Date().toISOString().slice(0, 10) })
+  const [f, setF] = useState<Record<string, any>>(draft
+    ? Object.fromEntries(['party_ledger_id', 'broker_ledger_id', 'item_id', 'order_date', 'qty_kg', 'rate_input', 'rate_unit', 'payment_terms',
+      'credit_days', 'delivery_place', 'spot_location', 'delivery_from', 'delivery_to', 'cd_percent', 'note'].map((key) => [key, draft[key] ?? '']))
+    : { rate_unit: 'kg', delivery_place: 'theni', payment_terms: 'advance', cd_percent: '0', order_date: new Date().toISOString().slice(0, 10) })
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   const set = (k: string) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => setF((p) => ({ ...p, [k]: e.target.value }))
@@ -30,16 +46,17 @@ export default function DealForm() {
     e.preventDefault(); setBusy(true); setErr(null)
     try {
       const body = { ...f, party_ledger_id: Number(f.party_ledger_id), item_id: Number(f.item_id), broker_ledger_id: f.broker_ledger_id ? Number(f.broker_ledger_id) : null,
-        qty_kg: Number(f.qty_kg), rate_input: Number(f.rate_input), cd_percent: Number(f.cd_percent || 0), source: 'form' }
-      const po = await api<any>('/purchase/deals', { body })
+        qty_kg: Number(f.qty_kg), rate_input: Number(f.rate_input), cd_percent: draft && f.cd_percent === '' ? null : Number(f.cd_percent || 0), source: 'form' }
+      const po = await api<any>(draft ? `/purchase/deals/${draft.id}` : '/purchase/deals', { method: draft ? 'PUT' : 'POST', body })
       toast.success(`Saved - Ref ${po.ref_no}`)
-      nav(`/purchase/deals/${po.id}`)
+      nav(`/purchase/deals/${po.id}${draft ? '?tab=checklist' : ''}`)
     } catch (x: any) { setErr(x.message) } finally { setBusy(false) }
   }
   const setV = (k: string) => (v: string) => setF((p) => ({ ...p, [k]: v }))
   return (
-    <RecordFormPage icon={ShoppingCart} title="New purchase deal" backLabel="Purchase deals" onBack={() => nav('/purchase/deals')}
-      description="Tip: you can also just tell Kynetropo Agent, e.g. “Mach Impex 120 ton FAQ urad 90.50 spot advance broker SMI”.">
+    <RecordFormPage icon={ShoppingCart} title={draft ? `Edit draft Ref ${draft.ref_no}` : 'New purchase deal'} backLabel="Purchase deals"
+      onBack={() => nav(draft ? `/purchase/deals/${draft.id}?tab=checklist` : '/purchase/deals')}
+      description={draft ? undefined : 'You can also start a deal from a call recording on the Purchase deals page.'}>
       <form onSubmit={save} className="space-y-5">
         <FormSectionCard icon={Wheat} title="Deal" description="Who we buy from, what, how much and at what rate.">
           <div className="grid gap-4 md:grid-cols-2">
@@ -49,7 +66,7 @@ export default function DealForm() {
             <Field label="Commodity" required>
               <Choice value={f.item_id ?? ''} onChange={setV('item_id')} placeholder="Choose item…" options={(items.data ?? []).filter((i) => i.kind === 'raw').map((i) => ({ value: i.id, label: i.name }))} />
             </Field>
-            <Field label="Deal date"><Input type="date" value={f.order_date} onChange={set('order_date')} /></Field>
+            <Field label="Deal date"><Input type="date" required value={f.order_date} onChange={set('order_date')} /></Field>
             <Field label="Quantity (kg)" required hint={f.qty_kg ? `${(Number(f.qty_kg) / 1000).toLocaleString('en-IN')} t · ${Math.round(Number(f.qty_kg) / 50).toLocaleString('en-IN')} bags of 50 kg` : undefined}>
               <Input inputMode="decimal" value={f.qty_kg ?? ''} onChange={set('qty_kg')} placeholder="120000" required />
             </Field>
@@ -69,6 +86,10 @@ export default function DealForm() {
               <Choice value={f.delivery_place} onChange={setV('delivery_place')} options={[{ value: 'theni', label: 'Theni delivery (supplier pays freight)' }, { value: 'spot', label: 'Spot (we pay freight)' }]} />
             </Field>
             {f.delivery_place === 'spot' && <Field label="Spot location"><Input value={f.spot_location ?? ''} onChange={set('spot_location')} placeholder="Chennai camp" /></Field>}
+            {draft && <>
+              <Field label="Deliver from"><Input type="date" value={f.delivery_from ?? ''} onChange={set('delivery_from')} /></Field>
+              <Field label="Deliver by"><Input type="date" value={f.delivery_to ?? ''} onChange={set('delivery_to')} /></Field>
+            </>}
             <Field label="Cash discount %"><Input inputMode="decimal" value={f.cd_percent} onChange={set('cd_percent')} /></Field>
             <Field label="Broker">
               <Choice value={f.broker_ledger_id ?? ''} onChange={setV('broker_ledger_id')} placeholder="No broker" options={brokers.map((p) => ({ value: p.id, label: p.name }))} />
@@ -77,7 +98,7 @@ export default function DealForm() {
           </div>
         </FormSectionCard>
         {err && <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{err}</p>}
-        <div data-form-actions="" className="flex justify-end gap-2"><Button type="button" variant="outline" onClick={() => nav(-1)}>Cancel</Button><Button type="submit" disabled={busy || !f.party_ledger_id || !f.item_id}><BusyLabel busy={busy}>Save deal</BusyLabel></Button></div>
+        <div data-form-actions="" className="flex justify-end gap-2"><Button type="button" variant="outline" onClick={() => nav(-1)}>Cancel</Button><Button type="submit" disabled={busy || !f.party_ledger_id || !f.item_id}><BusyLabel busy={busy}>{draft ? 'Save draft' : 'Save deal'}</BusyLabel></Button></div>
       </form>
     </RecordFormPage>
   )

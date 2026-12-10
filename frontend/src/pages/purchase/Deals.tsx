@@ -1,5 +1,5 @@
 import { useNavigate } from 'react-router-dom'
-import { Plus, User } from 'lucide-react'
+import { FileText, Mic, Plus, User } from 'lucide-react'
 import { useApi } from '@/lib/useApi'
 import { useAuth } from '@/contexts/Auth'
 import { date, inr, tonnes } from '@/lib/format'
@@ -52,7 +52,11 @@ export default function Deals() {
     <Page>
       <PageHeader title="Purchase deals" sub="Track posted and pending lorries by deal."
         ask="Show open deals and what is pending on each"
-        actions={seesMoney && <Button onClick={() => nav('/purchase/deals/new')}><Plus className="h-4 w-4" />New deal <kbd className="ml-1 rounded bg-white/20 px-1 text-[10px]">F9</kbd></Button>} />
+        actions={seesMoney && <>
+          <Button variant="outline" onClick={() => nav('/purchase/deals/capture/call')}><Mic className="h-4 w-4" />New deal from a call</Button>
+          <Button variant="outline" onClick={() => nav('/purchase/deals/capture/register')}><FileText className="h-4 w-4" />Review purchase register</Button>
+          <Button onClick={() => nav('/purchase/deals/new')}><Plus className="h-4 w-4" />New deal <kbd className="ml-1 rounded bg-white/20 px-1 text-[10px]">F9</kbd></Button>
+        </>} />
       {q.error ? <ErrorBox>{q.error}</ErrorBox> : (
         <div>
           <ListTabs ariaLabel="Deal status" value={list.filters.status ?? ''} onValueChange={(v) => list.setFilter('status', v)}
