@@ -39,7 +39,9 @@ export default function VoucherDetail() {
   const [busy, setBusy] = useState<string | null>(null)
   const [cancelBlock, setCancelBlock] = useState<{ message: string; link: string } | null>(null)
   const cancel = async () => {
-    if (!confirm('Cancel this voucher? It stays in the books marked cancelled, and its entries and stock are reversed. This cannot be undone.')) return
+    if (!confirm(q.data?.dispatch_id
+      ? 'Cancel this invoice? The dispatch will be ready to invoice again.'
+      : 'Cancel this voucher? It stays in the books marked cancelled, and its entries and stock are reversed. This cannot be undone.')) return
     setBusy('cancel')
     setCancelBlock(null)
     try {
@@ -74,6 +76,8 @@ export default function VoucherDetail() {
               { icon: User, label: 'Party', value: v.party ?? '' },
               { icon: v.ref_no ? ShoppingCart : Truck, label: v.ref_no ? 'Deal' : 'Lorry', value: v.ref_no ? `Ref ${v.ref_no}` : (v.vehicle_no ?? ''),
                 href: v.po_id ? `/purchase/deals/${v.po_id}?tab=clearance` : undefined },
+              ...(v.dispatch_order_id ? [{ icon: Truck, label: 'Dispatch', value: 'Open dispatch',
+                href: `/sales/orders/${v.dispatch_order_id}?tab=dispatches#dispatch-${v.dispatch_id}` }] : []),
               ...(v.base_type === 'Payment' && v.party ? [{ icon: IndianRupee, label: 'Payment kind', value: paymentKind }] : []),
               { icon: Waypoints, label: 'Entered via', value: words(v.via) },
             ]}
@@ -83,9 +87,9 @@ export default function VoucherDetail() {
               {v.base_type === 'Sales' && v.party_email && v.status === 'active' && <Button variant="outline" onClick={email} disabled={!!busy}><BusyLabel busy={busy === 'email'}><Mail className="h-4 w-4" />Email</BusyLabel></Button>}
               {v.status === 'active' && <Button variant="outline" className="text-destructive" onClick={cancel} disabled={!!busy}><BusyLabel busy={busy === 'cancel'}><Ban className="h-4 w-4" />Cancel</BusyLabel></Button>}
             </>} />
-          {cancelBlock && <Section title="Cancel lorry posting">
+          {cancelBlock && <Section title="Cancel linked posting">
             <p className="text-sm">{cancelBlock.message}</p>
-            <Link className="mt-2 inline-block text-sm font-medium text-primary hover:underline" to={cancelBlock.link}>Open lorry</Link>
+            <Link className="mt-2 inline-block text-sm font-medium text-primary hover:underline" to={cancelBlock.link}>Open linked record</Link>
           </Section>}
           <DetailStats>
             <Stat label="Amount" value={inr(dr, 2)} icon={IndianRupee} />
@@ -96,7 +100,7 @@ export default function VoucherDetail() {
           <RecordTabs value={tab} onChange={setTab} tabs={[
             { value: 'entries', label: 'Entries', icon: BookOpen, count: v.entries.length },
             { value: 'items', label: 'Items', icon: Package, count: v.lines.length, hidden: !v.lines.length },
-            { value: 'stock', label: 'Stock moved', icon: Boxes, count: v.moves.length, hidden: !v.moves.length },
+            { value: 'stock', label: 'Stock moved', icon: Boxes, count: v.delivery_note_id ? undefined : v.moves.length, hidden: !v.moves.length && !v.delivery_note_id },
             { value: 'activity', label: 'Activity', icon: History },
           ]}>
             {tab === 'entries' && (
@@ -128,7 +132,9 @@ export default function VoucherDetail() {
             )}
             {tab === 'stock' && (
               <Section title="Stock moved" flush>
-                <Table head={['Item', 'Godown', 'Stage', 'In / out', 'Bags', 'Kg', 'Value']}>
+                {v.delivery_note_id ? <p className="px-4 py-3 text-sm">Stock was issued on the{' '}
+                  <Link className="font-medium text-primary hover:underline" to={`/vouchers/${v.delivery_note_id}?tab=stock`}>Delivery Note</Link>.
+                </p> : <Table head={['Item', 'Godown', 'Stage', 'In / out', 'Bags', 'Kg', 'Value']}>
                   {v.moves.map((m: any) => (
                     <tr key={m.id} className="cursor-pointer hover:bg-muted/40" onClick={() => nav(`/inventory/items/${m.item_id}`)}>
                       <td className={cn(td, 'font-medium')}>{m.item}</td><td className={td}>{m.godown}</td><td className={cn(td, 'capitalize')}>{m.state === 'wip' ? 'In milling' : m.state}</td>
@@ -136,7 +142,7 @@ export default function VoucherDetail() {
                       <td className={tdNum}>{num(m.bags, 1)}</td><td className={tdNum}>{num(m.kg)}</td><td className={tdNum}>{inr(m.value)}</td>
                     </tr>
                   ))}
-                </Table>
+                </Table>}
               </Section>
             )}
             {tab === 'activity' && <ActivityTab entity="voucher" id={v.id} />}

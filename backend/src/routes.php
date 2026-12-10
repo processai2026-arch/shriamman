@@ -20,6 +20,7 @@ use App\Domain\Books;
 use App\Domain\Claims;
 use App\Domain\Loads;
 use App\Domain\Purchase;
+use App\Domain\SalesOrders;
 use App\Domain\Settlement;
 use App\Domain\Stock;
 use App\Domain\StockCounts;
@@ -27,6 +28,10 @@ use App\Domain\StockCounts;
 const OWNER = ['owner'];
 const MONEY = ['manager', 'accountant'];
 const PURCHASE_ROLES = ['manager', 'accountant', 'mill', 'store'];
+const ACCOUNT_ROLES = ['manager', 'accountant', 'mill', 'store', 'sales'];
+const SALES_ROLES = ['sales', 'manager', 'accountant'];
+const ORDER_ROLES = ['sales', 'store', 'manager', 'accountant'];
+const DISPATCH_ROLES = ['store', 'manager', 'accountant'];
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
 $router->get('/health', fn() => Response::json(['ok' => true, 'db' => (bool)DB::value('SELECT 1'), 'time' => date('c')]), []);
@@ -64,7 +69,7 @@ $router->post('/auth/password', function () {
     Audit::log('password_change', 'user', (int)$u['id'], null, null, 'screen');
     $u = DB::one('SELECT * FROM users WHERE id = ?', [$u['id']]);
     Response::json(['access' => Auth::issue($u), 'refresh' => Auth::issue($u, 'refresh')]);
-});
+}, ACCOUNT_ROLES);
 
 $router->post('/auth/refresh', function () {
     $p = Auth::verify((string)(Request::body()['refresh'] ?? ''));
@@ -74,7 +79,7 @@ $router->post('/auth/refresh', function () {
     Response::json(['access' => Auth::issue($u), 'refresh' => Auth::issue($u, 'refresh')]);
 }, []);
 
-$router->get('/me', fn() => Response::json(Auth::user() + ['file_token' => Auth::issue(Auth::user(), 'file'), 'company' => DB::one('SELECT name, address, gstin, pan, state_name, state_code, phone, email FROM company WHERE id = 1')]));
+$router->get('/me', fn() => Response::json(Auth::user() + ['file_token' => Auth::issue(Auth::user(), 'file'), 'company' => DB::one('SELECT name, address, gstin, pan, state_name, state_code, phone, email FROM company WHERE id = 1')]), ACCOUNT_ROLES);
 
 // ── Dashboard ────────────────────────────────────────────────────────────────
 $router->get('/dashboard', function () {
@@ -361,9 +366,11 @@ $router->get('/vouchers', function () {
                              WHERE v.voucher_date BETWEEN ? AND ? ORDER BY v.voucher_date DESC, v.id DESC LIMIT 500", [$from, $to]));
 }, MONEY);
 $router->get('/vouchers/{id}', function ($p) {
-    $v = DB::one('SELECT v.*, t.name AS type, t.base_type, l.name AS party, l.gstin AS party_gstin, l.address AS party_address, l.state_name AS party_state, l.email AS party_email, p.ref_no
+    $v = DB::one('SELECT v.*, t.name AS type, t.base_type, l.name AS party, l.gstin AS party_gstin, l.address AS party_address, l.state_name AS party_state, l.email AS party_email,
+                        p.ref_no, d.order_id AS dispatch_order_id, d.stock_voucher_id AS delivery_note_id
                     FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id LEFT JOIN ledgers l ON l.id = v.party_ledger_id
-                    LEFT JOIN purchase_orders p ON p.id = v.po_id WHERE v.id = ?', [(int)$p['id']]) ?? throw new HttpError('Not found', 404);
+                    LEFT JOIN purchase_orders p ON p.id = v.po_id LEFT JOIN dispatches d ON d.id = v.dispatch_id
+                    WHERE v.id = ?', [(int)$p['id']]) ?? throw new HttpError('Not found', 404);
     $v['entries'] = DB::all('SELECT e.*, l.name AS ledger FROM voucher_entries e JOIN ledgers l ON l.id = e.ledger_id WHERE voucher_id = ? ORDER BY sort', [(int)$p['id']]);
     $v['moves'] = DB::all('SELECT m.*, i.name AS item, g.name AS godown FROM stock_moves m JOIN stock_items i ON i.id = m.item_id JOIN godowns g ON g.id = m.godown_id WHERE voucher_id = ?', [(int)$p['id']]);
     $v['lines'] = DB::all('SELECT s.*, i.name AS item, i.pack_kg FROM sales_lines s JOIN stock_items i ON i.id = s.item_id WHERE s.voucher_id = ? ORDER BY s.sort', [(int)$p['id']]);
@@ -580,6 +587,21 @@ $router->post('/wallet/topup', function () {
 }, ['super_admin']);
 
 // ── Sales ────────────────────────────────────────────────────────────────────
+$router->get('/sales/customers', fn() => Response::json(SalesOrders::customers()), SALES_ROLES);
+$router->put('/sales/customers/{id}/credit', fn($p) => Response::json(SalesOrders::setCreditTerms((int)$p['id'], Request::body())), MONEY);
+$router->get('/sales/stock', fn() => Response::json(SalesOrders::stock()), ORDER_ROLES);
+$router->get('/sales/orders', fn() => Response::json(SalesOrders::list()), ORDER_ROLES);
+$router->post('/sales/orders', fn() => Response::json(SalesOrders::save(null, Request::body()), 201), SALES_ROLES);
+$router->get('/sales/orders/{id}', fn($p) => Response::json(SalesOrders::detail((int)$p['id'])), ORDER_ROLES);
+$router->put('/sales/orders/{id}', fn($p) => Response::json(SalesOrders::save((int)$p['id'], Request::body())), SALES_ROLES);
+$router->post('/sales/orders/{id}/confirm', fn($p) => Response::json(SalesOrders::confirm((int)$p['id'])), ['manager']);
+$router->post('/sales/orders/{id}/cancel', fn($p) => Response::json(SalesOrders::cancelOrder((int)$p['id'])), ['manager']);
+$router->get('/sales/dispatches', fn() => Response::json(SalesOrders::dispatches()), DISPATCH_ROLES);
+$router->post('/sales/orders/{id}/dispatches', fn($p) => Response::json(SalesOrders::load((int)$p['id'], Request::body()), 201), ['store']);
+$router->post('/sales/dispatches/{id}/cancel', fn($p) => Response::json(SalesOrders::cancelDispatch((int)$p['id'])), ['store']);
+$router->get('/sales/dispatches/{id}/invoice', fn($p) => Response::json(SalesOrders::invoiceDraft((int)$p['id'])), MONEY);
+$router->get('/sales/visits', fn() => Response::json(SalesOrders::visits()), SALES_ROLES);
+$router->post('/sales/visits', fn() => Response::json(SalesOrders::recordVisit(Request::body()), 201), SALES_ROLES);
 $router->get('/sales/invoices', function () {
     $from = V::date(['d' => Request::query('from')], 'd', false) ?? date('Y-m-01'); $to = V::date(['d' => Request::query('to')], 'd', false) ?? date('Y-m-d');
     Response::json(\App\Domain\Sales::list($from, $to));
@@ -696,12 +718,13 @@ $router->put('/rules/{key}', function ($p) {
     Audit::log('update', 'rule', null, ['key' => $p['key'], 'value' => $before['value']], ['value' => $v]);
     Response::json(['ok' => true]);
 }, OWNER);
-$router->get('/notifications', fn() => Response::json(DB::all('SELECT * FROM notifications WHERE (user_id = ? OR role = ?) ORDER BY id DESC LIMIT 50', [Auth::id(), Auth::user()['role']])));
+$router->get('/notifications', fn() => Response::json(DB::all('SELECT * FROM notifications WHERE (user_id = ? OR role = ?) ORDER BY id DESC LIMIT 50', [Auth::id(), Auth::user()['role']])), ACCOUNT_ROLES);
 $router->post('/notifications/read', function () {
     DB::exec('UPDATE notifications SET read_at = now() WHERE read_at IS NULL AND (user_id = ? OR role = ?)', [Auth::id(), Auth::user()['role']]);
     Response::json(['ok' => true]);
-});
+}, ACCOUNT_ROLES);
 // What happened to one record, newest first: the Activity tab of its page.
+$router->get('/audit/sales_order/{id}', fn($p) => Response::json(SalesOrders::activity((int)$p['id'])), ORDER_ROLES);
 $router->get('/audit/{entity}/{id}', function ($p) {
     $entity = V::oneOf($p, 'entity', ['purchase_order', 'load', 'voucher', 'milling_batch', 'ledger', 'stock_item']);
     Response::json(DB::all('SELECT a.id, a.at, a.via, a.action, a.note, u.name AS user_name FROM audit_log a LEFT JOIN users u ON u.id = a.user_id

@@ -15,7 +15,7 @@ use App\Core\DB;
 
 [, $login, $name, $role, $file] = array_pad($argv, 5, null);
 if (!$login || !$name || !$role || !$file) { fwrite(STDERR, "Usage: php scripts/create_user.php <login> \"<name>\" <role> <password-file>\n"); exit(2); }
-if (!in_array($role, ['owner', 'manager', 'accountant', 'mill', 'store'], true)) { fwrite(STDERR, "Unknown role $role\n"); exit(2); }
+if (!in_array($role, ['owner', 'manager', 'accountant', 'mill', 'store', 'sales'], true)) { fwrite(STDERR, "Unknown role $role\n"); exit(2); }
 if (!preg_match('/^[a-z0-9._-]{3,40}$/i', $login)) { fwrite(STDERR, "Login: 3-40 letters, digits, dot, dash or underscore\n"); exit(2); }
 if (DB::value('SELECT 1 FROM users WHERE lower(login) = lower(?)', [$login])) { fwrite(STDERR, "Login $login already exists\n"); exit(1); }
 if (file_exists($file)) { fwrite(STDERR, "$file already exists; choose a new file\n"); exit(1); }

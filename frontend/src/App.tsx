@@ -46,15 +46,44 @@ const ImportExport = lazy(() => import('@/pages/settings/ImportExport'))
 const VoucherPrint = lazy(() => import('@/pages/accounts/VoucherPrint'))
 const Sales = lazy(() => import('@/pages/sales/Sales'))
 const InvoiceForm = lazy(() => import('@/pages/sales/InvoiceForm'))
+const Orders = lazy(() => import('@/pages/sales/Orders'))
+const OrderDetail = lazy(() => import('@/pages/sales/OrderDetail'))
+const OrderForm = lazy(() => import('@/pages/sales/OrderForm'))
+const Dispatch = lazy(() => import('@/pages/sales/Dispatch'))
+const Visits = lazy(() => import('@/pages/sales/Visits'))
 
 function Gate() {
-  const { me, ready } = useAuth()
+  const { me, ready, seesMoney } = useAuth()
   if (!ready) return <PageLoader fullScreen />
   if (!me) return <Routes><Route path="*" element={<Login />} /></Routes>
+  const fieldSales = me.role === 'sales'
+  const salesOffice = fieldSales || seesMoney
+  const dispatch = me.role === 'store' || seesMoney
+  const home = fieldSales ? '/sales/orders' : '/'
   return (
     <Routes>
-        <Route path="vouchers/:id/print" element={<Suspense fallback={<PageLoader fullScreen />}><VoucherPrint /></Suspense>} />
+        {seesMoney && <Route path="vouchers/:id/print" element={<Suspense fallback={<PageLoader fullScreen />}><VoucherPrint /></Suspense>} />}
         <Route element={<AppShell />}>
+          {fieldSales && <Route index element={<Navigate to={home} replace />} />}
+          {(salesOffice || dispatch) && <>
+            <Route path="sales/orders" element={<Orders />} />
+            <Route path="sales/orders/:id" element={<OrderDetail />} />
+          </>}
+          {salesOffice && <>
+            <Route path="sales/orders/new" element={<OrderForm />} />
+            <Route path="sales/orders/:id/edit" element={<OrderForm />} />
+            <Route path="sales/customers" element={<Parties key="cus" kind="customers" />} />
+            <Route path="sales/visits" element={<Visits />} />
+          </>}
+          {dispatch && <Route path="sales/dispatch" element={<Dispatch />} />}
+          {seesMoney && <>
+            <Route path="sales" element={<Sales />} />
+            <Route path="sales/dues" element={<Sales />} />
+            <Route path="sales/new" element={<InvoiceForm />} />
+            <Route path="sales/receipts" element={<VoucherList key="rc" kind="receipts" />} />
+            <Route path="sales/customers/:id" element={<Statement />} />
+          </>}
+          {!fieldSales && <>
           <Route index element={<Dashboard />} />
           <Route path="needs-you" element={<NeedsYou />} />
           <Route path="purchase/deals" element={<Deals />} />
@@ -66,12 +95,6 @@ function Gate() {
           <Route path="purchase/payments" element={<VoucherList key="sp" kind="supplier-payments" />} />
           <Route path="purchase/suppliers" element={<Parties key="sup" kind="suppliers" />} />
           <Route path="purchase/suppliers/:id" element={<Statement />} />
-          <Route path="sales" element={<Sales />} />
-          <Route path="sales/dues" element={<Sales />} />
-          <Route path="sales/new" element={<InvoiceForm />} />
-          <Route path="sales/receipts" element={<VoucherList key="rc" kind="receipts" />} />
-          <Route path="sales/customers" element={<Parties key="cus" kind="customers" />} />
-          <Route path="sales/customers/:id" element={<Statement />} />
           <Route path="stock" element={<Stock />} />
           <Route path="inventory/movement" element={<Movement />} />
           <Route path="inventory/items" element={<Items />} />
@@ -99,8 +122,8 @@ function Gate() {
           <Route path="settings/email" element={<EmailSettings />} />
           <Route path="settings/audit" element={<Audit />} />
           <Route path="settings/import-export" element={<ImportExport />} />
-          <Route path="login" element={<Navigate to="/" replace />} />
-          <Route path="*" element={<Navigate to="/" replace />} />
+          </>}
+          <Route path="*" element={<Navigate to={home} replace />} />
         </Route>
     </Routes>
   )

@@ -8,7 +8,7 @@ final class Router
     /** @var array<int, array{0:string,1:string,2:callable,3:?array}> */
     private array $routes = [];
 
-    /** $roles: null = any signed-in user, [] = public */
+    /** $roles: null = regular signed-in staff (sales requires explicit access), [] = public */
     public function add(string $method, string $path, callable $handler, ?array $roles = null): void
     {
         $pattern = '#^' . preg_replace('/\{(\w+)\}/', '(?P<$1>[^/]+)', $path) . '$#';
@@ -30,7 +30,9 @@ final class Router
             $params = array_filter($match, 'is_string', ARRAY_FILTER_USE_KEY);
             if ($roles !== []) {
                 $user = Auth::user();
-                if ($roles !== null && !in_array($user['role'], [...$roles, 'owner', 'super_admin'], true)) {
+                // Sales staff use the field sales routes and explicitly shared account routes.
+                $denied = $roles === null ? $user['role'] === 'sales' : !in_array($user['role'], [...$roles, 'owner', 'super_admin'], true);
+                if ($denied) {
                     throw new HttpError('You do not have access to this', 403);
                 }
             }
