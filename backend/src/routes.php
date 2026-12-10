@@ -10,7 +10,9 @@ use App\Ai\Documents;
 use App\Ai\Drafts;
 use App\Ai\Masker;
 use App\Ai\ModelRouter;
+use App\Ai\RazorpaySettings;
 use App\Ai\Wallet;
+use App\Ai\WalletTopups;
 use App\Core\Audit;
 use App\Core\Auth;
 use App\Core\DB;
@@ -610,13 +612,32 @@ $router->post('/ai/models', function () {
     Response::json(DB::one('SELECT * FROM ai_models WHERE id = ?', [$id]), 201);
 }, OWNER);
 
-$router->get('/wallet', fn() => Response::json(Wallet::state() + ['topups' => DB::all('SELECT * FROM wallet_topups ORDER BY id DESC LIMIT 20')]), OWNER);
+$router->get('/wallet', fn() => Response::json(WalletTopups::overview()), OWNER);
 $router->get('/wallet/usage', fn() => Response::json(Wallet::usage((int)(Request::query('days') ?? 30))), OWNER);
 $router->post('/wallet/topup', function () {
     if (Auth::user()['role'] !== 'super_admin') throw new HttpError('Manual top-ups are entered by Kynetropo', 403);
     $in = Request::body();
     Response::json(Wallet::credit(V::num($in, 'amount', true, 1), 'manual', V::str($in, 'receipt_no', true, 60)), 201);
 }, ['super_admin']);
+$router->get('/wallet/razorpay-settings', fn() => Response::json(RazorpaySettings::get()), ['super_admin']);
+$router->put('/wallet/razorpay-settings', fn() => Response::json(RazorpaySettings::save(Request::body())), ['super_admin']);
+$router->delete('/wallet/razorpay-settings', fn() => Response::json(RazorpaySettings::remove()), ['super_admin']);
+$router->post('/wallet/payment-link', fn() => Response::json((new WalletTopups())->create(Request::body()['amount'] ?? null), 201), OWNER);
+$router->get('/wallet/return', function () {
+    try {
+        $result = (new WalletTopups())->callback($_GET);
+    } catch (HttpError $e) {
+        $result = $e->status >= 500 ? 'pending' : 'unverified';
+    }
+    header('Cache-Control: no-store');
+    header('Referrer-Policy: no-referrer');
+    header('Location: /settings/wallet?payment=' . rawurlencode($result), true, 303);
+    exit;
+}, []);
+$router->post('/wallet/razorpay-webhook', function () {
+    (new WalletTopups())->webhook(Request::raw(), $_SERVER['HTTP_X_RAZORPAY_SIGNATURE'] ?? null);
+    Response::json(['ok' => true]);
+}, []);
 
 // ── Sales ────────────────────────────────────────────────────────────────────
 $router->get('/sales/customers', fn() => Response::json(SalesOrders::customers()), SALES_ROLES);
