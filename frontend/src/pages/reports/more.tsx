@@ -1,19 +1,72 @@
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { FileSpreadsheet } from 'lucide-react'
 import { useApi } from '@/lib/useApi'
 import { date, dateTime, inr, num } from '@/lib/format'
-import { Section, Stat, Table, td, tdNum, Pill } from '@/components/page'
+import { ErrorBox, Section, Stat, Table, td, tdNum, Pill } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import { saveCsv } from './views'
 
 /*
- * Reports built from the same lists the module pages use: no new endpoints, so a figure here always
- * matches the screen it came from.
+ * Reports from the module lists and the posted cost and profit figures.
  */
 
 const xl = (onClick: () => void, disabled: boolean) => <Button size="sm" variant="outline" onClick={onClick} disabled={disabled}><FileSpreadsheet className="h-4 w-4" />Excel</Button>
 const sum = (rows: any[], k: string) => rows.reduce((s, r) => s + Number(r[k] ?? 0), 0)
+
+const profitFields = [
+  ['sales', 'Taxable sales'], ['cogs', 'Cost of goods sold'], ['gross_margin', 'Gross margin'],
+  ['indirect_expenses', 'Indirect expenses'], ['net', 'Net profit'],
+] as const
+type DailyRow = { day: string } & Record<(typeof profitFields)[number][0], string>
+
+export function DailyProfit({ from, to }: { from: string; to: string }) {
+  const q = useApi<DailyRow[]>(`/reports/daily-profit?from=${from}&to=${to}`)
+  const rows = q.data ?? []
+  const labels = ['Day', ...profitFields.map(([, label]) => label)]
+  if (q.error) return <ErrorBox>{q.error}</ErrorBox>
+  return (
+    <Section title="Daily profit" flush actions={xl(() => saveCsv('daily-profit.csv', labels,
+      rows.map((r) => [r.day, ...profitFields.map(([key]) => Number(r[key]))])), !rows.length)}>
+      <Table head={labels} empty={!q.loading && !rows.length}>
+        {rows.map((r) => <tr key={r.day}>
+          <td className={cn(td, 'whitespace-nowrap')}>{date(r.day)}</td>
+          {profitFields.map(([key]) => <td key={key} className={cn(tdNum, key === 'net' && 'font-semibold')}>{inr(r[key], 2)}</td>)}
+        </tr>)}
+        {rows.length > 0 && <tr className="border-t-2 font-semibold"><td className={td}>Total</td>
+          {profitFields.map(([key]) => <td key={key} className={tdNum}>{inr(sum(rows, key), 2)}</td>)}
+        </tr>}
+      </Table>
+    </Section>
+  )
+}
+
+type BatchCost = {
+  id: number; batch_no: string; ended_at: string; lots: string; raw_cost: string; expense_value: string
+  dal_kg: string; cost_per_kg_dal: string | null; yield_pct: string; expected_dal_pct: string | null
+}
+
+export function UnitCostByBatch({ from, to }: { from: string; to: string }) {
+  const q = useApi<BatchCost[]>(`/reports/unit-cost-by-batch?from=${from}&to=${to}`)
+  const rows = q.data ?? []
+  const labels = ['Batch', 'Finished', 'Lots', 'Raw cost', 'Production expenses', 'Dal kg', 'Dal cost / kg', 'Dal yield %', 'Expected %']
+  if (q.error) return <ErrorBox>{q.error}</ErrorBox>
+  return (
+    <Section title="Unit cost by batch" flush actions={xl(() => saveCsv('unit-cost-by-batch.csv', labels,
+      rows.map((r) => [r.batch_no, r.ended_at, r.lots, Number(r.raw_cost), Number(r.expense_value), Number(r.dal_kg),
+        r.cost_per_kg_dal == null ? null : Number(r.cost_per_kg_dal), Number(r.yield_pct), r.expected_dal_pct == null ? null : Number(r.expected_dal_pct)])), !rows.length)}>
+      <Table head={labels} empty={!q.loading && !rows.length}>
+        {rows.map((r) => <tr key={r.id}>
+          <td className={cn(td, 'whitespace-nowrap')}><Link className="font-medium text-primary hover:underline" to={`/milling/${r.id}`}>{r.batch_no}</Link></td>
+          <td className={cn(td, 'whitespace-nowrap')}>{date(r.ended_at)}</td><td className={td}>{r.lots}</td>
+          <td className={tdNum}>{inr(r.raw_cost, 2)}</td><td className={tdNum}>{inr(r.expense_value, 2)}</td>
+          <td className={tdNum}>{num(r.dal_kg, 3)}</td><td className={cn(tdNum, 'font-semibold')}>{inr(r.cost_per_kg_dal, 2)}</td>
+          <td className={tdNum}>{num(r.yield_pct, 2)}%</td><td className={tdNum}>{r.expected_dal_pct == null ? '—' : `${num(r.expected_dal_pct, 2)}%`}</td>
+        </tr>)}
+      </Table>
+    </Section>
+  )
+}
 
 /** Open deals: ordered, received, still to come, and what is billed. */
 export function DealBalance() {

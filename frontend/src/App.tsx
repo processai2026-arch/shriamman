@@ -26,6 +26,8 @@ const VoucherList = lazy(() => import('@/pages/accounts/VoucherList'))
 const Parties = lazy(() => import('@/pages/accounts/Parties'))
 const Items = lazy(() => import('@/pages/stock/Items'))
 const Godowns = lazy(() => import('@/pages/stock/Godowns'))
+const StockCount = lazy(() => import('@/pages/stock/StockCount'))
+const StockCountDetail = lazy(() => import('@/pages/stock/StockCount').then((m) => ({ default: m.StockCountDetail })))
 const Movement = lazy(() => import('@/pages/stock/Movement'))
 const Repack = lazy(() => import('@/pages/stock/Repack'))
 const YieldStandards = lazy(() => import('@/pages/stock/YieldStandards'))
@@ -75,6 +77,8 @@ function Gate() {
           <Route path="inventory/items" element={<Items />} />
           <Route path="inventory/items/:id" element={<ItemDetail />} />
           <Route path="inventory/godowns" element={<Godowns />} />
+          <Route path="inventory/stock-count" element={<StockCount />} />
+          <Route path="inventory/stock-count/:id" element={<StockCountDetail />} />
           <Route path="milling" element={<Milling />} />
           <Route path="milling/:id" element={<MillingDetail />} />
           <Route path="production/repack" element={<Repack />} />

@@ -1,8 +1,9 @@
-import { useNavigate, useParams } from 'react-router-dom'
+import { useState } from 'react'
+import { Link, useParams } from 'react-router-dom'
 import { Package, Layers, Tag, Scale, Percent, Boxes, ArrowLeftRight, IdCard, History, IndianRupee, Sparkles, Warehouse } from 'lucide-react'
 import { useApi } from '@/lib/useApi'
 import { date, inr, num } from '@/lib/format'
-import { Stat, Section, Table, td, tdNum, Loadable } from '@/components/page'
+import { Stat, Section, Table, td, tdNum, Loadable, Choice, ErrorBox } from '@/components/page'
 import { askAI } from '@/components/layout/AppShell'
 import { useAuth } from '@/contexts/Auth'
 import { RecordDetailPage } from '@/components/shared/RecordDetailPage'
@@ -11,16 +12,67 @@ import { DetailStats } from '@/components/shared/DetailStats'
 import { DetailFieldGrid } from '@/components/shared/DetailFieldGrid'
 import { InlineField } from '@/components/shared/InlineField'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { RecordTabs, ActivityTab, useTab } from '@/components/record'
 import { KIND } from './Items'
 import { cn } from '@/lib/utils'
 
 const STAGE: Record<string, string> = { raw: 'Raw', wip: 'In milling', finished: 'Finished' }
 
+type LedgerRow = {
+  id: number; godown_id: number; godown: string; state: string; direction: number
+  bags: string; kg: string; voucher_date: string; voucher_no: string; type: string; party: string | null
+  running_bags: string; running_kg: string; negative_day: boolean; voucher_link: string | null
+}
+
+function ItemLedger({ id }: { id: string }) {
+  const godowns = useApi<{ id: number; name: string }[]>('/masters/godowns')
+  const [godown, setGodown] = useState('')
+  const [from, setFrom] = useState('')
+  const [to, setTo] = useState('')
+  const valid = !from || !to || from <= to
+  const params = new URLSearchParams({ godown_id: godown, from, to })
+  const q = useApi<{ opening: LedgerRow[]; moves: LedgerRow[] }>(valid ? `/stock/items/${id}/ledger?${params}` : null)
+  const opening = q.data?.opening ?? []
+  const moves = q.data?.moves ?? []
+  return (
+    <Section title="Stock ledger" flush>
+      <div className="grid gap-3 px-4 py-3 sm:grid-cols-3">
+        <label className="space-y-1 text-sm"><span>Godown</span><Choice value={godown} onChange={setGodown} options={[
+          { value: '', label: 'All godowns' }, ...(godowns.data ?? []).map((g) => ({ value: String(g.id), label: g.name })),
+        ]} /></label>
+        <label className="space-y-1 text-sm"><span>From date</span><Input type="date" value={from} onChange={(e) => setFrom(e.target.value)} /></label>
+        <label className="space-y-1 text-sm"><span>To date</span><Input type="date" value={to} min={from || undefined} onChange={(e) => setTo(e.target.value)} /></label>
+      </div>
+      {!valid ? <ErrorBox>Choose an end date on or after the start date.</ErrorBox> : q.error ? <ErrorBox>{q.error}</ErrorBox> : q.loading ? (
+        <p className="px-4 py-3 text-sm text-muted-foreground">Loading movements…</p>
+      ) : (
+        <Table head={['Date', 'Voucher', 'Party', 'Godown', 'Stage', 'Bags moved', 'Kg moved', 'Running bags', 'Running kg']} empty={!moves.length && !opening.length}>
+          {opening.map((m) => (
+            <tr key={m.godown_id} className={cn('bg-muted/35 font-medium', m.negative_day && 'bg-red-50 text-destructive')}>
+              <td className={td}>{from ? date(from) : '—'}</td><td className={td}>{m.negative_day ? 'Opening stock · Below zero' : 'Opening stock'}</td><td className={td}>—</td>
+              <td className={td}>{m.godown}</td><td className={td} colSpan={3}></td>
+              <td className={tdNum}>{num(m.running_bags, 3)}</td><td className={tdNum}>{num(m.running_kg, 3)}</td>
+            </tr>
+          ))}
+          {moves.map((m) => (
+            <tr key={m.id} className={cn('hover:bg-muted/40', m.negative_day && 'bg-red-50 text-destructive')}>
+              <td className={cn(td, 'whitespace-nowrap')}>{date(m.voucher_date)}{m.negative_day && <div className="text-xs font-medium">Below zero that day</div>}</td>
+              <td className={td}>{m.voucher_link ? <Link className="font-medium text-primary hover:underline" to={m.voucher_link}>{m.type} {m.voucher_no}</Link> : `${m.type} ${m.voucher_no}`}</td>
+              <td className={td}>{m.party ?? '—'}</td><td className={td}>{m.godown}</td><td className={td}>{STAGE[m.state] ?? m.state}</td>
+              <td className={tdNum}>{num(m.direction * Number(m.bags), 3)}</td><td className={tdNum}>{num(m.direction * Number(m.kg), 3)}</td>
+              <td className={cn(tdNum, 'font-medium')}>{num(m.running_bags, 3)}</td><td className={cn(tdNum, 'font-medium')}>{num(m.running_kg, 3)}</td>
+            </tr>
+          ))}
+        </Table>
+      )}
+    </Section>
+  )
+}
+
 /** One stock item: where it sits, every movement in and out, and its master details. */
 export default function ItemDetail() {
-  const { id } = useParams()
-  const nav = useNavigate()
+  const { id = '' } = useParams()
   const { seesMoney } = useAuth()
   const q = useApi<any>(`/masters/items/${id}`)
   const [tab, setTab] = useTab('stock', ['stock', 'moves', 'details', 'activity'] as const)
@@ -53,7 +105,7 @@ export default function ItemDetail() {
           </DetailStats>
           <RecordTabs value={tab} onChange={setTab} tabs={[
             { value: 'stock', label: 'Stock by godown', icon: Warehouse, count: balances.length },
-            { value: 'moves', label: 'Movements', icon: ArrowLeftRight, count: moves.length },
+            { value: 'moves', label: 'Movements', icon: ArrowLeftRight },
             { value: 'details', label: 'Details', icon: IdCard },
             { value: 'activity', label: 'Activity', icon: History, hidden: !seesMoney },
           ]}>
@@ -67,21 +119,7 @@ export default function ItemDetail() {
                 </Table>
               </Section>
             )}
-            {tab === 'moves' && (
-              <Section title="Movements in and out" flush>
-                <Table head={['Date', 'Voucher', 'Godown', 'Stage', 'In kg', 'Out kg', ...(seesMoney ? ['Rate / kg'] : [])]} empty={!moves.length}>
-                  {moves.map((m: any) => (
-                    <tr key={m.id} className={cn('hover:bg-muted/40', seesMoney && 'cursor-pointer')} onClick={() => seesMoney && nav(`/vouchers/${m.voucher_id}`)}>
-                      <td className={cn(td, 'whitespace-nowrap')}>{date(m.voucher_date)}</td>
-                      <td className={td}><span className="font-medium">{m.type} {m.voucher_no}</span>{m.narration && <div className="max-w-xs truncate text-xs text-muted-foreground">{m.narration}</div>}</td>
-                      <td className={td}>{m.godown}</td><td className={td}>{STAGE[m.state] ?? m.state}</td>
-                      <td className={cn(tdNum, 'text-emerald-700')}>{m.direction > 0 ? num(m.kg) : ''}</td><td className={cn(tdNum, 'text-amber-700')}>{m.direction < 0 ? num(m.kg) : ''}</td>
-                      {seesMoney && <td className={tdNum}>{m.rate_per_kg ? `₹${Number(m.rate_per_kg).toFixed(2)}` : '—'}</td>}
-                    </tr>
-                  ))}
-                </Table>
-              </Section>
-            )}
+            {tab === 'moves' && <ItemLedger id={id} />}
             {tab === 'details' && (
               <Section title="Item details">
                 <DetailFieldGrid cols={3}>

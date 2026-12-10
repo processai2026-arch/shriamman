@@ -36,7 +36,7 @@ final class Books
     /**
      * @param array $v  voucher fields (type name in 'type')
      * @param array $entries  [ledger_id, amount(+Dr/-Cr), bill_ref_kind?, bill_ref_no?]
-     * @param array $moves  [item_id, godown_id, state, direction, bags, kg, rate_per_kg, value]
+     * @param array $moves  [item_id, godown_id, state, direction, bags, kg, rate_per_kg, value, load_id?]
      */
     public static function post(array $v, array $entries, array $moves = [], string $via = 'screen'): int
     {
@@ -64,7 +64,8 @@ final class Books
         }
         foreach ($moves as $m) {
             DB::insert('stock_moves', ['voucher_id' => $id, 'item_id' => $m[0], 'godown_id' => $m[1], 'state' => $m[2],
-                'direction' => $m[3], 'bags' => $m[4], 'kg' => $m[5], 'rate_per_kg' => $m[6] ?? null, 'value' => round((float)($m[7] ?? 0), 2)]);
+                'direction' => $m[3], 'bags' => $m[4], 'kg' => $m[5], 'rate_per_kg' => $m[6] ?? null,
+                'value' => round((float)($m[7] ?? 0), 2), 'load_id' => $m[8] ?? ($m[2] === 'raw' ? ($v['load_id'] ?? null) : null)]);
         }
         Audit::log('post', 'voucher', $id, null, ['type' => $v['type'], 'entries' => $entries, 'moves' => $moves,
             'po_id' => $v['po_id'] ?? null, 'payment_kind' => $v['payment_kind'] ?? null], $via);
@@ -137,6 +138,20 @@ final class Books
 
     /** Cancel: stock comes back exactly (moves deleted → balances reversed by trigger), entries kept for history. */
     public static function cancel(int $voucherId, string $reason): void
+    {
+        $count = DB::one("SELECT * FROM stock_counts WHERE status = 'approved' AND (stock_voucher_id = ? OR journal_voucher_id = ?) FOR UPDATE",
+            [$voucherId, $voucherId]);
+        if ($count) {
+            self::reverse((int)$count['stock_voucher_id'], $reason);
+            if ($count['journal_voucher_id']) self::reverse((int)$count['journal_voucher_id'], $reason);
+            DB::update('stock_counts', (int)$count['id'], ['status' => 'cancelled']);
+            Audit::log('cancel', 'stock_count', (int)$count['id'], $count, ['status' => 'cancelled'], 'screen', $reason);
+            return;
+        }
+        self::reverse($voucherId, $reason);
+    }
+
+    private static function reverse(int $voucherId, string $reason): void
     {
         $v = DB::one('SELECT * FROM vouchers WHERE id = ? FOR UPDATE', [$voucherId]);
         if (!$v || $v['status'] !== 'active') throw new HttpError('Voucher not found or already cancelled', 404);

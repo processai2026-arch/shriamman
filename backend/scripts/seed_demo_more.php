@@ -18,6 +18,7 @@ use App\Domain\Sales;
 use App\Domain\Stock;
 use App\Jobs\Automations;
 
+
 $id = fn(string $name) => (int)DB::value('SELECT id FROM ledgers WHERE name = ?', [$name]);
 $noor = $id('Chennai - Noor Trading Inc');
 $vn = $id('Vne - VN Traders');
@@ -81,10 +82,10 @@ DB::exec("UPDATE purchase_orders SET status = 'draft', order_date = '2026-12-05'
 DB::exec("SELECT setval('purchase_ref_seq', (SELECT MAX(ref_no) FROM purchase_orders))");
 
 // ── Milling: a finished Nadu batch and a FAQ batch on the machines now ─────────────────────────────────────────────
-$b2 = Stock::startMilling(['input_item_id' => $nadu, 'input_kg' => 20000, 'expected_dal_pct' => 76], 'import');
+$b2 = Stock::startMilling(['lots' => seedLots($nadu, 20000)], 'import');
 Stock::finishMilling((int)$b2['id'], ['dal' => 15400, 'split' => 2500, 'husk' => 1200, 'kurunai' => 500, 'dust' => 250, 'loss' => 150], 'import');
 DB::exec("UPDATE milling_batches SET started_at = '2026-12-02 06:00+05:30', ended_at = '2026-12-03 18:30+05:30' WHERE id = ?", [$b2['id']]);
-$b3 = Stock::startMilling(['input_item_id' => $faq, 'input_kg' => 25000, 'expected_dal_pct' => 77], 'screen');
+$b3 = Stock::startMilling(['lots' => seedLots($faq, 25000)], 'screen');
 DB::exec("UPDATE milling_batches SET started_at = now() - interval '9 hours', expected_end = now() + interval '15 hours' WHERE id = ?", [$b3['id']]);
 DB::exec("UPDATE exceptions SET status = 'yes', decision_note = 'Accepted' WHERE kind = 'yield' AND status = 'open'");
 

@@ -22,6 +22,7 @@ use App\Domain\Loads;
 use App\Domain\Purchase;
 use App\Domain\Settlement;
 use App\Domain\Stock;
+use App\Domain\StockCounts;
 
 const OWNER = ['owner'];
 const MONEY = ['manager', 'accountant'];
@@ -300,24 +301,51 @@ $router->get('/stock', function () {
     }
     Response::json($st);
 });
-$router->get('/stock/milling', fn() => Response::json(DB::all("SELECT b.*, i.name AS item, (SELECT json_agg(o) FROM milling_outputs o WHERE o.batch_id = b.id) AS outputs
-                                                                FROM milling_batches b JOIN stock_items i ON i.id = b.input_item_id ORDER BY b.id DESC LIMIT 50")));
+$router->get('/stock/items/{id}/ledger', function ($p) {
+    Response::json(Stock::itemLedger((int)$p['id'],
+        V::int(['godown_id' => Request::query('godown_id')], 'godown_id', false),
+        V::date(['from' => Request::query('from')], 'from', false),
+        V::date(['to' => Request::query('to')], 'to', false)));
+});
+$router->get('/stock/counts', fn() => Response::json(StockCounts::list()));
+$router->get('/stock/counts/book/{godown}', fn($p) => Response::json(StockCounts::book((int)$p['godown'])));
+$router->get('/stock/counts/{id}', fn($p) => Response::json(StockCounts::detail((int)$p['id'])));
+$router->post('/stock/counts', fn() => Response::json(StockCounts::create(Request::body()), 201), PURCHASE_ROLES);
+$router->post('/stock/counts/{id}/approve', fn($p) => Response::json(StockCounts::approve((int)$p['id'], Request::body())), OWNER);
+$router->post('/stock/counts/{id}/cancel', fn($p) => Response::json(StockCounts::cancel((int)$p['id'])), PURCHASE_ROLES);
+$router->get('/stock/lots', fn() => Response::json(Stock::millingSources()));
+$millingForRole = function (array $batch): array {
+    if (!Auth::seesMoney()) unset($batch['expense_value'], $batch['cost_per_kg_dal']);
+    return $batch;
+};
+$router->get('/stock/milling', fn() => Response::json(array_map($millingForRole, DB::all(
+    'SELECT b.*, i.name AS item, (SELECT json_agg(o) FROM milling_outputs o WHERE o.batch_id = b.id) AS outputs
+       FROM milling_batches b JOIN stock_items i ON i.id = b.input_item_id ORDER BY b.id DESC LIMIT 50'))));
 // One milling batch: input, outturn against the standard, the lorries milled and its vouchers.
-$router->get('/stock/milling/{id}', function ($p) {
+$router->get('/stock/milling/{id}', function ($p) use ($millingForRole) {
     $id = (int)$p['id'];
     $b = DB::one('SELECT b.*, i.name AS item, g.name AS godown, u.name AS started_by FROM milling_batches b JOIN stock_items i ON i.id = b.input_item_id
                    LEFT JOIN godowns g ON g.id = b.input_godown_id LEFT JOIN users u ON u.id = b.created_by WHERE b.id = ?', [$id]) ?? throw new HttpError('Not found', 404);
     $b['outputs'] = DB::all('SELECT y.output_kind, y.label, y.pct, y.tolerance_pct, o.kg, i.name AS item FROM yield_standards y
                               LEFT JOIN milling_outputs o ON o.output_kind = y.output_kind AND o.batch_id = ? LEFT JOIN stock_items i ON i.id = COALESCE(o.item_id, y.item_id)
                              ORDER BY y.pct DESC', [$id]);
-    $b['loads'] = DB::all('SELECT ld.id, ld.load_no, ld.vehicle_no, ld.theni_net_kg, ld.bags, p.ref_no, p.id AS po_id, l.name AS party FROM loads ld
-                            JOIN purchase_orders p ON p.id = ld.po_id JOIN ledgers l ON l.id = p.party_ledger_id WHERE ld.id = ANY(?::bigint[]) ORDER BY ld.id', [$b['load_ids']]);
+    $b['loads'] = DB::all('SELECT ld.id, ld.load_no, ld.vehicle_no, p.ref_no, p.id AS po_id, l.name AS party,
+                                 bl.kg, bl.outturn_min, bl.outturn_max, bl.expected_pct, i.name AS item, g.name AS godown
+                            FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id JOIN ledgers l ON l.id = p.party_ledger_id
+                            LEFT JOIN milling_batch_lots bl ON bl.load_id = ld.id AND bl.batch_id = ?
+                            LEFT JOIN stock_moves m ON m.load_id = ld.id AND m.voucher_id = ? AND m.state = \'raw\' AND m.direction = -1
+                            LEFT JOIN stock_items i ON i.id = m.item_id LEFT JOIN godowns g ON g.id = m.godown_id
+                           WHERE ld.id = ANY(?::bigint[]) ORDER BY ld.id', [$id, $b['issue_voucher_id'], $b['load_ids']]);
     $b['vouchers'] = DB::all('SELECT v.id, v.voucher_no, v.voucher_date, t.name AS type, v.status FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
                                WHERE v.id IN (?, ?) ORDER BY v.id', [$b['issue_voucher_id'] ?? 0, $b['output_voucher_id'] ?? 0]);
-    Response::json($b);
+    Response::json($millingForRole($b));
 });
-$router->post('/stock/milling', fn() => Response::json(Stock::startMilling(Request::body()), 201), ['manager', 'mill']);
-$router->post('/stock/milling/{id}/finish', fn($p) => Response::json(Stock::finishMilling((int)$p['id'], (array)(Request::body()['outputs'] ?? []))), ['manager', 'mill']);
+$router->post('/stock/milling', fn() => Response::json($millingForRole(Stock::startMilling(Request::body())), 201), ['manager', 'mill']);
+$router->post('/stock/milling/{id}/finish', function ($p) use ($millingForRole) {
+    $result = Stock::finishMilling((int)$p['id'], (array)(Request::body()['outputs'] ?? []));
+    $result['batch'] = $millingForRole($result['batch']);
+    Response::json($result);
+}, ['manager', 'mill']);
 $router->post('/stock/repack', function () {
     $in = Request::body();
     Response::json(Stock::repack(V::int($in, 'from_item_id'), V::num($in, 'from_bags', true, 0.01), V::int($in, 'to_item_id')), 201);
@@ -575,6 +603,10 @@ $router->get('/reports/outstandings/{kind}', fn($p) => Response::json(\App\Domai
 $router->get('/reports/gstr1', fn() => Response::json(\App\Domain\Gst::gstr1(V::date(['d' => Request::query('from') ?: date('Y-m-01')], 'd'), V::date(['d' => Request::query('to') ?: date('Y-m-t')], 'd'))), MONEY);
 $router->get('/reports/gstr3b', fn() => Response::json(\App\Domain\Gst::gstr3b(V::date(['d' => Request::query('from') ?: date('Y-m-01')], 'd'), V::date(['d' => Request::query('to') ?: date('Y-m-t')], 'd'))), MONEY);
 $router->get('/reports/stock-movement', fn() => Response::json(\App\Domain\Reports::stockMovement(V::date(['d' => Request::query('from') ?: date('Y-04-01')], 'd'), V::date(['d' => Request::query('to') ?: date('Y-m-d')], 'd'))), MONEY);
+$router->get('/reports/daily-profit', fn() => Response::json(\App\Domain\Reports::dailyProfit(
+    V::date(['d' => Request::query('from') ?: date('Y-m-01')], 'd'), V::date(['d' => Request::query('to') ?: date('Y-m-d')], 'd'))), MONEY);
+$router->get('/reports/unit-cost-by-batch', fn() => Response::json(\App\Domain\Reports::unitCosts(
+    V::date(['d' => Request::query('from')], 'd', false), V::date(['d' => Request::query('to')], 'd', false))), MONEY);
 
 // ── Bank statements ──────────────────────────────────────────────────────────
 $router->post('/bank/import', function () {

@@ -20,6 +20,22 @@ use App\Domain\Purchase;
 use App\Domain\Sales;
 use App\Domain\Stock;
 
+if (!function_exists('seedLots')) {
+    /** Demo milling picks lorry lots oldest first, the way the Milling screen does. */
+    function seedLots(int $item, float $kg): array
+    {
+        $lots = [];
+        foreach (\App\Core\DB::all('SELECT load_id, kg_left FROM raw_lots WHERE item_id = ? AND kg_left > 0 ORDER BY received_date, load_id', [$item]) as $lot) {
+            if ($kg <= 0) break;
+            $take = min($kg, (float)$lot['kg_left']);
+            $lots[] = ['load_id' => (int)$lot['load_id'], 'kg' => $take];
+            $kg -= $take;
+        }
+        if ($kg > 0.001) throw new RuntimeException("Demo seed: not enough lorry stock for item $item ($kg kg short)");
+        return $lots;
+    }
+}
+
 if (PHP_SAPI !== 'cli') exit(1);
 if (env('APP_ENV') === 'production' && !in_array('--demo', $argv ?? [], true)) { fwrite(STDERR, "Live database: pass --demo to load demo data
 "); exit(1); }
@@ -165,7 +181,7 @@ DB::tx(fn() => Books::post(['type' => 'Payment', 'date' => '2026-11-20', 'party_
 DB::insert('exceptions', ['po_id' => $po2['id'], 'load_id' => $l['id'], 'kind' => 'quality', 'detail' => ['note' => 'Size small (red ink on settlement sheet)']]);
 
 // A finished milling batch (video s1: 29,955 kg in -> 23,365 kg dal, 78.0 %)
-$b = Stock::startMilling(['input_item_id' => $faq, 'input_kg' => 29955, 'expected_dal_pct' => 76], 'import');
+$b = Stock::startMilling(['lots' => seedLots($faq, 29955)], 'import');
 Stock::finishMilling((int)$b['id'], ['dal' => 23365, 'split' => 3595, 'husk' => 1800, 'kurunai' => 750, 'dust' => 300, 'loss' => 145], 'import');
 DB::exec("UPDATE exceptions SET status = 'yes', decision_note = 'Accepted: new baseline' WHERE kind = 'yield'");
 
