@@ -667,3 +667,17 @@ applied; health check passed.
 4. Tally re-export of cancellations and live OCR of scanned statements are still to be confirmed with Tally and a
    real statement. `restore.sh` still needs a rehearsal on Ubuntu.
 
+## U. Briefs G, H, I (10 Dec 2026, deployed as `44504a8` at about 21:40 IST)
+
+| Brief | What | Tests |
+|---|---|---|
+| G web bundle | Vendor chunks; Excel and screen-only libraries load on demand. Main bundle 530 kB to 97 kB | build |
+| H Razorpay top-up (migration 019) | Owner adds money to the AI wallet with Razorpay Payment Links; signed callback and webhook (`/api/wallet/return`, `/api/wallet/razorpay-webhook`); credit once; keys set by Kynetropo (super_admin) in Settings, encrypted | 6 |
+| I WhatsApp alerts (migration 020) | Meta WhatsApp Cloud API template messages from `Notify::send`, outbox with 5 tries, Settings → WhatsApp with test message | 5 |
+
+Pre-deploy database dump: `backups/pre-ghi-db-20261210-160821.dump` on the server. All 49 scenarios pass on a
+fresh database. To use them: Kynetropo enters the Razorpay keys and sets the webhook URL
+`https://amman.kynetropo.com/api/wallet/razorpay-webhook` in the Razorpay dashboard (event `payment_link.paid`); the
+owner creates and gets approved a WhatsApp template with two body variables (title, text) and enters the Meta
+phone number ID and token.
+
