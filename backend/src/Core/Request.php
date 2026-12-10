@@ -12,10 +12,15 @@ final class Request
         if (self::$body !== null) return self::$body;
         $ct = $_SERVER['CONTENT_TYPE'] ?? '';
         if (str_starts_with($ct, 'multipart/form-data')) return self::$body = $_POST;
-        $raw = file_get_contents('php://input') ?: '';
+        $raw = self::raw() ?: '';
         $data = $raw === '' ? [] : json_decode($raw, true);
         if (!is_array($data)) throw new HttpError('Invalid JSON body', 400);
         return self::$body = $data;
+    }
+
+    public static function raw(): string
+    {
+        return (string)file_get_contents('php://input');
     }
 
     public static function query(string $key, ?string $default = null): ?string

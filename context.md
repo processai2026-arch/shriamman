@@ -143,7 +143,7 @@ All times are IST, approximate.
 | 2 | Database | PostgreSQL, not MariaDB ("don't use MariaDB just because of reuse; if PostgreSQL is better, use it") |
 | 3 | AI models | Fully flexible routing, a different model per task, changeable later without code ("in future we will change, so make a flexible architecture") |
 | 4 | AI billing | Prepaid wallet, pay as you go |
-| 5 | Top-up | Both: manual by Kynetropo, and Razorpay in-app (Razorpay not built yet) |
+| 5 | Top-up | Both: manual by Kynetropo and Razorpay in-app |
 | 6 | Mobile | The same React app as an Android APK through Capacitor, as an **owner** app with full AI, not only a staff app |
 | 7 | Test server | The existing Kynetropo VPS, subdomain amman.kynetropo.com (owner approved installing PostgreSQL 18 there) |
 | 8 | Tally | No live link. Flexible import and export for our system and Tally, with Tally terms everywhere ("client used Tally for long years") |
@@ -220,6 +220,7 @@ README.md, context.md
 | 016_bank_tally_reports.sql | Scanned bank statements, opening bills and opening stock from Tally, Tally export log with stable GUIDs, owner report automations |
 | 017_capture_privacy.sql | Document AI privacy setting (Paid only / Any / Off), call-recording and register-photo capture |
 | 018_sales_orders_dispatch.sql | Sales orders, dispatches with bag counts, customer visits, credit terms; invoices raised from a dispatch |
+| 019_razorpay_topups.sql | Razorpay settings with encrypted credentials and wallet top-up links |
 
 ## G. API routes (all under `/api`)
 
@@ -239,7 +240,7 @@ README.md, context.md
 | Tally and Excel | `GET /export/vouchers.xml`, `/export/vouchers.csv`, `/export/ledgers.xml`, `/export/ledgers.csv`, `/export/stock.csv`, `POST /import/ledgers`, `POST /import/items` |
 | Agent | `POST /agent/message`, `POST /agent/execute` (confirm token), `GET /agent/conversations`, `GET/PUT /agent/conversations/{id}`, `POST /agent/conversations/{id}/compact`, `POST /agent/messages/{id}/feedback`, `GET /agent/privacy` (masking map) |
 | AI setup (owner) | `GET /ai/models` (providers with key count and `server_key` flag; never the key itself), `PUT /ai/providers/{key}/keys` (`append: true` adds), `POST /ai/providers/{key}/test`, `PUT /ai/preset` (`free` or `quality`), `PUT /ai/routes/{task}`, `POST /ai/models` |
-| Wallet | `GET /wallet`, `GET /wallet/usage?days=`, `POST /wallet/topup` (super admin only) |
+| Wallet | `GET /wallet`, `GET /wallet/usage?days=`, `POST /wallet/topup` (super admin), `GET/PUT/DELETE /wallet/razorpay-settings` (super admin), `POST /wallet/payment-link` (owner), `GET /wallet/return` and `POST /wallet/razorpay-webhook` (signed by Razorpay) |
 | Settings and system | `GET /rules`, `PUT /rules/{key}` (owner), `GET/PUT /settings/email`, `GET /email/status`, `POST /email/test`, `POST /email/{id}/retry`, `GET /jobs`, `GET /notifications`, `POST /notifications/read`, `GET /audit`, `GET /audit/{entity}/{id}` |
 
 ## H. Screens (frontend routes) and sidebar
@@ -373,7 +374,7 @@ Every chain ends with `scripted-v1`.
 - Prepaid. Each AI call costs the model's price × ₹ per $ (default 88) + margin (default 20%).
 - Free-tier models cost nothing. Cached context is billed at the cache rate.
 - Low-balance alert at ₹200 by default. At zero, AI stops but the ERP keeps working.
-- Top-up is manual by Kynetropo (super admin); Razorpay is not built yet.
+- Kynetropo (super admin) can add money manually and configure Razorpay in the AI wallet. The owner can pay through a hosted Razorpay link. Verified payments credit the wallet once, and the top-up history shows the payment reference.
 
 ## J. Business rules and flows
 
@@ -584,7 +585,7 @@ safely: each step checks first. It:
 2. **Clear the demo data before go-live**, when the owner asks.
 3. **AI key on live:** check Settings → AI assistant. If nothing is connected, the owner pastes a free Gemini key
    (demo data only) and later a Claude key for go-live.
-4. **Razorpay** online top-up for the AI wallet (manual top-up works).
+4. **Razorpay** online top-up is implemented in brief H. Database scenarios and a Razorpay Test mode checkout still need to be run before rollout.
 5. **WhatsApp** alerts: a later, separately quoted add-on.
 6. **CCTV bag counting:** left out; the hook is in place.
 7. **Testing with the mill's real data.**

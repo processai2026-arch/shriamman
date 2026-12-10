@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Ai;
 
 use App\Core\Auth;
+use App\Core\Audit;
 use App\Core\DB;
 use App\Core\HttpError;
 
@@ -55,13 +56,28 @@ final class Wallet
             $uid = null; try { $uid = Auth::id(); } catch (\Throwable) {}
             $tid = DB::insert('wallet_topups', ['method' => $method, 'amount_inr' => $amount, 'status' => 'paid', 'receipt_no' => $receipt,
                 'rzp_order_id' => $rzpOrder, 'rzp_payment_id' => $rzpPayment, 'entered_by' => $uid, 'paid_at' => date('c')]);
-            $w = DB::one('SELECT balance_inr FROM wallet WHERE id = 1 FOR UPDATE');
-            $bal = round((float)$w['balance_inr'] + $amount, 4);
-            DB::exec('UPDATE wallet SET balance_inr = ? WHERE id = 1', [$bal]);
-            DB::insert('wallet_ledger', ['kind' => 'topup', 'amount_inr' => $amount, 'balance_after' => $bal, 'topup_id' => $tid,
-                'note' => ucfirst($method) . ($receipt ? " - $receipt" : ''), 'by_user' => $uid]);
+            self::appendTopup($tid, (string)$amount, $method, $receipt, $uid);
             return self::state();
         });
+    }
+
+    public static function creditRazorpay(int $id, string $paymentId): void
+    {
+        DB::tx(function () use ($id, $paymentId) {
+            $paid = DB::one("UPDATE wallet_topups SET status = 'paid', rzp_payment_id = ?, receipt_no = ?, paid_at = now()
+                WHERE id = ? AND method = 'razorpay' AND status = 'pending' RETURNING amount_inr",
+                [$paymentId, $paymentId, $id]);
+            if (!$paid) return;
+            self::appendTopup($id, (string)$paid['amount_inr'], 'razorpay', $paymentId, null);
+            Audit::log('pay', 'wallet_topup', $id, ['status' => 'pending'], ['status' => 'paid'], 'system');
+        });
+    }
+
+    private static function appendTopup(int $id, string $amount, string $method, ?string $receipt, ?int $userId): void
+    {
+        $balance = DB::value('UPDATE wallet SET balance_inr = balance_inr + ? WHERE id = 1 RETURNING balance_inr', [$amount]);
+        DB::insert('wallet_ledger', ['kind' => 'topup', 'amount_inr' => $amount, 'balance_after' => $balance,
+            'topup_id' => $id, 'note' => ucfirst($method) . ($receipt ? " - $receipt" : ''), 'by_user' => $userId]);
     }
 
     public static function usage(int $days = 30): array
