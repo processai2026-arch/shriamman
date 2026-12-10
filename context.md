@@ -652,11 +652,16 @@ Fixed by Claude during review: stock-count approval allowed the owner's own coun
 seeds mill by lorry lot; freight guard on deal-linked payments; lorry-then-exception lock order; duplicate column in
 016; broken lines in `restore.sh`; bank statements follow the privacy setting.
 
-**Before deploying these:**
+**Deployed 10 Dec 2026 21:15 IST as `de80486`.** Before it: a database dump
+`backups/pre-review-fixes-db-20261210-154532.dump` on the server; PHP-FPM pool raised to 100 MB uploads and the
+SSL vhost given `LimitRequestBody 115343360` and `ProxyTimeout 300` (old files kept as
+`/root/site_amman.conf.bak-20261210-154532` and `/root/amman-ssl.conf.bak-20261210-154532`). Migrations 013–018
+applied; health check passed.
+
+**Still open after this deploy:**
 1. Owner decision: the document privacy setting defaults to *Any connected AI* while no paid key is connected.
    Real bills, bank and RC pages should use *Paid AI only* (needs a paid key) or *Off*.
-2. Re-run `deploy/server-setup.sh` on the VPS (PHP-FPM and Apache upload limits for 100 MB recordings), then
-   `deploy/deploy.sh` (applies migrations 013–018).
+2. (Done) upload limits and migrations 013–018.
 3. Existing live lorries keep their status; deal progress now counts posted lorries only.
 4. Tally re-export of cancellations and live OCR of scanned statements are still to be confirmed with Tally and a
    real statement. `restore.sh` still needs a rehearsal on Ubuntu.
