@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom'
-import { ArrowLeftRight, Bot, ChevronRight, Mail, ScrollText, SlidersHorizontal, AlarmClock } from 'lucide-react'
+import { ArrowLeftRight, Bot, ChevronRight, Mail, MessageCircle, ScrollText, SlidersHorizontal, AlarmClock } from 'lucide-react'
 import { useApi } from '@/lib/useApi'
 import { useAuth } from '@/contexts/Auth'
 import { Page, PageHeader } from '@/components/page'
@@ -38,6 +38,7 @@ function OwnerCards() {
       status={ai.data ? (connected.length ? { ok: true, text: `Connected: ${connected.join(', ')}` } : { ok: false, text: 'Not set up: using test replies' }) : null} />
     <Card to="/settings/email" icon={Mail} title="Email" sub="The mailbox that sends invoices and Debit Notes, and who gets alerts by email."
       status={email.data ? (email.data.configured ? { ok: true, text: `Sending from ${email.data.from_addr}` } : { ok: false, text: 'Not set up' }) : null} />
+    <Card to="/settings/whatsapp" icon={MessageCircle} title="WhatsApp" sub="Choose which mill alerts to send to staff on WhatsApp." />
   </>
 }
 

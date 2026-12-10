@@ -37,6 +37,7 @@ const ItemDetail = lazy(() => import('@/pages/stock/ItemDetail'))
 const MillingDetail = lazy(() => import('@/pages/stock/MillingDetail'))
 const VoucherEntry = lazy(() => import('@/pages/accounts/VoucherEntry'))
 const EmailSettings = lazy(() => import('@/pages/settings/EmailSettings'))
+const WhatsAppSettings = lazy(() => import('@/pages/settings/WhatsAppSettings'))
 const Statement = lazy(() => import('@/pages/accounts/Statement'))
 const AiSettings = lazy(() => import('@/pages/settings/AiSettings'))
 const SettingsHome = lazy(() => import('@/pages/settings/SettingsHome'))
@@ -55,7 +56,7 @@ const Dispatch = lazy(() => import('@/pages/sales/Dispatch'))
 const Visits = lazy(() => import('@/pages/sales/Visits'))
 
 function Gate() {
-  const { me, ready, seesMoney } = useAuth()
+  const { me, ready, seesMoney, isOwner } = useAuth()
   if (!ready) return <PageLoader fullScreen />
   if (!me) return <Routes><Route path="*" element={<Login />} /></Routes>
   const fieldSales = me.role === 'sales'
@@ -125,6 +126,7 @@ function Gate() {
           <Route path="settings/rules" element={<Rules />} />
           <Route path="settings/automations" element={<Automations />} />
           <Route path="settings/email" element={<EmailSettings />} />
+          {isOwner && <Route path="settings/whatsapp" element={<WhatsAppSettings />} />}
           <Route path="settings/audit" element={<Audit />} />
           <Route path="settings/import-export" element={<ImportExport />} />
           </>}
