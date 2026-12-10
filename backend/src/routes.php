@@ -198,17 +198,21 @@ $router->get('/purchase/deals', function () {
     $status = Request::query('status');
     $rows = DB::all("SELECT p.id, p.ref_no, p.order_date, p.status, p.source, l.name AS party, b.name AS broker, i.name AS item, p.qty_kg, p.rate_per_kg, p.rate_input, p.rate_unit,
                             p.payment_terms, p.delivery_place, p.cd_percent, pg.loads, pg.billed_kg, pg.received_kg, pg.short_kg, pg.billed_amount, p.last_activity_at,
+                            pg.pending_loads, pg.pending_kg, pg.pending_amount,
                             (SELECT COUNT(*) FROM exceptions e WHERE e.po_id = p.id AND e.status = 'open') AS open_issues
                        FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id LEFT JOIN ledgers b ON b.id = p.broker_ledger_id
                        JOIN stock_items i ON i.id = p.item_id JOIN po_progress pg ON pg.po_id = p.id
                       WHERE (?::text IS NULL OR p.status = ?::text) ORDER BY p.ref_no DESC LIMIT 300", [$status, $status]);
-    if (!Auth::seesMoney()) foreach ($rows as &$r) unset($r['rate_per_kg'], $r['rate_input'], $r['billed_amount']);
+    if (!Auth::seesMoney()) $rows = array_map([Purchase::class, 'withoutMoney'], $rows);
     Response::json($rows);
 }, PURCHASE_ROLES);
 $router->post('/purchase/deals', fn() => Response::json(Purchase::create(Request::body(), (string)(Request::body()['source'] ?? 'form')), 201), MONEY);
 $router->get('/purchase/deals/{id}', fn($p) => Response::json(Purchase::get((int)$p['id'])), PURCHASE_ROLES);
 $router->put('/purchase/deals/{id}', fn($p) => Response::json(Purchase::update((int)$p['id'], Request::body(), Request::body()['reason'] ?? null)), MONEY);
 $router->get('/purchase/deals/{id}/clearance', fn($p) => Response::json(Purchase::clearance((int)$p['id'])), MONEY);
+$router->put('/purchase/deals/{id}/checklist/{key}', fn($p) => Response::json(Purchase::setChecklist((int)$p['id'], $p['key'],
+    V::oneOf(Request::body(), 'status', ['ok', 'issue', 'na']))), MONEY);
+$router->post('/purchase/deals/{id}/checklist/confirm', fn($p) => Response::json(Purchase::setChecklist((int)$p['id'], null, null)), MONEY);
 $router->post('/purchase/deals/{id}/loads', fn($p) => Response::json(Loads::create((int)$p['id'], Request::body()), 201), PURCHASE_ROLES);
 
 $router->get('/purchase/lorries', fn() => Response::json(DB::all("SELECT ld.id, ld.load_no, ld.vehicle_no, ld.status, ld.bags, ld.origin_net_kg, ld.theni_net_kg, ld.shortage_kg, ld.bill_no,
@@ -216,19 +220,11 @@ $router->get('/purchase/lorries', fn() => Response::json(DB::all("SELECT ld.id, 
         (SELECT COUNT(*) FROM cross_checks c WHERE c.load_id = ld.id AND c.result IN ('mismatch')) AS mismatches
         FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id JOIN ledgers l ON l.id = p.party_ledger_id ORDER BY ld.id DESC LIMIT 300")), PURCHASE_ROLES);
 $router->get('/purchase/lorries/{id}', fn($p) => Response::json(Loads::get((int)$p['id'])), PURCHASE_ROLES);
-$router->put('/purchase/lorries/{id}', function ($p) {
-    $in = Request::body();
-    $row = array_filter(['bags' => V::int($in, 'bags', false), 'origin_net_kg' => V::num($in, 'origin_net_kg', false, 0), 'theni_net_kg' => V::num($in, 'theni_net_kg', false, 0),
-        'bill_no' => V::str($in, 'bill_no', false), 'bill_rate_per_kg' => V::num($in, 'bill_rate_per_kg', false, 0), 'bill_amount' => V::num($in, 'bill_amount', false, 0),
-        'freight_amount' => V::num($in, 'freight_amount', false, 0), 'lr_no' => V::str($in, 'lr_no', false)], fn($v) => $v !== null);
-    $before = Loads::get((int)$p['id']);
-    if ($before['status'] === 'posted') throw new HttpError('Posted lorries change through a Debit Note or by cancelling the voucher', 409);
-    DB::update('loads', (int)$p['id'], $row);
-    Audit::log('update', 'load', (int)$p['id'], array_intersect_key($before, $row), $row);
-    Response::json(Loads::crossCheck((int)$p['id']));
-}, PURCHASE_ROLES);
+$router->put('/purchase/lorries/{id}', fn($p) => Response::json(Loads::update((int)$p['id'], Request::body())), PURCHASE_ROLES);
 $router->post('/purchase/lorries/{id}/check', fn($p) => Response::json(Loads::crossCheck((int)$p['id'])), PURCHASE_ROLES);
 $router->post('/purchase/lorries/{id}/post', fn($p) => Response::json(Loads::post((int)$p['id'])), MONEY);
+$router->post('/purchase/lorries/{id}/approve', fn($p) => Response::json(Loads::approve((int)$p['id'], (string)(Request::body()['reason'] ?? ''))), OWNER);
+$router->post('/purchase/lorries/{id}/cancel-posting', fn($p) => Response::json(Loads::cancelPosting((int)$p['id'], (string)(Request::body()['reason'] ?? ''))), OWNER);
 
 $router->get('/exceptions', fn() => Response::json(DataSets::needsYouFor()));
 $router->post('/exceptions/{id}/decide', function ($p) {
@@ -246,7 +242,12 @@ $router->post('/documents', function () {
 $router->get('/documents', fn() => Response::json(DB::all("SELECT d.id, d.doc_type, d.original_name, d.mime, d.status, d.source, d.created_at, d.load_id, ld.vehicle_no, p.ref_no
         FROM documents d LEFT JOIN loads ld ON ld.id = d.load_id LEFT JOIN purchase_orders p ON p.id = COALESCE(d.po_id, ld.po_id)
         WHERE d.parent_id IS NULL ORDER BY d.id DESC LIMIT 100")), PURCHASE_ROLES);
+$router->get('/documents/unmatched', fn() => Response::json(Documents::unmatched()), PURCHASE_ROLES);
 $router->get('/documents/{id}', fn($p) => Response::json(Documents::get((int)$p['id'])), PURCHASE_ROLES);
+$router->post('/documents/{id}/assign', function ($p) {
+    $in = Request::body();
+    Response::json(Documents::assign((int)$p['id'], V::int($in, 'po_id'), V::int($in, 'load_id', false)));
+}, PURCHASE_ROLES);
 $router->post('/documents/{id}/read', fn($p) => Response::json(Documents::read((int)$p['id'])), PURCHASE_ROLES);
 $router->post('/documents/{id}/transcribe', fn($p) => Response::json(Documents::transcribe((int)$p['id'])), PURCHASE_ROLES);
 $router->get('/documents/{id}/file', function ($p) {
@@ -349,7 +350,7 @@ $router->post('/email/{id}/retry', function ($p) {
     Response::json(['sent' => \App\Core\Mailer::deliver((int)$p['id'])]);
 }, MONEY);
 $router->post('/vouchers/{id}/cancel', function ($p) {
-    DB::tx(fn() => Books::cancel((int)$p['id'], (string)(Request::body()['reason'] ?? '')));
+    Books::cancelStandalone((int)$p['id'], (string)(Request::body()['reason'] ?? ''));
     Response::json(['ok' => true]);
 }, OWNER);
 // Accounting voucher entry as in Tally: Payment, Receipt, Contra, Journal with any number of Dr / Cr lines.
@@ -378,8 +379,8 @@ $router->post('/vouchers', function () {
     }
     if ($type === 'Payment' && !$hasCashCr) throw new HttpError('A Payment must credit a cash or bank ledger', 422);
     if ($type === 'Receipt' && !$hasCashDr) throw new HttpError('A Receipt must debit a cash or bank ledger', 422);
-    $id = DB::tx(fn() => Books::post(['type' => $type, 'date' => V::date($in, 'date', false) ?? date('Y-m-d'), 'party_ledger_id' => $party,
-        'narration' => V::str($in, 'narration', false, 300), 'created_by' => Auth::id()], $entries));
+    $id = Books::postManual(['type' => $type, 'date' => V::date($in, 'date', false) ?? date('Y-m-d'), 'party_ledger_id' => $party,
+        'narration' => V::str($in, 'narration', false, 300), 'created_by' => Auth::id()], $entries, (array)($in['freight'] ?? []));
     Response::json(['voucher_id' => $id, 'voucher_no' => DB::value('SELECT voucher_no FROM vouchers WHERE id = ?', [$id])], 201);
 }, MONEY);
 $router->post('/vouchers/payment', function () {

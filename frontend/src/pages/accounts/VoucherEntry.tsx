@@ -31,11 +31,14 @@ export default function VoucherEntry() {
   const [date, setDate] = useState(iso(new Date()))
   const [lines, setLines] = useState<Line[]>([blank(), blank()])
   const [narration, setNarration] = useState('')
+  const [vehicle, setVehicle] = useState('')
+  const [lr, setLr] = useState('')
   const [busy, setBusy] = useState(false)
   const [saved, setSaved] = useState<{ id: number; no: string; type: string } | null>(null)
 
   const byName = useMemo(() => new Map((ledgers.data ?? []).map((l) => [l.name, l])), [ledgers.data])
   const options = (ledgers.data ?? []).filter((l) => type !== 'Contra' || CASH.includes(l.group_name))
+  const hasFreight = lines.some((l) => byName.has(l.ledger) && /freight/i.test(l.ledger))
   const dr = lines.reduce((s, l) => s + n(l.dr), 0)
   const cr = lines.reduce((s, l) => s + n(l.cr), 0)
   const diff = Math.round((dr - cr) * 100) / 100
@@ -56,11 +59,12 @@ export default function VoucherEntry() {
     try {
       const r = await api<{ voucher_id: number; voucher_no: string }>('/vouchers', { body: {
         type, date, narration: narration || null,
+        ...(hasFreight ? { freight: { vehicle_no: vehicle.trim(), lr_no: lr.trim() } } : {}),
         lines: lines.filter((l) => byName.has(l.ledger) && (n(l.dr) || n(l.cr))).map((l) => ({ ledger_id: byName.get(l.ledger).id, dr: n(l.dr), cr: n(l.cr), ref_no: l.ref || null })),
       } })
       setSaved({ id: r.voucher_id, no: r.voucher_no, type })
       toast.success(`${type} ${r.voucher_no} saved`)
-      setLines([blank(), blank()]); setNarration('')
+      setLines([blank(), blank()]); setNarration(''); setVehicle(''); setLr('')
       ledgers.reload()
     } catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
   }
@@ -112,10 +116,14 @@ export default function VoucherEntry() {
             <span className={cn('col-span-2 md:col-span-2', diff === 0 ? 'text-emerald-700' : 'text-amber-700')}>{diff === 0 ? (dr ? 'Balanced' : '') : `Difference ${inr(Math.abs(diff), 2)} ${diff > 0 ? 'Dr' : 'Cr'}`}</span>
           </div>
         </div>
+        {hasFreight && <div className="mt-4 grid gap-3 sm:grid-cols-2">
+          <div className="space-y-1.5"><Label htmlFor="freight-vehicle">Lorry number</Label><Input id="freight-vehicle" required value={vehicle} onChange={(e) => setVehicle(e.target.value)} /></div>
+          <div className="space-y-1.5"><Label htmlFor="freight-lr">LR number</Label><Input id="freight-lr" required value={lr} onChange={(e) => setLr(e.target.value)} /></div>
+        </div>}
         <div className="mt-4 space-y-1.5"><Label htmlFor="narr">Narration</Label><Input id="narr" value={narration} onChange={(e) => setNarration(e.target.value)} placeholder="Being… / RTGS UTR / cheque no." /></div>
         <div className="mt-4 flex justify-end gap-2">
-          <Button variant="outline" onClick={() => { setLines([blank(), blank()]); setNarration('') }}>Clear</Button>
-          <Button onClick={save} disabled={busy || diff !== 0 || !dr}><BusyLabel busy={busy}>Save {type}</BusyLabel></Button>
+          <Button variant="outline" onClick={() => { setLines([blank(), blank()]); setNarration(''); setVehicle(''); setLr('') }}>Clear</Button>
+          <Button onClick={save} disabled={busy || diff !== 0 || !dr || (hasFreight && (!vehicle.trim() || !lr.trim()))}><BusyLabel busy={busy}>Save {type}</BusyLabel></Button>
         </div>
       </Section>
     </Page>

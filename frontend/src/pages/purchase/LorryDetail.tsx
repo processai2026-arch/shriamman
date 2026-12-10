@@ -15,6 +15,8 @@ import { RecordProfileHeader } from '@/components/shared/RecordProfileHeader'
 import { DetailStats } from '@/components/shared/DetailStats'
 import { DetailFieldGrid, InlineField } from '@/components/shared/DetailFieldGrid'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { BusyLabel } from '@/components/ui/loader'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { CheckRow, DecideButtons } from '@/components/agent/Cards'
@@ -29,11 +31,13 @@ function Thumb({ d }: { d: any }) {
 
 export default function LorryDetail() {
   const { id } = useParams()
-  const { seesMoney } = useAuth()
+  const { seesMoney, isOwner } = useAuth()
   const q = useApi<any>(`/purchase/lorries/${id}`)
   const [tab, setTab] = useTab('documents', ['documents', 'checks', 'decisions', 'details', 'activity'] as const)
   const [busy, setBusy] = useState<string | null>(null)
   const [doc, setDoc] = useState<any | null>(null)
+  const [postingAction, setPostingAction] = useState<'approve' | 'cancel-posting' | null>(null)
+  const [reason, setReason] = useState('')
   const fileRef = useRef<HTMLInputElement>(null)
 
   const run = async (k: string, fn: () => Promise<unknown>, ok: string) => {
@@ -62,7 +66,10 @@ export default function LorryDetail() {
     <Loadable loading={q.loading && !q.data} error={q.error}>{() => {
       const l = q.data
       const open = l.exceptions.filter((e: any) => e.status === 'open')
-      const passed = l.checks.filter((c: any) => c.result === 'match').length
+      const passed = l.checks.filter((c: any) => c.result === 'match' || (c.check_key === 'theni_weight' && c.result === 'warn')).length
+      const blockers: string[] = [...new Set<string>([...(l.posting_blocks ?? []), ...(l.check_failures ?? []), ...(l.posting_error ? [l.posting_error] : [])])]
+      const review = () => { setReason(''); setPostingAction('approve') }
+      const cancel = () => { setReason(''); setPostingAction('cancel-posting') }
       return (
         <RecordDetailPage>
           <RecordProfileHeader backTo="/purchase/lorries" backLabel="Lorries" crumb={l.vehicle_no} icon={Truck}
@@ -78,10 +85,22 @@ export default function LorryDetail() {
               <input ref={fileRef} type="file" multiple accept="image/jpeg,image/png,image/webp,application/pdf" className="hidden" onChange={(e) => { upload(e.target.files); e.target.value = '' }} />
               <Button variant="outline" onClick={() => askAI(`Lorry ${l.vehicle_no} check pannu, what is wrong?`)}><Sparkles className="h-4 w-4 text-primary" />Ask AI</Button>
               <Button variant="outline" onClick={() => fileRef.current?.click()} disabled={!!busy}><Upload className="h-4 w-4" />Add documents</Button>
-              <Button variant="outline" onClick={() => run('check', () => api(`/purchase/lorries/${id}/check`, { method: 'POST' }), 'Checked again')} disabled={!!busy}><BusyLabel busy={busy === 'check'}><RefreshCw className="h-4 w-4" />Check again</BusyLabel></Button>
-              {seesMoney && l.status !== 'posted' && <Button onClick={() => run('post', () => api(`/purchase/lorries/${id}/post`, { method: 'POST' }), 'Posted to books')} disabled={!!busy}><BusyLabel busy={busy === 'post'}><BookCheck className="h-4 w-4" />Post to books</BusyLabel></Button>}
+              {l.status !== 'posted' && l.status !== 'rejected' && <Button variant="outline" onClick={() => run('check', () => api(`/purchase/lorries/${id}/check`, { method: 'POST' }), 'Checked again')} disabled={!!busy}><BusyLabel busy={busy === 'check'}><RefreshCw className="h-4 w-4" />Check again</BusyLabel></Button>}
+              {l.can_post && <Button onClick={() => run('post', () => api(`/purchase/lorries/${id}/post`, { method: 'POST' }), 'Posted to books')} disabled={!!busy}><BusyLabel busy={busy === 'post'}><BookCheck className="h-4 w-4" />Post to books</BusyLabel></Button>}
+              {l.can_approve && <Button onClick={review} disabled={!!busy}>Approve and post</Button>}
+              {isOwner && l.status === 'posted' && <Button variant="outline" className="text-destructive" onClick={cancel} disabled={!!busy}>Cancel posting</Button>}
             </>} />
           {busy === 'upload' && <ActivityLoader kind="reading" />}
+          {seesMoney && l.status !== 'posted' && l.status !== 'rejected' && !l.can_post && (
+            <Section title={l.can_approve ? 'For owner review' : 'Before posting'}>
+              <ul className="list-disc space-y-1 pl-5 text-sm">
+                {blockers.map((why) => <li key={why}>{why}</li>)}
+                {['arriving', 'reading'].includes(l.status) && <li>Run the lorry checks.</li>}
+                {l.can_approve && blockers.length === 0 && <li>This lorry is waiting for your approval.</li>}
+                {l.status === 'needs_you' && !isOwner && <li>Ask the owner to review this lorry.</li>}
+              </ul>
+            </Section>
+          )}
           <DetailStats>
             <Stat label="Origin net weight" value={kg(l.origin_net_kg)} icon={Scale} hint={dateTime(l.origin_at)} />
             <Stat label="Theni net weight" value={kg(l.theni_net_kg)} icon={Scale} tone="good" hint={dateTime(l.theni_at)} />
@@ -117,7 +136,7 @@ export default function LorryDetail() {
                 <ul className="divide-y">{l.checks.map((c: any) => <CheckRow key={c.check_key} c={c} />)}</ul>
               </Section>
             </>}
-            {tab === 'decisions' && <>
+            {tab === 'decisions' && seesMoney && <>
               {seesMoney && open.length > 0 && (
                 <Section title="Needs you" flush>
                   <ul className="divide-y">
@@ -131,8 +150,8 @@ export default function LorryDetail() {
                 </Section>
               )}
               {l.exceptions.some((e: any) => e.status !== 'open') && (
-                <Section title="Decided" flush>
-                  <ul className="divide-y text-sm">{l.exceptions.filter((e: any) => e.status !== 'open').map((e: any) => <li key={e.id} className="flex justify-between px-4 py-2"><span>{issue(e.kind)}</span><span className="flex items-center gap-2">{e.amount ? inr(e.amount) : ''}<Pill s={e.status} /></span></li>)}</ul>
+                <Section title="Decision history" flush>
+                  <ul className="divide-y text-sm">{l.exceptions.filter((e: any) => e.status !== 'open').map((e: any) => <li key={e.id} className="flex justify-between px-4 py-2"><span>{issue(e.kind)}{e.decision_note && <span className="block text-xs text-muted-foreground">{e.decision_note}</span>}</span><span className="flex items-center gap-2">{e.amount ? inr(e.amount) : ''}<Pill s={e.status} /></span></li>)}</ul>
                 </Section>
               )}
               {l.exceptions.length === 0 && <Section title="Decisions"><p className="text-sm text-muted-foreground">Every check passed: nothing needed your decision.</p></Section>}
@@ -140,14 +159,39 @@ export default function LorryDetail() {
             {tab === 'details' && <>
               <Section title="Lorry details">
                 <DetailFieldGrid cols={3}>
-                  {[['Bill no', l.bill_no], ['Proforma', l.proforma_no], ['LR no', l.lr_no], ['Bags', l.bags], ['Freight', seesMoney ? inr(l.freight_amount) : '-'], ['Delivery', l.delivery_place === 'spot' ? 'Spot - our freight' : 'Theni delivery'], ['Bag count from', words(l.bag_count_source)], ['Accepted by', l.accepted_by ?? '-'], ['Bill rate', seesMoney && l.bill_rate_per_kg ? `₹${l.bill_rate_per_kg}/kg` : '-']].map(([k, v]) => (
+                  {[['Bill no', l.bill_no], ['Proforma', l.proforma_no], ['LR no', l.lr_no], ['Bags', l.bags], ['Delivery', l.delivery_place === 'spot' ? 'Spot' : 'Theni delivery'], ['Bag count from', words(l.bag_count_source)], ['Accepted by', l.accepted_by ?? '-'],
+                    ...(seesMoney ? [['Freight', inr(l.freight_amount)], ['Bill rate', l.bill_rate_per_kg ? `₹${l.bill_rate_per_kg}/kg` : '-']] : []),
+                    ...(l.approval_note ? [['Approval reason', l.approval_note]] : [])].map(([k, v]) => (
                     <InlineField key={k as string} label={k as string} value={(v ?? '') as string} />
                   ))}
                 </DetailFieldGrid>
               </Section>
             </>}
-            {tab === 'activity' && <ActivityTab entity="load" id={l.id} />}
+            {tab === 'activity' && seesMoney && <ActivityTab entity="load" id={l.id} />}
           </RecordTabs>
+          <Dialog open={postingAction !== null} onOpenChange={(open) => { if (!open && !busy) setPostingAction(null) }}>
+            <DialogContent>
+              <DialogHeader><DialogTitle>{postingAction === 'approve' ? 'Approve and post' : 'Cancel posting'}</DialogTitle></DialogHeader>
+              {postingAction === 'cancel-posting' && <p className="text-sm text-muted-foreground">This reverses the purchase Voucher, the stock received, the TDS and freight Journals, the freight booking and any Debit Notes for this lorry.</p>}
+              <form className="space-y-3" onSubmit={(e) => {
+                e.preventDefault()
+                if (!postingAction || !reason.trim()) return
+                const action = postingAction
+                void run(action, async () => {
+                  await api(`/purchase/lorries/${id}/${action}`, { body: { reason: reason.trim() } })
+                  setPostingAction(null)
+                }, action === 'approve' ? 'Approved and posted' : 'Posting cancelled')
+              }}>
+                <Label htmlFor="posting-reason">Reason</Label>
+                <Input id="posting-reason" required maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} />
+                <div className="flex justify-end">
+                  <Button type="submit" variant={postingAction === 'cancel-posting' ? 'destructive' : 'default'} disabled={!!busy || !reason.trim()}>
+                    <BusyLabel busy={busy === postingAction}>{postingAction === 'approve' ? 'Approve and post' : 'Cancel posting'}</BusyLabel>
+                  </Button>
+                </div>
+              </form>
+            </DialogContent>
+          </Dialog>
           <Dialog open={!!doc} onOpenChange={(o) => !o && setDoc(null)}>
             <DialogContent className="max-w-3xl">
               <DialogHeader><DialogTitle className="capitalize">{doc && words(doc.doc_type)}</DialogTitle></DialogHeader>

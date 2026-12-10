@@ -106,14 +106,63 @@ final class Purchase
         ];
         foreach (DB::all('SELECT key, label FROM checklist_templates WHERE is_active ORDER BY sort') as $t) {
             DB::exec('INSERT INTO po_checklist (po_id, key, label, value) VALUES (?,?,?,?)
-                      ON CONFLICT (po_id, key) DO UPDATE SET value = EXCLUDED.value, label = EXCLUDED.label',
+                      ON CONFLICT (po_id, key) DO UPDATE SET value = EXCLUDED.value, label = EXCLUDED.label,
+                      status = CASE WHEN po_checklist.value IS DISTINCT FROM EXCLUDED.value THEN \'pending\' ELSE po_checklist.status END',
                 [$poId, $t['key'], $t['label'], $values[$t['key']] ?? null]);
         }
     }
 
+    public static function setChecklist(int $id, ?string $key, ?string $status): array
+    {
+        if (!Auth::seesMoney()) throw new HttpError('Only the owner, manager or accountant can confirm deal terms', 403);
+        if ($key !== null && !in_array($status, ['ok', 'issue', 'na'], true)) {
+            throw new HttpError('Choose OK, Issue or Not needed', 422);
+        }
+        return DB::tx(function () use ($id, $key, $status) {
+            DB::one('SELECT id FROM purchase_orders WHERE id = ? FOR UPDATE', [$id]) ?? throw new HttpError('Deal not found', 404);
+            if ($key === null) {
+                $changed = DB::all("UPDATE po_checklist SET status = 'ok' WHERE po_id = ? AND status = 'pending' RETURNING key", [$id]);
+                if ($changed) Audit::log('confirm terms', 'purchase_order', $id, ['status' => 'pending'], ['status' => 'ok', 'lines' => array_column($changed, 'key')]);
+            } else {
+                $line = DB::one('SELECT key, status FROM po_checklist WHERE po_id = ? AND key = ?', [$id, $key])
+                    ?? throw new HttpError('Checklist line not found', 404);
+                if ($line['status'] !== $status) {
+                    DB::exec('UPDATE po_checklist SET status = ? WHERE po_id = ? AND key = ?', [$status, $id, $key]);
+                    Audit::log('checklist', 'purchase_order', $id, $line, ['key' => $key, 'status' => $status]);
+                }
+            }
+            return self::get($id);
+        });
+    }
+
+    public static function checklistBlocks(int $id): array
+    {
+        return array_column(DB::all("SELECT c.label FROM po_checklist c JOIN checklist_templates t ON t.key = c.key
+            WHERE c.po_id = ? AND c.status IN ('pending', 'issue') ORDER BY t.sort", [$id]), 'label');
+    }
+
+    public static function isMoneyField(string $key): bool
+    {
+        return (bool)preg_match('/amount|rate|freight|value|price|cost|(^|_)advance($|_)|^cd_percent$|^posting_error$|^approval_note$/i', $key);
+    }
+
+    /** Remove commercial figures, including nested document fields. */
+    public static function withoutMoney(array $row): array
+    {
+        foreach ($row as $key => $value) {
+            if (is_string($key) && (self::isMoneyField($key) || in_array($key, ['transcript', 'deal'], true))) {
+                unset($row[$key]);
+            } elseif (is_array($value)) {
+                $row[$key] = self::withoutMoney($value);
+            }
+        }
+        return $row;
+    }
+
     public static function get(int $id): array
     {
-        $po = DB::one("SELECT p.*, l.name AS party, b.name AS broker, i.name AS item, pg.loads, pg.billed_kg, pg.received_kg, pg.short_kg, pg.billed_amount
+        $po = DB::one("SELECT p.*, l.name AS party, b.name AS broker, i.name AS item, pg.loads, pg.billed_kg, pg.received_kg, pg.short_kg, pg.billed_amount,
+                         pg.pending_loads, pg.pending_kg, pg.pending_amount
                          FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id LEFT JOIN ledgers b ON b.id = p.broker_ledger_id
                          JOIN stock_items i ON i.id = p.item_id JOIN po_progress pg ON pg.po_id = p.id WHERE p.id = ?", [$id])
             ?? throw new HttpError('Deal not found', 404);
@@ -122,12 +171,18 @@ final class Purchase
         $po['loads_list'] = DB::all('SELECT id, load_no, vehicle_no, bill_no, bill_date, bags, origin_net_kg, theni_net_kg, shortage_kg, bill_rate_per_kg, bill_amount, freight_amount, status
                                        FROM loads WHERE po_id = ? ORDER BY load_no', [$id]);
         $po['revisions'] = DB::all('SELECT field, old_value, new_value, reason, at FROM po_revisions WHERE po_id = ? ORDER BY at DESC LIMIT 20', [$id]);
-        return $po;
+        if (Auth::seesMoney()) return $po;
+        unset($po['note']);
+        $po['revisions'] = array_values(array_filter($po['revisions'], fn($r) => $r['field'] !== 'note' && !self::isMoneyField($r['field'])));
+        foreach ($po['revisions'] as &$revision) unset($revision['reason']);
+        $po['checklist'] = array_values(array_filter($po['checklist'], fn($c) => !self::isMoneyField($c['key']) && !in_array($c['key'], ['tds', 'cash_discount'], true)));
+        return self::withoutMoney($po);
     }
 
     /** The owner's letter-pad calculation, done automatically: bill value, TDS, payments, balance. */
     public static function clearance(int $id): array
     {
+        if (!Auth::seesMoney()) throw new HttpError('You do not have access to the clearance sheet', 403);
         $po = self::get($id);
         $party = (int)$po['party_ledger_id'];
         $billed = (float)$po['billed_amount'];
@@ -144,7 +199,9 @@ final class Purchase
             'po' => ['id' => $id, 'ref_no' => $po['ref_no'], 'party' => $po['party'], 'rate_per_kg' => (float)$po['rate_per_kg'], 'billed_kg' => (float)$po['billed_kg']],
             'billed' => $billed, 'tds' => $tds, 'payments' => $payments, 'paid' => $paid, 'freight_recovered' => $freight, 'debit_notes' => $recovered,
             'balance_payable' => $balance, 'ledger_balance' => -$ledger, 'matches_ledger' => abs(-$ledger - $balance) < 1,
-            'loads' => $po['loads_list'], 'short_kg' => (float)$po['short_kg'],
+            'loads' => array_values(array_filter($po['loads_list'], fn($l) => $l['status'] === 'posted')),
+            'pending_loads' => (int)$po['pending_loads'], 'pending_kg' => (float)$po['pending_kg'], 'pending_amount' => (float)$po['pending_amount'],
+            'short_kg' => (float)$po['short_kg'],
             'short_value' => round((float)$po['short_kg'] * (float)$po['rate_per_kg'], 2),
         ];
     }

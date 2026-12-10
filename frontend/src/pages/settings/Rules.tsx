@@ -16,16 +16,21 @@ import { BusyLabel } from '@/components/ui/loader'
  * Values are shown in the unit people think in (the GPS window in hours, stored in minutes).
  */
 
-type Kind = 'number' | 'switch' | 'time' | 'money'
-type Field = { key: string; label: string; help: string; kind: Kind; unit?: string; scale?: number }
+type Kind = 'number' | 'switch' | 'time' | 'money' | 'coordinate'
+type Field = { key: string; label: string; help: string; kind: Kind; unit?: string; scale?: number; max?: number }
 
 const GROUPS: { title: string; sub: string; icon: any; fields: Field[] }[] = [
-  { title: 'Lorry checks', sub: 'When a lorry arrives, the agent accepts it by itself if it is inside these limits. Anything outside comes to you.', icon: Truck, fields: [
+  { title: 'Lorry checks', sub: 'Set the limits used to check each lorry before it can be posted.', icon: Truck, fields: [
     { key: 'weight_shortage_tolerance_kg', label: 'Weight shortage allowed', help: 'Per lorry, against the supplier’s bill.', kind: 'number', unit: 'kg' },
     { key: 'weight_shortage_tolerance_pct', label: 'Or, as a share of the load', help: 'Whichever of kg or % is reached first.', kind: 'number', unit: '%' },
     { key: 'rate_tolerance_per_kg', label: 'Bill rate difference allowed', help: '0 means any difference from the deal rate comes to you.', kind: 'number', unit: '₹ / kg' },
+    { key: 'proforma_kg_tolerance_kg', label: 'Bill and proforma weight difference allowed', help: 'The proforma’s handwritten weight is used when available.', kind: 'number', unit: 'kg' },
     { key: 'gps_photo_max_minutes_after_theni', label: 'Unloading photo must be taken within', help: 'Counted from the weighment at Theni.', kind: 'number', unit: 'hours', scale: 60 },
-    { key: 'auto_accept_when_all_match', label: 'Accept a lorry by itself when every check passes', help: 'Off: every lorry waits for you, even a perfect one.', kind: 'switch' },
+    { key: 'mill_lat', label: 'Mill latitude', help: 'Enter both coordinates to check where the photo was taken.', kind: 'coordinate', max: 90 },
+    { key: 'mill_lng', label: 'Mill longitude', help: 'Leave blank to skip the place check.', kind: 'coordinate', max: 180 },
+    { key: 'gps_max_km_from_mill', label: 'Maximum photo distance from the mill', help: 'Used when both mill coordinates are set.', kind: 'number', unit: 'km' },
+    { key: 'ocr_min_confidence', label: 'Minimum document reading confidence', help: 'Enter a number from 0 to 1, such as 0.7.', kind: 'number', max: 1 },
+    { key: 'auto_accept_when_all_match', label: 'Post automatically when every check passes', help: 'Turn off to post accepted lorries from their detail pages.', kind: 'switch' },
   ] },
   { title: 'Purchase and TDS', sub: 'Used when a deal is entered and when a purchase bill is posted.', icon: Receipt, fields: [
     { key: 'default_cd_percent', label: 'Cash discount on a new deal', help: 'Can still be changed on each deal.', kind: 'number', unit: '%' },
@@ -47,6 +52,7 @@ const toShown = (f: Field, v: any) => (f.kind === 'switch' ? String(!!v) : f.sca
 const toStored = (f: Field, s: string): unknown => {
   if (f.kind === 'switch') return s === 'true'
   if (f.kind === 'time') return s
+  if (f.kind === 'coordinate' && !s.trim()) return ''
   const n = Number(s)
   return f.scale ? Math.round(n * f.scale) : n
 }
@@ -64,7 +70,12 @@ export default function Rules() {
   const original = useMemo(() => Object.fromEntries(fields.map((f) => [f.key, toShown(f, stored[f.key])])), [stored]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { setVals(original) }, [original])
   const changed = fields.filter((f) => vals[f.key] !== undefined && vals[f.key] !== original[f.key])
-  const bad = changed.filter((f) => (f.kind === 'number' || f.kind === 'money') && (vals[f.key].trim() === '' || isNaN(Number(vals[f.key])) || Number(vals[f.key]) < 0))
+  const bad = changed.filter((f) => {
+    const v = vals[f.key].trim()
+    const n = Number(v)
+    if (f.kind === 'coordinate') return !!v && (!Number.isFinite(n) || Math.abs(n) > (f.max ?? 180))
+    return (f.kind === 'number' || f.kind === 'money') && (!v || !Number.isFinite(n) || n < 0 || (f.max !== undefined && n > f.max))
+  })
 
   const save = async () => {
     setBusy(true)
@@ -77,7 +88,7 @@ export default function Rules() {
   return (
     <Loadable loading={q.loading && !q.data} error={q.error}>{() => (
       <Page className="max-w-4xl pb-20">
-        <PageHeader back="/settings" title="Checks & limits" sub={isOwner ? 'What the agent may accept by itself and what it brings to you. Every change is logged.' : 'Only the owner can change these.'} />
+        <PageHeader back="/settings" title="Checks & limits" sub={isOwner ? 'Set what can be posted automatically and what needs review. Every change is logged.' : 'Only the owner can change these.'} />
         {groups.map((g) => (
           <Section key={g.title} title={<span className="inline-flex items-center gap-2"><g.icon className="h-4 w-4" />{g.title}</span>} flush>
             {g.sub && <p className="border-b px-5 py-3 text-sm text-muted-foreground">{g.sub}</p>}
@@ -107,7 +118,7 @@ export default function Rules() {
         ))}
         {isOwner && changed.length > 0 && (
           <div className="sticky bottom-24 z-10 flex items-center justify-between gap-3 rounded-xl border bg-card px-5 py-3 shadow-lg">
-            <span className="text-sm">{bad.length ? <span className="text-destructive">Enter a number of 0 or more in every changed box.</span> : `${changed.length} unsaved change${changed.length > 1 ? 's' : ''}`}</span>
+            <span className="text-sm">{bad.length ? <span className="text-destructive">Check the value for {bad.map((f) => f.label).join(', ')}.</span> : `${changed.length} unsaved change${changed.length > 1 ? 's' : ''}`}</span>
             <div className="flex gap-2">
               <Button variant="outline" onClick={() => setVals(original)} disabled={busy}>Undo</Button>
               <Button onClick={save} disabled={busy || bad.length > 0}><BusyLabel busy={busy}>Save changes</BusyLabel></Button>

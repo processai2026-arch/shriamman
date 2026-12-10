@@ -6,12 +6,16 @@ namespace App\Ai;
 use App\Core\Audit;
 use App\Core\Auth;
 use App\Core\DB;
+use App\Core\Fmt;
 use App\Core\HttpError;
+use App\Core\Rules;
+use App\Core\V;
 use App\Domain\Loads;
+use App\Domain\Purchase;
 
 /**
  * Lorry documents: store privately, read with the routed OCR model, redact identity numbers,
- * match to a lorry and deal (oldest open order of that party first), then run the cross-checks.
+ * match to a lorry and deal, then run the cross-checks.
  */
 final class Documents
 {
@@ -98,10 +102,11 @@ TXT;
 
     public static function get(int $id): array
     {
-        $d = DB::one('SELECT id, po_id, load_id, doc_type, original_name, mime, status, fields, confidence, error, page_no, parent_id, created_at FROM documents WHERE id = ?', [$id])
+        $d = DB::one('SELECT id, po_id, load_id, doc_type, original_name, mime, status, fields, confidence, error, page_no, parent_id, created_at,
+            match_status, match_reason FROM documents WHERE id = ?', [$id])
             ?? throw new HttpError('Document not found', 404);
         $d['fields'] = $d['fields'] ? json_decode($d['fields'], true) : null;
-        return $d;
+        return Auth::seesMoney() ? $d : Purchase::withoutMoney($d);
     }
 
     public static function path(int $id): array
@@ -137,8 +142,14 @@ TXT;
             DB::exec("UPDATE documents SET status = 'failed', error = 'Could not read this document' WHERE id = ?", [$id]);
             return self::get($id);
         }
+        return DB::tx(fn() => self::saveRead($doc, $docs, $res['model']['label'] ?? null));
+    }
+
+    private static function saveRead(array $doc, array $docs, ?string $model): array
+    {
+        $id = (int)$doc['id'];
         $first = true;
-        $touched = [];
+        $pages = [];
         foreach ($docs as $i => $d) {
             $fields = self::redact(self::normalise((array)($d['fields'] ?? [])));
             $type = in_array($d['doc_type'] ?? '', self::DOC_TYPES, true) ? $d['doc_type'] : 'other';
@@ -147,41 +158,171 @@ TXT;
                     [$type, json_encode($fields, JSON_UNESCAPED_UNICODE), (float)($d['confidence'] ?? 0.8), $id]);
                 $targetId = $id;
             } else {
-                if ($first) DB::exec("UPDATE documents SET status = 'read', doc_type = 'other' WHERE id = ?", [$id]);
-                $targetId = DB::insert('documents', ['parent_id' => $id, 'load_id' => $doc['load_id'], 'po_id' => $doc['po_id'], 'doc_type' => $type,
-                    'file_path' => $doc['file_path'], 'original_name' => $doc['original_name'], 'mime' => $doc['mime'], 'sha256' => $doc['sha256'],
-                    'page_no' => (int)($d['page'] ?? $i + 1), 'status' => 'read', 'fields' => $fields, 'confidence' => (float)($d['confidence'] ?? 0.8), 'uploaded_by' => $doc['uploaded_by']]);
+                if ($first) DB::exec("UPDATE documents SET status = 'read', doc_type = 'other', fields = NULL, match_status = NULL, match_reason = NULL WHERE id = ?", [$id]);
+                $page = (int)($d['page'] ?? $i + 1);
+                $targetId = DB::value('SELECT id FROM documents WHERE parent_id = ? AND page_no = ?', [$id, $page]);
+                $row = ['doc_type' => $type, 'status' => 'read', 'fields' => $fields, 'confidence' => (float)($d['confidence'] ?? 0.8)];
+                if ($targetId) {
+                    DB::update('documents', (int)$targetId, $row);
+                } else {
+                    $targetId = DB::insert('documents', $row + ['parent_id' => $id, 'load_id' => $doc['load_id'], 'po_id' => $doc['po_id'],
+                        'file_path' => $doc['file_path'], 'original_name' => $doc['original_name'], 'mime' => $doc['mime'], 'sha256' => $doc['sha256'],
+                        'page_no' => $page, 'uploaded_by' => $doc['uploaded_by']]);
+                }
             }
             $first = false;
-            $loadId = $doc['load_id'] ? (int)$doc['load_id'] : self::matchLoad($fields, $type);
+            $pages[] = ['id' => (int)$targetId, 'type' => $type, 'fields' => $fields];
+        }
+        // A bill can establish the lorry for other pages in the same upload.
+        $priority = ['bill_of_supply' => 0, 'tax_invoice' => 0, 'proforma' => 1];
+        usort($pages, fn($a, $b) => ($priority[$a['type']] ?? 2) <=> ($priority[$b['type']] ?? 2));
+        $touched = [];
+        foreach ($pages as $page) {
+            $loadId = self::matchRead($page['id']);
             if ($loadId) {
-                DB::exec('UPDATE documents SET load_id = ?, po_id = (SELECT po_id FROM loads WHERE id = ?) WHERE id = ?', [$loadId, $loadId, $targetId]);
                 $touched[$loadId] = true;
             }
-            if ($type === 'material_report') self::saveQuality($fields, $loadId, $targetId);
+            if ($page['type'] === 'material_report') self::saveQuality($page['fields'], $loadId, $page['id']);
         }
         foreach (array_keys($touched) as $lid) Loads::crossCheck($lid);
         return self::get($id) + ['children' => DB::all('SELECT id, doc_type, page_no, load_id FROM documents WHERE parent_id = ? ORDER BY page_no', [$id]),
-                                 'loads' => array_keys($touched), 'model' => $res['model']['label'] ?? null];
+                                 'loads' => array_keys($touched), 'model' => $model];
     }
 
-    /** Finds the lorry by number; a new lorry of a known party fills that party's oldest open deal first. */
-    private static function matchLoad(array $f, string $type): ?int
+    /** Assign the stored OCR result. The caller checks the affected lorries after processing all pages. */
+    public static function matchRead(int $id): ?int
     {
-        $v = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string)($f['vehicle_no'] ?? $f['plate'] ?? '')));
-        if (strlen($v) < 6) return null;
-        $id = DB::value("SELECT ld.id FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id WHERE ld.vehicle_no = ? AND ld.status <> 'posted' ORDER BY ld.id DESC LIMIT 1", [$v]);
-        if ($id) return (int)$id;
-        if (!in_array($type, ['bill_of_supply', 'tax_invoice', 'proforma'], true)) return null;
-        $party = null;
-        if (!empty($f['seller_gstin'])) $party = DB::value('SELECT id FROM ledgers WHERE gstin = ?', [$f['seller_gstin']]);
-        if (!$party && !empty($f['seller'])) $party = DB::value("SELECT id FROM ledgers WHERE name ILIKE '%' || ? || '%' OR party_name ILIKE '%' || ? || '%' LIMIT 1", [$f['seller'], $f['seller']]);
-        if (!$party) return null;
-        // oldest open order of this party that still has quantity left
-        $po = DB::value("SELECT p.id FROM purchase_orders p JOIN po_progress pg ON pg.po_id = p.id WHERE p.party_ledger_id = ? AND p.status = 'open' AND pg.billed_kg < p.qty_kg ORDER BY p.order_date, p.id LIMIT 1", [$party]);
-        if (!$po) return null;
-        $l = Loads::create((int)$po, ['vehicle_no' => $v], 'auto');
-        return (int)$l['id'];
+        return DB::tx(function () use ($id) {
+            $doc = DB::one('SELECT id, load_id, po_id, doc_type, fields, status FROM documents WHERE id = ? FOR UPDATE', [$id])
+                ?? throw new HttpError('Document not found', 404);
+            if ($doc['status'] !== 'read' || $doc['fields'] === null) return null;
+            if ($doc['load_id']) {
+                $load = DB::one('SELECT id, po_id FROM loads WHERE id = ? FOR UPDATE', [$doc['load_id']]);
+                self::link($id, (int)$load['po_id'], (int)$load['id'], 'auto');
+                return (int)$load['id'];
+            }
+            $f = json_decode($doc['fields'], true) ?: [];
+            [$loadId, $reason] = self::matchLoad($f, $doc['doc_type'], $doc['po_id'] === null ? null : (int)$doc['po_id']);
+            if ($loadId) {
+                self::link($id, (int)DB::value('SELECT po_id FROM loads WHERE id = ?', [$loadId]), $loadId, 'auto');
+            } else {
+                DB::update('documents', $id, ['match_status' => 'unmatched', 'match_reason' => $reason]);
+                Audit::log('unmatched', 'document', $id, null, ['reason' => $reason], 'auto');
+            }
+            return $loadId;
+        });
+    }
+
+    private static function matchLoad(array $f, string $type, ?int $dealHint): array
+    {
+        $v = self::vehicle($f);
+        if ($v === null) return [null, 'Lorry number was not read. Choose the existing lorry for this document.'];
+        DB::value('SELECT pg_advisory_xact_lock(hashtext(?))', ["document-lorry:$v"]);
+        $loads = DB::all('SELECT id, po_id FROM loads WHERE vehicle_no = ? AND status = ANY(?::text[]) ORDER BY id DESC FOR UPDATE',
+            [$v, DB::arr(Loads::CHECKABLE)]);
+        if (count(array_unique(array_column($loads, 'po_id'))) > 1) return [null, 'This lorry number appears on more than one deal. Choose the correct deal and lorry.'];
+        if ($loads && ($dealHint === null || (int)$loads[0]['po_id'] === $dealHint)) return [(int)$loads[0]['id'], null];
+        if ($loads) return [null, 'The lorry number matches a different deal. Choose the correct deal and lorry.'];
+        if (!in_array($type, ['bill_of_supply', 'tax_invoice', 'proforma'], true)) return [null, 'No lorry waiting for this number. Choose a deal and lorry.'];
+
+        $parties = !empty($f['seller_gstin']) ? DB::all('SELECT id FROM ledgers WHERE upper(gstin) = upper(?)', [$f['seller_gstin']]) : [];
+        $seller = trim((string)($f['seller'] ?? ''));
+        if (!$parties && $seller !== '') {
+            $parties = DB::all('SELECT id FROM ledgers WHERE lower(name) = lower(?) OR lower(party_name) = lower(?)', [$seller, $seller]);
+            if (!$parties) $parties = DB::all('SELECT id FROM ledgers WHERE strpos(lower(name), lower(?)) > 0', [$seller]);
+        }
+        if (count($parties) !== 1) return [null, count($parties) ? 'The supplier matches more than one Ledger. Choose the deal.' : 'The supplier was not identified. Choose the deal.'];
+
+        $item = self::itemWords((string)($f['item'] ?? ''), (string)($f['grade'] ?? ''));
+        $rate = is_numeric($f['rate_per_kg'] ?? null) ? (float)$f['rate_per_kg'] : null;
+        if ($rate === null && $type === 'proforma' && is_numeric($f['rate'] ?? null) && in_array($f['rate_unit'] ?? null, ['kg', 'qtl', 'mt'], true)) {
+            $rate = Fmt::ratePerKg((float)$f['rate'], $f['rate_unit']);
+        }
+        if (!$item || $rate === null || $rate <= 0) return [null, 'The item or bill rate was not read. Choose the deal.'];
+        $kg = $type === 'proforma' ? Loads::proformaKg($f) : (is_numeric($f['kg'] ?? null) ? (float)$f['kg'] : null);
+        $broker = strtolower(trim((string)($f['broker'] ?? '')));
+        $tolerance = Rules::num('rate_tolerance_per_kg', 0);
+        $deals = DB::all("SELECT p.id, p.item_id, p.broker_ledger_id, p.rate_per_kg, i.name, i.commodity, i.grade, b.name AS broker, b.party_name AS broker_party
+            FROM purchase_orders p JOIN stock_items i ON i.id = p.item_id LEFT JOIN ledgers b ON b.id = p.broker_ledger_id
+            WHERE p.party_ledger_id = ? AND p.status = 'open' AND (?::bigint IS NULL OR p.id = ?)
+            ORDER BY p.order_date, p.id FOR UPDATE OF p", [$parties[0]['id'], $dealHint, $dealHint]);
+        $candidates = [];
+        foreach ($deals as $po) {
+            if (round(abs((float)$po['rate_per_kg'] - $rate), 4) > $tolerance) continue;
+            if ($broker !== '' && !in_array($broker, [strtolower((string)$po['broker']), strtolower((string)$po['broker_party'])], true)) continue;
+            $nameWords = self::itemWords($po['name']);
+            $grade = self::itemWords((string)$po['grade']);
+            $itemWords = array_unique([...self::itemWords($po['commodity']), ...$grade]);
+            if ($item !== $nameWords && (array_diff($itemWords, $item) || array_diff($item, $itemWords))) continue;
+            if (array_diff($grade, $item)) continue;
+            $left = (float)DB::value('SELECT qty_kg - billed_kg - pending_kg FROM po_progress WHERE po_id = ?', [$po['id']]);
+            if ($left <= 0 || ($kg !== null && round($kg - $left, 3) > 0)) continue;
+            $candidates[] = $po;
+        }
+        if (!$candidates) return [null, 'No open deal has the matching item, grade, rate, broker and available quantity. Choose the deal.'];
+        $terms = array_unique(array_map(fn($p) => implode('/', [$p['item_id'], $p['broker_ledger_id'], $p['rate_per_kg']]), $candidates));
+        if (count($terms) > 1) return [null, 'More than one deal fits, with different terms. Choose the correct deal.'];
+        $load = Loads::create((int)$candidates[0]['id'], ['vehicle_no' => $v, 'origin_net_kg' => $kg > 0 ? $kg : null], 'auto');
+        return [(int)$load['id'], null];
+    }
+
+    private static function itemWords(string ...$parts): array
+    {
+        $s = strtolower(implode(' ', $parts));
+        $s = preg_replace('/\b(?:orid|urad|ulundu?|black\s+(?:matpe|gram))\b/', 'urad', $s);
+        $s = preg_replace('/\b\d+(?:\.\d+)?\s*kgs?\b/', '', $s);
+        $words = array_unique(preg_split('/[^a-z0-9]+/', $s, -1, PREG_SPLIT_NO_EMPTY));
+        sort($words);
+        return $words;
+    }
+
+    private static function vehicle(array $fields): ?string
+    {
+        try {
+            return V::vehicle((string)($fields['vehicle_no'] ?? $fields['plate'] ?? ''));
+        } catch (HttpError) {
+            return null;
+        }
+    }
+
+    private static function link(int $id, int $poId, int $loadId, string $via): void
+    {
+        DB::update('documents', $id, ['po_id' => $poId, 'load_id' => $loadId, 'match_status' => 'matched', 'match_reason' => null]);
+        Audit::log('assign', 'document', $id, null, ['po_id' => $poId, 'load_id' => $loadId], $via);
+    }
+
+    public static function assign(int $id, int $poId, ?int $loadId): array
+    {
+        return DB::tx(function () use ($id, $poId, $loadId) {
+            $d = DB::one('SELECT load_id, fields, match_status FROM documents WHERE id = ? FOR UPDATE', [$id])
+                ?? throw new HttpError('Document not found', 404);
+            if ($d['load_id'] || $d['match_status'] !== 'unmatched') throw new HttpError('Refresh the list and choose a document still waiting for a lorry', 409);
+            if ($loadId === null) {
+                $f = json_decode((string)$d['fields'], true) ?: [];
+                $vehicle = self::vehicle($f) ?? throw new HttpError('Lorry number was not read. Choose an existing lorry.', 422);
+                $load = Loads::create($poId, ['vehicle_no' => $vehicle]);
+                $loadId = (int)$load['id'];
+            } else {
+                $load = DB::one('SELECT po_id, status FROM loads WHERE id = ? FOR UPDATE', [$loadId]);
+                if (!$load || (int)$load['po_id'] !== $poId || !in_array($load['status'], Loads::CHECKABLE, true)) {
+                    throw new HttpError('Choose a lorry that is still waiting on this deal', 409);
+                }
+            }
+            self::link($id, $poId, $loadId, 'screen');
+            Loads::crossCheck($loadId);
+            return self::get($id);
+        });
+    }
+
+    public static function unmatched(): array
+    {
+        $rows = DB::all("SELECT id, po_id, doc_type, original_name, page_no, match_reason, fields FROM documents
+            WHERE match_status = 'unmatched' ORDER BY id DESC LIMIT 100");
+        foreach ($rows as &$row) {
+            $row['vehicle_no'] = self::vehicle(json_decode((string)$row['fields'], true) ?: []);
+            unset($row['fields']);
+        }
+        return $rows;
     }
 
     private static function saveQuality(array $f, ?int $loadId, int $docId): void
@@ -196,7 +337,7 @@ TXT;
     private static function normalise(array $f): array
     {
         foreach (['vehicle_no', 'plate'] as $k) if (!empty($f[$k])) $f[$k] = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string)$f[$k]));
-        foreach (['bags', 'kg', 'net', 'gross', 'tare', 'amount', 'rate_per_kg', 'freight', 'qty', 'rate'] as $k) {
+        foreach (['bags', 'kg', 'net', 'gross', 'tare', 'amount', 'rate_per_kg', 'freight', 'qty', 'rate', 'handwritten_kg'] as $k) {
             if (isset($f[$k]) && is_string($f[$k])) $f[$k] = (float)str_replace([',', '₹', ' '], '', $f[$k]);
         }
         if (!empty($f['vehicles']) && is_array($f['vehicles'])) $f['vehicles'] = array_map(fn($v) => strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string)$v)), $f['vehicles']);
@@ -220,6 +361,7 @@ You read purchase documents of Shri Amman Dhall Mill (Theni) for urad (black mat
 several slips; a PDF may hold one document per page. Handwriting may be English or Tamil.
 Return only JSON: {"documents":[{"page":1,"doc_type":"...","confidence":0.0-1.0,"fields":{...}}]}
 doc_type and fields:
+For bills and proformas, also include seller, seller_gstin, broker and grade when printed or handwritten.
 - bill_of_supply / tax_invoice: bill_no, bill_date (YYYY-MM-DD), seller, seller_gstin, vehicle_no, item, hsn, bags, kg, rate_per_kg, amount
 - proforma: proforma_no, date, vehicle_no (often in "Marks"), item, bags, qty, qty_unit (qtl|kg|mt), rate, rate_unit, amount, handwritten_kg, handwritten_amount
 - origin_weighbridge (outside Theni, e.g. Chennai): vehicle_no, material, gross, tare, net, at (YYYY-MM-DD HH:MM), bags, bridge
