@@ -4,7 +4,7 @@ import { Package, Layers, Tag, Scale, Percent, Boxes, ArrowLeftRight, IdCard, Hi
 import { useApi } from '@/lib/useApi'
 import { date, inr, num } from '@/lib/format'
 import { Stat, Section, Table, td, tdNum, Loadable, Choice, ErrorBox } from '@/components/page'
-import { askAI } from '@/components/layout/AppShell'
+import { askAI } from '@/lib/askAI'
 import { useAuth } from '@/contexts/Auth'
 import { RecordDetailPage } from '@/components/shared/RecordDetailPage'
 import { RecordProfileHeader } from '@/components/shared/RecordProfileHeader'

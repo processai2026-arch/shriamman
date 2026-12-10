@@ -1,14 +1,12 @@
-import '@/styles/app-shell.css'
-import '@/styles/enterprise.css'
 import { lazy, Suspense } from 'react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { AuthProvider, useAuth } from '@/contexts/Auth'
-import { AppShell } from '@/components/layout/AppShell'
 import { PageLoader } from '@/components/ui/loader'
 import { Toaster } from '@/components/ui/sonner'
 import Login from '@/pages/Login'
-import Dashboard from '@/pages/Dashboard'
 
+const AppShell = lazy(() => import('@/components/layout/AppShell').then((m) => ({ default: m.AppShell })))
+const Dashboard = lazy(() => import('@/pages/Dashboard'))
 const NeedsYou = lazy(() => import('@/pages/NeedsYou'))
 const Deals = lazy(() => import('@/pages/purchase/Deals'))
 const DealForm = lazy(() => import('@/pages/purchase/DealForm'))
@@ -66,7 +64,7 @@ function Gate() {
   return (
     <Routes>
         {seesMoney && <Route path="vouchers/:id/print" element={<Suspense fallback={<PageLoader fullScreen />}><VoucherPrint /></Suspense>} />}
-        <Route element={<AppShell />}>
+        <Route element={<Suspense fallback={<PageLoader fullScreen />}><AppShell /></Suspense>}>
           {fieldSales && <Route index element={<Navigate to={home} replace />} />}
           {(salesOffice || dispatch) && <>
             <Route path="sales/orders" element={<Orders />} />
