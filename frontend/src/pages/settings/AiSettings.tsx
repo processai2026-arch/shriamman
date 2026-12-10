@@ -154,6 +154,60 @@ function DocumentPrivacySettings({ providers }: { providers: string[] }) {
   </Section>
 }
 
+type LiveModel = { provider: string; provider_label?: string; model_id: string; label: string }
+const liveModelKey = (model: LiveModel) => `${model.provider}/${model.model_id}`
+const noLiveModel = 'none'
+
+function LiveVoiceSettings({ connected, enabled, selected, onSaved }: {
+  connected: boolean; enabled: boolean; selected: LiveModel | undefined; onSaved: () => void
+}) {
+  const models = useApi<LiveModel[]>(connected ? '/ai/live-voice/models' : null)
+  const [toggle, setToggle] = useState<boolean | null>(null)
+  const [choice, setChoice] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const saved = selected ? liveModelKey(selected) : noLiveModel
+  const available = (connected ? models.data ?? [] : [])
+  const options = selected && !available.some((m) => liveModelKey(m) === saved) ? [selected, ...available] : available
+  // The owner's chosen default: Gemini 4 Live, offered until another model is saved.
+  const preferred = selected ? undefined : available.find((m) => m.model_id.replace(/^models\//, '') === 'gemini-4-live')
+  const current = choice ?? (preferred ? liveModelKey(preferred) : saved)
+  const newModel = current !== saved
+  const save = async () => {
+    setBusy(true); setError('')
+    try {
+      const model = current === noLiveModel ? null : available.find((m) => liveModelKey(m) === current)
+      await api('/ai/live-voice', { method: 'PUT', body: { enabled: toggle ?? enabled, ...(newModel && { model }) } })
+      onSaved(); setToggle(null); setChoice(null)
+      toast.success('Live voice settings saved')
+    } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
+  }
+  return <Section title="Live voice">
+    <div className="max-w-xl space-y-3 text-sm">
+      <p>Live voice sends conversation audio to Google. The agent may share party and broker names with Google so it can say them aloud. Use free keys with sample data.</p>
+      <Choice ariaLabel="Live voice" className="max-w-xs" value={(toggle ?? enabled) ? 'on' : 'off'} disabled={busy}
+        onChange={(value) => setToggle(value === 'on')} options={[{ value: 'off', label: 'Off' }, { value: 'on', label: 'On' }]} />
+      <label className="block max-w-md space-y-1">
+        <span className="font-medium">Gemini Live model</span>
+        <Choice ariaLabel="Gemini Live model" value={current} disabled={busy} onChange={setChoice} options={[
+          { value: noLiveModel, label: 'No model selected' },
+          ...options.map((m) => ({ value: liveModelKey(m), label: m.provider_label ? `${m.label} · ${m.provider_label}` : m.label })),
+        ]} />
+      </label>
+      {!connected && <p className="text-muted-foreground">Connect a Google Gemini key to find Live voice models.</p>}
+      {connected && models.loading && <p className="text-muted-foreground" role="status">Checking available models…</p>}
+      {connected && !models.loading && models.data?.length === 0 && <p className="text-muted-foreground">The connected Gemini keys did not list any Live voice models.</p>}
+      {connected && models.error && <ErrorBox>{models.error}</ErrorBox>}
+      {error && <ErrorBox>{error}</ErrorBox>}
+      <div className="flex flex-wrap gap-2">
+        <Button onClick={() => void save()} disabled={busy || (!newModel && (toggle === null || toggle === enabled))}><BusyLabel busy={busy}>Save Live voice</BusyLabel></Button>
+        {connected && <Button variant="outline" onClick={() => void models.reload()} disabled={models.loading || busy}>Refresh models</Button>}
+      </div>
+      <p className="text-muted-foreground">Set token prices for your chosen model under Advanced.</p>
+    </div>
+  </Section>
+}
+
 export default function AiSettings() {
   const q = useApi<any>('/ai/models')
   const w = useApi<any>('/wallet')
@@ -171,6 +225,7 @@ export default function AiSettings() {
       const prov = Object.fromEntries(d.providers.map((p: any) => [p.key, p]))
       const byId = Object.fromEntries(d.models.map((m: any) => [m.id, m]))
       const chat = d.routes.find((r: any) => r.task === 'agent_chat')
+      const voiceRoute = d.routes.find((r: any) => r.task === 'voice_live')
       const documentProviders = [...new Set<string>(d.routes
         .filter((r: any) => ['ocr_document', 'voice_transcribe', 'extract_entities'].includes(r.task))
         .flatMap((r: any) => idsOf(r.model_ids).map((id) => byId[id]?.provider))
@@ -217,6 +272,8 @@ export default function AiSettings() {
           </Section>
 
           <DocumentPrivacySettings providers={documentProviders} />
+          <LiveVoiceSettings enabled={d.live_voice_enabled} selected={voiceRoute && byId[idsOf(voiceRoute.model_ids)[0]]}
+            connected={d.providers.some((p: any) => p.kind === 'gemini' && p.is_active && hasKey(p))} onSaved={q.reload} />
 
           <Section title={<span className="inline-flex items-center gap-2"><Wallet className="h-4 w-4" />AI wallet</span>}
             actions={<Button asChild variant="outline" size="sm"><Link to="/settings/wallet">Usage details</Link></Button>}>

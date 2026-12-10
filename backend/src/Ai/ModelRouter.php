@@ -128,12 +128,19 @@ final class ModelRouter
     }
 
     /** Keys saved (encrypted) on the AI models screen; a dev machine may use env GEMINI_API_KEY etc. */
-    private static function keys(array $m): array
+    public static function keys(array $m): array
     {
         $keys = json_decode(Fmt::decrypt($m['api_keys_enc']) ?? '[]', true) ?: [];
         $env = env(strtoupper($m['provider_key']) . '_API_KEY');
         if ($env) $keys[] = $env;
         return array_values(array_unique(array_filter($keys)));
+    }
+
+    public static function liveModel(): ?array
+    {
+        return DB::one("SELECT m.*, p.key AS provider_key, p.api_keys_enc FROM ai_routes r
+            JOIN ai_models m ON m.id = r.model_ids[1] JOIN ai_providers p ON p.id = m.provider_id
+            WHERE r.task = 'voice_live' AND m.is_active AND m.audio AND p.is_active AND p.kind = 'gemini'");
     }
 
     /**

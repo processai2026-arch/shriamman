@@ -49,6 +49,13 @@ Rules:
 - Ask only for what is missing. If a tool result already answers the question, reply in one or two sentences.
 TXT;
 
+    public static function liveInstruction(string $approvalMode): string
+    {
+        return self::SYSTEM . "\n\nLive voice: Speak briefly and say numbers clearly. Match the user's language and script in Tamil, English or Tanglish."
+            . " Party and broker names may be provided in full and should be spoken as given. Never read privacy codes or private identifiers aloud."
+            . " This conversation is in $approvalMode approval mode. In either mode, say that each requested change appears as a card for the user to confirm on screen.";
+    }
+
     public static function tools(): array
     {
         // Deterministic order and wording: part of the cached prefix.
@@ -151,8 +158,12 @@ TXT;
     }
 
     /** @return array{0: array, 1: ?array, 2: bool} result for the model, card for the user, is-action */
-    private static function runTool(string $name, array $a, int $cid): array
+    public static function runTool(string $name, array $a, int $cid): array
     {
+        $action = $name === 'draft_purchase_order' ? 'create_purchase_order' : $name;
+        if (isset(self::ACTION_ROLES[$action]) && !self::allowed($action)) {
+            throw new HttpError('Your role cannot do this. Ask the owner or the accountant.', 403);
+        }
         switch ($name) {
             case 'read_data':
                 $data = DataSets::read((string)($a['dataset'] ?? ''), (array)($a['filters'] ?? []));
@@ -170,7 +181,7 @@ TXT;
                 $id = DB::value('SELECT id FROM loads WHERE vehicle_no = ? ORDER BY id DESC LIMIT 1', [$v]);
                 if (!$id) return [['found' => false, 'vehicle_no' => $v], ['type' => 'notice', 'text' => "No lorry $v on any open deal yet. Forward its documents and I'll match it to the right order."], false];
                 $l = Loads::get((int)$id);
-                return [['load_id' => $l['id'], 'ref_no' => $l['ref_no'], 'status' => $l['status'], 'checks' => array_map(fn($c) => [$c['check_key'], $c['result'], $c['found']], $l['checks']),
+                return [['load_id' => $l['id'], 'ref_no' => $l['ref_no'], 'party' => $l['party'], 'status' => $l['status'], 'checks' => array_map(fn($c) => [$c['check_key'], $c['result'], $c['found']], $l['checks']),
                          'open_exceptions' => array_values(array_filter($l['exceptions'], fn($e) => $e['status'] === 'open'))],
                         ['type' => 'lorry', 'load' => self::lorryCard($l)], false];
 
@@ -209,7 +220,7 @@ TXT;
             + array_intersect_key($l, ['bill_amount' => true]);
     }
 
-    private static function stepLabel(string $tool, array $a): string
+    public static function stepLabel(string $tool, array $a): string
     {
         return match ($tool) {
             'read_data' => 'Read ' . str_replace('_', ' ', (string)($a['dataset'] ?? 'data')),

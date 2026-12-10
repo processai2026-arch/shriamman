@@ -184,7 +184,7 @@ final class GeminiProvider implements Provider
     }
 
     /** Gemini accepts an OpenAPI subset: drop keys it rejects. */
-    private static function schema(array $s): array
+    public static function schema(array $s): array
     {
         unset($s['additionalProperties'], $s['$schema']);
         foreach (['properties'] as $k) if (isset($s[$k])) foreach ($s[$k] as $n => $sub) $s[$k][$n] = self::schema($sub);

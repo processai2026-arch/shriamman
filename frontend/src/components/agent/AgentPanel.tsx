@@ -13,8 +13,10 @@ import { useAuth } from '@/contexts/Auth'
 import { useAudioRecorder } from '@/hooks/useAudioRecorder'
 import { AUDIO_FILES, DOCUMENT_FILES, DocumentUploadDialog, isAudioFile, uploadDocument, type Attachment } from '@/components/DocumentUploadDialog'
 import { SectionLoader } from '@/components/ui/loader'
+import { Button } from '@/components/ui/button'
 import { ActivityLoader, activityPlan, type Activity } from './ActivityLoader'
 import { AgentCard, type Card, type CardActions } from './Cards'
+import { VoiceSession, type VoiceState } from './liveVoice'
 
 type Step = { kind: string; label: string }
 type Msg = { id?: number; at?: string; role: 'user' | 'assistant'; content: string; cards?: Card[]; steps?: Step[]; feedback?: number | null; files?: string[]; model?: string; charge?: number }
@@ -151,6 +153,9 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
   const [pickMany, setPickMany] = useState(false)
   const [picked, setPicked] = useState<string[]>([])
   const [approvalCount, setApprovalCount] = useState<number | null>(null)
+  const [voice, setVoice] = useState<VoiceState | null>(null)
+  const [voiceError, setVoiceError] = useState('')
+  const voiceRef = useRef<VoiceSession | null>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const openingConv = useRef(false)
@@ -167,7 +172,11 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
     return () => window.clearInterval(t)
   }, [pending])
 
-  useEffect(() => { scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' }) }, [msgs, pending])
+  const voiceCards = voice?.cards.length
+  useEffect(() => { scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' }) }, [msgs, pending, voiceCards])
+
+  useEffect(() => { if (!open) voiceRef.current?.stop() }, [open])
+  useEffect(() => () => voiceRef.current?.stop(), [])
 
   const openConv = async (id: number) => {
     openingConv.current = true
@@ -192,12 +201,15 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
   useEffect(() => { if (cid) localStorage.setItem('amman_ai_conv', String(cid)) }, [cid])
-  const newChat = () => { localStorage.removeItem('amman_ai_conv'); setCid(null); setMsgs([]); setView('chat'); setCtx({ tokens: 0, window: 1_000_000 }); setTimeout(() => inputRef.current?.focus(), 50) }
+  const newChat = () => {
+    if (voiceRef.current) return
+    localStorage.removeItem('amman_ai_conv'); setCid(null); setMsgs([]); setVoiceError(''); setView('chat'); setCtx({ tokens: 0, window: 1_000_000 }); setTimeout(() => inputRef.current?.focus(), 50)
+  }
 
   const send = useCallback(async (raw?: string, recorded?: File) => {
     const body = (raw ?? text).trim()
     const sending = recorded ? [...files, { file: recorded }] : files
-    if ((!body && !sending.length) || pending) return
+    if ((!body && !sending.length) || pending || voiceRef.current) return
     setText(''); setFiles([]); setPicked([]); setPickMany(false); setView('chat')
     setMsgs((m) => [...m, { role: 'user', at: new Date().toISOString(), content: body || (sending.every(({ file }) => isAudioFile(file)) ? 'Voice note' : 'Read these documents'), files: sending.map(({ file }) => file.name) }])
     const hasAudio = sending.some(({ file }) => isAudioFile(file))
@@ -233,10 +245,10 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
 
   // The shell can receive a question before this panel has loaded or restored the saved chat.
   useEffect(() => {
-    if (!open || !question || handledQuestion.current === question || openingConv.current || loadingConv) return
+    if (!open || !question || handledQuestion.current === question || openingConv.current || loadingConv || voice) return
     handledQuestion.current = question
     void send(question.text)
-  }, [open, question, loadingConv, send])
+  }, [open, question, loadingConv, send, voice])
 
   const act: CardActions = useMemo(() => ({
     execute: async (token, edits) => {
@@ -279,6 +291,25 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
     if (pending) setFiles((current) => [...current, { file }])
     else void send(undefined, file)
   })
+  const talk = () => {
+    if (voiceRef.current || pending || listening || micStarting || loadingConv) return
+    if (!globalThis.crypto?.randomUUID) { setVoiceError('Live voice needs a recent browser over HTTPS.'); return }
+    window.speechSynthesis?.cancel()
+    setSpeaking(null)
+    setVoiceError('')
+    setView('chat')
+    setMenu(false)
+    const session = new VoiceSession({ state: setVoice, done: (id, error) => {
+      if (id) void openConv(id)
+      voiceRef.current = null
+      setVoice(null)
+      if (error) setVoiceError(error)
+      void loadConvs()
+      if (isOwner) void api<any>('/wallet').then((w) => setWallet(w.available_inr)).catch(() => {})
+    } })
+    voiceRef.current = session
+    void session.start(cid, approval)
+  }
   /** Read a reply aloud in the browser (Tamil voice when the reply is in Tamil script). */
   const speak = (i: number) => {
     const synth = window.speechSynthesis
@@ -295,11 +326,12 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
   const first = me?.name?.split(' ')[0] ?? ''
   const activity: Activity | null = listening ? 'listening' : pending ? pending[phase] : null
   const current = convs.find((c) => c.id === cid)
-  const go = (v: View) => { setView(v); setMenu(false) }
+  const go = (v: View) => { if (!voiceRef.current) setView(v); setMenu(false) }
   const nav = (
     <AgentNav view={view} convs={convs} cid={cid} approvals={approvalCount} wallet={wallet} ctx={ctx} compacting={compacting}
-      onView={go} onNew={() => { newChat(); setMenu(false) }} onOpen={(id) => { void openConv(id); setMenu(false) }} onCompact={compact}
-      onArchive={async () => { if (!cid) return; await api(`/agent/conversations/${cid}`, { method: 'PUT', body: { archived: true } }).catch(() => {}); newChat(); void loadConvs(); toast('Chat archived') }} />
+      onView={go} onNew={() => { newChat(); setMenu(false) }} onOpen={(id) => { if (!voiceRef.current) void openConv(id); setMenu(false) }}
+      onCompact={() => { if (!voiceRef.current) void compact() }}
+      onArchive={async () => { if (!cid || voiceRef.current) return; await api(`/agent/conversations/${cid}`, { method: 'PUT', body: { archived: true } }).catch(() => {}); newChat(); void loadConvs(); toast('Chat archived') }} />
   )
 
   return (
@@ -320,7 +352,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
             <div className="truncate text-sm font-semibold">{view === 'chat' ? (current?.title ?? 'Kynetropo Agent') : VIEW_TITLE[view]}</div>
             <div className="truncate text-[11px] text-muted-foreground">{view === 'chat' && current ? 'Kynetropo Agent' : 'Personal Secretary'}</div>
           </div>
-          <button className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground" title="New chat" aria-label="New chat" onClick={newChat}><SquarePen className="h-4 w-4" /></button>
+          <button className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50" title="New chat" aria-label="New chat" onClick={newChat} disabled={!!voice}><SquarePen className="h-4 w-4" /></button>
           <button className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground max-md:hidden" title={full ? 'Exit full screen' : 'Full screen'} aria-label={full ? 'Exit full screen' : 'Full screen'} onClick={onToggleFull}>{full ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}</button>
           <button className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground" title="Close" aria-label="Close agent" onClick={onClose}><X className="h-4 w-4" /></button>
         </div>
@@ -332,7 +364,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
               : view === 'jobs' ? <JobsTab />
               : view === 'approvals' ? <ApprovalsTab act={act} />
               : loadingConv ? <SectionLoader label="Opening chat" />
-              : msgs.length === 0 ? (
+              : msgs.length === 0 && !voice ? (
                 <div className="flex min-h-[calc(100vh-15rem)] flex-col justify-end gap-5 p-4">
                   <div>
                     <div className="text-2xl font-semibold tracking-tight">Vanakkam{first ? `, ${first}` : ''}.</div>
@@ -391,6 +423,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
                       </div>
                     </div>
                   ))}
+                  {voice?.cards.map(({ id, card }) => <AgentCard key={id} card={card} act={act} />)}
                   {activity && !listening && <ActivityLoader kind={activity} />}
                 </div>
               )}
@@ -399,6 +432,26 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
 
         {/* composer */}
         <div className={cn('shrink-0 p-3 pt-2', full && 'mx-auto w-full max-w-3xl')}>
+          {voiceError && !voice && <p role="alert" className="mb-2 rounded-lg border border-destructive/30 p-3 text-sm">{voiceError}</p>}
+          {voice && <div className="space-y-3 rounded-xl border bg-card p-3 shadow-sm">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p role="status" className="text-sm font-semibold">{voice.phase === 'connecting' ? 'Connecting to Live voice…' : voice.phase === 'saving' ? 'Saving Live voice…' : voice.phase === 'retry' ? 'Live voice ended' : 'Live voice'}</p>
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <span className="tabular-nums">{Math.floor(voice.seconds / 60)}:{String(voice.seconds % 60).padStart(2, '0')}</span>
+                  <meter min={0} max={1} value={voice.level} aria-label="Microphone level" className="h-2 w-20" />
+                </div>
+              </div>
+              {voice.phase === 'retry' ? <Button onClick={() => voiceRef.current?.retry()}>Retry</Button>
+                : <Button size="lg" variant="destructive" onClick={() => voiceRef.current?.stop()} disabled={voice.phase === 'saving'}><Square className="h-4 w-4" />Stop</Button>}
+            </div>
+            {voice.error && <p role="alert" className="text-sm text-destructive">{voice.error}</p>}
+            {(voice.user || voice.assistant) && <div aria-label="Live captions" className="max-h-40 space-y-1 overflow-y-auto break-words text-sm">
+              {voice.user && <p><span className="font-medium">You</span> · {voice.user}</p>}
+              {voice.assistant && <p><span className="font-medium">Kynetropo Agent</span> · {voice.assistant}</p>}
+            </div>}
+          </div>}
+          {!voice && <>
           {listening && <div className="mb-2 flex items-center justify-between"><ActivityLoader kind="listening" label={`Recording ${Math.floor(recSecs / 60)}:${String(recSecs % 60).padStart(2, '0')} · ${recSecs >= 55 * 60 ? 'stops at 60 minutes' : 'tap the mic to send'}`} /></div>}
           <div className="rounded-2xl border bg-card shadow-sm focus-within:ring-2 focus-within:ring-ring">
             {files.length > 0 && (
@@ -423,6 +476,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
               </button>
               <div className="flex-1" />
               <button className={cn('grid h-8 w-8 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground', listening && 'bg-destructive/10 text-destructive')} title={listening ? 'Stop and send' : 'Record a voice note'} aria-label={listening ? 'Stop and send voice note' : 'Record a voice note'} onClick={() => void toggleMic()} disabled={micStarting || (!listening && !!pending)}><Mic className="h-4 w-4" /></button>
+              <Button size="sm" variant="outline" className="h-8 rounded-full" onClick={talk} disabled={!!pending || listening || micStarting || loadingConv}>Talk</Button>
               <button onClick={() => void send()} disabled={(!text.trim() && !files.length) || !!pending} aria-label="Send"
                 className="grid h-8 w-8 place-items-center rounded-full bg-primary text-primary-foreground transition-opacity disabled:opacity-40" title="Send">
                 <ArrowUp className="h-4 w-4" />
@@ -430,6 +484,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
             </div>
           </div>
           <p className="mt-2 text-center text-[11px] text-muted-foreground">AI can make mistakes. Double-check replies.</p>
+          </>}
         </div>
       </div>
       {chooseFiles && <DocumentUploadDialog title="Attach files" accept={`${DOCUMENT_FILES},${AUDIO_FILES}`} multiple submitLabel="Attach files"

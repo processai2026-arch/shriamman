@@ -1,0 +1,311 @@
+import { api, ApiError } from '@/lib/api'
+import type { Card } from './Cards'
+
+const FIFTEEN_MINUTES = 15 * 60 * 1000
+const TWO_MINUTES = 2 * 60 * 1000
+type Line = { role: 'user' | 'assistant'; text: string }
+type ToolCall = { id: string; name: string; args?: Record<string, unknown> }
+type Entry = Line | ({ role: 'tool' } & ToolCall)
+type LiveMessage = {
+  setupComplete?: object
+  usageMetadata?: Record<string, unknown>
+  toolCall?: { functionCalls: ToolCall[] }
+  toolCallCancellation?: { ids: string[] }
+  serverContent?: {
+    interrupted?: boolean
+    turnComplete?: boolean
+    inputTranscription?: { text?: string }
+    outputTranscription?: { text?: string }
+    modelTurn?: { parts: { inlineData?: { mimeType: string; data: string } }[] }
+  }
+}
+type Session = { token: string; model: string; conversation_id: number; ws_url: string }
+export type VoiceState = {
+  phase: 'connecting' | 'live' | 'saving' | 'retry'
+  seconds: number
+  level: number
+  user: string
+  assistant: string
+  cards: { id: string; card: Card }[]
+  error?: string
+}
+
+function encode(pcm: ArrayBuffer) {
+  let raw = ''
+  for (const byte of new Uint8Array(pcm)) raw += String.fromCharCode(byte)
+  return btoa(raw)
+}
+
+function decode(data: string) {
+  const raw = atob(data)
+  return Uint8Array.from(raw, (byte) => byte.charCodeAt(0)).buffer
+}
+
+async function post<T>(endpoint: string, body: unknown, keepalive = false): Promise<T> {
+  const options = { body, keepalive }
+  try {
+    return await api<T>(`/agent/live/${endpoint}`, options)
+  } catch (e) {
+    if (e instanceof ApiError && e.status < 500) throw e
+    return api<T>(`/agent/live/${endpoint}`, options)
+  }
+}
+
+export class VoiceSession {
+  private state: VoiceState = { phase: 'connecting', seconds: 0, level: 0, user: '', assistant: '', cards: [] }
+  private id = crypto.randomUUID()
+  private context?: AudioContext
+  private mic?: MediaStream
+  private capture?: AudioWorkletNode
+  private playback?: AudioWorkletNode
+  private socket?: WebSocket
+  private opening?: Promise<Session>
+  private conversationId?: number
+  private started = 0
+  private hiddenAt = 0
+  private timer?: number
+  private connectTimeout?: number
+  private drainTimeout?: number
+  private stopping = false
+  private saving = false
+  private stopped = false
+  private error?: string
+  private transcript: Entry[] = []
+  private usage = new Map<string, Record<string, unknown>>()
+  private report = 0
+  private requests = new Set<Promise<unknown>>()
+  private calls = new Set<string>()
+  private cancelled = new Set<string>()
+  private meter = 0
+
+  constructor(private readonly events: {
+    state: (state: VoiceState) => void
+    done: (id?: number, error?: string) => void
+  }) {}
+
+  async start(conversationId: number | null, approvalMode: string) {
+    this.update({})
+    try {
+      if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) throw new Error('Live voice needs microphone access in a recent browser over HTTPS.')
+      const context = this.context = new AudioContext()
+      // Resume in the Talk click handler so browsers allow assistant audio playback.
+      void context.resume().catch(() => {})
+      document.addEventListener('visibilitychange', this.visibility)
+      window.addEventListener('pagehide', this.leave)
+      this.connectTimeout = window.setTimeout(() => this.stop('Live voice took too long to connect. Tap Talk to try again.'), 60_000)
+      this.started = Date.now()
+      this.visibility()
+      this.timer = window.setInterval(this.tick, 1000)
+      this.opening = api<Session>('/agent/live/session', { body: { session_id: this.id, conversation_id: conversationId, approval_mode: approvalMode } })
+      const session = await this.opening
+      this.conversationId = session.conversation_id
+      if (this.stopping) return
+      await context.audioWorklet.addModule(`${import.meta.env.BASE_URL}live-voice-audio.js`)
+      if (this.stopping) return
+      const mic = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } })
+      if (this.stopping) { mic.getTracks().forEach((track) => track.stop()); return }
+      this.mic = mic
+      this.playback = new AudioWorkletNode(context, 'voice-playback', { numberOfInputs: 0, outputChannelCount: [1] })
+      this.playback.connect(context.destination)
+      this.capture = new AudioWorkletNode(context, 'voice-capture', { channelCount: 1, channelCountMode: 'explicit', outputChannelCount: [1] })
+      context.createMediaStreamSource(mic).connect(this.capture)
+      this.capture.connect(context.destination) // The capture worklet outputs silence.
+      for (const track of mic.getAudioTracks()) track.onended = () => this.stop('The microphone disconnected. Reconnect it and tap Talk.')
+      this.capture.port.onmessage = ({ data }: MessageEvent<{ pcm: ArrayBuffer; level: number }>) => {
+        if (this.state.phase !== 'live' || this.stopping) return
+        if (++this.meter % 5 === 0) this.update({ level: Math.min(1, data.level * 4) })
+        if (this.socket && this.socket.bufferedAmount > 128_000) {
+          this.stop('The connection is too slow for Live voice. Tap Talk to reconnect.')
+          return
+        }
+        this.send({ realtimeInput: { audio: { mimeType: 'audio/pcm;rate=16000', data: encode(data.pcm) } } })
+      }
+      const url = new URL(session.ws_url)
+      url.searchParams.set('access_token', session.token)
+      const socket = this.socket = new WebSocket(url)
+      socket.binaryType = 'arraybuffer'
+      socket.onopen = () => this.send({ setup: { model: session.model } })
+      socket.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
+        try { this.receive(JSON.parse(typeof data === 'string' ? data : new TextDecoder().decode(data))) }
+        catch { this.stop('The Live voice connection sent an unreadable reply. Tap Talk to reconnect.') }
+      }
+      socket.onerror = () => this.stop('Could not reach Google for Live voice. Check the connection and try again.')
+      socket.onclose = () => {
+        if (!this.stopping) this.stop('The Live voice connection ended. Tap Talk to reconnect.')
+        else void this.finish()
+      }
+    } catch (e) {
+      if (this.stopping) return
+      let message = 'Live voice could not start. Check your microphone and try again.'
+      if (e instanceof ApiError) message = e.message
+      else if (e instanceof DOMException && e.name === 'NotAllowedError') message = 'Allow microphone access in your browser, then tap Talk again.'
+      else if (!this.context && e instanceof Error) message = e.message
+      this.stop(message)
+    }
+  }
+
+  stop(message?: string, leaving = false) {
+    if (this.stopping) {
+      if (leaving) void this.finish(true)
+      return
+    }
+    this.stopping = true
+    this.error = message
+    this.mic?.getTracks().forEach((track) => track.stop())
+    this.playback?.port.postMessage('clear')
+    this.playback?.disconnect()
+    this.capture?.disconnect()
+    void this.context?.close().catch(() => {})
+    window.clearInterval(this.timer)
+    window.clearTimeout(this.connectTimeout)
+    document.removeEventListener('visibilitychange', this.visibility)
+    const wasLive = this.state.phase === 'live'
+    this.update({ phase: 'saving', level: 0 })
+    if (!leaving && !message && wasLive && this.socket?.readyState === WebSocket.OPEN) {
+      this.send({ realtimeInput: { audioStreamEnd: true } })
+      this.drainTimeout = window.setTimeout(() => void this.finish(), 1500)
+    } else {
+      void this.finish(leaving)
+    }
+  }
+
+  retry() { void this.save() }
+
+  private async finish(leaving = false) {
+    if (this.stopped) return
+    this.stopped = true
+    window.clearTimeout(this.drainTimeout)
+    window.removeEventListener('pagehide', this.leave)
+    if (this.socket) {
+      this.socket.onopen = this.socket.onmessage = this.socket.onclose = this.socket.onerror = null
+      this.socket.close()
+    }
+    if (!leaving) {
+      await this.opening?.catch(() => {})
+      await Promise.allSettled([...this.requests])
+    }
+    await this.save(leaving)
+  }
+
+  private async save(leaving = false) {
+    if (this.saving) return
+    this.saving = true
+    this.update({ phase: 'saving', error: undefined })
+    try {
+      if (this.conversationId) {
+        const body = this.body({ transcript: this.transcript })
+        const keepalive = leaving && new Blob([JSON.stringify(body)]).size < 60_000
+        const saved = await Promise.allSettled([
+          post('end', body, keepalive),
+          ...[...this.usage].map(([id, metadata]) => this.bill(id, metadata)),
+        ])
+        if (saved.some((result) => result.status === 'rejected')) throw new Error('Could not save Live voice. Reconnect and tap Retry to save the transcript and usage.')
+      }
+      this.events.done(this.conversationId, this.error)
+    } catch (e) {
+      this.update({ phase: 'retry', error: (e as Error).message })
+    } finally { this.saving = false }
+  }
+
+  private update(change: Partial<VoiceState>) {
+    this.state = { ...this.state, ...change }
+    this.events.state(this.state)
+  }
+
+  private tick = () => {
+    const now = Date.now()
+    if (now - this.started >= FIFTEEN_MINUTES || (this.hiddenAt && now - this.hiddenAt >= TWO_MINUTES)) this.stop()
+    else this.update({ seconds: Math.floor((now - this.started) / 1000) })
+  }
+
+  private visibility = () => {
+    // Catch the deadline on return as well, since background tabs can throttle timers.
+    this.tick()
+    this.hiddenAt = document.hidden ? Date.now() : 0
+  }
+
+  private leave = () => this.stop(undefined, true)
+
+  private send(message: unknown) {
+    if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(message))
+  }
+
+  private body<T extends object>(data: T) {
+    return { ...data, session_id: this.id, conversation_id: this.conversationId }
+  }
+
+  private track(request: Promise<unknown>) {
+    this.requests.add(request)
+    void request.then(() => this.requests.delete(request), () => this.requests.delete(request))
+  }
+
+  private receive(message: LiveMessage) {
+    if (message.setupComplete && !this.stopping) {
+      window.clearTimeout(this.connectTimeout)
+      this.update({ phase: 'live' })
+    }
+    const content = message.serverContent
+    if (content?.interrupted) this.playback?.port.postMessage('clear')
+    this.caption('user', content?.inputTranscription?.text)
+    this.caption('assistant', content?.outputTranscription?.text)
+    if (!this.stopping && !content?.interrupted) for (const part of content?.modelTurn?.parts ?? []) {
+      if (part.inlineData?.mimeType.startsWith('audio/pcm')) {
+        const pcm = decode(part.inlineData.data)
+        this.playback?.port.postMessage(pcm, [pcm])
+      }
+    }
+    for (const id of message.toolCallCancellation?.ids ?? []) this.cancelled.add(id)
+    if (message.toolCall && !this.stopping) this.track(this.tools(message.toolCall.functionCalls))
+    if (message.usageMetadata) {
+      const id = String(++this.report)
+      const metadata = message.usageMetadata
+      this.usage.set(id, metadata)
+      this.track(this.bill(id, metadata).catch(() => {
+        if (!this.stopping) this.stop('Could not report Live voice usage. Check the connection and try again.')
+      }))
+    }
+    if (content?.turnComplete || content?.interrupted) {
+      this.lastLine = {}
+    }
+  }
+
+  private lastLine: Partial<Record<Line['role'], Line>> = {}
+
+  private caption(role: Line['role'], text?: string) {
+    if (!text) return
+    let line = this.lastLine[role]
+    if (!line) {
+      line = { role, text: '' }
+      this.transcript.push(line)
+      this.lastLine[role] = line
+    }
+    line.text += text
+    this.update({ [role]: line.text })
+  }
+
+  private async tools(calls: ToolCall[]) {
+    const replies = await Promise.all(calls.map(async ({ id, name, args }) => {
+      if (this.calls.has(id)) return null
+      this.calls.add(id)
+      this.transcript.push({ role: 'tool', id, name, args })
+      delete this.lastLine.assistant
+      let response: Record<string, unknown>
+      try {
+        const { result, card } = await post<{ result: Record<string, unknown>; card?: Card }>('tool', this.body({ id, name, args: args ?? {} }))
+        response = result
+        if (card && !this.cancelled.has(id)) this.update({ cards: [...this.state.cards, { id, card }] })
+      } catch (e) {
+        response = { error: e instanceof ApiError && e.status < 500 ? e.message : 'Could not finish that action. Try again in the ERP.' }
+      }
+      return this.cancelled.has(id) ? null : { id, name, response }
+    }))
+    const functionResponses = replies.filter(Boolean)
+    if (!this.stopping && functionResponses.length) this.send({ toolResponse: { functionResponses } })
+  }
+
+  private async bill(id: string, usageMetadata: Record<string, unknown>) {
+    const result = await post<{ can_continue: boolean }>('usage', this.body({ report_id: id, usageMetadata }), true)
+    this.usage.delete(id)
+    if (!result.can_continue && !this.stopping) this.stop('The AI wallet is empty. Top up before starting another Live voice session.')
+  }
+}

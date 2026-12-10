@@ -8,6 +8,7 @@ use App\Ai\DataSets;
 use App\Ai\DocumentPrivacy;
 use App\Ai\Documents;
 use App\Ai\Drafts;
+use App\Ai\LiveVoice;
 use App\Ai\Masker;
 use App\Ai\ModelRouter;
 use App\Ai\RazorpaySettings;
@@ -518,6 +519,13 @@ $router->post('/agent/execute', function () {
     $in = Request::body();
     Response::json(Agent::execute(V::str($in, 'token', true, 64), (array)($in['edits'] ?? [])));
 });
+$router->post('/agent/live/session', function () {
+    header('Cache-Control: no-store');
+    Response::json(LiveVoice::start(Request::body()));
+});
+$router->post('/agent/live/tool', fn() => Response::json(LiveVoice::tool(Request::body())));
+$router->post('/agent/live/end', fn() => Response::json(LiveVoice::end(Request::body())));
+$router->post('/agent/live/usage', fn() => Response::json(LiveVoice::usage(Request::body())));
 $router->get('/agent/conversations', fn() => Response::json(DB::all('SELECT id, title, updated_at, approval_mode, tokens_in_context FROM ai_conversations WHERE user_id = ? AND NOT archived ORDER BY updated_at DESC LIMIT 100', [Auth::id()])));
 $router->get('/agent/conversations/{id}', function ($p) {
     $c = DB::one('SELECT * FROM ai_conversations WHERE id = ? AND user_id = ?', [(int)$p['id'], Auth::id()]) ?? throw new HttpError('Not found', 404);
@@ -553,7 +561,11 @@ $router->get('/agent/privacy', function () {
 // ── AI models, routing, wallet (owner) ───────────────────────────────────────
 $router->get('/ai/document-privacy', fn() => Response::json(DocumentPrivacy::settings()), OWNER);
 $router->put('/ai/document-privacy', fn() => Response::json(DocumentPrivacy::save(Request::body())), OWNER);
+$router->get('/ai/live-voice/models', fn() => Response::json(LiveVoice::models()), OWNER);
+$router->put('/ai/live-voice', fn() => Response::json(LiveVoice::saveSettings(Request::body())), OWNER);
+$router->put('/ai/models/{id}/prices', fn($p) => Response::json(LiveVoice::savePrices((int)$p['id'], Request::body())), OWNER);
 $router->get('/ai/models', fn() => Response::json([
+    'live_voice_enabled' => LiveVoice::enabled(),
     'providers' => array_map(fn($p) => ['key' => $p['key'], 'label' => $p['label'], 'kind' => $p['kind'], 'base_url' => $p['base_url'], 'is_active' => $p['is_active'],
         'keys' => count(json_decode(Fmt::decrypt($p['api_keys_enc']) ?? '[]', true) ?: []),
         // Only whether the server has its own key for this provider, never the key.
@@ -599,6 +611,7 @@ $router->put('/ai/preset', function () {
     Response::json(['ok' => true, 'preset' => $preset]);
 }, OWNER);
 $router->put('/ai/routes/{task}', function ($p) {
+    if ($p['task'] === 'voice_live') throw new HttpError('Choose a Gemini model in the Live voice settings.', 422);
     $in = Request::body();
     $ids = array_values(array_map('intval', (array)($in['model_ids'] ?? [])));
     if (!$ids) throw new HttpError('Pick at least one model', 422);
@@ -809,9 +822,10 @@ $router->get('/jobs', function () {
 }, MONEY);
 
 // ── Rules, notifications, audit ──────────────────────────────────────────────
-$router->get('/rules', fn() => Response::json(DB::all("SELECT key, value, label, updated_at FROM rules WHERE key <> 'document_ai_privacy' ORDER BY key")), MONEY);
+$router->get('/rules', fn() => Response::json(DB::all("SELECT key, value, label, updated_at FROM rules WHERE key NOT IN ('document_ai_privacy', 'live_voice_enabled') ORDER BY key")), MONEY);
 $router->put('/rules/{key}', function ($p) {
     if ($p['key'] === 'document_ai_privacy') throw new HttpError('Change document reading in Settings under AI assistant.', 403);
+    if ($p['key'] === 'live_voice_enabled') throw new HttpError('Change Live voice in Settings under AI assistant.', 403);
     $v = Request::body()['value'] ?? throw new HttpError('value is required', 422);
     $before = DB::one('SELECT value FROM rules WHERE key = ?', [$p['key']]) ?? throw new HttpError('Unknown rule', 404);
     DB::exec('UPDATE rules SET value = ?, updated_by = ?, updated_at = now() WHERE key = ?', [json_encode($v), Auth::id(), $p['key']]);

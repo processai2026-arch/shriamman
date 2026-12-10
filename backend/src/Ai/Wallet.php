@@ -27,7 +27,10 @@ final class Wallet
     /** Cost of one call in USD from the model's price card (per 1M tokens). */
     public static function costUsd(array $model, array $usage): float
     {
-        return ((int)$usage['in'] * (float)$model['in_usd'] + (int)$usage['out'] * (float)$model['out_usd']
+        $audioIn = (int)($usage['audio_in'] ?? 0);
+        $audioOut = (int)($usage['audio_out'] ?? 0);
+        return (((int)$usage['in'] - $audioIn) * (float)$model['in_usd'] + ((int)$usage['out'] - $audioOut) * (float)$model['out_usd']
+              + $audioIn * (float)($model['audio_in_usd'] ?? 0) + $audioOut * (float)($model['audio_out_usd'] ?? 0)
               + (int)$usage['cache_read'] * (float)$model['cache_read_usd'] + (int)$usage['cache_write'] * (float)$model['cache_write_usd']) / 1_000_000;
     }
 

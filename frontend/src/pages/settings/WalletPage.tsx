@@ -206,7 +206,7 @@ export default function WalletPage() {
         <div className="grid gap-5 lg:grid-cols-2">
           <Section title="By task" flush>
             <Table head={['Task', 'Calls', 'Input', 'Output', 'Cost']} empty={!u.data.by_task.length}>
-              {u.data.by_task.map((t: any) => <tr key={t.task}><td className={td}>{words(t.task)}</td><td className={tdNum}>{t.calls}</td><td className={tdNum}>{num(t.input)}</td><td className={tdNum}>{num(t.output)}</td><td className={tdNum}>{inr(t.inr, 2)}</td></tr>)}
+              {u.data.by_task.map((t: any) => <tr key={t.task}><td className={td}>{t.task === 'voice_live' ? 'Live voice' : words(t.task)}</td><td className={tdNum}>{t.calls}</td><td className={tdNum}>{num(t.input)}</td><td className={tdNum}>{num(t.output)}</td><td className={tdNum}>{inr(t.inr, 2)}</td></tr>)}
             </Table>
           </Section>
           <Section title="By model" flush>
