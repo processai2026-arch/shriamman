@@ -28,16 +28,19 @@ export default function MillingDetail() {
       const dal = outs.find((o) => o.output_kind === 'dal')
       const dalPct = dal?.kg != null ? (Number(dal.kg) / Number(b.input_kg)) * 100 : null
       const loss = done ? Number(b.input_kg) - got : null
-      const off = outs.filter((o) => o.kg != null && Math.abs((Number(o.kg) / Number(b.input_kg)) * 100 - Number(o.pct)) > Number(o.tolerance_pct)).length
+      const expectedOf = (o: any) => Number(o.output_kind === 'dal' ? b.expected_dal_pct ?? o.pct : o.pct)
+      const off = outs.filter((o) => o.kg != null && Math.abs((Number(o.kg) / Number(b.input_kg)) * 100 - expectedOf(o)) > Number(o.tolerance_pct)).length
+      const godowns = [...new Set(b.loads.map((l: any) => l.godown).filter(Boolean))].join(', ') || b.godown
+      const items = [...new Set(b.loads.map((l: any) => l.item).filter(Boolean))].join(', ') || b.item
       return (
         <RecordDetailPage>
           <RecordProfileHeader backTo="/milling" backLabel="Milling batches" crumb={b.batch_no} icon={Factory}
-            eyebrow={`Batch ${b.batch_no}`} status={<Pill s={b.status} />} title={b.item}
-            subtitle={<span>{num(b.input_kg)} kg milled{b.godown ? ` from ${b.godown}` : ''}</span>}
+            eyebrow={`Batch ${b.batch_no}`} status={<Pill s={b.status} />} title={items}
+            subtitle={<span>{num(b.input_kg)} kg input</span>}
             facts={[
               { icon: Clock, label: 'Started', value: dateTime(b.started_at) },
               { icon: Clock, label: done ? 'Finished' : 'Expected end', value: dateTime(done ? b.ended_at : b.expected_end) },
-              { icon: Warehouse, label: 'From godown', value: b.godown ?? '' },
+              { icon: Warehouse, label: 'From godowns', value: godowns ?? '' },
               { icon: User, label: 'Started by', value: b.started_by ?? '' },
             ]}
             actions={<Button variant="outline" onClick={() => askAI(`How did milling batch ${b.batch_no} do against the yield standard?`)}><Sparkles className="h-4 w-4 text-primary" />Ask AI</Button>} />
@@ -45,7 +48,7 @@ export default function MillingDetail() {
             <Stat label="Raw in" value={`${num(b.input_kg)} kg`} icon={Scale} />
             <Stat label="Dal out" value={dal?.kg != null ? `${num(dal.kg)} kg` : '—'} icon={Package} tone="good" hint={dalPct != null ? `${num(dalPct, 1)}% · expected ${num(b.expected_dal_pct ?? dal?.pct, 1)}%` : `Expected ${num(b.expected_dal_pct ?? dal?.pct, 1)}%`} />
             <Stat label="Loss" value={loss != null ? `${num(loss)} kg` : '—'} icon={TrendingDown} tone={loss != null && loss > 0 ? 'warn' : undefined} hint={loss != null ? `${num((loss / Number(b.input_kg)) * 100, 2)}% of input` : 'Known when the batch is finished'} />
-            <Stat label="Outside standard" value={done ? String(off) : '—'} icon={Gauge} tone={off ? 'bad' : done ? 'good' : undefined} hint={done ? (off ? 'Raised in Needs you' : 'Every output in range') : 'Running'} />
+            <Stat label="Outputs outside range" value={done ? String(off) : '—'} icon={Gauge} tone={off ? 'bad' : done ? 'good' : undefined} />
           </DetailStats>
           <RecordTabs value={tab} onChange={setTab} tabs={[
             { value: 'outturn', label: 'Outturn', icon: Gauge, count: outs.length },
@@ -54,18 +57,19 @@ export default function MillingDetail() {
             { value: 'activity', label: 'Activity', icon: History, hidden: !seesMoney },
           ]}>
             {tab === 'outturn' && (
-              <Section title="Outturn against the standard" flush>
-                <Table head={['Output', 'Goes to item', 'Kg', 'Actual %', 'Standard %', 'Range', '']}>
+              <Section title="Outturn against expected yield" flush>
+                <Table head={['Output', 'Goes to item', 'Kg', 'Actual %', 'Expected %', 'Range', '']}>
                   {outs.map((o) => {
                     const pct = o.kg != null ? (Number(o.kg) / Number(b.input_kg)) * 100 : null
-                    const bad = pct != null && Math.abs(pct - Number(o.pct)) > Number(o.tolerance_pct)
+                    const expected = expectedOf(o)
+                    const bad = pct != null && Math.abs(pct - expected) > Number(o.tolerance_pct)
                     return (
                       <tr key={o.output_kind} className="hover:bg-muted/40">
                         <td className={cn(td, 'font-medium')}>{o.label}</td><td className={td}>{o.item ?? '—'}</td>
                         <td className={tdNum}>{o.kg != null ? num(o.kg) : '—'}</td>
                         <td className={cn(tdNum, bad && 'font-semibold text-destructive')}>{pct != null ? `${num(pct, 2)}%` : '—'}</td>
-                        <td className={tdNum}>{num(o.pct, 2)}%</td>
-                        <td className={tdNum}>{num(Math.max(0, Number(o.pct) - Number(o.tolerance_pct)), 1)} – {num(Number(o.pct) + Number(o.tolerance_pct), 1)}%</td>
+                        <td className={tdNum}>{num(expected, 2)}%</td>
+                        <td className={tdNum}>{num(Math.max(0, expected - Number(o.tolerance_pct)), 1)} – {num(expected + Number(o.tolerance_pct), 1)}%</td>
                         <td className={td}>{pct != null && <Pill s={bad ? 'issue' : 'ok'} label={bad ? 'Outside' : 'In range'} />}</td>
                       </tr>
                     )
@@ -76,15 +80,18 @@ export default function MillingDetail() {
             )}
             {tab === 'lorries' && (
               <Section title="Lorries milled in this batch" flush>
-                <Table head={['Lorry', 'Deal', 'Party', 'Bags', 'Theni kg']} empty={!b.loads.length}>
+                {b.expected_basis && <p className="px-4 py-3 text-sm text-muted-foreground">{b.expected_basis}</p>}
+                <Table head={['Lorry', 'Deal', 'Party', 'Kg milled', 'Promised outturn', 'Batch dal yield']} empty={!b.loads.length}>
                   {b.loads.map((l: any) => (
                     <tr key={l.id} className="cursor-pointer hover:bg-muted/40" onClick={() => nav(`/purchase/lorries/${l.id}`)}>
                       <td className={cn(td, 'font-medium')}>{l.vehicle_no}</td><td className={td}><Link to={`/purchase/deals/${l.po_id}`} onClick={(e) => e.stopPropagation()} className="hover:underline">Ref {l.ref_no}</Link> · L{l.load_no}</td>
-                      <td className={td}>{l.party}</td><td className={tdNum}>{l.bags ?? '—'}</td><td className={tdNum}>{num(l.theni_net_kg)}</td>
+                      <td className={td}>{l.party}</td><td className={tdNum}>{l.kg != null ? num(l.kg, 3) : '—'}</td>
+                      <td className={tdNum}>{l.outturn_min != null && l.outturn_max != null ? `${num(l.outturn_min, 2)}–${num(l.outturn_max, 2)}%` : l.expected_pct != null ? `Standard ${num(l.expected_pct, 2)}%` : '—'}</td>
+                      <td className={tdNum}>{dalPct != null ? `${num(dalPct, 2)}%` : '—'}</td>
                     </tr>
                   ))}
                 </Table>
-                {!b.loads.length && <p className="px-4 pb-3 text-sm text-muted-foreground">Milled from raw stock in the godown, not from named lorries.</p>}
+                {!b.loads.length && <p className="px-4 pb-3 text-sm text-muted-foreground">Milled from opening stock.</p>}
               </Section>
             )}
             {tab === 'vouchers' && (

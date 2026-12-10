@@ -186,10 +186,12 @@ TXT;
 
     private static function saveQuality(array $f, ?int $loadId, int $docId): void
     {
+        $party = $loadId ? DB::value('SELECT p.party_ledger_id FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id WHERE ld.id = ?', [$loadId]) : null;
         DB::insert('quality_checks', ['load_id' => $loadId, 'check_date' => $f['date'] ?? date('Y-m-d'), 'bill_no' => $f['bill_no'] ?? null,
+            'party_ledger_id' => $party,
             'material_from' => $f['material_from'] ?? null, 'vehicle_no' => $f['vehicle_no'] ?? null, 'origin_kg' => $f['origin_kg'] ?? null,
             'theni_kg' => $f['theni_kg'] ?? null, 'mesh6_g' => $f['mesh6_g'] ?? null, 'mesh4_g' => $f['mesh4_g'] ?? null,
-            'moisture_pct' => $f['moisture_pct'] ?? null, 'quality_notes' => $f['quality_notes'] ?? null,
+            'mesh_size_alt' => $f['mesh_size_alt'] ?? null, 'moisture_pct' => $f['moisture_pct'] ?? null, 'quality_notes' => $f['quality_notes'] ?? null,
             'outturn_min' => $f['outturn_min'] ?? null, 'outturn_max' => $f['outturn_max'] ?? null, 'document_id' => $docId]);
     }
 
@@ -230,7 +232,8 @@ doc_type and fields:
 - gps_photo: plate, place, lat, lng, at
 - mill_voucher: date, payee, vehicle_no, purpose, amount
 - bank_page: holder, bank, ifsc, account_no
-- material_report: date, bill_no, party, material_from, vehicle_no, origin_kg, theni_kg, mesh6_g, mesh4_g, moisture_pct, quality_notes, outturn_min, outturn_max
+- material_report: date, bill_no, party, material_from, vehicle_no, origin_kg, theni_kg, mesh6_g, mesh4_g, mesh_size_alt, moisture_pct, quality_notes, outturn_min, outturn_max
+  Keep both sample weights. When the printed 4-mesh size is struck out or changed, put the size actually used (e.g. 5) in mesh_size_alt and keep that row's weight in mesh4_g.
 - settlement_sheet / purchase_register / other: key figures you can read
 Numbers without commas. Never return Aadhaar numbers. Leave out what you cannot read; do not guess.
 TXT;

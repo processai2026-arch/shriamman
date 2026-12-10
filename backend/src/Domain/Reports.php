@@ -9,6 +9,59 @@ use App\Core\Rules;
 /** Read-only reports in Tally's shape: Trial Balance, Purchase / Sales Registers, TDS 194Q, Stock movement. */
 final class Reports
 {
+    public static function dailyProfit(string $from, string $to): array
+    {
+        return DB::all("WITH activity AS (
+                  SELECT v.id, v.voucher_date, t.base_type
+                    FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
+                   WHERE v.status = 'active' AND v.voucher_date BETWEEN ?::date AND ?::date
+              ), posted AS (
+                  SELECT v.voucher_date, -SUM(e.amount) FILTER (WHERE g.name = 'Sales Accounts' AND v.base_type = 'Sales') AS sales,
+                         SUM(e.amount) FILTER (WHERE g.name = 'Indirect Expenses') AS indirect_expenses
+                    FROM activity v JOIN voucher_entries e ON e.voucher_id = v.id
+                    JOIN ledgers l ON l.id = e.ledger_id JOIN ledger_groups g ON g.id = l.group_id
+                   WHERE g.name = 'Indirect Expenses' OR (g.name = 'Sales Accounts' AND v.base_type = 'Sales')
+                   GROUP BY v.voucher_date
+              ), costs AS (
+                  SELECT v.voucher_date, SUM(m.value) AS cogs FROM activity v JOIN stock_moves m ON m.voucher_id = v.id
+                   WHERE v.base_type = 'Sales' AND m.direction = -1 GROUP BY v.voucher_date
+              ), daily AS (
+                  SELECT voucher_date, COALESCE(p.sales, 0) AS sales, COALESCE(c.cogs, 0) AS cogs,
+                         COALESCE(p.indirect_expenses, 0) AS indirect_expenses FROM posted p FULL JOIN costs c USING (voucher_date)
+              )
+              SELECT voucher_date AS day, sales, cogs, sales - cogs AS gross_margin, indirect_expenses,
+                     sales - cogs - indirect_expenses AS net FROM daily ORDER BY voucher_date", [$from, $to]);
+    }
+
+    public static function unitCosts(?string $from = null, ?string $to = null, ?int $limit = null): array
+    {
+        return DB::all("SELECT b.id, b.batch_no, b.ended_at, b.input_kg, b.expected_dal_pct, b.expected_basis,
+                          COALESCE(lots.vehicles, 'Opening stock') AS lots, COALESCE(raw.value, 0) AS raw_cost,
+                          COALESCE(b.expense_value, 0) AS expense_value, COALESCE(dal.kg, 0) AS dal_kg,
+                          ROUND(COALESCE(dal.kg, 0) * 100 / b.input_kg, 2) AS yield_pct,
+                          CASE WHEN b.expense_value IS NULL THEN ROUND(fg.value / NULLIF(saleable.kg, 0), 4)
+                               ELSE b.cost_per_kg_dal END AS cost_per_kg_dal
+                     FROM milling_batches b
+                     JOIN vouchers issue ON issue.id = b.issue_voucher_id AND issue.status = 'active'
+                     JOIN vouchers output ON output.id = b.output_voucher_id AND output.status = 'active'
+                     LEFT JOIN milling_outputs dal ON dal.batch_id = b.id AND dal.output_kind = 'dal'
+                     LEFT JOIN LATERAL (SELECT SUM(value) AS value FROM stock_moves
+                                         WHERE voucher_id = issue.id AND state = 'wip' AND direction = 1) raw ON true
+                     LEFT JOIN LATERAL (SELECT SUM(value) AS value FROM stock_moves
+                                         WHERE voucher_id = output.id AND state = 'finished' AND direction = 1 AND b.expense_value IS NULL) fg ON true
+                     LEFT JOIN LATERAL (SELECT SUM(kg) AS kg FROM milling_outputs
+                                         WHERE batch_id = b.id AND output_kind <> 'loss' AND item_id IS NOT NULL AND b.expense_value IS NULL) saleable ON true
+                     LEFT JOIN LATERAL (
+                          SELECT string_agg(CASE WHEN bl.kg IS NULL THEN ld.vehicle_no
+                                              ELSE ld.vehicle_no || ' (' || trim_scale(bl.kg)::text || ' kg)' END, ', ' ORDER BY ld.id) AS vehicles
+                            FROM loads ld LEFT JOIN milling_batch_lots bl ON bl.batch_id = b.id AND bl.load_id = ld.id
+                           WHERE ld.id = ANY(b.load_ids)
+                     ) lots ON true
+                    WHERE b.status = 'done' AND (?::date IS NULL OR b.ended_at::date >= ?::date)
+                      AND (?::date IS NULL OR b.ended_at::date <= ?::date)
+                    ORDER BY b.ended_at DESC, b.id DESC LIMIT ?::int", [$from, $from, $to, $to, $limit]);
+    }
+
     /** Closing balance of every ledger as on a date, grouped under Tally's primary groups. + = Dr, - = Cr. */
     public static function trialBalance(string $to): array
     {

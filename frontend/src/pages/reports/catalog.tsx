@@ -4,7 +4,7 @@ import {
   Truck, Users, Wallet, ArrowLeftRight, type LucideIcon,
 } from 'lucide-react'
 import { GstReturns, Outstandings, Register, StockMovement, Tds, TrialBalance } from './views'
-import { DealBalance, ExpenseSummary, LorryShortage, MillingYield, SalesByParty, StockSummaryReport } from './more'
+import { DailyProfit, DealBalance, ExpenseSummary, LorryShortage, MillingYield, SalesByParty, StockSummaryReport, UnitCostByBatch } from './more'
 
 /*
  * Every report in the report centre, grouped the way the sidebar is: Purchase → Inventory → Production →
@@ -54,6 +54,8 @@ export const REPORTS: ReportDef[] = [
   // Production
   { key: 'milling-yield', title: 'Milling yield', description: 'Dal, split, husk and loss per batch against the standard', category: 'production', icon: Factory, period: 'none',
     render: () => <MillingYield /> },
+  { key: 'unit-cost-by-batch', title: 'Unit cost by batch', description: 'Raw lot costs, production expenses and dal yield for each finished batch', category: 'production', icon: Factory, period: 'range', money: true,
+    render: (p) => <UnitCostByBatch from={p.from} to={p.to} /> },
   // Sales
   { key: 'sales-register', title: 'Sales register', description: 'Every sales invoice with taxable value, GST and total', category: 'sales', icon: FileText, period: 'range', money: true,
     render: (p) => <Register kind="sales" from={p.from} to={p.to} /> },
@@ -66,6 +68,8 @@ export const REPORTS: ReportDef[] = [
     render: (p) => <TrialBalance to={p.to} /> },
   { key: 'expenses', title: 'Expenses', description: 'Electricity, labour, diesel and other running costs paid', category: 'accounts', icon: BookOpenCheck, period: 'range', money: true,
     render: (p) => <ExpenseSummary from={p.from} to={p.to} /> },
+  { key: 'daily-profit', title: 'Daily profit', description: 'Taxable sales, cost of goods sold, gross margin and net profit by day', category: 'accounts', icon: ReceiptIndianRupee, period: 'range', money: true,
+    render: (p) => <DailyProfit from={p.from} to={p.to} /> },
   // GST & tax
   { key: 'gstr1', title: 'GSTR-1', description: 'Outward supplies for the month: B2B, B2C and HSN summary', category: 'gst', icon: Percent, period: 'month', money: true,
     render: (p) => <GstReturns month={p.month} part="gstr1" /> },

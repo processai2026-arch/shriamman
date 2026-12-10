@@ -4,8 +4,9 @@ import { toast } from 'sonner'
 import { Plus } from 'lucide-react'
 import { api } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
-import { dateTime, num } from '@/lib/format'
-import { Page, PageHeader, Section, Pill, Table, td, tdNum, Loadable, Choice } from '@/components/page'
+import { date, dateTime, inr, num } from '@/lib/format'
+import { Page, PageHeader, Section, Pill, Table, td, tdNum, Loadable, Choice, ErrorBox } from '@/components/page'
+import { useAuth } from '@/contexts/Auth'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -13,43 +14,71 @@ import { BusyLabel } from '@/components/ui/loader'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
 
+type Lot = {
+  load_id: number; vehicle_no: string; party: string; item: string; godown: string; received_date: string
+  kg_left: string; outturn_min: string | null; outturn_max: string | null; cost_per_kg?: string
+}
+type Opening = { item_id: number; item: string; godown_id: number; godown: string; kg: string }
 
 export default function Milling() {
   const q = useApi<any[]>('/stock/milling')
   const nav = useNavigate()
   const std = useApi<any[]>('/yield-standards')
-  const stock = useApi<any>('/stock')
+  const sources = useApi<{ lots: Lot[]; opening: Opening[] }>('/stock/lots')
+  const { isOwner, me, seesMoney } = useAuth()
+  const canMill = isOwner || ['manager', 'mill'].includes(me?.role ?? '')
   const [start, setStart] = useState(false)
   const [finish, setFinish] = useState<any | null>(null)
-  const [f, setF] = useState<Record<string, string>>({})
+  const [mode, setMode] = useState<'lots' | 'opening'>('lots')
+  const [lotKg, setLotKg] = useState<Record<number, string>>({})
+  const [openingKey, setOpeningKey] = useState('')
+  const [openingKg, setOpeningKg] = useState('')
   const [out, setOut] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState(false)
-  const raw = (stock.data?.rows ?? []).filter((r: any) => r.state === 'raw' && Number(r.kg) > 0)
+  const lots = sources.data?.lots ?? []
+  const opening = sources.data?.opening ?? []
+  const openingId = (r: Opening) => `${r.item_id}/${r.godown_id}`
+  const source = opening.find((r) => openingId(r) === openingKey)
+  const picked = lots.filter((l) => lotKg[l.load_id]?.trim() && Number(lotKg[l.load_id]) !== 0)
+  const validLots = picked.length > 0 && picked.every((l) => Number(lotKg[l.load_id]) > 0 && Number(lotKg[l.load_id]) <= Number(l.kg_left))
+  const validOpening = !!source && Number(openingKg) > 0 && Number(openingKg) <= Number(source.kg)
 
   const doStart = async () => {
+    const body = mode === 'lots'
+      ? { lots: picked.map((l) => ({ load_id: l.load_id, kg: Number(lotKg[l.load_id]) })) }
+      : { input_item_id: source?.item_id, godown_id: source?.godown_id, input_kg: Number(openingKg) }
     setBusy(true)
-    try { const b = await api<any>('/stock/milling', { body: { input_item_id: Number(f.item), input_kg: Number(f.kg) } }); toast.success(`Batch ${b.batch_no} started`); setStart(false); setF({}); q.reload(); stock.reload() }
+    try {
+      const b = await api<{ batch_no: string }>('/stock/milling', { body })
+      toast.success(`Batch ${b.batch_no} started`)
+      setStart(false); setLotKg({}); setOpeningKey(''); setOpeningKg(''); q.reload(); sources.reload()
+    }
     catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
   }
   const openFinish = (b: any) => {
     const input = Number(b.input_kg)
-    setOut(Object.fromEntries((std.data ?? []).filter((s) => s.output_kind !== 'loss').map((s) => [s.output_kind, String(Math.round((input * Number(s.pct)) / 100))])))
+    setOut(Object.fromEntries((std.data ?? []).filter((s) => s.output_kind !== 'loss').map((s) => {
+      const pct = s.output_kind === 'dal' ? b.expected_dal_pct ?? s.pct : s.pct
+      return [s.output_kind, String(Math.round(input * Number(pct) / 100))]
+    })))
     setFinish(b)
   }
   const doFinish = async () => {
     setBusy(true)
     try {
       const r = await api<any>(`/stock/milling/${finish.id}/finish`, { body: { outputs: Object.fromEntries(Object.entries(out).map(([k, v]) => [k, Number(v || 0)])) } })
-      toast.success(`Batch closed · dal ${r.dal_pct ?? ''}%`); setFinish(null); q.reload(); stock.reload()
+      toast.success(`Batch closed · dal ${r.dal_pct ?? ''}%`); setFinish(null); q.reload(); sources.reload()
     } catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
   }
   const total = Object.values(out).reduce((a, v) => a + Number(v || 0), 0)
 
   return (
     <Page>
-      <PageHeader title="Milling" sub="Raw urad goes in (Processing voucher), dal and by-products come out. Yield outside the standard raises a 'needs you'."
-        ask="How did the last milling batch do against standard yield?"
-        actions={<Button size="sm" onClick={() => setStart(true)}><Plus className="h-4 w-4" />Start batch</Button>} />
+      <PageHeader title="Milling" sub="Issue raw stock on a Processing voucher and record the weighed outputs when milling finishes."
+        ask="How did the last milling batch do against its expected yield?"
+        actions={canMill && <Button size="sm" onClick={() => {
+          setMode(!lots.length && opening.length ? 'opening' : 'lots'); setStart(true); sources.reload()
+        }}><Plus className="h-4 w-4" />Start batch</Button>} />
       {std.data && (
         <div className="flex flex-wrap gap-2">
           {std.data.map((s) => <span key={s.output_kind} className="rounded-full border bg-card px-3 py-1 text-xs"><span className="text-muted-foreground">{s.label}</span> <span className="font-semibold">{Number(s.pct)}%</span> <span className="text-muted-foreground">± {Number(s.tolerance_pct)}</span></span>)}
@@ -70,7 +99,7 @@ export default function Milling() {
                   <td className={cn(td, 'whitespace-nowrap')}>{dateTime(b.ended_at)}</td>
                   <td className={td}>{dal ? <>Dal {num(dal.kg)} kg <span className="text-xs text-muted-foreground">({num((Number(dal.kg) / Number(b.input_kg)) * 100, 1)}%)</span></> : '-'}</td>
                   <td className={td}><Pill s={b.status} /></td>
-                  <td className={td}>{b.status === 'running' && <Button size="sm" variant="outline" className="h-8" onClick={(e) => { e.stopPropagation(); openFinish(b) }}>Finish</Button>}</td>
+                  <td className={td}>{canMill && b.status === 'running' && <Button size="sm" variant="outline" className="h-8" onClick={(e) => { e.stopPropagation(); openFinish(b) }}>Finish</Button>}</td>
                 </tr>
               )
             })}
@@ -79,21 +108,41 @@ export default function Milling() {
       )}</Loadable>
 
       <Dialog open={start} onOpenChange={setStart}>
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-h-[90vh] max-w-4xl overflow-y-auto">
           <DialogHeader><DialogTitle>Start milling batch</DialogTitle></DialogHeader>
-          <div className="space-y-4">
-            <div className="space-y-1.5"><Label>Raw item</Label>
-              <Choice value={f.item ?? ''} onChange={(v) => setF({ ...f, item: v })} placeholder="Choose raw stock…" options={raw.map((r: any) => ({ value: r.id, label: r.name, meta: `${num(r.kg)} kg in ${r.godown}` }))} /></div>
-            <div className="space-y-1.5"><Label>Quantity to mill (kg)</Label><Input inputMode="decimal" value={f.kg ?? ''} onChange={(e) => setF({ ...f, kg: e.target.value })} /></div>
+          <div className="flex gap-2">
+            <Button type="button" variant={mode === 'lots' ? 'default' : 'outline'} onClick={() => setMode('lots')}>Lorry lots</Button>
+            <Button type="button" variant={mode === 'opening' ? 'default' : 'outline'} onClick={() => setMode('opening')}>Opening stock</Button>
           </div>
-          <DialogFooter><Button variant="outline" onClick={() => setStart(false)}>Cancel</Button><Button disabled={busy || !f.item || !f.kg} onClick={doStart}><BusyLabel busy={busy}>Start batch</BusyLabel></Button></DialogFooter>
+          {sources.error && <ErrorBox>{sources.error}</ErrorBox>}
+          {mode === 'lots' ? (
+            <Table head={['Lorry', 'Party', 'Received', 'Kg left', 'Promised outturn', ...(seesMoney ? ['Cost / kg'] : []), 'Kg to mill']} empty={!sources.loading && !lots.length}>
+              {lots.map((l) => (
+                <tr key={l.load_id}>
+                  <td className={td}><div className="font-medium">{l.vehicle_no}</div><div className="text-xs text-muted-foreground">{l.item} · {l.godown}</div></td>
+                  <td className={td}>{l.party}</td><td className={td}>{date(l.received_date)}</td><td className={tdNum}>{num(l.kg_left, 3)}</td>
+                  <td className={td}>{l.outturn_min != null && l.outturn_max != null ? `${num(l.outturn_min, 2)}–${num(l.outturn_max, 2)}%` : 'Standard'}</td>
+                  {seesMoney && <td className={tdNum}>{inr(l.cost_per_kg, 2)}</td>}
+                  <td className={td}><Input aria-label={`Kg to mill from ${l.vehicle_no}`} className="w-28" type="number" min="0" step="0.001" max={l.kg_left}
+                    value={lotKg[l.load_id] ?? ''} onChange={(e) => setLotKg({ ...lotKg, [l.load_id]: e.target.value })} /></td>
+                </tr>
+              ))}
+            </Table>
+          ) : (
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-1.5"><Label>Raw item and godown</Label><Choice value={openingKey} onChange={setOpeningKey} placeholder="Choose opening stock"
+                options={opening.map((r) => ({ value: openingId(r), label: `${r.item} · ${r.godown}`, hint: `${num(r.kg, 3)} kg available` }))} /></div>
+              <div className="space-y-1.5"><Label htmlFor="opening-kg">Quantity to mill (kg)</Label><Input id="opening-kg" type="number" min="0.001" max={source?.kg} step="0.001" value={openingKg} onChange={(e) => setOpeningKg(e.target.value)} /></div>
+            </div>
+          )}
+          <DialogFooter><Button variant="outline" onClick={() => setStart(false)}>Cancel</Button><Button disabled={busy || sources.loading || !!sources.error || !(mode === 'lots' ? validLots : validOpening)} onClick={doStart}><BusyLabel busy={busy}>Start batch</BusyLabel></Button></DialogFooter>
         </DialogContent>
       </Dialog>
 
       <Dialog open={!!finish} onOpenChange={(o) => !o && setFinish(null)}>
         <DialogContent className="max-w-md">
           <DialogHeader><DialogTitle>Finish {finish?.batch_no}</DialogTitle></DialogHeader>
-          <p className="text-sm text-muted-foreground">Weigh each output. Filled from the standard yield; change to the actual weights.</p>
+          <p className="text-sm text-muted-foreground">Replace the expected quantities with the weighed outputs.</p>
           <div className="space-y-3">
             {(std.data ?? []).filter((s) => s.output_kind !== 'loss').map((s) => (
               <div key={s.output_kind} className="flex items-center gap-3"><Label className="w-40">{s.label}</Label><Input inputMode="decimal" value={out[s.output_kind] ?? ''} onChange={(e) => setOut({ ...out, [s.output_kind]: e.target.value })} /></div>

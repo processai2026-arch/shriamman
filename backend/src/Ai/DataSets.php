@@ -10,6 +10,7 @@ use App\Core\HttpError;
 use App\Core\Rules;
 use App\Domain\Purchase;
 use App\Domain\Stock;
+use App\Domain\Reports;
 
 /** Fixed, bound SQL the agent may read (no model-written SQL). Each returns compact rows + a card. */
 final class DataSets
@@ -24,7 +25,7 @@ final class DataSets
             'stock' => self::stock($money),
             'party_balances' => $money ? self::balances((string)($f['name'] ?? '')) : throw new HttpError('Balances are visible to owner, manager and accountant only', 403),
             'lorries_recent' => self::lorries(),
-            'unit_cost' => self::unitCost(),
+            'unit_cost' => $money ? self::unitCost() : throw new HttpError('Ask the owner or accounts staff to view unit costs.', 403),
             'buyer_dues' => $money ? self::dues((string)($f['name'] ?? '')) : throw new HttpError('Dues are visible to owner, manager and accountant only', 403),
             'sales_recent' => $money ? self::salesRecent() : throw new HttpError('Sales are visible to owner, manager and accountant only', 403),
             'bank_open' => $money ? self::bankOpen() : throw new HttpError('Bank lines are visible to owner, manager and accountant only', 403),
@@ -120,19 +121,18 @@ final class DataSets
             'rows' => array_map(fn($r) => [$r['vehicle_no'], $r['ref_no'] . ' / L' . $r['load_no'], str_replace('_', ' ', $r['status']), $r['shortage_kg']], $rows)]];
     }
 
-    /** Dal cost per kg from the last finished batch: raw cost + expenses of the day − by-product value. */
+    /** Frozen batch cost, apportioned across saleable outputs when the batch closed. */
     private static function unitCost(): array
     {
-        $b = DB::one("SELECT * FROM milling_batches WHERE status = 'done' ORDER BY ended_at DESC LIMIT 1");
+        $b = Reports::unitCosts(limit: 1)[0] ?? null;
         if (!$b) return ['result' => ['note' => 'No finished milling batch yet'], 'card' => ['type' => 'notice', 'text' => 'Unit cost appears after the first finished milling batch.']];
-        $raw = (float)DB::value("SELECT COALESCE(SUM(value),0) FROM stock_moves WHERE voucher_id = ? AND state = 'wip' AND direction = 1", [$b['issue_voucher_id']]);
-        $exp = (float)DB::value("SELECT COALESCE(SUM(e.amount),0) FROM voucher_entries e JOIN vouchers v ON v.id = e.voucher_id JOIN ledgers l ON l.id = e.ledger_id
-                                  JOIN ledger_groups g ON g.id = l.group_id WHERE g.name IN ('Direct Expenses') AND v.voucher_date = date(?) AND v.status = 'active' AND e.amount > 0", [$b['ended_at']]);
-        $dal = (float)DB::value("SELECT kg FROM milling_outputs WHERE batch_id = ? AND output_kind = 'dal'", [$b['id']]);
-        $cost = $dal > 0 ? round(($raw + $exp) / $dal, 2) : null;
-        return ['result' => ['batch' => $b['batch_no'], 'raw_cost' => $raw, 'expenses' => $exp, 'dal_kg' => $dal, 'cost_per_kg' => $cost],
+        $raw = (float)$b['raw_cost'];
+        $exp = (float)$b['expense_value'];
+        $dal = (float)$b['dal_kg'];
+        $cost = $b['cost_per_kg_dal'] !== null ? (float)$b['cost_per_kg_dal'] : null;
+        return ['result' => ['batch' => $b['batch_no'], 'lots' => $b['lots'], 'raw_cost' => $raw, 'expenses' => $exp, 'dal_kg' => $dal, 'cost_per_kg' => $cost],
                 'card' => ['type' => 'table', 'title' => 'Unit cost - ' . $b['batch_no'], 'columns' => ['', ''],
-                    'rows' => [['Raw urad', Fmt::inr($raw)], ['Expenses that day', Fmt::inr($exp)], ['Dal produced', number_format($dal) . ' kg'], ['Dal cost', $cost ? '₹' . $cost . ' / kg' : '-']]]];
+                    'rows' => [['Raw urad', Fmt::inr($raw)], ['Production expenses', Fmt::inr($exp)], ['Dal produced', number_format($dal) . ' kg'], ['Dal cost', $cost !== null ? Fmt::inr($cost, 2) . ' / kg' : '-']]]];
     }
 
     /** Buyers' unpaid bills, oldest first. */

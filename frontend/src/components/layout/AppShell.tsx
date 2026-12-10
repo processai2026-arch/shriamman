@@ -3,7 +3,7 @@ import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
   LayoutDashboard, BellRing, ShoppingCart, Truck, BookOpen, Users, Boxes, Factory, Bot, Wallet, SlidersHorizontal, ScrollText,
   Sparkles, LogOut, Search, Bell, ArrowLeftRight, ReceiptIndianRupee, Landmark, BarChart3, Mail, KeyRound, ChevronDown, ChevronRight,
-  Maximize2, Minimize2, Settings, Calculator, FileText, HandCoins, Package, Warehouse, PackageOpen, Gauge, AlarmClock, Percent, Scale,
+  Maximize2, Minimize2, Settings, Calculator, FileText, HandCoins, Package, Warehouse, PackageOpen, Gauge, AlarmClock, Percent, Scale, ClipboardCheck,
 } from 'lucide-react'
 import { ChangePassword } from './ChangePassword'
 import { useAuth } from '@/contexts/Auth'
@@ -42,6 +42,7 @@ const MODULES: Module[] = [
     { to: '/inventory/movement', label: 'Stock movement', icon: ArrowLeftRight, money: true },
     { to: '/inventory/items', label: 'Items', icon: Package },
     { to: '/inventory/godowns', label: 'Godowns', icon: Warehouse },
+    { to: '/inventory/stock-count', label: 'Stock count', icon: ClipboardCheck },
   ] },
   { label: 'Production', icon: Factory, items: [
     { to: '/milling', label: 'Milling batches', icon: Factory },
