@@ -12,7 +12,7 @@ final class Reports
     public static function dailyProfit(string $from, string $to): array
     {
         return DB::all("WITH activity AS (
-                  SELECT v.id, v.voucher_date, t.base_type
+                  SELECT v.id, v.voucher_date, t.base_type, v.dispatch_id
                     FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
                    WHERE v.status = 'active' AND v.voucher_date BETWEEN ?::date AND ?::date
               ), posted AS (
@@ -23,7 +23,9 @@ final class Reports
                    WHERE g.name = 'Indirect Expenses' OR (g.name = 'Sales Accounts' AND v.base_type = 'Sales')
                    GROUP BY v.voucher_date
               ), costs AS (
-                  SELECT v.voucher_date, SUM(m.value) AS cogs FROM activity v JOIN stock_moves m ON m.voucher_id = v.id
+                  SELECT v.voucher_date, SUM(m.value) AS cogs FROM activity v
+                    LEFT JOIN dispatches d ON d.id = v.dispatch_id
+                    JOIN stock_moves m ON m.voucher_id = COALESCE(d.stock_voucher_id, v.id)
                    WHERE v.base_type = 'Sales' AND m.direction = -1 GROUP BY v.voucher_date
               ), daily AS (
                   SELECT voucher_date, COALESCE(p.sales, 0) AS sales, COALESCE(c.cogs, 0) AS cogs,
@@ -103,8 +105,9 @@ final class Reports
                                COALESCE((SELECT SUM(abs(e.amount)) FROM voucher_entries e JOIN ledgers l ON l.id = e.ledger_id JOIN ledger_groups g ON g.id = l.group_id
                                           WHERE e.voucher_id = v.id AND g.name = 'Duties & Taxes' AND l.name NOT ILIKE 'TDS%'), 0) AS gst,
                                COALESCE((SELECT SUM(abs(e.amount)) FROM voucher_entries e WHERE e.voucher_id = v.id AND e.ledger_id = v.party_ledger_id), 0) AS total,
-                               COALESCE((SELECT SUM(m.kg) FROM stock_moves m WHERE m.voucher_id = v.id), 0) AS kg
+                               COALESCE((SELECT SUM(m.kg) FROM stock_moves m WHERE m.voucher_id = COALESCE(d.stock_voucher_id, v.id)), 0) AS kg
                           FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id LEFT JOIN ledgers pl ON pl.id = v.party_ledger_id
+                          LEFT JOIN dispatches d ON d.id = v.dispatch_id
                          WHERE t.base_type = ? AND v.status = 'active' AND v.voucher_date BETWEEN ?::date AND ?::date
                          ORDER BY v.voucher_date, v.id", [$acct, $base, $from, $to]);
     }

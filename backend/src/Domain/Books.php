@@ -121,6 +121,16 @@ final class Books
     public static function cancelStandalone(int $voucherId, string $reason): void
     {
         DB::tx(function () use ($voucherId, $reason) {
+            $invoiceDispatch = DB::value('SELECT dispatch_id FROM vouchers WHERE id = ?', [$voucherId]);
+            if ($invoiceDispatch !== null) {
+                SalesOrders::cancelInvoice((int)$invoiceDispatch, $voucherId, $reason);
+                return;
+            }
+            $dispatch = DB::one("SELECT order_id FROM dispatches WHERE stock_voucher_id = ? AND status <> 'cancelled'", [$voucherId]);
+            if ($dispatch) {
+                throw new HttpError('Open the order and cancel the dispatch to return its stock.', 409,
+                    ['extra' => ['link' => "/sales/orders/{$dispatch['order_id']}?tab=dispatches"]]);
+            }
             $l = DB::one("SELECT l.id, l.vehicle_no, l.status FROM loads l
                 JOIN vouchers v ON v.id = ? AND (v.load_id = l.id OR v.id = l.purchase_voucher_id)
                 JOIN voucher_types t ON t.id = v.voucher_type_id

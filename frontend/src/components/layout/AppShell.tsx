@@ -3,7 +3,7 @@ import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
   LayoutDashboard, BellRing, ShoppingCart, Truck, BookOpen, Users, Boxes, Factory, Bot, Wallet, SlidersHorizontal, ScrollText,
   Sparkles, LogOut, Search, Bell, ArrowLeftRight, ReceiptIndianRupee, Landmark, BarChart3, Mail, KeyRound, ChevronDown, ChevronRight,
-  Maximize2, Minimize2, Settings, Calculator, FileText, HandCoins, Package, Warehouse, PackageOpen, Gauge, AlarmClock, Percent, Scale, ClipboardCheck,
+  Maximize2, Minimize2, Settings, Calculator, FileText, HandCoins, Package, Warehouse, PackageOpen, Gauge, AlarmClock, Percent, Scale, ClipboardCheck, CalendarDays,
 } from 'lucide-react'
 import { ChangePassword } from './ChangePassword'
 import { useAuth } from '@/contexts/Auth'
@@ -22,8 +22,15 @@ import {
   SidebarTrigger, useSidebar,
 } from '@/components/ui/sidebar'
 
-type Item = { to: string; label: string; icon: any; money?: boolean; owner?: boolean; badge?: 'needs' }
+type Item = { to: string; label: string; icon: any; money?: boolean; owner?: boolean; roles?: readonly string[]; badge?: 'needs' }
 type Module = { label: string; icon: any; items: Item[] }
+const SALES_ROLES = ['sales', 'manager', 'accountant']
+const DISPATCH_ROLES = ['store', 'manager', 'accountant']
+
+function allowedItem(i: Item, role: string, seesMoney: boolean, isOwner: boolean) {
+  const roleAllowed = isOwner || (i.roles ? i.roles.includes(role) : role !== 'sales')
+  return roleAllowed && (!i.money || seesMoney) && (!i.owner || isOwner)
+}
 
 const TOP: Item[] = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard },
@@ -50,10 +57,13 @@ const MODULES: Module[] = [
     { to: '/production/yield', label: 'Yield standards', icon: Gauge },
   ] },
   { label: 'Sales', icon: ReceiptIndianRupee, items: [
+    { to: '/sales/orders', label: 'Orders', icon: ClipboardCheck, roles: ['store', ...SALES_ROLES] },
+    { to: '/sales/dispatch', label: 'Dispatch', icon: Truck, roles: DISPATCH_ROLES },
     { to: '/sales', label: 'Invoices', icon: ReceiptIndianRupee, money: true },
     { to: '/sales/dues', label: 'Dues', icon: AlarmClock, money: true },
     { to: '/sales/receipts', label: 'Receipts', icon: HandCoins, money: true },
-    { to: '/sales/customers', label: 'Customers', icon: Users, money: true },
+    { to: '/sales/customers', label: 'Customers', icon: Users, roles: SALES_ROLES },
+    { to: '/sales/visits', label: 'Visits', icon: CalendarDays, roles: SALES_ROLES },
   ] },
   { label: 'Accounts', icon: Calculator, items: [
     { to: '/vouchers', label: 'Day Book', icon: BookOpen, money: true },
@@ -98,13 +108,14 @@ const COLLAPSED_ICON_CELL = 'group-data-[collapsible=icon]:!h-auto group-data-[c
 const COLLAPSED_LABEL = 'flex-1 group-data-[collapsible=icon]:flex-none group-data-[collapsible=icon]:w-full group-data-[collapsible=icon]:text-center group-data-[collapsible=icon]:text-[10px] group-data-[collapsible=icon]:leading-tight group-data-[collapsible=icon]:line-clamp-1'
 
 function AppSidebar({ needs }: { needs: number | null }) {
-  const { seesMoney, isOwner } = useAuth()
+  const { me, seesMoney, isOwner } = useAuth()
   const { state, toggleSidebar, isMobile, setOpenMobile } = useSidebar()
   const collapsed = state === 'collapsed'
   const { pathname } = useLocation()
-  const allowed = (i: Item) => (!i.money || seesMoney) && (!i.owner || isOwner)
+  const role = me?.role ?? ''
+  const allowed = (i: Item) => allowedItem(i, role, seesMoney, isOwner)
   const top = TOP.filter(allowed)
-  const modules = useMemo(() => MODULES.map((m) => ({ ...m, items: m.items.filter(allowed) })).filter((m) => m.items.length), [seesMoney, isOwner]) // eslint-disable-line react-hooks/exhaustive-deps
+  const modules = useMemo(() => MODULES.map((m) => ({ ...m, items: m.items.filter(allowed) })).filter((m) => m.items.length), [role, seesMoney, isOwner]) // eslint-disable-line react-hooks/exhaustive-deps
   const active = bestMatch(pathname, [...top, ...modules.flatMap((m) => m.items)].map((i) => i.to))
   const here = modules.find((m) => m.items.some((i) => i.to === active))?.label ?? null
   const [opened, setOpened] = useState<string | null | undefined>(undefined)
@@ -235,12 +246,12 @@ function TopNavbar({ notes, aiOpen, onToggleAi }: { notes: any[]; aiOpen: boolea
   const { pathname } = useLocation()
   const { seesMoney, isOwner } = useAuth()
   const crumb = useMemo(() => {
-    const items = [...TOP, ...MODULES.flatMap((m) => m.items)].filter((i) => (!i.money || seesMoney) && (!i.owner || isOwner))
+    const items = [...TOP, ...MODULES.flatMap((m) => m.items)].filter((i) => allowedItem(i, me?.role ?? '', seesMoney, isOwner))
     const hit = bestMatch(pathname, items.map((i) => i.to))
     const mod = MODULES.find((m) => m.items.some((i) => i.to === hit))
     const page = items.find((i) => i.to === hit)
     return { mod, page }
-  }, [pathname, seesMoney, isOwner])
+  }, [pathname, me?.role, seesMoney, isOwner])
   const iconBtn = 'relative grid h-9 w-9 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground'
   const tip = (label: string, node: React.ReactNode) => (
     <Tooltip><TooltipTrigger asChild>{node}</TooltipTrigger><TooltipContent side="bottom">{label}</TooltipContent></Tooltip>
@@ -259,7 +270,7 @@ function TopNavbar({ notes, aiOpen, onToggleAi }: { notes: any[]; aiOpen: boolea
           </nav>
         </div>
         <div className="flex shrink-0 items-center gap-0.5 md:gap-1">
-          {tip('Search: a lorry, Ref, party or anything (Alt J)',
+          {me?.role !== 'sales' && tip('Search: a lorry, Ref, party or anything (Alt J)',
             <button type="button" aria-label="Search everything" onClick={() => window.dispatchEvent(new CustomEvent('amman-ai'))} className={iconBtn}><Search className="h-5 w-5" /></button>)}
           <Popover>
             <Tooltip><TooltipTrigger asChild>
@@ -281,7 +292,7 @@ function TopNavbar({ notes, aiOpen, onToggleAi }: { notes: any[]; aiOpen: boolea
             <button type="button" onClick={toggleFull} aria-label={full ? 'Exit fullscreen' : 'Enter fullscreen'} className={cn(iconBtn, 'hidden sm:grid')}>
               {full ? <Minimize2 className="h-5 w-5" /> : <Maximize2 className="h-5 w-5" />}
             </button>)}
-          {tip(aiOpen ? 'Close Kynetropo Agent (Alt J)' : 'Kynetropo Agent (Alt J)',
+          {me?.role !== 'sales' && tip(aiOpen ? 'Close Kynetropo Agent (Alt J)' : 'Kynetropo Agent (Alt J)',
             <button type="button" onClick={onToggleAi} aria-label="Kynetropo Agent" aria-pressed={aiOpen} className={cn(iconBtn, aiOpen && 'bg-primary/10 text-primary')}>
               <Sparkles className="h-5 w-5" />
             </button>)}
@@ -312,7 +323,8 @@ function TopNavbar({ notes, aiOpen, onToggleAi }: { notes: any[]; aiOpen: boolea
 }
 
 export function AppShell() {
-  const { seesMoney } = useAuth()
+  const { me, seesMoney } = useAuth()
+  const fieldSales = me?.role === 'sales'
   const nav = useNavigate()
   const loc = useLocation()
   // ?ai=1 (the installed app's "Ask Kynetropo Agent" shortcut) always opens the panel.
@@ -326,22 +338,23 @@ export function AppShell() {
   useEffect(() => { document.documentElement.dataset.ui = 'enterprise'; return () => { delete document.documentElement.dataset.ui } }, [])
   // <main> is the one scroller: a new page opens at its top.
   useLayoutEffect(() => { if (mainRef.current) mainRef.current.scrollTop = 0 }, [loc.pathname])
-  useEffect(() => { localStorage.setItem('amman_ai_open', aiOpen ? '1' : '0') }, [aiOpen])
+  useEffect(() => { if (!fieldSales) localStorage.setItem('amman_ai_open', aiOpen ? '1' : '0') }, [aiOpen, fieldSales])
   useEffect(() => {
     if (seesMoney) api<any>('/exceptions').then((r) => setNeeds(r.count)).catch(() => {})
     api<any[]>('/notifications').then(setNotes).catch(() => {})
   }, [seesMoney, loc.pathname])
   useEffect(() => {
+    if (fieldSales) return
     const h = (e: KeyboardEvent) => {
       if (e.altKey && e.key.toLowerCase() === 'j') { e.preventDefault(); setAiOpen((o) => !o); return }
       const t = e.target as HTMLElement
       if (t && ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName)) return
-      if (KEYS[e.key]) { e.preventDefault(); nav(KEYS[e.key]) }
+      if (KEYS[e.key] && (seesMoney || e.key === 'F9' || e.key === 'F4')) { e.preventDefault(); nav(KEYS[e.key]) }
     }
     const ask = (e: Event) => { setAiOpen(true); const text = (e as CustomEvent).detail?.text; if (text) setTimeout(() => window.dispatchEvent(new CustomEvent('amman-ai-send', { detail: { text } })), 60) }
     window.addEventListener('keydown', h); window.addEventListener('amman-ai', ask)
     return () => { window.removeEventListener('keydown', h); window.removeEventListener('amman-ai', ask) }
-  }, [nav])
+  }, [nav, fieldSales, seesMoney])
 
   return (
     // 5.25rem collapsed rail so each module keeps a readable label under its glyph; <main> is the only scroller.
@@ -349,12 +362,12 @@ export function AppShell() {
       <div className="flex h-full w-full overflow-hidden">
         <AppSidebar needs={needs} />
         <div className="flex min-w-0 flex-1 flex-col">
-          <TopNavbar notes={notes} aiOpen={aiOpen} onToggleAi={() => setAiOpen((o) => !o)} />
-          <main ref={mainRef} className={cn('flex-1 overflow-auto p-4 md:p-6', !aiOpen && 'pb-24 md:pb-24')}><Suspense fallback={<PageLoader />}><Outlet /></Suspense></main>
+          <TopNavbar notes={notes} aiOpen={!fieldSales && aiOpen} onToggleAi={() => setAiOpen((o) => !o)} />
+          <main ref={mainRef} className={cn('flex-1 overflow-auto p-4 md:p-6', !fieldSales && !aiOpen && 'pb-24 md:pb-24')}><Suspense fallback={<PageLoader />}><Outlet /></Suspense></main>
         </div>
-        {!aiOpen && <AskBar onOpen={() => setAiOpen(true)} onAsk={askAI} />}
+        {!fieldSales && !aiOpen && <AskBar onOpen={() => setAiOpen(true)} onAsk={askAI} />}
         <UpdateBar path={loc.pathname} />
-        <AgentPanel open={aiOpen} onClose={() => { setAiOpen(false); setAiFull(false) }} full={aiFull} onToggleFull={() => setAiFull((f) => !f)} />
+        {!fieldSales && <AgentPanel open={aiOpen} onClose={() => { setAiOpen(false); setAiFull(false) }} full={aiFull} onToggleFull={() => setAiFull((f) => !f)} />}
       </div>
     </SidebarProvider>
   )

@@ -18,6 +18,18 @@ final class Sales
 {
     public static function create(array $in, string $via = 'screen'): array
     {
+        if (!array_key_exists('dispatch_id', $in)) return self::postInvoice($in, $via);
+        $id = filter_var($in['dispatch_id'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($id === false) throw new HttpError('Choose a dispatch to invoice.', 422);
+        return SalesOrders::invoice($id, function (array $dispatch) use ($in, $via) {
+            $date = V::date($in, 'date', false) ?? max(date('Y-m-d'), $dispatch['dispatch_date']);
+            if ($date < $dispatch['dispatch_date']) throw new HttpError('Choose an invoice date on or after the dispatch date.', 422);
+            return self::postInvoice(['date' => $date] + $dispatch + $in, $via, $dispatch['dispatch_id']);
+        });
+    }
+
+    private static function postInvoice(array $in, string $via, ?int $dispatchId = null): array
+    {
         $party = V::int($in, 'party_ledger_id');
         $date = V::date($in, 'date', false) ?? date('Y-m-d');
         $lines = (array)($in['lines'] ?? []);
@@ -26,7 +38,7 @@ final class Sales
         $company = DB::one('SELECT state_code, state_name FROM company WHERE id = 1');
         $intra = $p['gstin'] ? substr((string)$p['gstin'], 0, 2) === (string)$company['state_code'] : (!$p['state_name'] || $p['state_name'] === $company['state_name']);
         if (isset($in['inter_state'])) $intra = !$in['inter_state']; // place of supply chosen on the invoice
-        $fg = (int)DB::value("SELECT id FROM godowns WHERE name = 'FG store'");
+        $fg = $dispatchId === null ? (int)DB::value("SELECT id FROM godowns WHERE name = 'FG store'") : null;
 
         $rows = [];
         foreach (array_values($lines) as $i => $l) {
@@ -34,8 +46,10 @@ final class Sales
             if (!in_array($item['kind'], ['finished', 'byproduct', 'trading'], true)) throw new HttpError("{$item['name']} is not a saleable item", 422);
             $bags = (float)(V::num($l, 'bags', false, 0) ?? 0);
             $kg = (float)(V::num($l, 'kg', false, 0) ?? 0);
-            if ($kg <= 0 && $bags > 0 && (float)$item['pack_kg'] > 0) $kg = $bags * (float)$item['pack_kg'];
-            if ($bags <= 0 && $kg > 0 && (float)$item['pack_kg'] > 0) $bags = round($kg / (float)$item['pack_kg'], 3);
+            if ($dispatchId === null && (float)$item['pack_kg'] > 0) {
+                if ($kg <= 0 && $bags > 0) $kg = $bags * (float)$item['pack_kg'];
+                if ($bags <= 0 && $kg > 0) $bags = round($kg / (float)$item['pack_kg'], 3);
+            }
             if ($kg <= 0) throw new HttpError("Quantity is missing for {$item['name']}", 422);
             $rate = V::num($l, 'rate_per_kg', false, 0);
             if ($rate === null && isset($l['rate_per_bag']) && (float)$item['pack_kg'] > 0) $rate = (float)$l['rate_per_bag'] / (float)$item['pack_kg'];
@@ -43,14 +57,17 @@ final class Sales
             $taxable = round($kg * $rate, 2);
             $g = (float)$item['gst_rate'];
             $tax = round($taxable * $g / 100, 2);
-            $have = DB::one("SELECT kg, value FROM stock_balances WHERE item_id = ? AND godown_id = ? AND state = 'finished'", [$item['id'], $fg]);
-            if (!$have || (float)$have['kg'] < $kg) throw new HttpError(sprintf('Only %s kg of %s in FG store', number_format((float)($have['kg'] ?? 0)), $item['name']), 422);
-            $cost = (float)$have['kg'] > 0 ? round((float)$have['value'] / (float)$have['kg'] * $kg, 2) : 0;
+            $cost = 0;
+            if ($dispatchId === null) {
+                $have = DB::one("SELECT kg, value FROM stock_balances WHERE item_id = ? AND godown_id = ? AND state = 'finished'", [$item['id'], $fg]);
+                if (!$have || (float)$have['kg'] < $kg) throw new HttpError(sprintf('Only %s kg of %s in FG store', number_format((float)($have['kg'] ?? 0)), $item['name']), 422);
+                $cost = round((float)$have['value'] / (float)$have['kg'] * $kg, 2);
+            }
             $rows[] = ['item' => $item, 'bags' => $bags, 'kg' => $kg, 'rate' => $rate, 'taxable' => $taxable, 'gst' => $g,
                        'cgst' => $intra ? round($tax / 2, 2) : 0, 'sgst' => $intra ? $tax - round($tax / 2, 2) : 0, 'igst' => $intra ? 0 : $tax, 'cost' => $cost, 'sort' => $i];
         }
 
-        return DB::tx(function () use ($rows, $party, $date, $in, $fg, $via) {
+        return DB::tx(function () use ($rows, $party, $date, $in, $fg, $via, $dispatchId) {
             $typeId = Books::voucherTypeId('GST SALES');
             $no = Books::nextNo($typeId);
             $entries = [];
@@ -69,17 +86,19 @@ final class Sales
             if ($sgst) $entries[] = [Books::ledgerId('Output SGST', 'Duties & Taxes'), -$sgst];
             if ($igst) $entries[] = [Books::ledgerId('Output IGST', 'Duties & Taxes'), -$igst];
             if ($round) $entries[] = [Books::ledgerId('Round Off', 'Indirect Expenses'), -$round];
-            $moves = array_map(fn($r) => [(int)$r['item']['id'], $fg, 'finished', -1, $r['bags'], $r['kg'], round($r['rate'], 4), $r['cost']], $rows);
+            $moves = $dispatchId === null
+                ? array_map(fn($r) => [(int)$r['item']['id'], $fg, 'finished', -1, $r['bags'], $r['kg'], round($r['rate'], 4), $r['cost']], $rows)
+                : []; // Stock was issued by the dispatch's Delivery Note.
             $vid = Books::post(['type' => 'GST SALES', 'voucher_no' => $no, 'date' => $date, 'party_ledger_id' => $party, 'created_by' => Auth::id(),
                                 'narration' => V::str($in, 'narration', false, 300)], $entries, $moves, $via);
-            DB::exec('UPDATE vouchers SET vehicle_no = ?, due_date = ? WHERE id = ?', [
+            DB::exec('UPDATE vouchers SET vehicle_no = ?, due_date = ?, dispatch_id = ? WHERE id = ?', [
                 ($v = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string)($in['vehicle_no'] ?? '')))) !== '' ? $v : null,
-                V::date($in, 'due_date', false) ?? (($d = (int)DB::value('SELECT credit_days FROM ledgers WHERE id = ?', [$party])) ? date('Y-m-d', strtotime("$date +$d days")) : null), $vid]);
+                V::date($in, 'due_date', false) ?? (($d = (int)DB::value('SELECT credit_days FROM ledgers WHERE id = ?', [$party])) ? date('Y-m-d', strtotime("$date +$d days")) : null), $dispatchId, $vid]);
             foreach ($rows as $r) {
                 DB::insert('sales_lines', ['voucher_id' => $vid, 'item_id' => $r['item']['id'], 'hsn' => $r['item']['hsn'], 'bags' => $r['bags'], 'kg' => $r['kg'],
                     'rate_per_kg' => $r['rate'], 'taxable' => $r['taxable'], 'gst_rate' => $r['gst'], 'cgst' => $r['cgst'], 'sgst' => $r['sgst'], 'igst' => $r['igst'], 'sort' => $r['sort']]);
             }
-            return ['voucher_id' => $vid, 'invoice_no' => $no, 'total' => $total];
+            return ['voucher_id' => $vid, 'invoice_no' => $no, 'total' => $total] + ($dispatchId === null ? [] : ['dispatch_id' => $dispatchId]);
         });
     }
 
