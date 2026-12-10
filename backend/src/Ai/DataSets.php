@@ -11,6 +11,7 @@ use App\Core\Rules;
 use App\Domain\Purchase;
 use App\Domain\Stock;
 use App\Domain\Reports;
+use App\Domain\OwnerReports;
 
 /** Fixed, bound SQL the agent may read (no model-written SQL). Each returns compact rows + a card. */
 final class DataSets
@@ -30,8 +31,18 @@ final class DataSets
             'sales_recent' => $money ? self::salesRecent() : throw new HttpError('Sales are visible to owner, manager and accountant only', 403),
             'bank_open' => $money ? self::bankOpen() : throw new HttpError('Bank lines are visible to owner, manager and accountant only', 403),
             'books_summary' => $money ? self::booksSummary() : throw new HttpError('Accounts are visible to owner, manager and accountant only', 403),
+            'monthly_review' => $money ? self::monthlyReview((string)($f['month'] ?? '')) : throw new HttpError('Accounts are visible to owner, manager and accountant only', 403),
             default => throw new HttpError("Unknown dataset $set", 422),
         };
+    }
+
+    private static function monthlyReview(string $month): array
+    {
+        $month = $month ?: (new \DateTimeImmutable('first day of previous month'))->format('Y-m');
+        $report = OwnerReports::monthlyReview($month);
+        return ['result' => $report, 'card' => ['type' => 'table', 'title' => 'Monthly buying and selling review',
+            'link' => '/reports/monthly-review?month=' . $month, 'columns' => ['What changed'],
+            'rows' => array_map(fn($note) => [$note], $report['notes'])]];
     }
 
     /** Needs-you list as a screen shows it: rupee amounts only for owner, manager and accountant. */

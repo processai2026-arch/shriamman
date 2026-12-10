@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Navigate, useParams } from 'react-router-dom'
+import { Navigate, useParams, useSearchParams } from 'react-router-dom'
 import { Printer } from 'lucide-react'
 import { Page, PageHeader, DateRange, Choice } from '@/components/page'
 import { Button } from '@/components/ui/button'
@@ -29,6 +29,8 @@ const FYS = Array.from({ length: 4 }, (_, i) => { const y = Number(fyOf().slice(
 /** One report on its own page: back, title, period controls, Print and Ask AI, then the report. */
 export default function ReportView() {
   const key = useParams().key ?? ''
+  const [params, setParams] = useSearchParams()
+  const review = key === 'monthly-review'
   const def = reportByKey(key)
   const { seesMoney } = useAuth()
   const [preset, setPreset] = useState<Preset>('fy')
@@ -38,9 +40,11 @@ export default function ReportView() {
   const [fy, setFy] = useState(fyOf())
   if (!def || (def.money && !seesMoney)) return <Navigate to="/reports" replace />
 
-  const p: PeriodValue = { from, to: def.period === 'asof' ? asOn : to, month, fy }
+  const selectedMonth = review ? (params.get('month') || MONTHS[1].value) : month
+  const monthOptions = review ? MONTHS.slice(1) : MONTHS
+  const p: PeriodValue = { from, to: def.period === 'asof' ? asOn : to, month: selectedMonth, fy }
   const label = def.period === 'range' ? `${date(from)} to ${date(to)}` : def.period === 'asof' ? `As on ${date(asOn)}`
-    : def.period === 'month' ? MONTHS.find((m) => m.value === month)?.label : def.period === 'fy' ? `FY ${fy}` : `As of ${date(iso(new Date()))}`
+    : def.period === 'month' ? MONTHS.find((m) => m.value === selectedMonth)?.label ?? selectedMonth : def.period === 'fy' ? `FY ${fy}` : `As of ${date(iso(new Date()))}`
   const box = 'h-10 rounded-lg border border-input bg-card px-3 text-sm'
 
   return (
@@ -55,7 +59,8 @@ export default function ReportView() {
             <DateRange from={from} to={to} onChange={(f, t) => { setPreset('custom'); setRange([f, t]) }} />
           </>}
           {def.period === 'asof' && <label className="flex items-center gap-2 text-sm text-muted-foreground">As on<input type="date" aria-label="As on date" className={box} value={asOn} onChange={(e) => setAsOn(e.target.value)} /></label>}
-          {def.period === 'month' && <div className="w-56"><Choice ariaLabel="Return month" value={month} onChange={setMonth} options={MONTHS} /></div>}
+          {def.period === 'month' && <div className="w-56"><Choice ariaLabel="Report month" value={selectedMonth}
+            onChange={(value) => review ? setParams({ month: value }) : setMonth(value)} options={monthOptions} /></div>}
           {def.period === 'fy' && <div className="w-44"><Choice ariaLabel="Financial year" value={fy} onChange={setFy} options={FYS} /></div>}
         </div>
       )}

@@ -31,6 +31,7 @@ final class OpenAiCompatProvider implements Provider
                     if (!isset($audio['b64']) && !$bytes) throw new ProviderError('Recording could not be opened. Upload it again.', 0);
                     $content[] = ['type' => 'input_audio', 'input_audio' => ['data' => $audio['b64'] ?? base64_encode($bytes), 'format' => $format]];
                 }
+                elseif (isset($p['pdf'])) throw new ProviderError('PDF reading is unavailable for this provider', 400);
                 elseif (isset($p['tool_call'])) $calls[] = ['id' => $p['tool_call']['id'], 'type' => 'function',
                     'function' => ['name' => $p['tool_call']['name'], 'arguments' => json_encode($p['tool_call']['args'] ?: new \stdClass())]];
                 elseif (isset($p['tool_result'])) $messages[] = ['role' => 'tool', 'tool_call_id' => $p['tool_result']['id'], 'content' => $p['tool_result']['content']];

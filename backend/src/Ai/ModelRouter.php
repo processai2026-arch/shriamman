@@ -21,7 +21,7 @@ use App\Core\HttpError;
 final class ModelRouter
 {
     /** @param array $need e.g. ['vision' => true] */
-    public static function call(string $task, array $req, array $need = [], ?int $conversationId = null, ?int $userId = null): array
+    public static function call(string $task, array $req, array $need = [], ?int $conversationId = null, ?int $userId = null, bool $privateDocument = false): array
     {
         $privacy = DocumentPrivacy::forTask($task, $req);
         $longAudio = !empty($req['long_audio']);
@@ -38,6 +38,7 @@ final class ModelRouter
             $m = DB::one('SELECT m.*, p.key AS provider_key, p.kind, p.base_url, p.api_keys_enc, p.is_active AS provider_active
                             FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id WHERE m.id = ?', [$mid]);
             if (!$m || !$m['is_active'] || !$m['provider_active']) continue;
+            if ($privateDocument && ($m['is_free_tier'] || $m['kind'] === 'scripted')) continue;
             foreach ($need as $cap => $want) if ($want && empty($m[$cap]) ) { $errors[] = "{$m['label']}: no $cap"; continue 2; }
             if (!empty($need['audio']) && $m['kind'] === 'anthropic') continue;
             if ($privacy && $privacy['mode'] === 'paid' && !self::isPaidModel($m)) continue;

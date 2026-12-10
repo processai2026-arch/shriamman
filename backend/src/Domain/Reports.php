@@ -157,18 +157,21 @@ final class Reports
     }
 
     /** Tally's Outstandings: bill-wise pending per party with age, plus what sits On Account. */
+    public static function billBalances(string $group, ?string $asOf = null): array
+    {
+        return DB::all("SELECT l.id AS ledger_id, l.name AS party, a.bill, SUM(a.amount) AS pending,
+                        MIN(a.bill_date) AS bill_date, MIN(a.due_date) AS due_date, l.credit_days
+              FROM bill_allocations a JOIN ledgers l ON l.id = a.ledger_id JOIN ledger_groups g ON g.id = l.group_id
+             WHERE g.name = ? AND (?::date IS NULL OR a.effective_date <= ?::date)
+             GROUP BY l.id, a.bill HAVING SUM(a.amount) <> 0
+             ORDER BY MIN(a.bill_date) NULLS LAST, l.name, a.bill", [$group, $asOf, $asOf]);
+    }
+
     public static function outstandings(string $kind): array
     {
         $group = $kind === 'payables' ? 'Sundry Creditors' : 'Sundry Debtors';
         $sign = $kind === 'payables' ? -1 : 1; // show both as positive amounts owed
-        $bills = DB::all("SELECT l.id AS ledger_id, e.bill_ref_no AS bill, SUM(e.amount) AS pending,
-                                 MIN(v.voucher_date) FILTER (WHERE e.bill_ref_kind = 'new') AS bill_date,
-                                 MIN(v.due_date) FILTER (WHERE e.bill_ref_kind = 'new') AS due_date, l.credit_days
-                            FROM voucher_entries e JOIN vouchers v ON v.id = e.voucher_id AND v.status = 'active'
-                            JOIN ledgers l ON l.id = e.ledger_id JOIN ledger_groups g ON g.id = l.group_id
-                           WHERE g.name = ? AND e.bill_ref_no IS NOT NULL
-                           GROUP BY l.id, e.bill_ref_no, l.credit_days HAVING abs(SUM(e.amount)) > 0.5
-                           ORDER BY MIN(v.voucher_date) NULLS LAST", [$group]);
+        $bills = self::billBalances($group);
         $parties = DB::all("SELECT l.id AS ledger_id, l.name AS party, l.phone, COALESCE(b.balance, 0) AS balance
                               FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id LEFT JOIN ledger_balances b ON b.ledger_id = l.id
                              WHERE g.name = ? AND l.is_active ORDER BY l.name", [$group]);
@@ -176,9 +179,10 @@ final class Reports
         $days = fn(?string $d) => $d ? (int)(new \DateTimeImmutable($d))->diff($today)->format('%r%a') : null;
         $buckets = ['0-30' => 0.0, '31-60' => 0.0, '61-90' => 0.0, '90+' => 0.0, 'advances' => 0.0, 'on_account' => 0.0];
         $byParty = [];
+        $defaultCredit = $group === 'Sundry Debtors' ? max(0, (int)Rules::num('customer_credit_days', 30)) : 0;
         foreach ($bills as $b) {
             $amt = round($sign * (float)$b['pending'], 2);
-            $due = $b['due_date'] ?: ($b['bill_date'] && $b['credit_days'] ? date('Y-m-d', strtotime($b['bill_date'] . ' +' . (int)$b['credit_days'] . ' days')) : $b['bill_date']);
+            $due = self::billDueDate($b, $defaultCredit);
             $age = $days($b['bill_date']);
             $byParty[(int)$b['ledger_id']][] = ['bill' => $b['bill'], 'bill_date' => $b['bill_date'], 'due_date' => $due, 'pending' => $amt,
                                                 'age_days' => $age, 'overdue_days' => $due ? max(0, (int)$days($due)) : null];
@@ -191,12 +195,20 @@ final class Reports
             $bal = round($sign * (float)$p['balance'], 2);
             $list = $byParty[(int)$p['ledger_id']] ?? [];
             $onAcc = round($bal - array_sum(array_column($list, 'pending')), 2);
-            if (abs($bal) < 0.5 && !$list) continue;
+            if ($bal == 0 && !$list) continue;
             $buckets['on_account'] += $onAcc;
-            $out[] = ['ledger_id' => (int)$p['ledger_id'], 'party' => $p['party'], 'phone' => $p['phone'], 'balance' => $bal, 'on_account' => abs($onAcc) < 0.5 ? 0 : $onAcc,
+            $out[] = ['ledger_id' => (int)$p['ledger_id'], 'party' => $p['party'], 'phone' => $p['phone'], 'balance' => $bal, 'on_account' => $onAcc,
                       'overdue' => round(max(0, min($bal, array_sum(array_map(fn($b) => $b['overdue_days'] ? $b['pending'] : 0, $list)))), 2), 'bills' => $list];
         }
         usort($out, fn($a, $b) => $b['balance'] <=> $a['balance']);
         return ['kind' => $kind, 'total' => round(array_sum(array_column($out, 'balance')), 2), 'buckets' => array_map(fn($v) => round($v, 2), $buckets), 'parties' => $out];
+    }
+
+    public static function billDueDate(array $bill, int $defaultCredit): ?string
+    {
+        if ($bill['due_date']) return $bill['due_date'];
+        if (!$bill['bill_date']) return null;
+        $days = max(0, (int)($bill['credit_days'] ?? $defaultCredit));
+        return (new \DateTimeImmutable($bill['bill_date']))->modify("+$days days")->format('Y-m-d');
     }
 }

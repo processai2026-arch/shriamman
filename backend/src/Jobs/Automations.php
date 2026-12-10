@@ -7,6 +7,7 @@ use App\Ai\DataSets;
 use App\Core\DB;
 use App\Core\Fmt;
 use App\Core\Rules;
+use App\Domain\OwnerReports;
 
 /**
  * The automations Kynetropo Agent runs by itself. Each one is idempotent for its period (hour or day), so the worker can
@@ -32,7 +33,82 @@ final class Automations
         } catch (\Throwable $e) {
             $out['claim_follow_ups'] = ['error' => $e->getMessage()];
         }
+        $out['customer_follow_ups'] = self::customerFollowUps($now);
+        if ($now->format('j') === '1') {
+            $out['month_end_ledger_check'] = self::monthEndLedgerCheck($now);
+            $out['monthly_review'] = self::monthlyReview($now);
+        }
         return array_filter($out, fn($v) => $v !== null);
+    }
+
+    private static function ownerReport(string $kind, string $period, callable $run): ?array
+    {
+        try {
+            return DB::tx(function () use ($kind, $period, $run) {
+                DB::value('SELECT pg_advisory_xact_lock(hashtext(?))', [$kind]);
+                if (DB::value("SELECT 1 FROM jobs WHERE kind = ? AND payload->>'period' = ? AND status = 'done'", [$kind, $period])) return null;
+                $result = $run();
+                DB::insert('jobs', ['kind' => $kind, 'status' => 'done', 'attempts' => 1, 'finished_at' => date('c'),
+                    'payload' => ['period' => $period, 'result' => $result]]);
+                return $result;
+            });
+        } catch (\Throwable $e) {
+            error_log("$kind: " . $e->getMessage());
+            return ['error' => 'Could not prepare the owner report.'];
+        }
+    }
+
+    public static function monthEndLedgerCheck(\DateTimeImmutable $now): ?array
+    {
+        $through = $now->modify('last day of previous month');
+        return self::ownerReport('month_end_ledger_check', $through->format('Y-m'), function () use ($through) {
+            $rows = OwnerReports::ledgerCheck($through->format('Y-m-d'));
+            $month = $through->format('F Y');
+            foreach ($rows as $r) {
+                $balance = (float)$r['balance'];
+                self::notify('month_end_ledger_check', 'Month-end ledger check',
+                    "$month · {$r['name']} · " . Fmt::inr(abs($balance), 2) . ($balance > 0 ? ' Dr' : ' Cr'),
+                    'warn', "/ledgers/{$r['id']}");
+            }
+            if (!$rows) self::notify('month_end_ledger_check', 'Month-end ledger check', "No balances to review for $month.", 'info', '/reports/trial-balance');
+            return ['through' => $through->format('Y-m-d'), 'ledgers' => count($rows)];
+        });
+    }
+
+    public static function customerFollowUps(\DateTimeImmutable $now): ?array
+    {
+        $day = $now->format('Y-m-d');
+        return self::ownerReport('customer_follow_ups', $day, function () use ($now, $day) {
+            $every = max(1, (int)Rules::num('customer_followup_every_days', 3));
+            $after = $now->modify("-$every days")->format('Y-m-d');
+            $pending = [];
+            foreach (OwnerReports::customerFollowUps($day) as $customer) {
+                $id = $customer['ledger_id'];
+                if (DB::value('SELECT 1 FROM customer_followup_log WHERE ledger_id = ? AND sent_on > ? AND sent_on <= ?', [$id, $after, $day])) continue;
+                $pending[] = $customer;
+            }
+            // The notification bell shows newest entries first, so insert the oldest overdue customers last.
+            foreach (array_reverse($pending) as $customer) {
+                $id = $customer['ledger_id'];
+                DB::insert('customer_followup_log', ['ledger_id' => $id, 'sent_on' => $day], false);
+                self::notify('customer_follow_ups', 'Payment follow-up for ' . $customer['party'],
+                    Fmt::inr($customer['amount'], 2) . ' overdue. Oldest bill is ' . $customer['days_overdue'] . " days overdue.\n\n"
+                    . $customer['message'], 'warn', "/sales/customers/$id?tab=bills");
+            }
+            return ['customers' => array_column($pending, 'ledger_id'), 'reminders' => count($pending)];
+        });
+    }
+
+    public static function monthlyReview(\DateTimeImmutable $now): ?array
+    {
+        $month = $now->modify('first day of previous month');
+        return self::ownerReport('monthly_review', $month->format('Y-m'), function () use ($month) {
+            $key = $month->format('Y-m');
+            $report = OwnerReports::monthlyReview($key);
+            self::notify('monthly_review', 'Buying and selling review for ' . $month->format('F Y'),
+                implode("\n", $report['notes']), 'info', "/reports/monthly-review?month=$key");
+            return ['month' => $key, 'purchase_rows' => count($report['purchases']), 'sales_rows' => count($report['sales'])];
+        });
     }
 
     /** Run $fn at most once per period; the jobs table is the record. */

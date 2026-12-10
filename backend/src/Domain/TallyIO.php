@@ -4,7 +4,9 @@ declare(strict_types=1);
 namespace App\Domain;
 
 use App\Core\Audit;
+use App\Core\Auth;
 use App\Core\DB;
+use App\Core\Fmt;
 use App\Core\HttpError;
 
 /**
@@ -22,26 +24,60 @@ final class TallyIO
     /** Tally amounts: debit is negative with ISDEEMEDPOSITIVE Yes; our books store + Dr / − Cr. */
     private static function amt(float $ours): string { return number_format(-$ours, 2, '.', ''); }
 
-    public static function vouchersXml(string $from, string $to): string
+    public static function vouchersXml(string $from, string $to, string $mode = 'full'): string
+    {
+        if ($to < $from) throw new HttpError('Choose an end date on or after the start date.', 422);
+        if (!in_array($mode, ['full', 'changes'], true)) throw new HttpError('Choose Day Book or Changes since last export.', 422);
+        return DB::tx(function () use ($from, $to, $mode) {
+            DB::value("SELECT pg_advisory_xact_lock(hashtext('tally_voucher_exports'))");
+            $rows = DB::all("SELECT v.*, t.name AS type, l.name AS party
+                FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id LEFT JOIN ledgers l ON l.id = v.party_ledger_id
+                CROSS JOIN LATERAL (
+                  SELECT COALESCE(bool_or(action = 'Create'), false) AS created, COALESCE(bool_or(action = 'Cancel'), false) AS cancelled
+                    FROM tally_export_vouchers WHERE voucher_id = v.id
+                ) h
+                WHERE v.voucher_date BETWEEN ? AND ? AND (
+                   (v.status = 'active' AND (? = 'full' OR NOT h.created))
+                   OR (v.status = 'cancelled' AND ? = 'changes' AND h.created AND NOT h.cancelled)
+                )
+                ORDER BY v.voucher_date, v.id FOR SHARE OF v", [$from, $to, $mode, $mode]);
+            $xml = self::renderVouchers($rows);
+            $export = DB::insert('tally_exports', ['exported_by' => Auth::id(), 'date_from' => $from, 'date_to' => $to, 'mode' => $mode]);
+            foreach ($rows as $v) {
+                DB::insert('tally_export_vouchers', ['export_id' => $export, 'voucher_id' => $v['id'],
+                    'action' => $v['status'] === 'cancelled' ? 'Cancel' : 'Create'], false);
+            }
+            Audit::log('export', 'tally_vouchers', $export, null, ['from' => $from, 'to' => $to, 'mode' => $mode, 'vouchers' => count($rows)]);
+            return $xml;
+        });
+    }
+
+    private static function renderVouchers(array $vs): string
     {
         $company = (string)DB::value('SELECT name FROM company WHERE id = 1');
-        $vs = DB::all("SELECT v.*, t.name AS type, l.name AS party FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
-                        LEFT JOIN ledgers l ON l.id = v.party_ledger_id WHERE v.voucher_date BETWEEN ? AND ? AND v.status = 'active' ORDER BY v.voucher_date, v.id", [$from, $to]);
         $out = [];
         foreach ($vs as $v) {
-            $entries = DB::all('SELECT e.*, l.name AS ledger FROM voucher_entries e JOIN ledgers l ON l.id = e.ledger_id WHERE e.voucher_id = ? ORDER BY e.sort', [$v['id']]);
-            $moves = DB::all('SELECT m.*, i.name AS item, g.name AS godown, u.name AS unit FROM stock_moves m JOIN stock_items i ON i.id = m.item_id
-                               JOIN godowns g ON g.id = m.godown_id JOIN units u ON u.id = i.unit_id WHERE m.voucher_id = ?', [$v['id']]);
+            $guid = 'amman-voucher-' . $v['id'];
+            $action = $v['status'] === 'cancelled' ? 'Cancel' : 'Create';
             $x = '  <TALLYMESSAGE xmlns:UDF="TallyUDF">' . "\n";
-            $x .= '   <VOUCHER VCHTYPE="' . self::x($v['type']) . '" ACTION="Create">' . "\n";
+            $x .= '   <VOUCHER REMOTEID="' . $guid . '" VCHTYPE="' . self::x($v['type']) . '" ACTION="' . $action . '">' . "\n";
+            $x .= "    <GUID>$guid</GUID>\n";
             $x .= '    <DATE>' . str_replace('-', '', $v['voucher_date']) . "</DATE>\n";
             $x .= '    <VOUCHERTYPENAME>' . self::x($v['type']) . "</VOUCHERTYPENAME>\n";
             $x .= '    <VOUCHERNUMBER>' . self::x($v['voucher_no']) . "</VOUCHERNUMBER>\n";
+            if ($action === 'Cancel') {
+                $out[] = $x . "    <ISCANCELLED>Yes</ISCANCELLED>\n   </VOUCHER>\n  </TALLYMESSAGE>\n";
+                continue;
+            }
+            $entries = DB::all('SELECT e.*, l.name AS ledger FROM voucher_entries e JOIN ledgers l ON l.id = e.ledger_id WHERE e.voucher_id = ? ORDER BY e.sort', [$v['id']]);
+            $moves = DB::all('SELECT m.*, i.name AS item, g.name AS godown, u.name AS unit, u.symbol FROM stock_moves m JOIN stock_items i ON i.id = m.item_id
+                               JOIN godowns g ON g.id = m.godown_id JOIN units u ON u.id = i.unit_id WHERE m.voucher_id = ?', [$v['id']]);
             if ($v['party']) $x .= '    <PARTYLEDGERNAME>' . self::x($v['party']) . "</PARTYLEDGERNAME>\n";
             if ($v['supplier_inv_no']) $x .= '    <REFERENCE>' . self::x($v['supplier_inv_no']) . "</REFERENCE>\n";
             if ($v['narration']) $x .= '    <NARRATION>' . self::x($v['narration']) . "</NARRATION>\n";
             foreach ($moves as $m) {
-                $qty = rtrim(rtrim(number_format((float)$m['bags'], 3, '.', ''), '0'), '.') . ' ' . $m['unit'];
+                $quantity = in_array(strtolower($m['symbol']), ['kg', 'kgs'], true) ? $m['kg'] : $m['bags'];
+                $qty = self::x(rtrim(rtrim(number_format((float)$quantity, 3, '.', ''), '0'), '.') . ' ' . $m['unit']);
                 $x .= "    <ALLINVENTORYENTRIES.LIST>\n";
                 $x .= '     <STOCKITEMNAME>' . self::x($m['item']) . "</STOCKITEMNAME>\n";
                 $x .= '     <ISDEEMEDPOSITIVE>' . ((int)$m['direction'] > 0 ? 'Yes' : 'No') . "</ISDEEMEDPOSITIVE>\n";
@@ -66,6 +102,23 @@ final class TallyIO
             $out[] = $x;
         }
         return self::envelope('Vouchers', $company, implode('', $out));
+    }
+
+    public static function reconciliation(string $from, string $to): array
+    {
+        if ($to < $from) throw new HttpError('Choose an end date on or after the start date.', 422);
+        return DB::all("SELECT t.name AS voucher_type, COUNT(*) FILTER (WHERE v.status = 'active') AS vouchers,
+                COUNT(*) FILTER (WHERE v.status = 'cancelled') AS cancelled,
+                COALESCE(SUM(e.debit) FILTER (WHERE v.status = 'active'), 0) AS debit,
+                COALESCE(SUM(e.credit) FILTER (WHERE v.status = 'active'), 0) AS credit,
+                COALESCE(SUM(m.value_in) FILTER (WHERE v.status = 'active'), 0) AS stock_in,
+                COALESCE(SUM(m.value_out) FILTER (WHERE v.status = 'active'), 0) AS stock_out
+            FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
+            LEFT JOIN LATERAL (SELECT SUM(amount) FILTER (WHERE amount > 0) AS debit,
+                 -SUM(amount) FILTER (WHERE amount < 0) AS credit FROM voucher_entries WHERE voucher_id = v.id) e ON true
+            LEFT JOIN LATERAL (SELECT SUM(value) FILTER (WHERE direction = 1) AS value_in,
+                  SUM(value) FILTER (WHERE direction = -1) AS value_out FROM stock_moves WHERE voucher_id = v.id) m ON true
+            WHERE v.voucher_date BETWEEN ? AND ? GROUP BY t.name ORDER BY t.name", [$from, $to]);
     }
 
     public static function ledgersXml(): string
@@ -160,6 +213,185 @@ final class TallyIO
         'gst_rate' => ['gst', 'gst rate', 'gst %', 'tax rate'],
         'kind' => ['kind', 'type'],
     ];
+    private const BILL_COLS = [
+        'party' => ['party', 'party name', 'ledger', 'ledger name'],
+        'bill_no' => ['bill no', 'bill number', 'bill_no'],
+        'bill_date' => ['bill date', 'bill_date'],
+        'due_date' => ['due date', 'due_date'],
+        'amount' => ['amount'],
+        'side' => ['dr/cr', 'drcr', 'side'],
+    ];
+    private const STOCK_COLS = [
+        'item' => ['item', 'item name', 'stock item'],
+        'godown' => ['godown', 'godown name'],
+        'bags' => ['bags'],
+        'kg' => ['kg', 'kgs'],
+        'value' => ['value'],
+    ];
+
+    private static function openingAmount(mixed $value, int $places): ?float
+    {
+        if (!is_scalar($value)) return null;
+        $value = str_replace([',', '₹', ' '], '', trim((string)$value));
+        if (!preg_match('/^\d+(?:\.\d{1,' . $places . '})?$/D', $value)) return null;
+        return (float)$value;
+    }
+
+    /** Replace bill allocations for the parties in the sheet, without touching ledger opening balances. */
+    public static function importOpeningBills(array $rows, bool $apply, bool $confirmDifference = false, ?string $differenceToken = null): array
+    {
+        if ($apply && $confirmDifference && !Auth::is('owner')) {
+            throw new HttpError('Ask the owner to confirm the opening balance differences.', 403);
+        }
+        $work = function () use ($rows, $apply, $confirmDifference, $differenceToken) {
+            $booksFrom = DB::value('SELECT books_from FROM company WHERE id = 1');
+            $parsed = array_map(fn($row) => self::pick($row, self::BILL_COLS), array_values($rows));
+            $names = array_unique(array_map(fn($row) => mb_strtolower((string)($row['party'] ?? '')), $parsed));
+            $parties = [];
+            foreach (DB::all("SELECT lower(l.name) AS lookup, l.id, l.name, l.opening_balance
+                FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
+                WHERE l.is_active AND lower(l.name) IN (SELECT jsonb_array_elements_text(?::jsonb))
+                  AND g.name IN ('Sundry Creditors', 'Sundry Debtors')
+                ORDER BY l.id" . ($apply ? ' FOR UPDATE OF l' : ''), [json_encode(array_values($names), JSON_THROW_ON_ERROR)]) as $party) {
+                $parties[$party['lookup']][] = $party;
+            }
+            $result = $data = $sums = $partyRows = [];
+            foreach ($parsed as $i => $r) {
+                $name = (string)($r['party'] ?? '');
+                $matches = $parties[mb_strtolower($name)] ?? [];
+                $party = count($matches) === 1 ? $matches[0] : null;
+                $bill = (string)($r['bill_no'] ?? '');
+                $billDate = Bank::date($r['bill_date'] ?? null);
+                $dueDate = Bank::date($r['due_date'] ?? null);
+                $side = strtolower((string)($r['side'] ?? ''));
+                $amount = self::openingAmount($r['amount'] ?? null, 2);
+                $row = ['row' => $i + 1, 'name' => trim("$name $bill")];
+                $error = match (true) {
+                    count($matches) > 1 => 'More than one ledger has this name. Update the ledger names before importing.',
+                    !$party => 'Enter the full name of an existing supplier or customer ledger.',
+                    $bill === '' || mb_strlen($bill) > 40 => 'Enter a bill number of up to 40 characters.',
+                    !$billDate || $billDate >= $booksFrom => "Use a bill date before the books start on $booksFrom.",
+                    !$dueDate || $dueDate < $billDate => 'Enter a due date on or after the bill date.',
+                    !$amount || $amount >= 1e14 || !in_array($side, ['dr', 'cr'], true) => 'Enter a positive amount and Dr or Cr.',
+                    isset($data[$party['id']][$bill]) => 'This bill number is repeated for the same ledger.',
+                    default => null,
+                };
+                if ($error) {
+                    $result[] = $row + ['action' => 'error', 'note' => $error];
+                    continue;
+                }
+                $id = (int)$party['id'];
+                $signed = $side === 'cr' ? -$amount : $amount;
+                $partyRows[$id] = $party;
+                $data[$id][$bill] = ['ledger_id' => $id, 'bill_no' => $bill, 'bill_date' => $billDate, 'due_date' => $dueDate, 'amount' => $signed];
+                $sums[$id] = ($sums[$id] ?? 0) + (int)round($signed * 100);
+                $result[] = $row + ['action' => 'create', 'note' => "$billDate, due $dueDate, " . number_format($amount, 2) . ' ' . ucfirst($side)];
+            }
+            $differences = [];
+            foreach ($partyRows as $id => $party) {
+                $ledgerCents = (int)round((float)$party['opening_balance'] * 100);
+                if ($sums[$id] !== $ledgerCents) {
+                    $differences[] = ['party' => $party['name'], 'ledger' => $ledgerCents / 100, 'bills' => $sums[$id] / 100,
+                        'difference' => ($ledgerCents - $sums[$id]) / 100];
+                }
+                $old = array_column(DB::all('SELECT bill_no FROM opening_bills WHERE ledger_id = ?', [$id]), 'bill_no');
+                $refs = DB::all("SELECT DISTINCT e.bill_ref_no AS bill_no, e.bill_ref_kind AS kind
+                    FROM voucher_entries e JOIN vouchers v ON v.id = e.voucher_id AND v.status = 'active'
+                    WHERE e.ledger_id = ? AND e.bill_ref_no IS NOT NULL AND e.bill_ref_kind IN ('new', 'agst')", [$id]);
+                foreach ($refs as $ref) {
+                    $bill = $ref['bill_no'];
+                    $error = match (true) {
+                        $ref['kind'] === 'new' && isset($data[$id][$bill]) => 'This bill number already belongs to a posted voucher.',
+                        $ref['kind'] === 'agst' && in_array($bill, $old, true) && !isset($data[$id][$bill]) =>
+                            'Keep this opening bill in the file because a posted voucher is allocated to it.',
+                        default => null,
+                    };
+                    if ($error) $result[] = ['row' => null, 'name' => $party['name'] . ' ' . $bill, 'action' => 'error', 'note' => $error];
+                }
+            }
+            $summary = self::summary($result);
+            $token = $differences ? hash('sha256', json_encode([$differences, $data], JSON_THROW_ON_ERROR)) : null;
+            $preview = ['applied' => false, 'summary' => $summary, 'rows' => $result, 'differences' => $differences, 'difference_token' => $token];
+            if (!$apply) return $preview;
+            if ($summary['error'] || !$data) throw new HttpError('Fix the opening bill rows shown in the preview and upload the file again.', 422, ['extra' => $preview]);
+            if ($differences && !$confirmDifference) {
+                $first = $differences[0];
+                throw new HttpError($first['party'] . ' differs by ' . number_format(abs($first['difference']), 2)
+                    . '. Fix the sheet or ask the owner to confirm.', 422, ['extra' => $preview]);
+            }
+            if ($differences && $differenceToken !== $token) {
+                throw new HttpError('Review the current opening balance differences and confirm them again.', 409, ['extra' => $preview]);
+            }
+            foreach ($data as $id => $bills) {
+                $before = DB::all('SELECT bill_no, bill_date, due_date, amount FROM opening_bills WHERE ledger_id = ? ORDER BY bill_no', [$id]);
+                DB::exec('DELETE FROM opening_bills WHERE ledger_id = ?', [$id]);
+                foreach ($bills as $bill) DB::insert('opening_bills', $bill, false);
+                Audit::log('import_opening_bills', 'ledger', $id, $before, ['bills' => array_values($bills),
+                    'difference' => round((float)$partyRows[$id]['opening_balance'] - $sums[$id] / 100, 2)], 'import',
+                    $differences && $confirmDifference ? 'Owner confirmed opening balance differences shown in the preview.' : null);
+            }
+            return array_replace($preview, ['applied' => true]);
+        };
+        return $apply ? DB::tx($work) : $work();
+    }
+
+    public static function importOpeningStock(array $rows, bool $apply): array
+    {
+        $work = function () use ($rows, $apply) {
+            if ($apply) {
+                // Keep the check and the replacement in one transaction with respect to every stock movement.
+                DB::value("SELECT id FROM voucher_types WHERE name = 'Opening Stock' FOR UPDATE");
+                DB::exec('LOCK TABLE stock_moves IN SHARE ROW EXCLUSIVE MODE');
+            }
+            $opening = DB::one('SELECT s.*, v.status FROM opening_stock_import s JOIN vouchers v ON v.id = s.voucher_id WHERE s.id = 1');
+            if ($opening && $opening['movement_seen']) {
+                throw new HttpError('Stock has moved since the opening journal. Use the stock count to correct current stock.', 409);
+            }
+            $date = DB::value('SELECT books_from FROM company WHERE id = 1');
+            $items = array_column(DB::all('SELECT id, lower(name) AS name, kind FROM stock_items WHERE is_active'), null, 'name');
+            $godowns = array_column(DB::all('SELECT id, lower(name) AS name FROM godowns WHERE is_active'), 'id', 'name');
+            $result = $moves = $seen = [];
+            $action = $opening ? 'update' : 'create';
+            foreach (array_values($rows) as $i => $raw) {
+                $r = self::pick($raw, self::STOCK_COLS);
+                $item = $items[mb_strtolower((string)($r['item'] ?? ''))] ?? null;
+                $godown = $godowns[mb_strtolower((string)($r['godown'] ?? ''))] ?? null;
+                $row = ['row' => $i + 1, 'name' => trim(($r['item'] ?? '') . ' / ' . ($r['godown'] ?? ''), ' /')];
+                $bags = self::openingAmount($r['bags'] ?? null, 3);
+                $kg = self::openingAmount($r['kg'] ?? null, 3);
+                $value = self::openingAmount($r['value'] ?? null, 2);
+                $rate = $kg ? round(($value ?? 0) / $kg, 4) : null;
+                $key = ($item['id'] ?? '') . '/' . $godown;
+                $error = match (true) {
+                    !$item || !$godown => 'Enter the name of an existing item and godown.',
+                    $bags === null || $bags >= 1e11 || !$kg || $kg >= 1e13 || $value === null || $value >= 1e14 || $rate >= 1e8 =>
+                        'Enter valid bags, a positive weight in kg and the stock value.',
+                    isset($seen[$key]) => 'Combine repeated stock rows for this item and godown.',
+                    default => null,
+                };
+                if ($error) {
+                    $result[] = $row + ['action' => 'error', 'note' => $error];
+                    continue;
+                }
+                $state = $item['kind'] === 'raw' ? 'raw' : 'finished';
+                $moves[] = [(int)$item['id'], (int)$godown, $state, 1, $bags, $kg, $rate, $value];
+                $result[] = $row + ['action' => $action, 'note' => number_format($kg, 3) . ' kg at ' . Fmt::inr($rate, 4)
+                    . ' per kg, value ' . Fmt::inr($value, 2)];
+                $seen[$key] = true;
+            }
+            $summary = self::summary($result);
+            $preview = ['applied' => false, 'summary' => $summary, 'rows' => $result, 'books_from' => $date];
+            if (!$apply) return $preview;
+            if ($summary['error'] || !$moves) throw new HttpError('Fix the opening stock rows shown in the preview and upload the file again.', 422, ['extra' => $preview]);
+            if (($opening['status'] ?? null) === 'active') Books::cancel((int)$opening['voucher_id'], 'Replaced by a new opening stock import');
+            // Clear the pointer during posting so the new opening moves are not counted as later activity.
+            if ($opening) DB::exec('DELETE FROM opening_stock_import WHERE id = 1');
+            $voucher = Books::post(['type' => 'Opening Stock', 'date' => $date, 'narration' => 'Opening Stock', 'created_by' => Auth::id()], [], $moves, 'import');
+            DB::insert('opening_stock_import', ['id' => 1, 'voucher_id' => $voucher]);
+            return array_replace($preview, ['applied' => true, 'voucher_id' => $voucher]);
+        };
+        return $apply ? DB::tx($work) : $work();
+    }
 
     private static function pick(array $row, array $cols): array
     {

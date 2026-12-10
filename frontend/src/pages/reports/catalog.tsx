@@ -1,10 +1,10 @@
 import type { ReactNode } from 'react'
 import {
   BookOpenCheck, Boxes, ClipboardList, Factory, FileText, HandCoins, Landmark, Percent, ReceiptIndianRupee, Scale, ShoppingCart,
-  Truck, Users, Wallet, ArrowLeftRight, type LucideIcon,
+  Truck, Users, Wallet, ArrowLeftRight, BarChart3, type LucideIcon,
 } from 'lucide-react'
 import { GstReturns, Outstandings, Register, StockMovement, Tds, TrialBalance } from './views'
-import { DailyProfit, DealBalance, ExpenseSummary, LorryShortage, MillingYield, SalesByParty, StockSummaryReport, UnitCostByBatch } from './more'
+import { DailyProfit, DealBalance, ExpenseSummary, LorryShortage, MillingYield, MonthlyReview, SalesByParty, StockSummaryReport, UnitCostByBatch } from './more'
 
 /*
  * Every report in the report centre, grouped the way the sidebar is: Purchase → Inventory → Production →
@@ -70,6 +70,8 @@ export const REPORTS: ReportDef[] = [
     render: (p) => <ExpenseSummary from={p.from} to={p.to} /> },
   { key: 'daily-profit', title: 'Daily profit', description: 'Taxable sales, cost of goods sold, gross margin and net profit by day', category: 'accounts', icon: ReceiptIndianRupee, period: 'range', money: true,
     render: (p) => <DailyProfit from={p.from} to={p.to} /> },
+  { key: 'monthly-review', title: 'Monthly buying and selling review', description: 'Purchases and sales by item and party, buying rates and gross margins', category: 'accounts', icon: BarChart3, period: 'month', money: true,
+    render: (p) => <MonthlyReview month={p.month} /> },
   // GST & tax
   { key: 'gstr1', title: 'GSTR-1', description: 'Outward supplies for the month: B2B, B2C and HSN summary', category: 'gst', icon: Percent, period: 'month', money: true,
     render: (p) => <GstReturns month={p.month} part="gstr1" /> },

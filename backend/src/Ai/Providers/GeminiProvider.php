@@ -168,6 +168,7 @@ final class GeminiProvider implements Provider
         foreach ($m['parts'] as $p) {
             if (isset($p['text'])) $parts[] = ['text' => $p['text']];
             elseif (isset($p['image'])) $parts[] = ['inlineData' => ['mimeType' => $p['image']['mime'], 'data' => $p['image']['b64']]];
+            elseif (isset($p['pdf'])) $parts[] = ['inlineData' => ['mimeType' => $p['pdf']['mime'], 'data' => $p['pdf']['b64']]];
             elseif (isset($p['audio'])) $parts[] = ['inlineData' => ['mimeType' => $p['audio']['mime'], 'data' => $p['audio']['b64']]];
             elseif (isset($p['audio_file'])) $parts[] = ['fileData' => ['mimeType' => $p['audio_file']['mime'], 'fileUri' => $p['audio_file']['uri']]];
             elseif (isset($p['tool_call'])) {
