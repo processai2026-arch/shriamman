@@ -27,6 +27,11 @@ final class Automations
         if ($now->format('H:i') >= (string)Rules::get('evening_report_time', '20:00')) {
             $out['evening_report'] = self::once('evening_report', $now->format('Y-m-d'), fn() => self::evening($now));
         }
+        try {
+            $out['claim_follow_ups'] = self::claimFollowUps($now);
+        } catch (\Throwable $e) {
+            $out['claim_follow_ups'] = ['error' => $e->getMessage()];
+        }
         return array_filter($out, fn($v) => $v !== null);
     }
 
@@ -48,6 +53,31 @@ final class Automations
     private static function notify(string $kind, string $title, string $body, string $severity = 'info', ?string $link = null, string $role = 'owner'): void
     {
         \App\Core\Notify::send($kind, $title, $body, $severity, $link, $role);
+    }
+
+    /** Notify the owner once a day for each claim still waiting on the supplier. */
+    public static function claimFollowUps(\DateTimeImmutable $now): ?array
+    {
+        $day = $now->format('Y-m-d');
+        return DB::tx(function () use ($day) {
+            DB::value("SELECT pg_advisory_xact_lock(hashtext('claim_follow_ups'), hashtext(?))", [$day]);
+            if (DB::value("SELECT 1 FROM jobs WHERE kind = 'claim_follow_ups' AND payload->>'period' = ? AND status = 'done'", [$day])) return null;
+            $rows = DB::all("SELECT e.id, e.kind, l.vehicle_no, s.name AS party
+                         FROM exceptions e LEFT JOIN loads l ON l.id = e.load_id
+                         LEFT JOIN purchase_orders p ON p.id = COALESCE(e.po_id,l.po_id)
+                         LEFT JOIN ledgers s ON s.id = p.party_ledger_id
+                         WHERE e.status = 'deferred' AND e.follow_up_on <= ? ORDER BY e.id", [$day]);
+            foreach ($rows as $row) {
+                $party = $row['party'] ?: 'the supplier';
+                $kind = $row['kind'] === 'weight_shortage' ? 'shortage' : str_replace('_', ' ', $row['kind']);
+                $lorry = $row['vehicle_no'] ? " for {$row['vehicle_no']}" : '';
+                self::notify('claim_follow_ups', 'Supplier follow-up due', "Follow up with $party on the $kind claim$lorry.", 'warn', "/needs-you?claim={$row['id']}");
+            }
+            $result = ['reminders' => count($rows)];
+            DB::insert('jobs', ['kind' => 'claim_follow_ups', 'status' => 'done', 'attempts' => 1, 'finished_at' => date('c'),
+                'payload' => ['period' => $day, 'result' => $result]]);
+            return $result;
+        });
     }
 
     /** Deals with no lorry, document or payment for the set hours (24 by default): one reminder per deal per day. */

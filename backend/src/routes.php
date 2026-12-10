@@ -17,8 +17,10 @@ use App\Core\Request;
 use App\Core\Response;
 use App\Core\V;
 use App\Domain\Books;
+use App\Domain\Claims;
 use App\Domain\Loads;
 use App\Domain\Purchase;
+use App\Domain\Settlement;
 use App\Domain\Stock;
 
 const OWNER = ['owner'];
@@ -213,6 +215,15 @@ $router->get('/purchase/deals/{id}/clearance', fn($p) => Response::json(Purchase
 $router->put('/purchase/deals/{id}/checklist/{key}', fn($p) => Response::json(Purchase::setChecklist((int)$p['id'], $p['key'],
     V::oneOf(Request::body(), 'status', ['ok', 'issue', 'na']))), MONEY);
 $router->post('/purchase/deals/{id}/checklist/confirm', fn($p) => Response::json(Purchase::setChecklist((int)$p['id'], null, null)), MONEY);
+$router->get('/purchase/deals/open-for/{ledger_id}', fn($p) => Response::json(Settlement::openFor((int)$p['ledger_id'])), MONEY);
+$router->get('/purchase/deals/{id}/settlement', fn($p) => Response::json(['chart' => Settlement::get((int)$p['id'])]), MONEY);
+$router->post('/purchase/deals/{id}/settlement/build', fn($p) => Response::json(['chart' => Settlement::build((int)$p['id'])]), OWNER);
+$router->put('/purchase/deals/{id}/settlement/lines/{line_id}', fn($p) => Response::json(['chart' => Settlement::editLine((int)$p['id'], (int)$p['line_id'], Request::body())]), OWNER);
+$router->post('/purchase/deals/{id}/settlement/approve', fn($p) => Response::json(['chart' => Settlement::approve((int)$p['id'])]), OWNER);
+$router->post('/purchase/deals/{id}/settlement/cancel', function ($p) {
+    Settlement::cancel((int)$p['id'], V::str(Request::body(), 'reason'));
+    Response::json(['ok' => true]);
+}, OWNER);
 $router->post('/purchase/deals/{id}/loads', fn($p) => Response::json(Loads::create((int)$p['id'], Request::body()), 201), PURCHASE_ROLES);
 
 $router->get('/purchase/lorries', fn() => Response::json(DB::all("SELECT ld.id, ld.load_no, ld.vehicle_no, ld.status, ld.bags, ld.origin_net_kg, ld.theni_net_kg, ld.shortage_kg, ld.bill_no,
@@ -226,7 +237,28 @@ $router->post('/purchase/lorries/{id}/post', fn($p) => Response::json(Loads::pos
 $router->post('/purchase/lorries/{id}/approve', fn($p) => Response::json(Loads::approve((int)$p['id'], (string)(Request::body()['reason'] ?? ''))), OWNER);
 $router->post('/purchase/lorries/{id}/cancel-posting', fn($p) => Response::json(Loads::cancelPosting((int)$p['id'], (string)(Request::body()['reason'] ?? ''))), OWNER);
 
-$router->get('/exceptions', fn() => Response::json(DataSets::needsYouFor()));
+$router->get('/exceptions', fn() => Response::json(Claims::board(DataSets::needsYouFor())));
+$router->get('/exceptions/{id}/history', fn($p) => Response::json(Claims::history((int)$p['id'])), MONEY);
+$router->post('/exceptions/{id}/defer', function ($p) {
+    $in = Request::body();
+    Response::json(Claims::defer((int)$p['id'], V::date($in, 'follow_up_on'), V::str($in, 'note')));
+}, MONEY);
+$router->post('/exceptions/{id}/reopen', fn($p) => Response::json(Claims::reopen((int)$p['id'], V::str(Request::body(), 'reason'))), OWNER);
+$router->post('/exceptions/{id}/note', fn($p) => Response::json(Claims::reply((int)$p['id'], V::str(Request::body(), 'note', true, 3000))), MONEY);
+$router->post('/exceptions/{id}/letter/draft', fn($p) => Response::json(Claims::draftLetter((int)$p['id'])), MONEY);
+$router->put('/exceptions/{id}/letter/draft', fn($p) => Response::json(Claims::draftLetter((int)$p['id'], V::str(Request::body(), 'text', true, 12000))), OWNER);
+$router->post('/exceptions/{id}/letter/send', fn($p) => Response::json(Claims::sendLetter((int)$p['id'], V::int(Request::body(), 'draft_id'))), OWNER);
+$router->get('/purchase/lorries/{id}/material-report', fn($p) => Response::json(['report' => Claims::materialReport((int)$p['id'])]), MONEY);
+$router->post('/purchase/lorries/{id}/quality-claim', fn($p) => Response::json(Claims::raiseQuality((int)$p['id'], Request::body()), 201), MONEY);
+$router->get('/claim-debit-notes/{id}', function ($p) {
+    $id = (int)$p['id'];
+    $pdf = Claims::debitNotePdf($id, Request::query('token'));
+    header('Content-Type: application/pdf');
+    header("Content-Disposition: attachment; filename=\"debit-note-$id.pdf\"");
+    header('Cache-Control: private, no-store');
+    header('Referrer-Policy: no-referrer');
+    echo $pdf;
+}, []);
 $router->post('/exceptions/{id}/decide', function ($p) {
     $in = Request::body();
     Response::json(Loads::decide((int)$p['id'], (string)($in['decision'] ?? ''), $in['alter'] ?? null, $in['note'] ?? null));
@@ -379,16 +411,21 @@ $router->post('/vouchers', function () {
     }
     if ($type === 'Payment' && !$hasCashCr) throw new HttpError('A Payment must credit a cash or bank ledger', 422);
     if ($type === 'Receipt' && !$hasCashDr) throw new HttpError('A Receipt must debit a cash or bank ledger', 422);
-    $id = Books::postManual(['type' => $type, 'date' => V::date($in, 'date', false) ?? date('Y-m-d'), 'party_ledger_id' => $party,
-        'narration' => V::str($in, 'narration', false, 300), 'created_by' => Auth::id()], $entries, (array)($in['freight'] ?? []));
+    $voucher = ['type' => $type, 'date' => V::date($in, 'date', false) ?? date('Y-m-d'), 'party_ledger_id' => $party,
+        'narration' => V::str($in, 'narration', false, 300), 'created_by' => Auth::id()];
+    $id = in_array($type, ['Payment', 'Receipt'], true)
+        ? Settlement::postTransfer($voucher, $entries, $in)
+        : Books::postManual($voucher, $entries, (array)($in['freight'] ?? []));
     Response::json(['voucher_id' => $id, 'voucher_no' => DB::value('SELECT voucher_no FROM vouchers WHERE id = ?', [$id])], 201);
 }, MONEY);
 $router->post('/vouchers/payment', function () {
     $in = Request::body();
     $party = V::int($in, 'party_ledger_id'); $bank = V::int($in, 'bank_ledger_id'); $amount = V::num($in, 'amount', true, 0.01);
-    $id = DB::tx(fn() => Books::post(['type' => 'Payment', 'date' => V::date($in, 'date', false) ?? date('Y-m-d'), 'party_ledger_id' => $party,
-        'po_id' => V::int($in, 'po_id', false), 'narration' => V::str($in, 'narration', false), 'created_by' => Auth::id()],
-        [[$party, $amount, V::str($in, 'agst_ref', false) ? 'agst' : 'on_account', V::str($in, 'agst_ref', false)], [$bank, -$amount]]));
+    $ref = V::str($in, 'agst_ref', false);
+    $kind = $ref ? 'agst' : (($in['payment_kind'] ?? '') === 'advance' ? 'advance' : 'on_account');
+    $id = Settlement::postTransfer(['type' => 'Payment', 'date' => V::date($in, 'date', false) ?? date('Y-m-d'), 'party_ledger_id' => $party,
+        'narration' => V::str($in, 'narration', false), 'created_by' => Auth::id()],
+        [[$party, $amount, $kind, $ref], [$bank, -$amount]], $in);
     Response::json(['voucher_id' => $id], 201);
 }, MONEY);
 $router->get('/ledgers/{id}/statement', function ($p) {

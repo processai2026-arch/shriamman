@@ -15,6 +15,9 @@ import { DetailStats } from '@/components/shared/DetailStats'
 import { cn } from '@/lib/utils'
 import { api, fileUrl } from '@/lib/api'
 import { BusyLabel, SectionLoader } from '@/components/ui/loader'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
 import { RecordTabs, ActivityTab, useTab } from '@/components/record'
 
 const PAY: Record<string, string> = { advance: 'Advance', against_lr: 'Against LR', cad: 'Cash against documents', credit: 'Credit' }
@@ -23,13 +26,108 @@ const CL_ICON: Record<string, JSX.Element> = {
 }
 const TERMS = [{ value: 'ok', label: 'OK' }, { value: 'issue', label: 'Issue' }, { value: 'na', label: 'Not needed' }]
 
+type DeductionLine = {
+  id: number | string; label: string; basis: string; amount: number | string; applied: boolean
+  editable: boolean; waiver_note: string | null; voucher_id: number | null
+}
+type Chart = {
+  status: 'draft' | 'approved'; stale: boolean; lines: DeductionLine[]
+  totals: { billed: number; deductions: number; tds: number; paid: number; balance_to_pay: number }
+}
+
+function SettlementTab({ id, canBuild, onChange }: { id: number; canBuild: boolean; onChange: () => void }) {
+  const { isOwner } = useAuth()
+  const path = `/purchase/deals/${id}/settlement`
+  const q = useApi<{ chart: Chart | null }>(path)
+  const chart = q.data?.chart
+  const [busy, setBusy] = useState(false)
+  const [edit, setEdit] = useState<{ line: DeductionLine; decision: 'apply' | 'waive' } | null>(null)
+  const [confirm, setConfirm] = useState<'approve' | 'cancel' | null>(null)
+  const [amount, setAmount] = useState('')
+  const [note, setNote] = useState('')
+  const openLine = (line: DeductionLine, decision: 'apply' | 'waive') => {
+    setAmount(String(line.amount)); setNote(decision === 'waive' ? line.waiver_note ?? '' : ''); setEdit({ line, decision })
+  }
+  const save = async (action: string, body?: unknown, method = 'POST') => {
+    setBusy(true)
+    try {
+      const result = await api<{ chart?: Chart }>(`${path}/${action}`, { method, body })
+      if (result.chart) q.setData({ chart: result.chart })
+      else q.setData({ chart: null })
+      if (action === 'approve' || action === 'cancel') onChange()
+      setEdit(null); setConfirm(null); toast.success(action === 'approve' ? 'Settlement approved' : action === 'cancel' ? 'Settlement approval cancelled' : 'Settlement saved')
+    } catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
+  }
+  return (
+    <Loadable loading={q.loading && !q.data} error={q.error}>{() => <>
+      <Section title={<>Settlement {chart && <Pill s={chart.status} />}</>} actions={isOwner && canBuild && <>
+        {chart?.status === 'approved' ? <Button size="sm" variant="outline" onClick={() => { setNote(''); setConfirm('cancel') }}>Cancel approval</Button>
+          : <>
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => save('build')}>{chart ? 'Refresh from books' : 'Build settlement'}</Button>
+            {chart && <Button size="sm" disabled={busy || chart.totals.billed <= 0} onClick={() => setConfirm('approve')}>Approve settlement</Button>}
+          </>}
+      </>}>
+        {!chart ? <p className="text-sm text-muted-foreground">{canBuild && isOwner ? 'Build a settlement to review the posted bills, deductions and payments.' : 'There is no settlement chart for this deal.'}</p> : <>
+          {chart.stale && <p className="mb-3 text-sm text-destructive">The books changed after approval. Cancel the approval and review a fresh settlement before making a final payment.</p>}
+          <Table head={['Line', 'Basis', 'Amount', 'Decision']} empty={!chart.lines.length}>
+            {chart.lines.map((line) => (
+              <tr key={line.id} className="border-t">
+                <td className={td}>{line.label}{line.voucher_id && <Link to={`/vouchers/${line.voucher_id}`} className="block text-xs text-primary hover:underline">View voucher</Link>}</td>
+                <td className={td}>{line.basis}{line.waiver_note && <p className="text-xs text-muted-foreground">{line.waiver_note}</p>}</td>
+                <td className={tdNum}>{inr(line.amount, 2)}</td>
+                <td className={td}>
+                  {line.editable && <div className="flex flex-wrap items-center gap-1">
+                    <span className="mr-1 text-xs">{line.applied ? 'Applied' : 'Waived'}</span>
+                    {isOwner && chart.status === 'draft' && <>
+                      <Button size="sm" variant="outline" onClick={() => openLine(line, 'apply')}>Apply</Button>
+                      <Button size="sm" variant="outline" onClick={() => openLine(line, 'waive')}>Waive</Button>
+                    </>}
+                  </div>}
+                </td>
+              </tr>
+            ))}
+          </Table>
+          <dl className="ml-auto mt-4 max-w-sm space-y-1.5 text-sm">
+            {([
+              ['Bill value', chart.totals.billed], ['Applied deductions', -chart.totals.deductions],
+              ['TDS deducted', -chart.totals.tds], ['Net paid', -chart.totals.paid], ['Balance to pay', chart.totals.balance_to_pay],
+            ] as const).map(([label, value], i) => <div key={label} className={cn('flex justify-between gap-4', i === 4 && 'border-t pt-2 font-semibold')}>
+              <dt>{label}</dt><dd className="tabular-nums">{inr(value, 2)}</dd>
+            </div>)}
+          </dl>
+        </>}
+      </Section>
+      <Dialog open={!!edit || !!confirm} onOpenChange={(open) => { if (!open && !busy) { setEdit(null); setConfirm(null) } }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{edit ? `${edit.decision === 'apply' ? 'Apply' : 'Waive'} ${edit.line.label.toLowerCase()}` : confirm === 'approve' ? 'Approve settlement' : 'Cancel settlement approval'}</DialogTitle>
+            {confirm && <DialogDescription>{confirm === 'approve' ? 'This books the remaining deductions and locks the chart.' : 'This reverses the vouchers posted during approval. You can then build a new draft.'}</DialogDescription>}
+          </DialogHeader>
+          {edit?.decision === 'apply' && <label className="space-y-1.5 text-sm"><span>Amount (₹)</span><Input type="number" min="0" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} /></label>}
+          {(edit?.decision === 'waive' || confirm === 'cancel') && <label className="space-y-1.5 text-sm">
+            <span>Reason</span><Textarea value={note} maxLength={500} onChange={(e) => setNote(e.target.value)} />
+          </label>}
+          <DialogFooter>
+            <Button variant="outline" disabled={busy} onClick={() => { setEdit(null); setConfirm(null) }}>Back</Button>
+            <Button disabled={busy || ((edit?.decision === 'waive' || confirm === 'cancel') && !note.trim())
+              || (edit?.decision === 'apply' && (!amount || !Number.isFinite(Number(amount)) || Number(amount) < 0))}
+              onClick={() => edit ? save(`lines/${edit.line.id}`, { decision: edit.decision, amount: Number(amount), note }, 'PUT') : confirm && save(confirm, confirm === 'cancel' ? { reason: note } : undefined)}>
+              <BusyLabel busy={busy}>{edit ? 'Save line' : confirm === 'approve' ? 'Approve' : 'Reverse approval'}</BusyLabel>
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>}</Loadable>
+  )
+}
+
 export default function DealDetail() {
   const { id } = useParams()
   const { seesMoney } = useAuth()
   const q = useApi<any>(`/purchase/deals/${id}`)
   const cl = useApi<any>(seesMoney ? `/purchase/deals/${id}/clearance` : null)
   const docsQ = useApi<any[]>('/documents')
-  const [tab, setTab] = useTab('loads', ['loads', 'clearance', 'checklist', 'documents', 'activity'] as const)
+  const [tab, setTab] = useTab('loads', ['loads', 'clearance', 'settlement', 'checklist', 'documents', 'activity'] as const)
   const [saving, setSaving] = useState(false)
   const setTerms = async (key?: string, status?: string) => {
     setSaving(true)
@@ -74,6 +172,7 @@ export default function DealDetail() {
           <RecordTabs value={tab} onChange={setTab} tabs={[
             { value: 'loads', label: 'Loads', icon: Truck, count: po.loads_list.length },
             { value: 'clearance', label: 'Clearance', icon: HandCoins, hidden: !seesMoney },
+            { value: 'settlement', label: 'Settlement', icon: ReceiptText, hidden: !seesMoney },
             { value: 'checklist', label: 'Checklist', icon: ListChecks, count: po.checklist.length },
             { value: 'documents', label: 'Documents', icon: FileText, count: docs.length },
             { value: 'activity', label: 'Activity', icon: History, hidden: !seesMoney },
@@ -105,11 +204,15 @@ export default function DealDetail() {
                     <div className="flex justify-between"><dt className="text-muted-foreground">Billed ({num(cl.data.po.billed_kg)} kg)</dt><dd className="tabular-nums">{inr(cl.data.billed)}</dd></div>
                     <div className="flex justify-between"><dt className="text-muted-foreground">TDS 194Q</dt><dd className="tabular-nums">− {inr(cl.data.tds)}</dd></div>
                     {cl.data.payments.map((p: any, i: number) => (
-                      <div key={i} className="flex justify-between pl-3 text-xs"><dt className="text-muted-foreground">{date(p.date)} · {p.narration}</dt><dd className="tabular-nums">− {inr(p.amount)}</dd></div>
+                      <div key={i} className="flex justify-between pl-3 text-xs"><dt className="text-muted-foreground">{date(p.date)} · {p.base_type === 'Receipt' ? 'Supplier refund' : p.payment_kind === 'advance' ? 'Advance' : 'Payment'} {p.voucher_no}{p.narration && ` · ${p.narration}`}</dt><dd className="tabular-nums">{inr(-Number(p.amount), 2)}</dd></div>
                     ))}
-                    <div className="flex justify-between"><dt className="text-muted-foreground">Paid</dt><dd className="tabular-nums">− {inr(cl.data.paid)}</dd></div>
-                    {Number(cl.data.freight_recovered) > 0 && <div className="flex justify-between"><dt className="text-muted-foreground">Freight recovered</dt><dd className="tabular-nums">− {inr(cl.data.freight_recovered)}</dd></div>}
-                    {Number(cl.data.debit_notes) > 0 && <div className="flex justify-between"><dt className="text-muted-foreground">Debit notes (shortage, rate, quality)</dt><dd className="tabular-nums">− {inr(cl.data.debit_notes)}</dd></div>}
+                    <div className="flex justify-between"><dt className="text-muted-foreground">Net paid</dt><dd className="tabular-nums">{inr(-cl.data.paid, 2)}</dd></div>
+                    {Number(cl.data.freight_recovered) !== 0 && <div className="flex justify-between"><dt className="text-muted-foreground">Freight recovered</dt><dd className="tabular-nums">{inr(-cl.data.freight_recovered, 2)}</dd></div>}
+                    {Number(cl.data.debit_notes) !== 0 && <div className="flex justify-between"><dt className="text-muted-foreground">Claim recoveries</dt><dd className="tabular-nums">{inr(-cl.data.debit_notes, 2)}</dd></div>}
+                    {(cl.data.cash_discount_expected > 0 || cl.data.cash_discount) ? <div className="flex justify-between">
+                      <dt className="text-muted-foreground">Cash discount{cl.data.cash_discount_status === 'pending' && ' (not yet approved)'}</dt>
+                      <dd className="tabular-nums">{cl.data.cash_discount_status === 'waived' ? 'Waived' : inr(-(cl.data.cash_discount_status === 'booked' ? cl.data.cash_discount : cl.data.cash_discount_expected), 2)}</dd>
+                    </div> : null}
                     <div className="flex justify-between border-t pt-2 text-base font-semibold"><dt>Balance payable</dt><dd className="tabular-nums">{inr(cl.data.balance_payable)}</dd></div>
                     {!cl.data.matches_ledger && <p className="pt-1 text-xs text-muted-foreground">Party Ledger balance across all deals is {inr(cl.data.ledger_balance)}.</p>}
                   </dl>
@@ -121,6 +224,7 @@ export default function DealDetail() {
               {seesMoney && cl.error && <ErrorBox>{cl.error}</ErrorBox>}
               {seesMoney && cl.loading && !cl.data && <SectionLoader label="Working out the clearance" />}
             </>}
+            {tab === 'settlement' && seesMoney && <SettlementTab key={po.id} id={po.id} canBuild={['open', 'complete'].includes(po.status)} onChange={cl.reload} />}
             {tab === 'checklist' && <>
               <Section title="Deal terms" flush actions={seesMoney && <Button size="sm" onClick={() => void setTerms()}
                 disabled={saving || !po.checklist.some((c: any) => c.status === 'pending')}><BusyLabel busy={saving}>Confirm all terms</BusyLabel></Button>}>

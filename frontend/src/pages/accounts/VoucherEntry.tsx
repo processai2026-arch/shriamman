@@ -11,6 +11,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { BusyLabel } from '@/components/ui/loader'
 import { cn } from '@/lib/utils'
+import { DealPaymentFields, dealPaymentBody, emptyDealPayment } from '@/components/DealPaymentFields'
 
 type VType = 'Payment' | 'Receipt' | 'Contra' | 'Journal'
 const TYPES: { t: VType; hint: string }[] = [
@@ -33,6 +34,7 @@ export default function VoucherEntry() {
   const [narration, setNarration] = useState('')
   const [vehicle, setVehicle] = useState('')
   const [lr, setLr] = useState('')
+  const [dealPayment, setDealPayment] = useState(emptyDealPayment)
   const [busy, setBusy] = useState(false)
   const [saved, setSaved] = useState<{ id: number; no: string; type: string } | null>(null)
 
@@ -42,6 +44,10 @@ export default function VoucherEntry() {
   const dr = lines.reduce((s, l) => s + n(l.dr), 0)
   const cr = lines.reduce((s, l) => s + n(l.cr), 0)
   const diff = Math.round((dr - cr) * 100) / 100
+  const supplier = lines.map((l) => byName.get(l.ledger)).find((l) => l?.group_name === 'Sundry Creditors')
+  const transfer = type === 'Payment' || type === 'Receipt'
+  const supplierKey = transfer && supplier ? `${supplier.id}:${type}` : ''
+  const supplierAmount = lines.filter((l) => l.ledger === supplier?.name).reduce((sum, l) => sum + n(l.dr) - n(l.cr), 0)
   const set = (i: number, patch: Partial<Line>) => setLines((ls) => ls.map((l, j) => (j === i ? { ...l, ...patch } : l)))
 
   // Tally fills the balancing amount on the next line: do the same when a ledger is chosen on an empty line.
@@ -60,11 +66,12 @@ export default function VoucherEntry() {
       const r = await api<{ voucher_id: number; voucher_no: string }>('/vouchers', { body: {
         type, date, narration: narration || null,
         ...(hasFreight ? { freight: { vehicle_no: vehicle.trim(), lr_no: lr.trim() } } : {}),
+        ...dealPaymentBody(dealPayment, supplierKey),
         lines: lines.filter((l) => byName.has(l.ledger) && (n(l.dr) || n(l.cr))).map((l) => ({ ledger_id: byName.get(l.ledger).id, dr: n(l.dr), cr: n(l.cr), ref_no: l.ref || null })),
       } })
       setSaved({ id: r.voucher_id, no: r.voucher_no, type })
       toast.success(`${type} ${r.voucher_no} saved`)
-      setLines([blank(), blank()]); setNarration(''); setVehicle(''); setLr('')
+      setLines([blank(), blank()]); setNarration(''); setVehicle(''); setLr(''); setDealPayment(emptyDealPayment)
       ledgers.reload()
     } catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
   }
@@ -74,7 +81,7 @@ export default function VoucherEntry() {
       <PageHeader title="Voucher entry" back="/vouchers" sub="Payment, Receipt, Contra and Journal, as in Tally. Debit and credit must match before you save." />
       <div className="flex flex-wrap gap-2">
         {TYPES.map(({ t, hint }) => (
-          <button key={t} onClick={() => { setType(t); setSaved(null) }} title={hint}
+          <button key={t} onClick={() => { setType(t); setSaved(null); setDealPayment(emptyDealPayment) }} title={hint}
             className={cn('rounded-lg border px-4 py-2 text-left text-sm transition', type === t ? 'border-primary bg-primary/10 text-primary' : 'hover:bg-muted')}>
             <div className="font-medium">{t}</div><div className="text-xs text-muted-foreground">{hint}</div>
           </button>
@@ -120,9 +127,12 @@ export default function VoucherEntry() {
           <div className="space-y-1.5"><Label htmlFor="freight-vehicle">Lorry number</Label><Input id="freight-vehicle" required value={vehicle} onChange={(e) => setVehicle(e.target.value)} /></div>
           <div className="space-y-1.5"><Label htmlFor="freight-lr">LR number</Label><Input id="freight-lr" required value={lr} onChange={(e) => setLr(e.target.value)} /></div>
         </div>}
+        {transfer && supplier && <div className="mt-4">
+          <DealPaymentFields key={supplierKey} ledger={supplier.id} type={type} amount={Math.abs(supplierAmount)} value={dealPayment} onChange={setDealPayment} />
+        </div>}
         <div className="mt-4 space-y-1.5"><Label htmlFor="narr">Narration</Label><Input id="narr" value={narration} onChange={(e) => setNarration(e.target.value)} placeholder="Being… / RTGS UTR / cheque no." /></div>
         <div className="mt-4 flex justify-end gap-2">
-          <Button variant="outline" onClick={() => { setLines([blank(), blank()]); setNarration(''); setVehicle(''); setLr('') }}>Clear</Button>
+          <Button variant="outline" onClick={() => { setLines([blank(), blank()]); setNarration(''); setVehicle(''); setLr(''); setDealPayment(emptyDealPayment) }}>Clear</Button>
           <Button onClick={save} disabled={busy || diff !== 0 || !dr || (hasFreight && (!vehicle.trim() || !lr.trim()))}><BusyLabel busy={busy}>Save {type}</BusyLabel></Button>
         </div>
       </Section>

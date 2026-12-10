@@ -185,24 +185,27 @@ final class Purchase
         if (!Auth::seesMoney()) throw new HttpError('You do not have access to the clearance sheet', 403);
         $po = self::get($id);
         $party = (int)$po['party_ledger_id'];
-        $billed = (float)$po['billed_amount'];
-        $tds = (float)DB::value('SELECT COALESCE(SUM(tds_amount),0) FROM tds_entries t JOIN vouchers v ON v.id = t.voucher_id WHERE v.po_id = ? AND v.status = \'active\'', [$id]);
-        $payments = DB::all("SELECT v.voucher_date AS date, v.voucher_no, v.narration, e.amount FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
+        $values = Settlement::bookValues($po);
+        $weights = DB::one("SELECT COALESCE(SUM(l.origin_net_kg),0) AS billed_kg, COALESCE(SUM(GREATEST(l.shortage_kg,0)),0) AS short_kg
+                      FROM loads l WHERE l.po_id = ? AND l.status = 'posted' AND EXISTS (
+                          SELECT 1 FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
+                          WHERE v.load_id = l.id AND v.status = 'active' AND t.base_type = 'Purchase'
+                      )", [$id]);
+        $payments = DB::all("SELECT v.voucher_date AS date, v.voucher_no, v.narration, v.payment_kind, t.base_type, SUM(e.amount) AS amount
+                               FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
                                JOIN voucher_entries e ON e.voucher_id = v.id AND e.ledger_id = ?
-                              WHERE v.po_id = ? AND t.base_type = 'Payment' AND v.status = 'active' ORDER BY v.voucher_date, v.id", [$party, $id]);
-        $paid = array_sum(array_map(fn($p) => (float)$p['amount'], $payments));
-        $freight = (float)DB::value("SELECT COALESCE(SUM(amount),0) FROM freight_bookings WHERE po_id = ? AND status = 'active' AND paid_by = 'mill_for_supplier'", [$id]);
-        $recovered = (float)DB::value("SELECT COALESCE(SUM(e.amount),0) FROM exceptions e JOIN vouchers v ON v.id = e.voucher_id WHERE e.po_id = ? AND v.status = 'active'", [$id]);
-        $balance = round($billed - $tds - $paid - $freight - $recovered, 2);
+                              WHERE v.po_id = ? AND t.base_type IN ('Payment','Receipt') AND v.status = 'active'
+                              GROUP BY v.id, t.base_type
+                             HAVING (t.base_type = 'Payment' AND SUM(e.amount) > 0) OR (t.base_type = 'Receipt' AND SUM(e.amount) < 0)
+                              ORDER BY v.voucher_date, v.id", [$party, $id]);
         $ledger = (float)DB::value('SELECT balance FROM ledger_balances WHERE ledger_id = ?', [$party]);
         return [
-            'po' => ['id' => $id, 'ref_no' => $po['ref_no'], 'party' => $po['party'], 'rate_per_kg' => (float)$po['rate_per_kg'], 'billed_kg' => (float)$po['billed_kg']],
-            'billed' => $billed, 'tds' => $tds, 'payments' => $payments, 'paid' => $paid, 'freight_recovered' => $freight, 'debit_notes' => $recovered,
-            'balance_payable' => $balance, 'ledger_balance' => -$ledger, 'matches_ledger' => abs(-$ledger - $balance) < 1,
+            'po' => ['id' => $id, 'ref_no' => $po['ref_no'], 'party' => $po['party'], 'rate_per_kg' => (float)$po['rate_per_kg'], 'billed_kg' => (float)$weights['billed_kg']],
+            'payments' => $payments, 'ledger_balance' => -$ledger, 'matches_ledger' => abs(-$ledger - $values['balance_payable']) < 1,
             'loads' => array_values(array_filter($po['loads_list'], fn($l) => $l['status'] === 'posted')),
             'pending_loads' => (int)$po['pending_loads'], 'pending_kg' => (float)$po['pending_kg'], 'pending_amount' => (float)$po['pending_amount'],
-            'short_kg' => (float)$po['short_kg'],
-            'short_value' => round((float)$po['short_kg'] * (float)$po['rate_per_kg'], 2),
-        ];
+            'short_kg' => (float)$weights['short_kg'],
+            'short_value' => round((float)$weights['short_kg'] * (float)$po['rate_per_kg'], 2),
+        ] + $values;
     }
 }
