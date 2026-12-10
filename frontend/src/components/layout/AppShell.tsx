@@ -3,7 +3,7 @@ import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 import {
   LayoutDashboard, BellRing, ShoppingCart, Truck, BookOpen, Users, Boxes, Factory, Bot, Wallet, SlidersHorizontal, ScrollText,
-  Sparkles, LogOut, Search, Bell, ArrowLeftRight, ReceiptIndianRupee, Landmark, BarChart3, Mail, KeyRound, ChevronDown, ChevronRight,
+  Sparkles, LogOut, Search, Bell, ArrowLeftRight, ReceiptIndianRupee, Landmark, BarChart3, Mail, MessageCircle, KeyRound, ChevronDown, ChevronRight,
   Maximize2, Minimize2, Settings, Calculator, FileText, HandCoins, Package, Warehouse, PackageOpen, Gauge, AlarmClock, Percent, Scale, ClipboardCheck, CalendarDays,
 } from 'lucide-react'
 import { ChangePassword } from './ChangePassword'
@@ -84,6 +84,7 @@ const MODULES: Module[] = [
     { to: '/settings/rules', label: 'Checks & limits', icon: SlidersHorizontal, money: true },
     { to: '/settings/automations', label: 'Automations', icon: AlarmClock, owner: true },
     { to: '/settings/email', label: 'Email', icon: Mail, owner: true },
+    { to: '/settings/whatsapp', label: 'WhatsApp', icon: MessageCircle, owner: true },
     { to: '/settings/import-export', label: 'Import / Export', icon: ArrowLeftRight, money: true },
     { to: '/settings/audit', label: 'Audit log', icon: ScrollText, owner: true },
   ] },

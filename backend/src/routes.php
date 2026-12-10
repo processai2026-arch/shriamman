@@ -19,6 +19,7 @@ use App\Core\HttpError;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\V;
+use App\Core\WhatsApp;
 use App\Domain\Books;
 use App\Domain\Bank;
 use App\Domain\Claims;
@@ -443,6 +444,10 @@ $router->post('/email/{id}/retry', function ($p) {
     DB::exec("UPDATE email_outbox SET status = 'queued', attempts = 0 WHERE id = ? AND status <> 'sent'", [(int)$p['id']]);
     Response::json(['sent' => \App\Core\Mailer::deliver((int)$p['id'])]);
 }, MONEY);
+$router->get('/settings/whatsapp', fn() => Response::json(WhatsApp::settings()), OWNER);
+$router->put('/settings/whatsapp', fn() => Response::json(WhatsApp::saveSettings(Request::body())), OWNER);
+$router->get('/whatsapp/status', fn() => Response::json(['recent' => WhatsApp::recent()]), OWNER);
+$router->post('/whatsapp/test', fn() => Response::json(WhatsApp::sendTest(Request::body())), OWNER);
 $router->post('/vouchers/{id}/cancel', function ($p) {
     Books::cancelStandalone((int)$p['id'], (string)(Request::body()['reason'] ?? ''));
     Response::json(['ok' => true]);

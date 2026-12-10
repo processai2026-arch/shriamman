@@ -17,4 +17,5 @@ foreach ($argv as $a) if (str_starts_with($a, '--now=')) $now = new DateTimeImmu
 Auth::actAs('owner');
 $res = Automations::runDue($now);
 $res['emails_sent'] = \App\Core\Mailer::flush();
+$res['whatsapp_sent'] = \App\Core\WhatsApp::flush();
 echo date('c') . ' ' . json_encode($res, JSON_UNESCAPED_UNICODE) . PHP_EOL;
