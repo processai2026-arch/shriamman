@@ -127,7 +127,9 @@ function ApprovalsTab({ act }: { act: CardActions }) {
 }
 
 // ── Panel ────────────────────────────────────────────────────────────────────
-export function AgentPanel({ open, onClose, full, onToggleFull }: { open: boolean; onClose: () => void; full: boolean; onToggleFull: () => void }) {
+export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
+  open: boolean; onClose: () => void; full: boolean; onToggleFull: () => void; question: { text: string } | null
+}) {
   const { me, isOwner } = useAuth()
   const location = useLocation()
   const [view, setView] = useState<View>('chat')
@@ -151,6 +153,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull }: { open: boolea
   const [approvalCount, setApprovalCount] = useState<number | null>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  const openingConv = useRef(false)
+  const handledQuestion = useRef<typeof question>(null)
 
   const loadConvs = useCallback(() => api<Conv[]>('/agent/conversations').then(setConvs).catch(() => {}), [])
   useEffect(() => { if (open) { void loadConvs(); if (isOwner) api<any>('/wallet').then((w) => setWallet(w.available_inr)).catch(() => {}) ; api<any>('/exceptions').then((r) => setApprovalCount(r.count)).catch(() => {}) } }, [open, loadConvs, isOwner])
@@ -166,18 +170,25 @@ export function AgentPanel({ open, onClose, full, onToggleFull }: { open: boolea
   useEffect(() => { scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' }) }, [msgs, pending])
 
   const openConv = async (id: number) => {
+    openingConv.current = true
     setView('chat'); setLoadingConv(true); setCid(id)
     try {
       const r = await api<any>(`/agent/conversations/${id}`)
       setMsgs(r.messages.map((m: any) => ({ id: m.id, at: m.created_at, role: m.role, content: m.content ?? '', cards: m.cards, steps: m.steps, feedback: m.feedback })))
       setApproval(r.conversation.approval_mode ?? 'manual')
       setCtx((c) => ({ ...c, tokens: r.conversation.tokens_in_context ?? 0 }))
-    } catch (e: any) { setCid(null); if (e.status === 404) localStorage.removeItem('amman_ai_conv'); else toast.error(e.message) } finally { setLoadingConv(false) }
+    } catch (e: any) {
+      setCid(null)
+      if (e.status === 404) localStorage.removeItem('amman_ai_conv'); else toast.error(e.message)
+    } finally {
+      openingConv.current = false
+      setLoadingConv(false)
+    }
   }
   // Reopen the last chat after a reload.
   useEffect(() => {
     const saved = Number(localStorage.getItem('amman_ai_conv') || 0)
-    if (open && !cid && saved && msgs.length === 0) void openConv(saved)
+    if (open && !cid && saved && msgs.length === 0 && !openingConv.current) void openConv(saved)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
   useEffect(() => { if (cid) localStorage.setItem('amman_ai_conv', String(cid)) }, [cid])
@@ -220,12 +231,12 @@ export function AgentPanel({ open, onClose, full, onToggleFull }: { open: boolea
     } finally { setPending(null) }
   }, [text, files, pending, cid, location.pathname, loadConvs])
 
-  // Pages can open the panel with a question: window.dispatchEvent(new CustomEvent('amman-ai', { detail: { text } }))
+  // The shell can receive a question before this panel has loaded or restored the saved chat.
   useEffect(() => {
-    const h = (e: Event) => { const t = (e as CustomEvent).detail?.text; if (t) void send(t) }
-    window.addEventListener('amman-ai-send', h)
-    return () => window.removeEventListener('amman-ai-send', h)
-  }, [send])
+    if (!open || !question || handledQuestion.current === question || openingConv.current || loadingConv) return
+    handledQuestion.current = question
+    void send(question.text)
+  }, [open, question, loadingConv, send])
 
   const act: CardActions = useMemo(() => ({
     execute: async (token, edits) => {

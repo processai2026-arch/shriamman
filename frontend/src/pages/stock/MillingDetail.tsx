@@ -3,7 +3,7 @@ import { Factory, Scale, Gauge, TrendingDown, Clock, Warehouse, User, Package, T
 import { useApi } from '@/lib/useApi'
 import { date, dateTime, num } from '@/lib/format'
 import { Stat, Section, Table, td, tdNum, Loadable, Pill } from '@/components/page'
-import { askAI } from '@/components/layout/AppShell'
+import { askAI } from '@/lib/askAI'
 import { useAuth } from '@/contexts/Auth'
 import { RecordDetailPage } from '@/components/shared/RecordDetailPage'
 import { RecordProfileHeader } from '@/components/shared/RecordProfileHeader'

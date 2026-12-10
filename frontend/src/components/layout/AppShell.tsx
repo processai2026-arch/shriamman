@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 import {
@@ -9,19 +9,24 @@ import {
 import { ChangePassword } from './ChangePassword'
 import { useAuth } from '@/contexts/Auth'
 import { api } from '@/lib/api'
+import { askAI } from '@/lib/askAI'
 import { ago } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { AgentPanel } from '@/components/agent/AgentPanel'
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { UpdateBar } from './UpdateBar'
 import { AskBar } from './AskBar'
-import { PageLoader } from '@/components/ui/loader'
+import { PageLoader, SectionLoader } from '@/components/ui/loader'
 import { NavLink } from '@/components/shared/NavLink'
 import {
   Sidebar, SidebarContent, SidebarGroup, SidebarGroupContent, SidebarMenu, SidebarMenuButton, SidebarMenuItem, SidebarProvider,
   SidebarTrigger, useSidebar,
 } from '@/components/ui/sidebar'
+import '@/styles/app-shell.css'
+import '@/styles/enterprise.css'
+import '@/styles/agent.css'
+
+const AgentPanel = lazy(() => import('@/components/agent/AgentPanel').then((m) => ({ default: m.AgentPanel })))
 
 type Item = { to: string; label: string; icon: any; money?: boolean; owner?: boolean; roles?: readonly string[]; badge?: 'needs' }
 type Module = { label: string; icon: any; items: Item[] }
@@ -273,7 +278,7 @@ function TopNavbar({ notes, aiOpen, onToggleAi }: { notes: any[]; aiOpen: boolea
         </div>
         <div className="flex shrink-0 items-center gap-0.5 md:gap-1">
           {me?.role !== 'sales' && tip('Search: a lorry, Ref, party or anything (Alt J)',
-            <button type="button" aria-label="Search everything" onClick={() => window.dispatchEvent(new CustomEvent('amman-ai'))} className={iconBtn}><Search className="h-5 w-5" /></button>)}
+            <button type="button" aria-label="Search everything" onClick={() => askAI()} className={iconBtn}><Search className="h-5 w-5" /></button>)}
           <Popover>
             <Tooltip><TooltipTrigger asChild>
               <PopoverTrigger asChild>
@@ -345,8 +350,13 @@ export function AppShell() {
   const nav = useNavigate()
   const loc = useLocation()
   // ?ai=1 (the installed app's "Ask Kynetropo Agent" shortcut) always opens the panel.
-  const [aiOpen, setAiOpen] = useState(() => new URLSearchParams(window.location.search).has('ai') || (localStorage.getItem('amman_ai_open') !== '0' && window.innerWidth >= 1280))
+  const [agent, setAgent] = useState<'idle' | 'open' | 'closed'>(() => {
+    const open = new URLSearchParams(window.location.search).has('ai') || (localStorage.getItem('amman_ai_open') !== '0' && window.innerWidth >= 1280)
+    return open ? 'open' : 'idle'
+  })
+  const aiOpen = agent === 'open'
   const [aiFull, setAiFull] = useState(false)
+  const [question, setQuestion] = useState<{ text: string } | null>(null)
   const [needs, setNeeds] = useState<number | null>(null)
   const [notes, setNotes] = useState<any[]>([])
   const mainRef = useRef<HTMLElement>(null)
@@ -363,12 +373,16 @@ export function AppShell() {
   useEffect(() => {
     if (fieldSales) return
     const h = (e: KeyboardEvent) => {
-      if (e.altKey && e.key.toLowerCase() === 'j') { e.preventDefault(); setAiOpen((o) => !o); return }
+      if (e.altKey && e.key.toLowerCase() === 'j') { e.preventDefault(); setAgent((state) => state === 'open' ? 'closed' : 'open'); return }
       const t = e.target as HTMLElement
       if (t && ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName)) return
       if (KEYS[e.key] && (seesMoney || e.key === 'F9' || e.key === 'F4')) { e.preventDefault(); nav(KEYS[e.key]) }
     }
-    const ask = (e: Event) => { setAiOpen(true); const text = (e as CustomEvent).detail?.text; if (text) setTimeout(() => window.dispatchEvent(new CustomEvent('amman-ai-send', { detail: { text } })), 60) }
+    const ask = (e: Event) => {
+      setAgent('open')
+      const text = (e as CustomEvent<{ text?: string }>).detail?.text
+      if (text) setQuestion({ text })
+    }
     window.addEventListener('keydown', h); window.addEventListener('amman-ai', ask)
     return () => { window.removeEventListener('keydown', h); window.removeEventListener('amman-ai', ask) }
   }, [nav, fieldSales, seesMoney])
@@ -379,16 +393,22 @@ export function AppShell() {
       <div className="flex h-full w-full overflow-hidden">
         <AppSidebar needs={needs} />
         <div className="flex min-w-0 flex-1 flex-col">
-          <TopNavbar notes={notes} aiOpen={!fieldSales && aiOpen} onToggleAi={() => setAiOpen((o) => !o)} />
+          <TopNavbar notes={notes} aiOpen={!fieldSales && aiOpen} onToggleAi={() => setAgent((state) => state === 'open' ? 'closed' : 'open')} />
           <main ref={mainRef} className={cn('flex-1 overflow-auto p-4 md:p-6', !fieldSales && !aiOpen && 'pb-24 md:pb-24')}><Suspense fallback={<PageLoader />}><Outlet /></Suspense></main>
         </div>
-        {!fieldSales && !aiOpen && <AskBar onOpen={() => setAiOpen(true)} onAsk={askAI} />}
+        {!fieldSales && !aiOpen && <AskBar onOpen={() => setAgent('open')} onAsk={askAI} />}
         <UpdateBar path={loc.pathname} />
-        {!fieldSales && <AgentPanel open={aiOpen} onClose={() => { setAiOpen(false); setAiFull(false) }} full={aiFull} onToggleFull={() => setAiFull((f) => !f)} />}
+        {!fieldSales && agent !== 'idle' && (
+          <Suspense fallback={aiOpen && (
+            <aside className="hidden w-[420px] shrink-0 border-l bg-background md:block">
+              <SectionLoader label="Opening Kynetropo Agent" />
+            </aside>
+          )}>
+            <AgentPanel open={aiOpen} question={question} full={aiFull}
+              onClose={() => { setAgent('closed'); setAiFull(false) }} onToggleFull={() => setAiFull((f) => !f)} />
+          </Suspense>
+        )}
       </div>
     </SidebarProvider>
   )
 }
-
-/** Opens Kynetropo Agent with a question already sent. */
-export const askAI = (text: string) => window.dispatchEvent(new CustomEvent('amman-ai', { detail: { text } }))
