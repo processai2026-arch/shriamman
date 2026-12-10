@@ -1,159 +1,611 @@
-# Shri Amman Dhall Mill ERP: working context
+# Shri Amman Dhall Mill ERP + Kynetropo Agent: complete context, A to Z
 
-This file is the handover for anyone (person or AI) who picks up this project. It records what was built, why,
-how to run and deploy it, the owner's decisions and what is still pending. Read it together with `README.md`
-(run and deploy steps) and `docs/ARCHITECTURE.md` (the original plan).
+This is the full handover for anyone (person or AI) who continues this project. It covers everything from the
+first planning message to the live deployment:
+- the client and the contract;
+- every request the owner made, in order;
+- every decision the owner took;
+- the architecture, database, API and screens;
+- the AI design;
+- how to run it locally and how it is deployed;
+- the problems fixed;
+- what is still pending.
 
-Last updated: 2026-12-10. Live version: `cb90b77` on branch `build/erp-v1`.
+Read it with `README.md` (short run and deploy steps) and `docs/ARCHITECTURE.md` (the original plan, the real
+document set and the Tally findings).
+
+| | |
+|---|---|
+| Last updated | 2026-12-10 |
+| Live site | https://amman.kynetropo.com |
+| Live version | `cb90b77` (settings simplification) |
+| Git branch | `build/erp-v1` |
+| GitHub | https://github.com/processai2026-arch/shriamman (private) |
+| Project folder on the build PC | `D:\startup\shri amman dall mill` |
 
 ---
 
-## 1. The project in one paragraph
+## A. Client, contract and source material
 
-An ERP for Shri Amman Dhall Mill (urad dal mill, Theni) with an AI assistant called **Kynetropo Agent**. It covers
-purchase deals and lorries, inventory, milling (production), sales, accounts in Tally terms, GST and reports.
-The agent reads bills, weighment slips and voice notes, checks each lorry against the deal and the rules, posts what
-passes by itself and brings the rest to the owner ("Needs you"). Client contract: ₹65,000, agreement dated
-4 Dec 2026. Live at **https://amman.kynetropo.com**.
+- **Client:** Shri Amman Dhall Mill, Theni (Tamil Nadu). It buys urad (black gram) from suppliers and brokers,
+  mostly delivered by lorry from Chennai and other places. It mills the urad into dal, split dal and by-products
+  (husk, kurunai, dust), repacks them and sells to buyers. The mill has used Tally for many years.
+- **Contract:**
+  - Quotation of ₹65,000 dated 3 Dec 2026.
+  - Service agreement dated 4 Dec 2026.
+  - Build time 3 to 5 weeks, then a 3-month test on our server, then a move to the client's own server from month 4.
+- **Source material in the project folder.** None of it is committed: PDFs, videos, `_notes/` and `client-docs/`
+  are all git-ignored.
+  - `Amman Dhall Mill - AI-Powered ERP Business Requirements Document (BRD).pdf`
+  - `Amman Dhall Mill - Full Transcription (Audio 1 to 5).pdf`: the client meetings.
+  - `Shri_Amman_Dhall_Mill_Quotation_65000 (1).pdf`, `Shri_Amman_Dhall_Mill_Service_Agreement.pdf`
+  - `s1.mp4`, `s2.mp4`, `s3.mp4`: three concept videos made with Claude and sent to the client. Frames were
+    extracted to `_notes/frames` and used to design the workflow and screens.
+  - `client-docs/2026-12-06/`: real lorry bundles (bill 1416, bill 1441, mach.pdf and 19 phone photos).
+    **They contain Aadhaar, PAN and bank account numbers of lorry owners. Never commit them, never put them in
+    seeds or demo data, never use them unmasked.**
+- **Reference projects reused:**
+  - `D:\startup\diamond-fencing-new`: the UI kit and the look (main design source).
+  - The Eco Sudar AI agent engine: its architecture (propose, then confirm, then the API acts as the user), router
+    and retriever ideas.
+  - Hostinger's AI agent panel: the layout of the chat panel. The owner shared screenshots.
 
-## 2. Stack
+## B. Timeline: every owner request and what was done
 
-| Part | Choice |
-|---|---|
-| API | Plain PHP 8.3 (`backend/src/routes.php` holds every route), Diamond Fencing pattern |
-| Database | PostgreSQL (dev: Postgres 17 on port 5433, db `amman`; live: PostgreSQL 18 on the shared VPS) |
-| Web app | React + Vite + TypeScript, with the Diamond Fencing (DF) UI kit copied into `frontend/src/components/shared` and `frontend/src/styles` |
-| AI | Pluggable routing: tables `ai_providers`, `ai_models`, `ai_routes` (task → ordered list of models). The built-in `scripted-v1` model always answers last, so the app never goes silent |
-| Android | Capacitor project in `frontend/android` (appId `com.kynetropo.amman`). **Parked** by the owner |
+All times are IST, approximate.
 
-## 3. Running it locally
+### 6 Dec 2026: planning
+1. **First request.** Study the transcript, BRD, quotation, agreement and the 3 videos (as frames). There is no Tally
+   connection. Design the UI and workflow from the videos with the Diamond Fencing components as the main design,
+   and look at the Eco Sudar agent architecture. Plan the architecture and tech stack first, asking the choices one
+   by one. AI ideas from the owner:
+   - Haiku for photos, Gemini for voice, "luna" for context;
+   - model routing in production;
+   - customers pay as they go, so an AI wallet;
+   - KV caching, a context window with a compact option;
+   - free AI keys only for testing;
+   - small agent loader animations of different kinds, like Claude desktop;
+   - the agent features and UI like Hostinger's.
+2. **"Plan the agentic AI system architecture and tech stack first; can we reuse our old Diamond Fencing stack?"**
+   → I asked the decisions one at a time (section C). The result is `docs/ARCHITECTURE.md`.
+3. **"I am going out; before anything you need to download, ask me."** → I asked which installs were allowed. The owner
+   approved all four: install Composer, enable PHP pgsql in php.ini, npm and Composer packages, Postgres for dev.
+   In the end Postgres runs as a separate local PostgreSQL 17 cluster on port 5433 (`.dev/pgdata`), not Docker.
+4. Usage limit hit, then reset: "continue from where you left off". The first version was built while the owner was out.
 
-- Dev DB: `"/c/Program Files/PostgreSQL/17/bin/psql" -U postgres -p 5433 -d amman`
-- Dev API: `127.0.0.1:8047` (preview config `amman-api` in `D:\startup\.claude\launch.json`)
-- Web: Vite (preview config `amman-web`, usually port 5176)
-- Type-check: `cd frontend && npx tsc --noEmit -p tsconfig.app.json`
-- PHP lint: `php -l backend/src/routes.php`
-- Demo data: `backend/scripts/seed_demo.php` and `seed_demo_more.php`
-- Browser fetch from the app tab: header `Authorization: Bearer ${localStorage.amman_access}`
+### 6 Dec 2026, evening: first version and first deploy
+5. **"What is done, what is pending, what do you need?"** → A status report: everything built and tested locally,
+   nothing deployed or committed. Pending list:
+   1. deploy;
+   2. Android APK;
+   3. Razorpay top-up;
+   4. WhatsApp;
+   5. GST return helpers;
+   6. testing with real mill data;
+   7. security review and git commit;
+   8. CCTV, left out.
+6. **Owner's answers:**
+   - Rename "Amman AI" to **"Kynetropo Agent"**.
+   - The mill puts in Settings which email account sends all customer mail and which addresses receive alerts.
+   - SSH access to the VPS is already on this PC.
+   - "Can you convert it to Android SDK automatically?"
+   - "5: build that" → GST return helpers (GSTR-1, GSTR-3B) were built.
+   - "7: do it" → A security review was done and the first git commit made (`bf72785`).
+7. **"Yes, deploy."** → The VPS was set up with `deploy/server-setup.sh` and the first deploy went live.
+   Commits: `3d88acc`, `6816bc9`, `fcbba87`, `b04a5ee`, `6963b1f`.
+8. **"Deployed to amman.kynetropo.com?"** → Confirmed live.
+9. **"Change the UI to the Diamond Fencing look: components, dropdowns, detail pages, text size, screen size,
+   colours, loader, boxes, spacing."** → `9eda09c`: the DF shell, kit and searchable dropdowns everywhere, and the
+   split sign-in page.
+10. **"Login id and password."** → The first logins were created with `scripts/create_user.php`. The passwords were
+    written only to root-only files on the VPS (`/root/amman/<role>-login.txt`) and never printed in chat.
+11. **"Don't build the SDK now; leave that, we do it later, but remember."** → The Android APK is **parked**.
 
-## 4. Deploying
+### 7 Dec 2026: modules, record pages, dashboard, settings
+12. **"Mock data for all places. A separate Reports module like Diamond Fencing. Module order: Purchase, Inventory,
+    Production, Sales, Accounts, Reports, Settings. See the AI agent UI and workflows in Hostinger."** → `fc3ee89`.
+13. **"Deploy + demo data."** → Deployed, and the demo data was loaded on live.
+14. **"Every page that needs one gets a detail page with sub-tabs like Diamond Fencing. Sidebar collapse with
+    mouse-hover flyout like DF. Kynetropo logo as the favicon. Header like DF with icons only, no big boxes. When a
+    new update is deployed, show one button at the top. When I close the agent, an ask bar like Hostinger."**
+    → `de09e90`.
+15. **"Yes, deploy."** → Live.
+16. **"Needs you shows only in Needs you, not on the dashboard; the dashboard like Diamond Fencing."** → `b7e43ad`.
+17. **"Yes, deploy."** → Live.
+18. **"Which AI keys do you need for testing? The best free API keys on the market for our product."** → Answer
+    (no code change):
+    - Google Gemini (AI Studio) as the main free key: vision, audio and a large context;
+    - Groq as the free backup (fast, text only);
+    - OpenRouter optional.
+    Use free tiers only with demo data, because free plans may use what is sent to improve their models. The owner
+    pastes the keys in the app; keys never go into chat or files.
+19. **"Settings are very complex, and AI settings too; make them simpler with the needed features."** → `cb90b77`.
+20. **"Yes, deploy."** → Live: `cb90b77`.
 
-- `bash deploy/deploy.sh` from the project root. It needs a clean git tree, builds the web app, uploads, releases
-  and prints `live: <sha>`.
-- VPS app folder: `/var/www/sites/amman.kynetropo.com/app`, files owned by `site_amman`.
-  Run PHP scripts there as `sudo -u site_amman php ...` (running as www-data fails with "Could not open input file").
-- First logins for each role are in root-only files on the VPS. Never print them into chat or commit them.
-- **Deploy only when the owner says so.**
+### 10 Dec 2026: GitHub and this file
+21. **"git push, and add a file with the chat context in detail, named context.md."** → The first context.md was
+    written (`f0c18de`). There was no remote yet.
+22. **"Mention everything up to deployment, A to Z, leave nothing out"**, with the repo
+    https://github.com/processai2026-arch/shriamman.git → This file was written, the full git history was scanned
+    for secrets, the remote was added and `build/erp-v1` was pushed.
 
-## 5. Roles
+## C. Owner decisions (the owner is the only decision-maker)
 
-- `owner`: everything, including AI settings, email settings, audit log and rule changes.
-- Money roles (`owner`, `manager`, `accountant`): see amounts, vouchers, ledgers, reports with money.
-- `mill`, `store`: quantities only (dashboard shows four quantity cards).
-
-## 6. What was built, in order
-
-### fc3ee89: modules in business order, report centre, agent panel, demo data
-- Sidebar modules in working order: Purchase, Inventory, Production, Sales, Accounts, Reports, Settings.
-- New list pages: purchase bills, supplier payments, receipts, expenses (`pages/accounts/VoucherList.tsx`),
-  suppliers and customers (`pages/accounts/Parties.tsx`), items, godowns, stock movement, repack, yield standards.
-- Report centre in the DF style: 15 reports in 6 categories (purchase, inventory, production, sales, accounts, GST),
-  favourites, search, period presets, print and Ask AI (`pages/reports/catalog.tsx`, `Reports.tsx`, `ReportView.tsx`).
-- Kynetropo Agent panel in a Hostinger-like layout: chats, files, skills, jobs, approvals, voice input and read-aloud.
-- Demo data loaded locally and on live: 5 deals, 8 lorries, 44 vouchers, 3 milling batches, 3 AI chats, 5 users.
-
-### de09e90: record pages, header, sidebar, update button
-- Detail pages with sub-tabs (DF style) for deals, lorries, vouchers, items, milling batches and party statements,
-  each with an Activity tab from `/audit/{entity}/{id}`.
-- Header uses icon buttons with tooltips and a breadcrumb instead of big boxes.
-- Collapsed sidebar opens a flyout on mouse hover.
-- "New version ready" button appears when a new build is deployed (`components/layout/UpdateBar.tsx`).
-- Floating "Ask Kynetropo Agent" bar when the agent panel is closed (`components/layout/AskBar.tsx`).
-- Kynetropo favicon.
-
-### b7e43ad: dashboard
-- Dashboard rebuilt the DF way: date presets, stat cards, top suppliers and buyers, who owes, expenses,
-  stock by item, recent lorries and invoices.
-- The "Needs you" decisions list lives only on the Needs you page; the dashboard just shows the count with a link.
-
-### cb90b77: simpler settings (current live version)
-The owner said settings, and AI settings especially, were too complex. Changes:
-- **Settings home** (`/settings`, `pages/settings/SettingsHome.tsx`): one card per area with a Ready / Not set up badge.
-- **AI assistant** (`/settings/ai`, `pages/settings/AiSettings.tsx`) in three steps:
-  1. Connect an AI: cards for Google Gemini (recommended, free), Groq (free backup) and Claude (paid, for go-live).
-     Paste a key and Save: it is added (not replaced) and tested straight away. Test and Remove buttons.
-     A key set in the server's environment shows as "Connected (server key)"; the key itself is never sent to the browser.
-  2. Choose how it answers: one switch, "Free (testing)" or "Best quality (paid)".
-  3. AI wallet summary with a link to full usage (`/settings/wallet`).
-  The old per-task routing and model price tables are folded under "Advanced" (`AiAdvanced` in `AiModels.tsx`).
-- **Checks & limits** (`/settings/rules`): rules grouped into Lorry checks, Purchase and TDS, Alerts and daily reports,
-  each with its unit. The GPS photo window is shown in hours (stored in minutes). One Save bar with Undo.
-- **Email** (`/settings/email`): pick the provider first, then only address and password; server, port, security,
-  sender name and reply-to are under Advanced.
-- New API routes (owner only): `POST /ai/providers/{key}/test` (sends "Say OK", costs nothing, never touches the
-  wallet), `PUT /ai/preset` with `{preset: "free" | "quality"}`, `PUT /ai/providers/{key}/keys` accepts
-  `append: true`, and `/ai/models` now returns `server_key` per provider.
-
-## 7. AI routing reference
-
-| Task | Free preset | Best-quality preset |
+| # | Topic | Decision (owner's words in brackets) |
 |---|---|---|
-| agent_chat | Gemini Flash-Lite → Gemini Flash → GPT-OSS 120B (Groq) | Claude Sonnet → Claude Haiku → Gemini Flash |
-| extract_entities | as agent_chat | Claude Haiku → Gemini Flash |
+| 1 | Backend | PHP 8.3, plain API, Diamond Fencing pattern ("based on the server, if PHP is really OK, go ahead") |
+| 2 | Database | PostgreSQL, not MariaDB ("don't use MariaDB just because of reuse; if PostgreSQL is better, use it") |
+| 3 | AI models | Fully flexible routing, a different model per task, changeable later without code ("in future we will change, so make a flexible architecture") |
+| 4 | AI billing | Prepaid wallet, pay as you go |
+| 5 | Top-up | Both: manual by Kynetropo, and Razorpay in-app (Razorpay not built yet) |
+| 6 | Mobile | The same React app as an Android APK through Capacitor, as an **owner** app with full AI, not only a staff app |
+| 7 | Test server | The existing Kynetropo VPS, subdomain amman.kynetropo.com (owner approved installing PostgreSQL 18 there) |
+| 8 | Tally | No live link. Flexible import and export for our system and Tally, with Tally terms everywhere ("client used Tally for long years") |
+| 9 | CCTV bag counting | Left out (it is in the BRD, not in the signed scope); a hook is kept (`bag_count_source`) |
+| 10 | Messaging | In-app push and email first; WhatsApp later as a separately quoted add-on |
+| 11 | Approval mode | Auto-post when every check passes; any mismatch, payment or deduction waits for the owner. Switchable to Manual |
+| 12 | Language | English screens with Tally terms. The agent understands and replies in Tamil, Tanglish or English, in the user's own script |
+| 13 | AI keys while testing | Free keys only (Gemini, Groq); paid models switched on at go-live |
+| 14 | Agent name | "Kynetropo Agent" (renamed from "Amman AI") |
+| 15 | Email | The mill sets the sending account and alert recipients in Settings → Email |
+| 16 | UI | The Diamond Fencing look everywhere; agent panel like Hostinger |
+| 17 | Android APK | Parked until the owner says so |
+| 18 | Exception buttons | Yes = recover from the supplier (books a Debit Note once the lorry is posted); No = let it go; Alter = recover a different amount |
+
+## D. Architecture and stack
+
+| Layer | What |
+|---|---|
+| Web and owner app | React 18 + Vite + TypeScript + Tailwind with the Diamond Fencing kit (`frontend/src/components/shared`, `frontend/src/styles`). Installable PWA. Capacitor Android project in `frontend/android` (appId `com.kynetropo.amman`) |
+| API | PHP 8.3 locally and PHP 8.5-FPM on the VPS, no framework. `backend/public/index.php` → `backend/src/routes.php` (all routes). Core helpers in `backend/src/Core` (DB, Auth/JWT, Router, Request, Response, V validation, Audit, Rules, Mailer, Notify, Fmt) |
+| Domain logic | `backend/src/Domain`: Purchase, Loads (lorry cross-checks), Books (vouchers), Stock, Sales, Gst, Bank, Reports, TallyIO, VoucherMail. Deterministic: no AI in these |
+| AI layer | `backend/src/Ai`: Agent (tools and loop), ModelRouter, Providers, Masker (PII masking), DataSets (read-only datasets), Documents (OCR and voice), Drafts, Wallet |
+| Jobs | `backend/scripts/worker.php` every 5 minutes (cron) → `backend/src/Jobs/Automations.php` |
+| Database | PostgreSQL: 17 locally (port 5433), 18 on the VPS. Money is `numeric`, stock can never go negative (CHECK), freight is locked once per lorry |
+
+**Rule kept from Eco Sudar as law:**
+- The model never writes to the database and never calls the API itself.
+- It proposes; PHP validates; the owner confirms. Auto mode confirms only when every check passes.
+- Writes go through a single-use confirm token, then the API acts as the user, then the result is read back and
+  logged in the audit log.
+
+## E. Repository layout
+
+```
+backend/
+  public/index.php        entry point
+  src/routes.php          every API route
+  src/Core, Domain, Ai, Jobs
+  scripts/                migrate.php, seed_dev.php, seed_demo.php, seed_demo_more.php, create_user.php, worker.php
+  tests/
+database/migrations/      001_core … 012_login_throttle (applied in name order)
+frontend/
+  src/App.tsx             routes
+  src/components/layout   AppShell (sidebar, header), UpdateBar, AskBar, ChangePassword
+  src/components/agent    AgentPanel (Kynetropo Agent)
+  src/components/shared   Diamond Fencing kit (ListShell, RecordDetailPage, RecordProfileHeader, StatCard …)
+  src/components/record.tsx  useTab, RecordTabs, ActivityTab
+  src/pages/…             screens (section H)
+  android/                Capacitor project (APK parked)
+deploy/                   server-setup.sh (one time), deploy.sh (each release)
+docs/                     ARCHITECTURE.md, samples/bank-statement-sample.csv
+README.md, context.md
+```
+
+## F. Database (migrations)
+
+| File | What it adds |
+|---|---|
+| 001_core.sql | Users, roles, audit log, rules, notifications, jobs, masters (ledgers, ledger groups, stock items, godowns, voucher types) |
+| 002_purchase.sql | Purchase deals (Ref no, terms, 12-point checklist), loads / lorries, documents and document fields, cross-checks, exceptions |
+| 003_accounts_stock.sql | Vouchers, entries (Dr/Cr), bill references, TDS, stock moves with the no-negative-stock check, milling batches and outputs, yield standards |
+| 004_ai_wallet.sql | `ai_providers`, `ai_models`, `ai_routes`, `ai_model_calls`, conversations and messages, wallet, wallet ledger, top-ups (defaults: low alert ₹200, ₹88 per $, 20% margin) |
+| 005_seed_base.sql | Base masters, voucher types in Tally names, rules with defaults, AI providers, models and routes |
+| 006_ai_readonly.sql | Read-only database role for the AI's queries |
+| 007_stock_move_fix.sql | Stock move correction |
+| 008_recovery_debit_notes.sql | Recoveries from suppliers as Debit Notes |
+| 009_sales.sql | Sales invoices and dues |
+| 010_email_outbox.sql | Email outbox with retry |
+| 011_email_settings.sql | Email settings (SMTP account encrypted, alert recipients and kinds) |
+| 012_login_throttle.sql | Login lockout after repeated failures |
+
+## G. API routes (all under `/api`)
+
+| Area | Routes |
+|---|---|
+| Health and auth | `GET /health`, `POST /auth/login`, `POST /auth/refresh`, `POST /auth/password`, `GET /me` |
+| Dashboard | `GET /dashboard?from&to`: money figures only for money roles |
+| Masters | `GET/POST /masters/ledgers`, `GET /masters/ledger-groups`, `GET/POST /masters/items`, `GET /masters/items/{id}`, `GET /masters/godowns`, `GET /masters/voucher-types` |
+| Purchase | `GET/POST /purchase/deals`, `GET/PUT /purchase/deals/{id}`, `GET /purchase/deals/{id}/clearance`, `POST /purchase/deals/{id}/loads`, `GET /purchase/lorries`, `GET/PUT /purchase/lorries/{id}`, `POST /purchase/lorries/{id}/check`, `POST /purchase/lorries/{id}/post` |
+| Needs you | `GET /exceptions`, `POST /exceptions/{id}/decide` (yes / no / alter) |
+| Documents | `POST/GET /documents`, `GET /documents/{id}`, `POST /documents/{id}/read` (OCR), `POST /documents/{id}/transcribe` (voice), `GET /documents/{id}/file` (document-only URL token) |
+| Stock and milling | `GET /stock`, `GET/POST /stock/milling`, `GET /stock/milling/{id}`, `POST /stock/milling/{id}/finish`, `POST /stock/repack`, `GET /yield-standards` |
+| Vouchers | `GET /vouchers`, `GET /vouchers/{id}`, `POST /vouchers`, `POST /vouchers/payment`, `POST /vouchers/receipt`, `POST /vouchers/{id}/cancel`, `POST /vouchers/{id}/email`, `GET /ledgers/{id}/statement` |
+| Sales | `GET/POST /sales/invoices`, `GET /sales/dues` |
+| Reports | `GET /reports/trial-balance`, `/reports/register/{kind}`, `/reports/tds-194q`, `/reports/outstandings/{kind}`, `/reports/gstr1`, `/reports/gstr3b`, `/reports/stock-movement` |
+| Bank | `POST /bank/import`, `POST /bank/rematch`, `GET /bank/lines`, `POST /bank/lines/{id}/post`, `POST /bank/lines/{id}/ignore` |
+| Tally and Excel | `GET /export/vouchers.xml`, `/export/vouchers.csv`, `/export/ledgers.xml`, `/export/ledgers.csv`, `/export/stock.csv`, `POST /import/ledgers`, `POST /import/items` |
+| Agent | `POST /agent/message`, `POST /agent/execute` (confirm token), `GET /agent/conversations`, `GET/PUT /agent/conversations/{id}`, `POST /agent/conversations/{id}/compact`, `POST /agent/messages/{id}/feedback`, `GET /agent/privacy` (masking map) |
+| AI setup (owner) | `GET /ai/models` (providers with key count and `server_key` flag; never the key itself), `PUT /ai/providers/{key}/keys` (`append: true` adds), `POST /ai/providers/{key}/test`, `PUT /ai/preset` (`free` or `quality`), `PUT /ai/routes/{task}`, `POST /ai/models` |
+| Wallet | `GET /wallet`, `GET /wallet/usage?days=`, `POST /wallet/topup` (super admin only) |
+| Settings and system | `GET /rules`, `PUT /rules/{key}` (owner), `GET/PUT /settings/email`, `GET /email/status`, `POST /email/test`, `POST /email/{id}/retry`, `GET /jobs`, `GET /notifications`, `POST /notifications/read`, `GET /audit`, `GET /audit/{entity}/{id}` |
+
+## H. Screens (frontend routes) and sidebar
+
+Sidebar modules in working order. Pages inside each module are also in working order.
+
+| Module | Pages (route) |
+|---|---|
+| (top) | Dashboard `/`, Needs you `/needs-you` |
+| Purchase | Deals `/purchase/deals` (+ `/:id` detail, new deal form), Lorries `/purchase/lorries` (+ `/:id`), Purchase bills `/purchase/bills`, Supplier payments `/purchase/payments`, Suppliers `/purchase/suppliers` (+ `/:id` statement) |
+| Inventory | Stock `/stock`, Movement `/inventory/movement`, Items `/inventory/items` (+ `/:id`), Godowns `/inventory/godowns` |
+| Production | Milling `/milling` (+ `/:id`), Repack `/production/repack`, Yield standards `/production/yield` |
+| Sales | Invoices `/sales`, Dues `/sales/dues`, New invoice `/sales/new`, Receipts `/sales/receipts`, Customers `/sales/customers` (+ `/:id`) |
+| Accounts | Day Book `/vouchers` (+ `/vouchers/:id`, `/vouchers/new`, print), Expenses `/accounts/expenses`, Ledgers `/ledgers` (+ `/:id` statement), Bank reconciliation `/bank` |
+| Reports | All reports `/reports`, one report `/reports/:key`, shortcuts to GST returns, Trial balance, Outstandings |
+| Settings | All settings `/settings`, AI assistant `/settings/ai`, Checks & limits `/settings/rules`, Email `/settings/email`, Import / Export `/settings/import-export`, Audit log `/settings/audit`; AI wallet `/settings/wallet` is opened from the AI page |
+
+**Detail pages with sub-tabs.** The tab is kept in the address as `?tab=`.
+
+| Page | Tabs |
+|---|---|
+| Deal | Loads, Clearance, Checklist, Documents, Activity |
+| Lorry | Documents, Cross-checks, Decisions, Details, Activity |
+| Supplier / customer / ledger | Statement, Outstanding bills, Deals or Invoices, Details, Activity |
+| Voucher / invoice | Entries, Items, Stock moved, Activity (actions: Print, Email, Cancel) |
+| Stock item | Stock by godown, Movements, Details, Activity |
+| Milling batch | Outturn against standard, Lorries, Vouchers, Activity |
+
+**Reports centre.**
+- 15 reports in 6 categories (purchase, inventory, production, sales, accounts, GST), with favourites and search.
+- Each report has period presets (range, as-on date, month, financial year), Print and Ask AI.
+- The reports include:
+  - Trial balance;
+  - Outstandings: receivables and payables with ageing. A negative payable reads "Advances with suppliers";
+  - Purchase and Sales registers;
+  - TDS 194Q per PAN;
+  - Stock movement;
+  - GSTR-1 and GSTR-3B;
+  - Deal balance;
+  - Lorry shortage;
+  - Milling yield;
+  - Stock summary;
+  - Sales by buyer;
+  - Expenses.
+- Excel export.
+
+**Shell.**
+- Diamond Fencing sidebar that collapses to an icon rail; resting the mouse on a module shows its pages beside it.
+- Icon-only header with tooltips: search, notifications, full screen, agent, account. A module > page breadcrumb.
+- "New version ready" button (`UpdateBar`): checks the built script name every 2 minutes, on window focus and on
+  page change.
+- Floating "Ask Kynetropo Agent" bar while the agent panel is closed (`AskBar`).
+- Kynetropo favicon.
+- Tally keys: F9 purchase deals, F8 sales invoice, F5 ledgers, F4 lorries, F10 Day Book, Alt+J Kynetropo Agent.
+
+**Dashboard (DF style).**
+- Date presets, remembered in the browser: today, week, month, last month, 30 days, FY, custom.
+- 8 headline cards: purchases, sales, collected, expenses, to collect, to pay suppliers, stock value, received at
+  Theni. Mill and store roles see 4 quantity-only cards.
+- Charts and lists:
+  - purchases and sales by day;
+  - urad received;
+  - milling yield;
+  - top suppliers and buyers;
+  - who owes the most;
+  - expenses by head;
+  - stock by item;
+  - a "Needs attention" count list;
+  - recent lorries and invoices.
+- The Needs you decision list is **not** on the dashboard; only its count, which links to Needs you.
+
+## I. Kynetropo Agent (AI)
+
+**Panel (Hostinger style).**
+- Menu: Search chats, New chat, Files, Skills, Jobs, Approvals, More, plus the chat list. In full screen it becomes
+  a left column.
+- Quick-action cards.
+- Replies show their time, with copy, read aloud (ta-IN / en-IN) and thumbs up or down.
+- Composer: + (attach), Manual / Auto shield, mic, send, and the note "AI can make mistakes. Double-check replies."
+- Small activity loaders.
+- A conversation that no longer exists is cleared from the browser.
+
+**Tools the model can call** (`backend/src/Ai/Agent.php`):
+- `read_data`, which has these datasets: needs_you, open_deals, deal, stock, party_balances, lorries_recent,
+  unit_cost, buyer_dues, sales_recent, bank_open, books_summary;
+- `find_lorry`;
+- `decide_exception`;
+- `draft_purchase_order`;
+- `post_lorry`;
+- `start_milling`;
+- and more.
+
+Every write is a proposal shown as a confirm card. It goes through the confirm token, then the API, then a
+read-back, then the audit log.
+
+**Privacy.**
+- `Masker` swaps party names, GSTIN, phone, bank and PAN for placeholders (`PARTY_07`, …) before any text leaves the
+  server. Real values are restored only in what the user sees.
+- The map is per conversation (`GET /agent/privacy`).
+
+**Context.**
+- A stable cached prefix: tools, system rules, master summary.
+- A compact button summarises old turns and keeps decisions and open deals verbatim.
+
+**Model routing.**
+- Each task tries its models in order. A rate-limited model rests and the next answers.
+- `scripted-v1` (built-in test replies, no key) always answers last.
+- Tasks: agent_chat, extract_entities, ocr_document, voice_transcribe, digest, bank_categorise, compact.
+- Models in the table: Gemini 3.5 Flash-Lite, Gemini 3.5 Flash, GPT-OSS 120B on Groq, Claude Sonnet 5.5,
+  Claude Haiku 5.5, Built-in.
+
+| Task | Free preset (route mode `test`) | Best-quality preset (mode `production`) |
+|---|---|---|
+| agent_chat | Gemini Flash-Lite → Gemini Flash → GPT-OSS 120B | Claude Sonnet → Claude Haiku → Gemini Flash |
+| extract_entities | Gemini Flash-Lite → Gemini Flash → GPT-OSS 120B | Claude Haiku → Gemini Flash |
 | ocr_document | Gemini Flash → Flash-Lite | Gemini Flash → Claude Sonnet |
 | voice_transcribe | Gemini Flash → Flash-Lite | Gemini Flash |
 | digest, bank_categorise, compact | Flash-Lite → GPT-OSS 120B | Claude Haiku → Flash-Lite |
 
-Every chain ends with the built-in `scripted-v1`. Free preset sets the route mode to `test`, quality sets `production`.
+Every chain ends with `scripted-v1`.
 
-Free keys for testing (the owner enters them; never paste keys into chat or files):
-- Google Gemini: https://aistudio.google.com/apikey (primary)
-- Groq: https://console.groq.com/keys (backup)
-- OpenRouter: optional
-Free plans may use what is sent to improve their models, so use them with demo data only.
+**Keys.**
+- Pasted on Settings → AI assistant and stored encrypted in the database. Never shown again, never in files or chat.
+- A server can also have `GEMINI_API_KEY` / `GROQ_API_KEY` / `ANTHROPIC_API_KEY` in its `.env`. The AI page shows
+  that as "Connected (server key)" without sending the key to the browser.
+- Free keys to test with: Gemini at https://aistudio.google.com/apikey (main), Groq at https://console.groq.com/keys
+  (backup), OpenRouter optional.
+- Claude key: https://console.anthropic.com/settings/keys (paid, for go-live).
 
-## 8. Rules (defaults)
+**Wallet.**
+- Prepaid. Each AI call costs the model's price × ₹ per $ (default 88) + margin (default 20%).
+- Free-tier models cost nothing. Cached context is billed at the cache rate.
+- Low-balance alert at ₹200 by default. At zero, AI stops but the ERP keeps working.
+- Top-up is manual by Kynetropo (super admin); Razorpay is not built yet.
 
-| Key | Default | Meaning |
-|---|---|---|
-| weight_shortage_tolerance_kg | 50 | Shortage per lorry accepted without asking (kg) |
-| weight_shortage_tolerance_pct | 0.5 | Same, as % of the load |
-| rate_tolerance_per_kg | 0 | Bill rate difference accepted (₹/kg) |
-| gps_photo_max_minutes_after_theni | 720 | Unloading photo window after the Theni weighment (shown as 12 hours) |
-| auto_accept_when_all_match | true | Post a lorry by itself when every check passes |
-| default_cd_percent | 3 | Cash discount on a new deal |
-| tds_194q_threshold | 5000000 | TDS 194Q starts after this purchase value per PAN per year (₹) |
-| tds_194q_rate | 0.1 | TDS 194Q rate % |
-| po_inactivity_hours | 24 | Alert when an open deal is quiet this long |
-| morning_checklist_time | 07:30 | Morning checklist |
-| evening_report_time | 20:00 | Evening report |
+## J. Business rules and flows
 
-## 9. Owner decisions and standing rules
+- **Purchase deal:** Ref no, supplier or broker, rate (₹/kg, ₹/Qtl or ₹/MT, all stored as ₹/kg with the original
+  unit kept), quantity, delivery (Theni or spot Chennai), payment terms, CD %, and the 12-point checklist.
+  A deal can have many lorries.
+- **Lorry cross-checks** (PHP, not AI):
+  - vehicle number matches on every document;
+  - the transporter's 194C declaration covers this lorry (then no TDS on freight);
+  - commodity;
+  - bill against proforma (bags, kg);
+  - travel time;
+  - GPS photo plate, time and place;
+  - origin weight against Theni weight, giving the shortage in kg and ₹;
+  - bill rate against the deal rate.
 
-- The owner is the only decision-maker. Ask all open questions in one batch.
-- App and UI in English only. Never show § signs or internal document references in the UI.
-- The agent replies in the user's own language and script (Tamil, English or Tanglish).
-- Exception buttons: Yes = recover from supplier (Debit Note once the lorry is posted), No = let it go,
+  If every check passes and Auto is on, the lorry posts by itself: purchase voucher, stock in, TDS and freight
+  (once only). Anything else goes to **Needs you**.
+- **Needs you:** Yes = recover from the supplier (a Debit Note once the lorry is posted), No = let it go,
   Alter = recover a different amount.
-- No live Tally link: Tally names, groups and voucher types everywhere, with Tally XML / Excel import and export.
-- Push notifications and email first; WhatsApp later. CCTV left out (hook only).
-- `client-docs/` holds real Aadhaar, PAN and bank numbers: never commit it, never use it in seeds or demo data.
-- Secrets never go into repo files. Never type passwords or API keys into live forms on the owner's behalf.
-- Commit or push only when asked; deploy only on the owner's explicit OK.
+- **Accounts in Tally terms:**
+  - voucher types: Purchase, Sales, Payment, Receipt, Contra, Journal, Debit Note, Credit Note, Stock Journal and
+    the mill's own names;
+  - ledger names "Place - Party";
+  - bill-wise references.
 
-## 10. Pending
+  A posted voucher is never edited: it is cancelled (entries and stock reversed) and entered again.
+- **TDS 194Q:** starts after ₹50 lakh of purchases per supplier PAN per financial year, at 0.1%.
+- **Stock:** raw, in-milling (WIP) and finished, by godown. Stock can never go negative.
+- **Milling:** batch from raw stock, then outputs (dal, split, husk, kurunai, dust, loss) against the yield standards.
+- **Repack:** Stock Journal.
+- **Sales invoice:** CGST + SGST, or IGST from the buyer's state. Printed tax invoice; email to the buyer.
+- **Bank reconciliation:** upload the bank's Excel or CSV; lines auto-match or are posted or ignored.
+  Sample: `docs/samples/bank-statement-sample.csv`.
 
-- **Android APK: parked** ("don't build SDK now, we do later, but remember"). When asked: download the Android SDK
-  to D: (about 1-2 GB, ask first), then build `frontend/android` with `VITE_API_URL=https://amman.kynetropo.com/api`.
-- **Clear demo data before go-live**, when the owner asks.
-- **Live AI key**: check Settings → AI assistant on live; if no AI is connected, the owner pastes a free Gemini key.
-- Email sending account and alert recipients are set by the mill in Settings → Email.
-- Razorpay top-up for the AI wallet (manual top-up only today).
-- Web bundle has a chunk over 500 kB (build warning); split it if load time becomes a problem.
+**Checks & limits** (Settings, owner edits; every change is logged):
 
-## 11. Fixes worth remembering
+| Key | Default | Shown as |
+|---|---|---|
+| weight_shortage_tolerance_kg | 50 | Weight shortage allowed, kg |
+| weight_shortage_tolerance_pct | 0.5 | Or, as a share of the load, % |
+| rate_tolerance_per_kg | 0 | Bill rate difference allowed, ₹/kg |
+| gps_photo_max_minutes_after_theni | 720 | Unloading photo within 12 hours (stored in minutes) |
+| auto_accept_when_all_match | true | Accept a lorry by itself when every check passes |
+| default_cd_percent | 3 | Cash discount on a new deal, % |
+| tds_194q_threshold | 5000000 | TDS 194Q starts after, ₹ |
+| tds_194q_rate | 0.1 | TDS 194Q rate, % |
+| po_inactivity_hours | 24 | Alert when a deal is quiet for, hours |
+| morning_checklist_time | 07:30 | Morning checklist at |
+| evening_report_time | 20:00 | Evening report at |
 
-- Live seed scripts must run as `site_amman`, not www-data.
-- Stock list rows need unique ids (`${id}-${state}-${godown}`) or React warns about duplicate keys.
-- A negative supplier outstanding is shown as "Advances with suppliers", not a negative amount to pay.
-- After rewriting a page while the dev server is open, Vite hot reload can leave it on the loader; a full reload fixes it.
+## K. Automations (worker every 5 minutes)
+
+`backend/src/Jobs/Automations.php`:
+- quiet-deal watch (`po_inactivity_hours`);
+- morning checklist;
+- evening report.
+
+Each runs once per period. Alerts go to the notification bell and to email (the kinds picked in Settings → Email).
+Nothing ever sends money by itself.
+
+## L. Security (from the review before the first commit)
+
+- JWT with refresh.
+- Role checks on every route and on every agent action.
+- Money hidden from the mill and store roles.
+- Login lockout after repeated failures (migration 012).
+- Document files are served only with document-only URL tokens.
+- CORS allow-list. CSV exports are formula-safe.
+- Keys and the SMTP password are encrypted at rest.
+- PII masking before AI. Audit log of every change. The AI has a read-only database role.
+- Secrets only in the server's `app/.env`, generated by `server-setup.sh`.
+- This repo has no pre-commit hook: scan for secrets by hand before every push (as done on 10 Dec 2026).
+
+## M. Running it on the build PC
+
+- **Database:** a separate PostgreSQL 17 cluster at `.dev/pgdata`, port 5433, database `amman`.
+  - Command line: `"/c/Program Files/PostgreSQL/17/bin/psql" -U postgres -p 5433 -d amman`.
+- **Backend:**
+  - Create `backend/.env` from `.env.example` with `JWT_SECRET` and `APP_ENC_KEY` (32 random bytes, base64). Never
+    commit it.
+  - Then run `php scripts/migrate.php`, `php scripts/seed_dev.php`, `php scripts/seed_demo.php` and
+    `php scripts/seed_demo_more.php`.
+- **API:** from `backend/`, run `php -S 127.0.0.1:8047 -t public public/index.php`. Preview config `amman-api` in
+  `D:\startup\.claude\launch.json`. Ports 8000 and 8010 are taken by other projects.
+- **Web:** `npm install`, then `npm run dev` in `frontend/`. Preview config `amman-web`, usually port 5176.
+  Vite proxies `/api` to the API.
+- **Checks:**
+  - type-check: `cd frontend && npx tsc --noEmit -p tsconfig.app.json`;
+  - PHP lint: `php -l backend/src/routes.php`.
+- **Browser API calls from the app tab:** header `Authorization: Bearer ${localStorage.amman_access}`.
+- **Demo logins:** local test values listed at the top of `scripts/seed_dev.php`.
+
+## N. Deployment, A to Z
+
+**Server:**
+- The shared Kynetropo VPS (Ubuntu, Apache, PHP 8.5-FPM, PostgreSQL 18), `root@200.141.2.46`.
+- SSH key `~/.ssh/kyk_tailor_deploy`, with the host key pinned in
+  `D:\startup\kynetropo-portfolio\deploy\vps\known_hosts`.
+
+**One-time setup: `deploy/server-setup.sh`, run as root on the server (done 6–7 Dec 2026).** It can be re-run
+safely: each step checks first. It:
+1. installs the missing packages (PostgreSQL 18, PHP extensions) and stops if PostgreSQL is not listening on
+   localhost only;
+2. creates the database `amman`, role `amman` and read-only role `amman_ai_ro` with generated passwords, and
+   `pg_trgm`;
+3. creates Linux user `site_amman` with its own PHP-FPM pool (`/run/php/php8.5-fpm-site_amman.sock`);
+4. lays out `/var/www/sites/amman.kynetropo.com/`: `app/` (code, outside the web root), `public_html/` (web app and
+   `api/index.php`), `database/`, `storage/` (uploads), `backups/`;
+5. writes `app/.env` with the database passwords, JWT secret and encryption key. They exist only there;
+6. sets up the Apache vhost (HTTP and SSL) and the Let's Encrypt certificate through the shared webroot;
+7. installs the worker cron `/etc/cron.d/amman-worker` (every 5 minutes);
+8. installs the nightly backup `/usr/local/sbin/amman-backup` at 21:20: database dump and uploads, newest 14 kept;
+9. serves app icons from `/app-icons`, because Apache's global `/icons` alias hid them.
+
+**Certificate renewal:**
+- `certbot.timer` is off on this VPS; each site has its own timer.
+- On 10 Dec 2026 `cert-renew@amman.kynetropo.com.timer` was enabled from a shared template; its dry run passed.
+
+**Logins:**
+- Created with `sudo -u site_amman php app/scripts/create_user.php <login> "<name>" <role> <file>`.
+- The generated password goes to a root-only file (`/root/amman/<role>-login.txt`) for owner, manager, accountant,
+  mill and store. Nothing is printed.
+- Users change their password from the key icon next to Sign out; other sessions are then signed out.
+
+**Each release: `bash deploy/deploy.sh` from the project root in Git Bash.**
+1. Refuses to run if the git tree has uncommitted changes (it ships committed code only).
+2. Builds the web app (`npm --prefix frontend run build`).
+3. Packs the committed `backend` and `database` (git archive) plus `backend/vendor`, without `storage` or `.env`,
+   with the built web app in `public_html/` and `RELEASE` = the short commit id.
+4. Uploads it with scp to `/root/amman-rel-<sha>.tgz`.
+5. On the server:
+   1. backs up the live `app`, `public_html` and `database` to `backups/pre-deploy-<time>.tgz` (newest 5 kept);
+   2. copies the live `.env` into the new release;
+   3. sets ownership `root:site_amman` and tight permissions;
+   4. swaps the folders;
+   5. runs `migrate.php` as `site_amman`;
+   6. reloads php8.5-fpm;
+   7. checks `https://amman.kynetropo.com/api/health` for `"db":true`.
+   If the migration or the health check fails, it **rolls back** to the backup.
+6. Prints `live: <sha>`.
+
+**Releases so far:**
+
+| Version | What went live |
+|---|---|
+| First deploy | `bf72785` … `6963b1f`, 6–7 Dec 2026 |
+| `9eda09c` | Diamond Fencing UI |
+| `fc3ee89` | Modules, report centre, agent, demo data. Demo data also loaded on live: 5 deals, 8 lorries, 44 vouchers, 3 milling batches, 3 AI chats, 5 users |
+| `de09e90` | Record pages, header, flyout, update button, ask bar |
+| `b7e43ad` | Dashboard |
+| `cb90b77` | Simpler settings (current) |
+
+**Demo data on live:**
+- Loaded with `sudo -u site_amman php app/scripts/seed_demo.php --demo`, then `seed_demo_more.php`. Production needs
+  `--demo`.
+- Running it as www-data fails with "Could not open input file".
+
+**Rules for deploying:**
+- Deploy only when the owner says so.
+- After a deploy, check the site and that the new API routes answer 401 without a login.
+
+## O. What each release changed (commit by commit)
+
+| Commit | Date | Summary |
+|---|---|---|
+| `bf72785` | 7 Dec 00:42 | First version: purchase deals with the checklist, lorries with cross-checks, Needs you with automatic Debit Notes, stock and milling, GST sales, receipts and dues, Day Book, vouchers, ledgers, bank reconciliation, reports incl. GSTR-1 / GSTR-3B and TDS 194Q, Tally XML and Excel import and export, Kynetropo Agent (chat, files, jobs, approvals, voice, Tamil and English, routing, wallet, compaction), email settings, security hardening |
+| `d213b57` | 7 Dec | Removed a stray empty PHP file |
+| `3d88acc` | 7 Dec | Change password; create_user.php; server-setup.sh and deploy.sh |
+| `6816bc9` | 7 Dec | Shell scripts kept with LF line endings |
+| `fcbba87` | 7 Dec | Backup dump verified as root |
+| `b04a5ee` | 7 Dec | App icons served from /app-icons |
+| `6963b1f` | 7 Dec | README: live setup and deploy |
+| `9eda09c` | 7 Dec 01:13 | Diamond Fencing look: collapsible sidebar, tinted top bar, DF kit (PageHeader, Panel, StatCard, StatusBadge, ListShell with tabs, search, filters, sorting and pages), record pages and forms, searchable dropdowns, split sign-in page |
+| `fc3ee89` | 7 Dec 11:46 | Modules in business order; new list pages (bills, supplier payments, receipts, expenses, suppliers, customers, items, godowns, movement, repack, yield); report centre with 15 reports; Hostinger-style agent; demo data scripts; unique stock row keys |
+| `de09e90` | 7 Dec 12:12 | Detail pages with sub-tabs; `/audit/{entity}/{id}`, `/masters/items/{id}`, `/stock/milling/{id}`; icon header with breadcrumb; hover flyout; update button; ask bar; favicon |
+| `b7e43ad` | 7 Dec 12:22 | DF dashboard; Needs you list only on Needs you; `/dashboard` with from/to |
+| `cb90b77` | 7 Dec 15:22 | Settings home; 3-step AI page (connect a key with Save, Test and Remove; Free or Best quality; wallet; Advanced); `POST /ai/providers/{key}/test`, `PUT /ai/preset`, `append` keys, `server_key`; Checks & limits grouped with units and one Save bar; simpler Email page; shorter Settings menu |
+| `f0c18de` and later | 10 Dec | context.md |
+
+## P. Problems met and how they were fixed
+
+- **Deploys need the owner's explicit OK.** The tool refused deploys that weren't explicitly asked for. Always ask
+  before deploying.
+- **Live seed failed as www-data** ("Could not open input file"). Run scripts as `site_amman`.
+- **Apache's global `/icons` alias hid the app icons.** Moved to `/app-icons`.
+- **Backup verification failed** because the backup folder is root-only. The dump is now verified as root.
+- **Duplicate React keys on the Stock list.** Row ids are now `${id}-${state}-${godown}`.
+- **The payables report showed a negative "net to pay".** It now reads "Advances with suppliers".
+- **Duplicate icon import in LorryDetail** broke the build. Fixed.
+- **Browser check scripts timed out or were cut by hot reload.** Run them in shorter batches and store the result in
+  `window.__out`.
+- **A page stuck on the loader after its file was rewritten** while the dev server was open. A full reload fixes it;
+  it is not a code bug.
+- **The AI card said "Not set up"** while a server-environment Gemini key worked. `/ai/models` now reports
+  `server_key`.
+
+## Q. Pending work and open items
+
+1. **Android APK: parked by the owner.** When asked: download the Android SDK to D: (about 1–2 GB; ask first), then
+   build `frontend/android` with `VITE_API_URL=https://amman.kynetropo.com/api`. Remind the owner it is pending when
+   Amman work resumes.
+2. **Clear the demo data before go-live**, when the owner asks.
+3. **AI key on live:** check Settings → AI assistant. If nothing is connected, the owner pastes a free Gemini key
+   (demo data only) and later a Claude key for go-live.
+4. **Razorpay** online top-up for the AI wallet (manual top-up works).
+5. **WhatsApp** alerts: a later, separately quoted add-on.
+6. **CCTV bag counting:** left out; the hook is in place.
+7. **Testing with the mill's real data.**
+8. **Web bundle size:** the build warns that a chunk is over 500 kB; split it if load time matters.
+9. **Move to the client's own server** from month 4; hand over the production root credentials then.
+10. **Needed from the mill:**
+    - the final purchase checklist and tolerances;
+    - the item, grade, brand and bag-size list;
+    - godowns and standard yields;
+    - the invoice format with HSN;
+    - a Tally export of masters and opening balances;
+    - the user list with roles;
+    - the email account for sending Debit Notes, and who gets alerts;
+    - 2–3 suppliers' sample document sets for OCR testing.
+
+## R. Standing rules for whoever continues
+
+- The owner is the only decision-maker. Ask all open questions in one batch, not one by one.
+- English UI only. Never show § signs or internal document names (blueprint, P0, ADR) in the app.
+- The agent replies in the user's own language and script.
+- `client-docs/` (Aadhaar, PAN, bank numbers): never commit it, never use it in seeds, never show it unmasked.
+- Secrets never go into repo files or chat. Never type passwords or API keys into live forms on the owner's behalf;
+  the owner pastes them.
+- Free AI tiers only with demo data.
+- Commit and push only when asked. Deploy only on the owner's explicit OK.
+- Run the secret scan before every push.
+- Keep the Diamond Fencing look for every new screen, and the Hostinger-style agent panel.
+- Every new page that shows one record gets a DF detail page with sub-tabs and an Activity tab.
+- Update this file when something important changes.
+
+## S. Git and GitHub
+
+- Local branch `build/erp-v1`, pushed to `origin` = https://github.com/processai2026-arch/shriamman.git (private) on
+  10 Dec 2026, after a secret scan of the full history.
+- `.gitignore` excludes:
+  - `client-docs/`, `_notes/`, `.dev/`;
+  - `*.pdf`, `*.mp4`;
+  - `node_modules/`, `vendor/`, `frontend/dist/`;
+  - `.env` and `.env.*` (except `.env.example`);
+  - `backend/storage/`, `*.tsbuildinfo`.
+- `deploy.sh` copies `backend/vendor` from the build PC, so run `composer install` in `backend/` after a fresh clone.
