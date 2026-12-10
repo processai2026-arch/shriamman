@@ -89,7 +89,7 @@ final class DataSets
         $clear = $money ? Purchase::clearance((int)$id) : null;
         $result = ['ref_no' => $po['ref_no'], 'party' => $po['party'], 'qty_kg' => (float)$po['qty_kg'], 'billed_kg' => (float)$po['billed_kg'],
                    'received_kg' => (float)$po['received_kg'], 'short_kg' => (float)$po['short_kg'], 'status' => $po['status'],
-                   'balance_payable' => $clear['balance_payable'] ?? null, 'loads' => count($po['loads_list'])];
+                   'balance_payable' => $clear['balance_payable'] ?? null, 'loads' => (int)$po['loads'], 'pending_loads' => (int)$po['pending_loads']];
         return ['result' => $result, 'card' => ['type' => 'deal', 'po' => $po, 'clearance' => $clear]];
     }
 

@@ -205,7 +205,8 @@ TXT;
         return ['id' => $l['id'], 'ref_no' => $l['ref_no'], 'load_no' => $l['load_no'], 'vehicle_no' => $l['vehicle_no'], 'party' => $l['party'], 'status' => $l['status'],
             'documents' => array_map(fn($d) => ['id' => $d['id'], 'type' => $d['doc_type'], 'status' => $d['status']], $l['documents']),
             'checks' => $l['checks'], 'exceptions' => array_values(array_filter($l['exceptions'], fn($e) => $e['status'] === 'open')),
-            'origin_kg' => $l['origin_net_kg'], 'theni_kg' => $l['theni_net_kg'], 'short_kg' => $l['shortage_kg'], 'bill_amount' => $l['bill_amount']];
+            'origin_kg' => $l['origin_net_kg'], 'theni_kg' => $l['theni_net_kg'], 'short_kg' => $l['shortage_kg']]
+            + array_intersect_key($l, ['bill_amount' => true]);
     }
 
     private static function stepLabel(string $tool, array $a): string

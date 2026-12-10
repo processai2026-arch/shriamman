@@ -40,12 +40,15 @@ $at = fn(string $table, int $rowId, array $cols) => DB::update($table, $rowId, $
 DB::exec("SELECT setval('purchase_ref_seq', 3740)");
 $old = Purchase::create(['party_ledger_id' => $devraj, 'broker_ledger_id' => $sidesh, 'item_id' => $nadu, 'qty_kg' => 10000, 'rate_input' => 121, 'rate_unit' => 'kg',
     'delivery_place' => 'theni', 'payment_terms' => 'credit', 'credit_days' => 15, 'cd_percent' => 0, 'order_date' => '2026-10-28'], 'form');
+Purchase::setChecklist((int)$old['id'], null, null);
 $l = Loads::create((int)$old['id'], ['vehicle_no' => 'TN60AA1650'], 'import');
 $at('loads', (int)$l['id'], ['bill_no' => '1102', 'bill_date' => '2026-10-30', 'bags' => 200, 'origin_net_kg' => 10000, 'theni_net_kg' => 9990,
     'origin_at' => '2026-10-30 07:30', 'theni_at' => '2026-11-01 11:15', 'bill_rate_per_kg' => 121, 'bill_amount' => 1210000]);
 Loads::crossCheck((int)$l['id']);
-DB::exec("UPDATE exceptions SET status = 'no', decision_note = 'Within tolerance, let go' WHERE load_id = ?", [$l['id']]);
-Loads::post((int)$l['id'], 'import');
+foreach (DB::all("SELECT id FROM exceptions WHERE load_id = ? AND status = 'open'", [$l['id']]) as $e) {
+    Loads::decide((int)$e['id'], 'no', null, 'Opening records reviewed by the owner');
+}
+Loads::approve((int)$l['id'], 'Opening purchase checked by the owner', 'import');
 DB::tx(fn() => Books::post(['type' => 'Payment', 'date' => '2026-11-12', 'party_ledger_id' => $devraj, 'po_id' => $old['id'], 'narration' => 'RTGS ICICR42026111200411820'],
     [[$devraj, 1210000, 'agst', '1102'], [$bank, -1210000]]));
 DB::exec("UPDATE purchase_orders SET status = 'settled', order_date = '2026-10-28' WHERE id = ?", [$old['id']]);
@@ -56,12 +59,15 @@ $po3 = Purchase::create(['party_ledger_id' => $noor, 'broker_ledger_id' => $smi,
     'delivery_place' => 'theni', 'payment_terms' => 'against_lr', 'cd_percent' => 1, 'order_date' => '2026-12-01',
     'note' => 'Two lorries this week, two next week. Broker SMI to send LR copies on WhatsApp.'], 'form');
 DB::exec("UPDATE purchase_orders SET order_date = '2026-12-01' WHERE id = ?", [$po3['id']]);
+Purchase::setChecklist((int)$po3['id'], null, null);
 $l = Loads::create((int)$po3['id'], ['vehicle_no' => 'TN58AX4410'], 'import');
 $at('loads', (int)$l['id'], ['bill_no' => 'NT/884', 'bill_date' => '2026-12-02', 'bags' => 600, 'origin_net_kg' => 30010, 'theni_net_kg' => 29980,
     'origin_at' => '2026-12-02 08:40', 'theni_at' => '2026-12-03 06:55', 'bill_rate_per_kg' => 91.20, 'bill_amount' => round(30010 * 91.20, 2), 'lr_no' => '512']);
 Loads::crossCheck((int)$l['id']);
-DB::exec("UPDATE exceptions SET status = 'no', decision_note = 'Checked by owner on the call' WHERE load_id = ?", [$l['id']]);
-Loads::post((int)$l['id'], 'import');
+foreach (DB::all("SELECT id FROM exceptions WHERE load_id = ? AND status = 'open'", [$l['id']]) as $e) {
+    Loads::decide((int)$e['id'], 'no', null, 'Checked by owner on the call');
+}
+Loads::approve((int)$l['id'], 'Opening purchase checked by the owner', 'import');
 DB::tx(fn() => Books::post(['type' => 'Payment', 'date' => '2026-12-03', 'party_ledger_id' => $noor, 'po_id' => $po3['id'], 'narration' => 'RTGS against LR 512'],
     [[$noor, 2700000, 'agst', 'NT/884'], [$bank, -2700000]]));
 // The second lorry is on the road: nothing read yet.

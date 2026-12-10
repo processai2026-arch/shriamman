@@ -6,8 +6,8 @@ namespace App\Domain;
 use App\Core\Audit;
 use App\Core\Auth;
 use App\Core\DB;
-use App\Core\Fmt;
 use App\Core\HttpError;
+use App\Core\Notify;
 use App\Core\Rules;
 use App\Core\V;
 
@@ -17,12 +17,32 @@ use App\Core\V;
  */
 final class Loads
 {
+    public const CHECKABLE = ['arriving', 'reading', 'needs_you', 'accepted'];
+    private const DOCUMENT_LABELS = [
+        'bill_of_supply' => 'Bill of Supply', 'tax_invoice' => 'Tax Invoice', 'proforma' => 'Proforma',
+        'origin_weighbridge' => 'Origin slip', 'theni_weighbridge' => 'Theni slip', 'lorry_receipt' => 'Lorry Receipt',
+        'declaration_194c' => '194C declaration', 'rc' => 'Registration Certificate', 'gps_photo' => 'GPS photo',
+        'mill_voucher' => 'Mill Voucher', 'bank_page' => 'Bank page', 'material_report' => 'Material Report',
+        'purchase_register' => 'Purchase Register', 'settlement_sheet' => 'Settlement sheet',
+        'bank_statement' => 'Bank statement', 'other' => 'Other document',
+    ];
+    private const CHECK_LABELS = [
+        'lorry_number' => 'Lorry number', 'declaration' => '194C declaration', 'commodity' => 'Commodity',
+        'bill_vs_proforma' => 'Bill against proforma', 'travel_time' => 'Travel time', 'gps_photo' => 'GPS photo',
+        'theni_weight' => 'Theni weight', 'rate' => 'Bill rate', 'reading_confidence' => 'Document readings',
+    ];
+    private const EXCEPTION_LABELS = [
+        'weight_shortage' => 'Weight shortage', 'rate_difference' => 'Rate difference', 'gps_missing' => 'GPS photo',
+        'quality' => 'Quality', 'yield' => 'Yield', 'duplicate_freight' => 'Duplicate freight', 'other' => 'Other exception',
+    ];
+
     public static function create(int $poId, array $in, string $via = 'screen'): array
     {
-        $po = DB::one('SELECT * FROM purchase_orders WHERE id = ?', [$poId]) ?? throw new HttpError('Deal not found', 404);
-        if (!in_array($po['status'], ['open', 'draft'], true)) throw new HttpError('Deal is ' . $po['status'], 409);
+        self::checkEditPermissions($in, $via === 'screen');
         $vehicle = V::vehicle($in['vehicle_no'] ?? null) ?? throw new HttpError('Lorry number is required', 422);
         return DB::tx(function () use ($poId, $vehicle, $in, $via) {
+            $po = DB::one('SELECT status FROM purchase_orders WHERE id = ? FOR UPDATE', [$poId]) ?? throw new HttpError('Deal not found', 404);
+            if (!in_array($po['status'], ['open', 'draft'], true)) throw new HttpError('Choose an open deal to add a lorry', 409);
             $no = (int)DB::value('SELECT COALESCE(MAX(load_no),0)+1 FROM loads WHERE po_id = ?', [$poId]);
             $id = DB::insert('loads', ['po_id' => $poId, 'load_no' => $no, 'vehicle_no' => $vehicle,
                 'bags' => V::int($in, 'bags', false), 'origin_net_kg' => V::num($in, 'origin_net_kg', false, 0),
@@ -37,52 +57,122 @@ final class Loads
 
     public static function get(int $id): array
     {
-        $l = DB::one('SELECT ld.*, p.ref_no, p.rate_per_kg AS po_rate, p.delivery_place, p.party_ledger_id, l.name AS party
-                        FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id JOIN ledgers l ON l.id = p.party_ledger_id WHERE ld.id = ?', [$id])
-            ?? throw new HttpError('Lorry not found', 404);
+        $l = self::row($id);
         $l['documents'] = DB::all('SELECT id, doc_type, original_name, mime, status, fields, confidence, page_no, created_at FROM documents WHERE load_id = ? ORDER BY id', [$id]);
         foreach ($l['documents'] as &$d) $d['fields'] = $d['fields'] ? json_decode($d['fields'], true) : null;
         $l['checks'] = DB::all('SELECT check_key, found, result, detail FROM cross_checks WHERE load_id = ? ORDER BY id', [$id]);
         foreach ($l['checks'] as &$c) $c['detail'] = $c['detail'] ? json_decode($c['detail'], true) : null;
-        $l['exceptions'] = DB::all("SELECT id, kind, amount, status, detail FROM exceptions WHERE load_id = ? ORDER BY id", [$id]);
+        $l['exceptions'] = DB::all('SELECT id, kind, amount, status, detail, decision_note FROM exceptions WHERE load_id = ? ORDER BY id', [$id]);
+        foreach ($l['exceptions'] as &$e) $e['detail'] = $e['detail'] ? json_decode($e['detail'], true) : null;
+        if (!Auth::seesMoney()) {
+            $l['checks'] = array_values(array_filter($l['checks'], fn($c) => $c['check_key'] !== 'rate'));
+            $l['exceptions'] = [];
+            return Purchase::withoutMoney($l);
+        }
+        $eligible = in_array($l['status'], self::CHECKABLE, true);
+        $l['posting_blocks'] = $eligible ? self::postingProblems($l) : [];
+        $l['can_post'] = $l['status'] === 'accepted' && !$l['posting_blocks'];
+        $l['can_approve'] = Auth::is() && $l['status'] === 'needs_you' && !$l['posting_blocks'];
+        $l['check_failures'] = $eligible && $l['status'] !== 'accepted' ? self::checkReasons($l['checks']) : [];
         return $l;
     }
 
-    /** Fields of the newest read document of each type for this load. */
-    private static function docs(int $loadId): array
+    private static function row(int $id, bool $lock = false): array
     {
-        $out = [];
-        foreach (DB::all("SELECT doc_type, fields FROM documents WHERE load_id = ? AND status = 'read' AND fields IS NOT NULL ORDER BY id", [$loadId]) as $d) {
-            $out[$d['doc_type']] = json_decode($d['fields'], true);
-        }
-        return $out;
+        return DB::one('SELECT ld.*, p.ref_no, p.rate_per_kg AS po_rate, p.delivery_place, p.party_ledger_id, l.name AS party
+            FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id JOIN ledgers l ON l.id = p.party_ledger_id WHERE ld.id = ?'
+            . ($lock ? ' FOR UPDATE OF ld' : ''), [$id]) ?? throw new HttpError('Lorry not found', 404);
     }
 
-    /** Runs every check, fills the load from the documents, decides accept-silently or needs-you. */
-    public static function crossCheck(int $loadId): array
+    private static function checkEditPermissions(array $input, bool $screen = true): void
     {
-        $load = self::get($loadId);
-        $docs = self::docs($loadId);
+        if ($screen && !Auth::seesMoney() && array_filter(array_keys($input), [Purchase::class, 'isMoneyField'])) {
+            throw new HttpError('Only the owner, manager or accountant can change amounts', 403);
+        }
+    }
+
+    public static function update(int $id, array $in): array
+    {
+        self::checkEditPermissions($in);
+        $row = array_filter(['bags' => V::int($in, 'bags', false), 'origin_net_kg' => V::num($in, 'origin_net_kg', false, 0),
+            'theni_net_kg' => V::num($in, 'theni_net_kg', false, 0), 'bill_no' => V::str($in, 'bill_no', false),
+            'bill_rate_per_kg' => V::num($in, 'bill_rate_per_kg', false, 0), 'bill_amount' => V::num($in, 'bill_amount', false, 0),
+            'freight_amount' => V::num($in, 'freight_amount', false, 0), 'lr_no' => V::str($in, 'lr_no', false)], fn($v) => $v !== null);
+        return DB::tx(function () use ($id, $row) {
+            $before = self::row($id, true);
+            if (!in_array($before['status'], self::CHECKABLE, true)) throw new HttpError('Cancel the posting before changing a posted lorry. Rejected lorries cannot be changed.', 409);
+            if ($row) {
+                DB::update('loads', $id, $row);
+                Audit::log('update', 'load', $id, array_intersect_key($before, $row), $row);
+            }
+            return self::crossCheck($id);
+        });
+    }
+
+    /** Recheck with the same lock as posting, so a posted lorry's inputs cannot change. */
+    public static function crossCheck(int $loadId, bool $allowAuto = true): array
+    {
+        return DB::tx(function () use ($loadId, $allowAuto) {
+            $load = self::row($loadId, true);
+            if (!in_array($load['status'], self::CHECKABLE, true)) return self::get($loadId);
+            // Serialize with checklist edits and with matching a new lorry against the deal's available weight.
+            $load['po_rate'] = DB::value('SELECT rate_per_kg FROM purchase_orders WHERE id = ? FOR UPDATE', [$load['po_id']]);
+            return self::runChecks($load, $allowAuto);
+        });
+    }
+
+    public static function proformaKg(array $f): ?float
+    {
+        if (is_numeric($f['handwritten_kg'] ?? null)) return (float)$f['handwritten_kg'];
+        if (!is_numeric($f['qty'] ?? null)) return null;
+        $factor = ['qtl' => 100, 'mt' => 1000, 'kg' => 1][strtolower(trim((string)($f['qty_unit'] ?? '')))] ?? null;
+        return $factor === null ? null : (float)$f['qty'] * $factor;
+    }
+
+    private static function timestamp(mixed $value): ?int
+    {
+        if (!is_string($value) || !preg_match('/\d{1,2}:\d{2}/', $value)) return null;
+        $parts = date_parse($value);
+        if (!$parts['year'] || !$parts['month'] || !$parts['day'] || $parts['warning_count'] || $parts['error_count']) return null;
+        $at = strtotime($value);
+        return $at === false ? null : $at;
+    }
+
+    private static function runChecks(array $load, bool $allowAuto, bool $forceReview = false): array
+    {
+        $loadId = (int)$load['id'];
+        $docs = $confidence = [];
+        foreach (DB::all("SELECT doc_type, fields, confidence, status FROM documents WHERE load_id = ?
+            AND ((status = 'read' AND fields IS NOT NULL) OR doc_type = 'gps_photo') ORDER BY id", [$loadId]) as $d) {
+            $read = $d['status'] === 'read';
+            $docs[$d['doc_type']] = $read ? (json_decode((string)$d['fields'], true) ?: []) : [];
+            $confidence[$d['doc_type']] = $read ? $d['confidence'] : null;
+        }
         $v = $load['vehicle_no'];
         $checks = [];
-        $norm = fn($s) => $s ? strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string)$s)) : null;
+        $norm = fn($s) => is_string($s) ? strtoupper(preg_replace('/[^A-Za-z0-9]/', '', $s)) : null;
 
         // Fill load values from documents where still empty
-        $bill = $docs['bill_of_supply'] ?? $docs['tax_invoice'] ?? null;
+        $billType = isset($docs['bill_of_supply']) ? 'bill_of_supply' : 'tax_invoice';
+        $bill = $docs[$billType] ?? null;
         $origin = $docs['origin_weighbridge'] ?? null;
         $theni = $docs['theni_weighbridge'] ?? null;
         $lr = $docs['lorry_receipt'] ?? null;
+        $billDate = $load['bill_date'];
+        if (!$billDate && is_string($bill['bill_date'] ?? null)) {
+            try { $billDate = V::date($bill, 'bill_date', false); } catch (HttpError) {}
+        }
         $fill = array_filter([
             'bill_no' => $load['bill_no'] ?: ($bill['bill_no'] ?? null),
-            'bill_date' => $load['bill_date'] ?: ($bill['bill_date'] ?? null),
+            'bill_date' => $billDate,
             'bags' => $load['bags'] ?: ($bill['bags'] ?? $origin['bags'] ?? null),
             'origin_net_kg' => $load['origin_net_kg'] ?: ($origin['net'] ?? $bill['kg'] ?? null),
-            'origin_at' => $load['origin_at'] ?: ($origin['at'] ?? null),
+            'origin_at' => $load['origin_at'] ?: (self::timestamp($origin['at'] ?? null) !== null ? $origin['at'] : null),
             'theni_net_kg' => $load['theni_net_kg'] ?: ($theni['net'] ?? null),
-            'theni_at' => $load['theni_at'] ?: ($theni['at'] ?? null),
+            'theni_at' => $load['theni_at'] ?: (self::timestamp($theni['at'] ?? null) !== null ? $theni['at'] : null),
             'bill_rate_per_kg' => $load['bill_rate_per_kg'] ?: ($bill['rate_per_kg'] ?? null),
             'bill_amount' => $load['bill_amount'] ?: ($bill['amount'] ?? null),
-            'freight_amount' => $load['freight_amount'] ?: ($lr['freight'] ?? null),
+            'freight_amount' => $load['freight_amount'] ?? $lr['freight'] ?? null,
             'lr_no' => $load['lr_no'] ?: ($lr['lr_no'] ?? null),
             'proforma_no' => $load['proforma_no'] ?: ($docs['proforma']['proforma_no'] ?? null),
         ], fn($x) => $x !== null && $x !== '');
@@ -90,33 +180,56 @@ final class Loads
 
         // 1 lorry number on every document
         $seen = []; $other = [];
+        $used = [$billType, 'proforma', 'origin_weighbridge', 'theni_weighbridge', 'gps_photo'];
+        if ($lr !== null && isset($lr['freight'])) $used[] = 'lorry_receipt';
         foreach ($docs as $type => $f) {
             $n = $norm($f['vehicle_no'] ?? $f['plate'] ?? null);
             if (!$n || $type === 'gps_photo') continue;
-            $n === $v ? $seen[] = $type : $other[$type] = $n;
+            $used[] = $type;
+            $n === $v ? $seen[] = $type : $other[self::DOCUMENT_LABELS[$type] ?? 'Document'] = $n;
         }
         $checks['lorry_number'] = [$other ? 'mismatch' : ($seen ? 'match' : 'missing'),
-            "$v on " . count($seen) . ' documents' . ($other ? ' - different on ' . implode(', ', array_keys($other)) : ''), ['other' => $other]];
+            $other ? 'Different lorry number on ' . implode(', ', array_keys($other)) : ($seen ? "$v appears on " . count($seen) . ' documents' : 'No document shows the lorry number'),
+            ['other' => $other]];
 
-        // 2 194C declaration covers this lorry -> no TDS on freight
-        $decl = $docs['declaration_194c'] ?? null;
-        $declDb = DB::one("SELECT d.pan, d.fy FROM tds_declarations_194c d WHERE ? = ANY(d.vehicles) ORDER BY d.fy DESC LIMIT 1", [$v]);
-        $covered = $declDb || ($decl && in_array($v, array_map($norm, $decl['vehicles'] ?? []), true));
-        $checks['declaration'] = [$covered ? 'match' : 'missing', $covered ? 'lorry listed - owner = declarant - PAN' : 'no 194C declaration for this lorry',
-            ['no_tds_on_freight' => $covered]];
+        // 2 194C declaration for the bill's financial year
+        if ((float)$load['freight_amount'] <= 0) {
+            $checks['declaration'] = ['match', 'No freight on this lorry'];
+        } elseif (!$load['bill_date']) {
+            $checks['declaration'] = ['missing', 'Bill date is needed to check the declaration year'];
+        } else {
+            $fy = Books::fy($load['bill_date']);
+            $registered = array_column(DB::all('SELECT fy FROM tds_declarations_194c WHERE ? = ANY(vehicles) ORDER BY fy DESC', [$v]), 'fy');
+            $decl = $docs['declaration_194c'] ?? null;
+            if (!in_array($fy, $registered, true) && $decl !== null) $used[] = 'declaration_194c';
+            $docYear = in_array($v, array_map($norm, (array)($decl['vehicles'] ?? [])), true) ? ($decl['fy'] ?? null) : null;
+            if (in_array($fy, $registered, true) || $docYear === $fy) {
+                $checks['declaration'] = ['match', "Declaration covers this lorry for $fy", ['no_tds_on_freight' => true]];
+            } else {
+                $otherYear = $docYear ?? $registered[0] ?? null;
+                $checks['declaration'] = ['missing', $otherYear ? "Declaration is for $otherYear, bill is $fy" : "No 194C declaration covers this lorry for $fy"];
+            }
+        }
 
         // 3 commodity
         $names = array_filter([$bill['item'] ?? null, $docs['proforma']['item'] ?? null, $docs['origin_weighbridge']['material'] ?? null]);
-        $isUrad = fn($s) => (bool)preg_match('/urad|orid|black\s*mat|ulund|dhall|dal/i', (string)$s);
-        $checks['commodity'] = [$names ? (count(array_filter($names, $isUrad)) === count($names) ? 'match' : 'warn') : 'missing', implode(' = ', $names) ?: 'not read'];
+        $isUrad = fn($s) => (bool)preg_match('/urad|orid|black\s*(?:mat|gram)|ulund|dhall|dal/i', (string)$s);
+        $checks['commodity'] = [$names ? (count(array_filter($names, $isUrad)) === count($names) ? 'match' : 'warn') : 'missing', implode(' / ', $names) ?: 'Commodity was not read'];
 
         // 4 bill vs proforma (bags, kg)
         $pf = $docs['proforma'] ?? null;
-        if ($bill && $pf) {
-            $same = (int)($bill['bags'] ?? 0) === (int)($pf['bags'] ?? 0);
-            $checks['bill_vs_proforma'] = [$same ? 'match' : 'mismatch', ($bill['bags'] ?? '?') . ' bags - ' . number_format((float)($bill['kg'] ?? 0)) . ' kg'];
+        if ($bill !== null && $pf !== null) {
+            $billBags = $bill['bags'] ?? null;
+            $pfBags = $pf['bags'] ?? null;
+            $billKg = is_numeric($bill['kg'] ?? null) ? (float)$bill['kg'] : null;
+            $pfKg = self::proformaKg($pf);
+            $sameBags = is_numeric($billBags) && is_numeric($pfBags) && (float)$billBags === (float)$pfBags;
+            $sameKg = $billKg !== null && $pfKg !== null && round(abs($billKg - $pfKg), 3) <= Rules::num('proforma_kg_tolerance_kg', 0);
+            $kg = fn(?float $n) => $n === null ? 'weight not read' : rtrim(rtrim(number_format($n, 3), '0'), '.') . ' kg';
+            $bags = $sameBags ? "$billBags bags both" : 'Bill bags ' . ($billBags ?? 'not read') . ' vs proforma bags ' . ($pfBags ?? 'not read');
+            $checks['bill_vs_proforma'] = [$sameBags && $sameKg ? 'match' : 'mismatch', "$bags; bill " . $kg($billKg) . ' vs proforma ' . $kg($pfKg)];
         } else {
-            $checks['bill_vs_proforma'] = ['missing', $bill ? 'proforma not uploaded' : 'final bill not uploaded'];
+            $checks['bill_vs_proforma'] = ['missing', $bill === null && $pf === null ? 'Final bill and proforma missing' : ($bill === null ? 'Final bill missing' : 'Proforma missing')];
         }
 
         // 5 travel time
@@ -127,18 +240,8 @@ final class Loads
             $checks['travel_time'] = ['missing', 'weighment times not read'];
         }
 
-        // 6 GPS unloading photo: same plate, taken after the lorry left origin
-        $gps = $docs['gps_photo'] ?? null;
-        if ($gps) {
-            $plate = $norm($gps['plate'] ?? null);
-            $at = !empty($gps['at']) ? strtotime($gps['at']) : null;
-            $before = $at && !empty($load['origin_at']) && $at < strtotime($load['origin_at']);
-            $ok = $plate === $v && !$before;
-            $why = $plate !== $v ? "photo shows $plate" : ($before ? 'photo taken before the lorry left origin' : 'plate and time match');
-            $checks['gps_photo'] = [$ok ? 'match' : 'mismatch', ($plate ?: '?') . ' - ' . ($gps['place'] ?? '') . ($at ? ' ' . date('d/m g:i A', $at) : ''), ['why' => $why]];
-        } else {
-            $checks['gps_photo'] = ['missing', 'GPS unloading photo not uploaded'];
-        }
+        // 6 GPS unloading photo
+        $checks['gps_photo'] = self::gpsCheck($docs['gps_photo'] ?? null, $load, $norm);
 
         // 7 Theni weight vs origin
         $short = null;
@@ -157,77 +260,240 @@ final class Loads
             $diff = round((float)$load['bill_rate_per_kg'] - (float)$load['po_rate'], 4);
             $res = abs($diff) <= Rules::num('rate_tolerance_per_kg', 0) ? 'match' : 'mismatch';
             $checks['rate'] = [$res, '₹' . $load['bill_rate_per_kg'] . '/kg billed vs ₹' . (float)$load['po_rate'] . ' agreed', ['diff_per_kg' => $diff]];
-        }
+        } else $checks['rate'] = ['missing', 'Bill rate was not read'];
 
-        return DB::tx(function () use ($loadId, $load, $checks, $short) {
-            DB::exec('DELETE FROM cross_checks WHERE load_id = ?', [$loadId]);
-            foreach ($checks as $k => $c) {
-                DB::insert('cross_checks', ['load_id' => $loadId, 'check_key' => $k, 'result' => $c[0], 'found' => $c[1], 'detail' => $c[2] ?? null]);
+        $low = [];
+        foreach (array_unique($used) as $type) {
+            if (isset($confidence[$type]) && (float)$confidence[$type] < Rules::num('ocr_min_confidence', 0.7)) {
+                $low[] = self::DOCUMENT_LABELS[$type] ?? 'Document';
             }
-            // exceptions for the owner (Yes / No / Alter)
-            DB::exec("DELETE FROM exceptions WHERE load_id = ? AND status = 'open'", [$loadId]);
+        }
+        if ($low) $checks['reading_confidence'] = ['warn', 'Low reading confidence for ' . implode(', ', $low) . '. Please check the figures'];
+
+        $prior = self::checkReasons(DB::all('SELECT check_key, result, found FROM cross_checks WHERE load_id = ? ORDER BY id', [$loadId]));
+        if ($load['posting_error']) $prior[] = $load['posting_error'];
+        DB::exec('DELETE FROM cross_checks WHERE load_id = ?', [$loadId]);
+        $results = [];
+        foreach ($checks as $key => [$result, $found]) {
+            $row = ['load_id' => $loadId, 'check_key' => $key, 'result' => $result, 'found' => $found, 'detail' => $checks[$key][2] ?? null];
+            DB::insert('cross_checks', $row);
+            $results[] = $row;
+        }
+        $conditions = [];
+        if ($short > 0) {
             $rate = (float)($load['bill_rate_per_kg'] ?: $load['po_rate']);
-            if (($checks['theni_weight'][0] ?? '') === 'mismatch' || (($checks['theni_weight'][0] ?? '') === 'warn' && $short > 0)) {
-                DB::insert('exceptions', ['po_id' => $load['po_id'], 'load_id' => $loadId, 'kind' => 'weight_shortage',
-                    'amount' => round($short * $rate, 2), 'detail' => ['short_kg' => $short, 'rate' => $rate]]);
+            $conditions['weight_shortage'] = ['amount' => round($short * $rate, 2), 'detail' => ['short_kg' => $short, 'rate' => $rate]];
+        }
+        if ($checks['rate'][0] === 'mismatch') {
+            $diff = $checks['rate'][2]['diff_per_kg'];
+            $conditions['rate_difference'] = ['amount' => round($diff * (float)$load['origin_net_kg'], 2),
+                'detail' => ['diff_per_kg' => $diff, 'billed' => (float)$load['bill_rate_per_kg'], 'agreed' => (float)$load['po_rate']]];
+        }
+        if ($checks['gps_photo'][0] !== 'match') {
+            $conditions['gps_missing'] = ['amount' => null, 'detail' => ['why' => $checks['gps_photo'][1]]];
+        }
+        self::syncExceptions($load, $conditions);
+
+        $reasons = self::checkReasons($results);
+        $status = $reasons || $forceReview ? 'needs_you' : 'accepted';
+        DB::update('loads', $loadId, ['status' => $status, 'accepted_by' => $status === 'accepted' ? 'auto' : null, 'posting_error' => null]);
+        DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$load['po_id']]);
+        Audit::log('check', 'load', $loadId, ['status' => $load['status']], ['status' => $status, 'checks' => array_column($results, 'result', 'check_key')]);
+        if ($status === 'accepted' && $allowAuto && Rules::get('auto_accept_when_all_match', true)) {
+            DB::exec('SAVEPOINT auto_post_load');
+            try {
+                $posted = self::post($loadId, 'auto');
+                Notify::send('lorry_posted', "Lorry $v posted automatically", 'The purchase Voucher and stock receipt are in the books.', 'info', "/purchase/lorries/$loadId");
+                DB::exec('RELEASE SAVEPOINT auto_post_load');
+                return $posted;
+            } catch (HttpError | \PDOException $e) {
+                DB::exec('ROLLBACK TO SAVEPOINT auto_post_load');
+                DB::exec('RELEASE SAVEPOINT auto_post_load');
+                $why = $e instanceof HttpError ? $e->getMessage() : (DB::friendly($e) ?? 'The books could not be updated. Open the lorry and try posting again.');
+                DB::update('loads', $loadId, ['status' => 'needs_you', 'accepted_by' => null, 'posting_error' => $why]);
+                $reasons = [$why];
             }
-            if (($checks['rate'][0] ?? '') === 'mismatch') {
-                $d = $checks['rate'][2]['diff_per_kg'];
-                DB::insert('exceptions', ['po_id' => $load['po_id'], 'load_id' => $loadId, 'kind' => 'rate_difference',
-                    'amount' => round($d * (float)($load['origin_net_kg'] ?? 0), 2), 'detail' => ['diff_per_kg' => $d, 'billed' => (float)$load['bill_rate_per_kg'], 'agreed' => (float)$load['po_rate']]]);
+        }
+        if ($reasons && !$forceReview && ($load['status'] !== 'needs_you' || $reasons !== $prior)) {
+            Notify::send('needs_you', "Lorry $v needs you", implode("\n", $reasons) . "\nOpen the lorry to review the checks.", 'warn', "/purchase/lorries/$loadId");
+        }
+        return self::get($loadId);
+    }
+
+    private static function gpsCheck(?array $gps, array $load, callable $norm): array
+    {
+        if ($gps === null) return ['missing', 'GPS unloading photo not uploaded'];
+        $plate = $norm($gps['plate'] ?? $gps['vehicle_no'] ?? null);
+        if ($plate !== $load['vehicle_no']) return ['mismatch', $plate ? "Photo shows lorry $plate" : 'Lorry number was not read on the photo'];
+        $at = self::timestamp($gps['at'] ?? null);
+        if ($at === null) return ['mismatch', 'Photo time was not readable'];
+        if ($load['origin_at'] && $at < strtotime($load['origin_at'])) return ['mismatch', 'Photo was taken before origin weighment'];
+        if ($load['theni_at'] && $at - strtotime($load['theni_at']) > 60 * Rules::num('gps_photo_max_minutes_after_theni', 720)) {
+            return ['mismatch', 'Photo was taken too long after the Theni weighment'];
+        }
+        $millLat = Rules::get('mill_lat', '');
+        $millLng = Rules::get('mill_lng', '');
+        if (is_numeric($millLat) && is_numeric($millLng)) {
+            $lat = $gps['lat'] ?? null;
+            $lng = $gps['lng'] ?? null;
+            if (!is_numeric($lat) || !is_numeric($lng) || abs((float)$lat) > 90 || abs((float)$lng) > 180) {
+                return ['warn', 'Photo place was not readable'];
             }
-            if (in_array($checks['gps_photo'][0], ['mismatch', 'missing'], true)) {
-                DB::insert('exceptions', ['po_id' => $load['po_id'], 'load_id' => $loadId, 'kind' => 'gps_missing', 'detail' => $checks['gps_photo'][2] ?? ['why' => 'missing']]);
+            $a = sin(deg2rad((float)$lat - (float)$millLat) / 2) ** 2
+                + cos(deg2rad((float)$millLat)) * cos(deg2rad((float)$lat)) * sin(deg2rad((float)$lng - (float)$millLng) / 2) ** 2;
+            $km = 6371 * 2 * asin(sqrt(min(1, max(0, $a))));
+            if ($km > Rules::num('gps_max_km_from_mill', 2)) return ['mismatch', 'Photo was taken ' . number_format($km, 2) . ' km from the mill'];
+        }
+        return ['match', "Photo shows $plate at " . date('d/m g:i A', $at)];
+    }
+
+    /** Keep the open row and its history. Previously decided conditions stay decided. */
+    private static function syncExceptions(array $load, array $conditions): void
+    {
+        $existing = DB::all("SELECT id, kind, status FROM exceptions WHERE load_id = ?
+            AND kind IN ('weight_shortage', 'rate_difference', 'gps_missing') AND status <> 'cleared' FOR UPDATE", [$load['id']]);
+        foreach ($existing as $e) {
+            if ($e['status'] !== 'open') continue;
+            if (isset($conditions[$e['kind']])) {
+                DB::update('exceptions', (int)$e['id'], $conditions[$e['kind']]);
+            } else {
+                DB::exec("UPDATE exceptions SET status = 'cleared', decided_at = now(), decision_note = 'No longer applies after re-check' WHERE id = ?", [$e['id']]);
+                Audit::log('clear', 'exception', (int)$e['id'], $e, ['status' => 'cleared']);
             }
-            $bad = array_filter($checks, fn($c) => in_array($c[0], ['mismatch'], true));
-            $missingCore = array_filter(['bill_vs_proforma', 'theni_weight'], fn($k) => ($checks[$k][0] ?? 'missing') === 'missing');
-            $status = $bad || $missingCore ? 'needs_you' : 'accepted';
-            if ($status === 'accepted' && !Rules::get('auto_accept_when_all_match', true)) $status = 'needs_you';
-            DB::exec('UPDATE loads SET status = ?, accepted_by = ? WHERE id = ? AND status NOT IN (\'posted\',\'rejected\')',
-                [$status, $status === 'accepted' ? 'auto' : null, $loadId]);
-            DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$load['po_id']]);
-            if ($status === 'needs_you' && ($load['status'] ?? '') !== 'needs_you') {
-                $why = implode(', ', array_map(fn($k) => str_replace('_', ' ', $k), array_keys($bad))) ?: 'documents missing';
-                \App\Core\Notify::send('needs_you', 'Lorry ' . ($load['vehicle_no'] ?? '') . ' needs you', "Checks that did not match: $why. Open the lorry to decide Yes, No or Alter.", 'warn', "/purchase/lorries/$loadId");
-            }
-            return self::get($loadId);
+        }
+        foreach (array_diff_key($conditions, array_column($existing, 'id', 'kind')) as $kind => $row) {
+            DB::insert('exceptions', ['po_id' => $load['po_id'], 'load_id' => $load['id'], 'kind' => $kind] + $row);
+        }
+    }
+
+    private static function checkReasons(array $checks): array
+    {
+        $reasons = [];
+        foreach ($checks as $c) {
+            if ($c['result'] === 'match' || ($c['check_key'] === 'theni_weight' && $c['result'] === 'warn')) continue;
+            $reasons[] = (self::CHECK_LABELS[$c['check_key']] ?? 'Lorry check') . ' — ' . $c['found'];
+        }
+        return $reasons;
+    }
+
+    private static function postingProblems(array $load): array
+    {
+        $problems = [];
+        foreach (['bill_amount' => 'Bill amount', 'origin_net_kg' => 'Origin weight', 'theni_net_kg' => 'Theni weight', 'bill_rate_per_kg' => 'Bill rate'] as $key => $label) {
+            if ((float)$load[$key] <= 0) $problems[] = "$label was not read. Enter it before posting.";
+        }
+        if ($load['status'] === 'accepted' && (float)$load['bill_rate_per_kg'] > 0
+            && round(abs((float)$load['bill_rate_per_kg'] - (float)$load['po_rate']), 4) > Rules::num('rate_tolerance_per_kg', 0)) {
+            $problems[] = 'The bill rate differs from the current deal rate. Check the lorry again.';
+        }
+        $terms = Purchase::checklistBlocks((int)$load['po_id']);
+        if ($terms) $problems[] = 'Confirm these deal terms before posting — ' . implode(', ', $terms) . '.';
+        $open = DB::all("SELECT DISTINCT kind FROM exceptions WHERE load_id = ? AND status IN ('open', 'deferred') ORDER BY kind", [$load['id']]);
+        if ($open) $problems[] = 'Decide these exceptions before posting — ' . implode(', ', array_map(fn($e) => self::EXCEPTION_LABELS[$e['kind']], $open)) . '.';
+        return $problems;
+    }
+
+    public static function post(int $loadId, string $via = 'screen'): array
+    {
+        if ($via !== 'auto' && !Auth::seesMoney()) throw new HttpError('Only the owner, manager or accountant can post lorries', 403);
+        return DB::tx(fn() => self::postLocked(self::row($loadId, true), $via));
+    }
+
+    public static function approve(int $loadId, string $reason, string $via = 'screen'): array
+    {
+        if (!Auth::is()) throw new HttpError('Only the owner can approve a lorry', 403);
+        $reason = V::str(['reason' => $reason], 'reason');
+        return DB::tx(function () use ($loadId, $reason, $via) {
+            $l = self::row($loadId, true);
+            if ($l['status'] !== 'needs_you') throw new HttpError('Only a lorry waiting for review can be approved. Check the lorry status.', 409);
+            $l['po_rate'] = DB::value('SELECT rate_per_kg FROM purchase_orders WHERE id = ? FOR UPDATE', [$l['po_id']]);
+            self::runChecks($l, false, true);
+            return self::postLocked(self::row($loadId), $via, $reason);
         });
     }
 
-    /** Accept a load as the owner (Yes), optionally applying Alter values, then post it into the books. */
-    public static function post(int $loadId, string $via = 'screen'): array
+    private static function postLocked(array $l, string $via, ?string $approval = null): array
     {
-        $l = self::get($loadId);
         if ($l['status'] === 'posted') throw new HttpError('This lorry is already posted', 409);
-        foreach (['bill_amount', 'origin_net_kg', 'theni_net_kg', 'bill_rate_per_kg'] as $k) {
-            if (empty($l[$k])) throw new HttpError('Cannot post yet: ' . str_replace('_', ' ', $k) . ' is missing', 422);
+        $loadId = (int)$l['id'];
+        $po = DB::one('SELECT * FROM purchase_orders WHERE id = ? FOR UPDATE', [$l['po_id']]);
+        $l['po_rate'] = $po['rate_per_kg'];
+        $problems = self::postingProblems($l);
+        if ($l['status'] !== 'accepted' && $approval === null) {
+            $problems[] = match ($l['status']) {
+                'needs_you' => 'The owner must approve this lorry or the checks must pass on a re-check.',
+                'rejected' => 'This lorry was rejected.',
+                default => 'Run the lorry checks before posting.',
+            };
+            array_push($problems, ...self::checkReasons(DB::all('SELECT check_key, result, found FROM cross_checks WHERE load_id = ? ORDER BY id', [$loadId])));
+            if ($l['posting_error'] && !in_array($l['posting_error'], $problems, true)) $problems[] = $l['posting_error'];
         }
-        $po = DB::one('SELECT * FROM purchase_orders WHERE id = ?', [$l['po_id']]);
+        if ($problems) throw new HttpError(implode(' ', $problems), 409);
+        if ($approval !== null) {
+            $approvalRow = ['approved_by' => Auth::id(), 'approved_at' => date('c'), 'approval_note' => $approval, 'accepted_by' => 'owner'];
+            DB::update('loads', $loadId, $approvalRow);
+            Audit::log('approve', 'load', $loadId, ['status' => $l['status']], $approvalRow, $via, $approval);
+        }
         $party = (int)$po['party_ledger_id'];
         $date = $l['bill_date'] ?: date('Y-m-d');
-        return DB::tx(function () use ($l, $po, $party, $date, $loadId, $via) {
-            $purchaseLedger = Books::ledgerId('Purchase - ' . DB::value('SELECT commodity FROM stock_items WHERE id = ?', [$po['item_id']]), 'Purchase Accounts');
-            $godown = (int)DB::value("SELECT id FROM godowns WHERE name = 'Raw store'");
-            $amount = round((float)$l['bill_amount'], 2);
-            $vid = Books::post(
-                ['type' => 'GST PURCHASE', 'date' => $date, 'party_ledger_id' => $party, 'po_id' => $po['id'], 'load_id' => $loadId,
-                 'supplier_inv_no' => $l['bill_no'], 'supplier_inv_date' => $l['bill_date'], 'created_by' => Auth::id(),
-                 'narration' => "Ref {$po['ref_no']} - Load {$l['load_no']} - {$l['vehicle_no']}"],
-                [[$purchaseLedger, $amount], [$party, -$amount, 'new', $l['bill_no']]],
-                [[(int)$po['item_id'], $godown, 'raw', 1, (float)$l['bags'], (float)$l['theni_net_kg'], (float)$l['bill_rate_per_kg'], $amount]],
-                $via
-            );
-            $tds = self::tds194q($party, $vid, $amount, $date, $l['bill_no']);
-            if (!empty($l['freight_amount'])) {
-                self::bookFreight($po, $l, $vid, $via);
-            }
-            DB::exec("UPDATE loads SET status = 'posted', godown_id = ? WHERE id = ?", [$godown, $loadId]);
-            DB::exec("UPDATE exceptions SET status = 'yes', decided_by = ?, decided_at = now() WHERE load_id = ? AND status = 'open' AND kind = 'gps_missing'", [Auth::id(), $loadId]);
-            foreach (DB::all("SELECT id FROM exceptions WHERE load_id = ? AND status IN ('yes','alter') AND voucher_id IS NULL", [$loadId]) as $e) {
-                self::bookRecovery((int)$e['id'], $via);
-            }
-            self::maybeComplete((int)$po['id']);
-            return ['voucher_id' => $vid, 'tds' => $tds] + self::get($loadId);
+        $purchaseLedger = Books::ledgerId('Purchase - ' . DB::value('SELECT commodity FROM stock_items WHERE id = ?', [$po['item_id']]), 'Purchase Accounts');
+        $godown = (int)DB::value("SELECT id FROM godowns WHERE name = 'Raw store'");
+        $amount = round((float)$l['bill_amount'], 2);
+        $vid = Books::post(
+            ['type' => 'GST PURCHASE', 'date' => $date, 'party_ledger_id' => $party, 'po_id' => $po['id'], 'load_id' => $loadId,
+             'supplier_inv_no' => $l['bill_no'], 'supplier_inv_date' => $l['bill_date'], 'created_by' => Auth::id(),
+             'narration' => "Ref {$po['ref_no']} - Load {$l['load_no']} - {$l['vehicle_no']}"],
+            [[$purchaseLedger, $amount], [$party, -$amount, 'new', $l['bill_no']]],
+            [[(int)$po['item_id'], $godown, 'raw', 1, (float)$l['bags'], (float)$l['theni_net_kg'], (float)$l['bill_rate_per_kg'], $amount]],
+            $via
+        );
+        $tds = self::tds194q($party, $vid, $amount, $date, $l['bill_no']);
+        if ((float)$l['freight_amount'] > 0) self::bookFreight($po, $l, $via);
+        $changed = DB::exec("UPDATE loads SET status = 'posted', godown_id = ?, purchase_voucher_id = ?, posting_error = NULL
+            WHERE id = ? AND status = ? AND purchase_voucher_id IS NULL", [$godown, $vid, $loadId, $l['status']]);
+        if ($changed !== 1) throw new HttpError('The lorry status changed. Refresh it before posting.', 409);
+        foreach (DB::all("SELECT id FROM exceptions WHERE load_id = ? AND status IN ('yes','alter') AND voucher_id IS NULL", [$loadId]) as $e) {
+            self::bookRecovery((int)$e['id'], $via);
+        }
+        self::maybeComplete((int)$po['id']);
+        Audit::log('post', 'load', $loadId, ['status' => $l['status']], ['status' => 'posted', 'purchase_voucher_id' => $vid], $via);
+        $result = ['voucher_id' => $vid] + self::get($loadId);
+        if (Auth::seesMoney()) $result['tds'] = $tds;
+        return $result;
+    }
+
+    public static function cancelPosting(int $loadId, string $reason): array
+    {
+        if (!Auth::is()) throw new HttpError('Only the owner can cancel a lorry posting', 403);
+        $reason = V::str(['reason' => $reason], 'reason');
+        return DB::tx(function () use ($loadId, $reason) {
+            $l = self::row($loadId, true);
+            if ($l['status'] !== 'posted') throw new HttpError('Only a posted lorry can be cancelled', 409);
+            if (!$l['purchase_voucher_id']) throw new HttpError('The active purchase Voucher could not be identified. Check the lorry’s Vouchers before cancelling.', 409);
+            DB::one('SELECT id FROM purchase_orders WHERE id = ? FOR UPDATE', [$l['po_id']]);
+            $unlinkedTds = DB::value("SELECT 1 FROM vouchers p
+                JOIN vouchers j ON j.po_id = p.po_id AND j.party_ledger_id = p.party_ledger_id
+                    AND j.voucher_date = p.voucher_date AND j.status = 'active' AND j.load_id IS NULL AND j.id > p.id
+                JOIN tds_entries t ON t.voucher_id = j.id AND t.section = '194Q' AND t.source_voucher_id IS NULL
+                JOIN voucher_entries e ON e.voucher_id = j.id AND e.ledger_id = t.party_ledger_id
+                    AND e.bill_ref_kind = 'agst' AND e.bill_ref_no IS NOT DISTINCT FROM p.supplier_inv_no
+                WHERE p.id = ? LIMIT 1", [$l['purchase_voucher_id']]);
+            if ($unlinkedTds) throw new HttpError('An older TDS Journal could belong to this lorry. Check its Voucher links before cancelling.', 409);
+            $ids = DB::all("SELECT v.id FROM vouchers v
+                WHERE v.status = 'active' AND (v.id = ? OR EXISTS (
+                    SELECT 1 FROM tds_entries t WHERE t.voucher_id = v.id AND (t.source_voucher_id = ? OR v.load_id = ?)
+                ) OR (v.load_id = ? AND EXISTS (SELECT 1 FROM freight_bookings f WHERE f.voucher_id = v.id AND f.load_id = ?))
+                OR EXISTS (SELECT 1 FROM exceptions e WHERE e.load_id = ? AND e.voucher_id = v.id))
+                ORDER BY v.id", [$l['purchase_voucher_id'], $l['purchase_voucher_id'], $loadId, $loadId, $loadId, $loadId]);
+            foreach ($ids as $v) Books::cancel((int)$v['id'], $reason);
+            DB::exec('UPDATE exceptions SET voucher_id = NULL WHERE load_id = ? AND voucher_id IS NOT NULL', [$loadId]);
+            DB::update('loads', $loadId, ['status' => 'needs_you', 'purchase_voucher_id' => null, 'godown_id' => null,
+                'accepted_by' => null, 'approved_by' => null, 'approved_at' => null, 'approval_note' => null, 'posting_error' => null]);
+            DB::exec("UPDATE purchase_orders SET status = 'open' WHERE id = ? AND status = 'complete'", [$l['po_id']]);
+            self::runChecks(self::row($loadId), false, true);
+            Audit::log('cancel posting', 'load', $loadId, ['purchase_voucher_id' => $l['purchase_voucher_id'], 'status' => 'posted'],
+                ['status' => 'needs_you', 'cancelled_vouchers' => array_column($ids, 'id')], 'screen', $reason);
+            return self::get($loadId);
         });
     }
 
@@ -237,13 +503,15 @@ final class Loads
      */
     public static function bookRecovery(int $exceptionId, string $via = 'screen'): ?int
     {
-        $ex = DB::one('SELECT * FROM exceptions WHERE id = ?', [$exceptionId]);
-        if (!$ex || !in_array($ex['status'], ['yes', 'alter'], true) || $ex['voucher_id'] || !$ex['load_id']) return null;
+        $loadId = DB::value('SELECT load_id FROM exceptions WHERE id = ?', [$exceptionId]);
+        if (!$loadId) return null;
+        $l = DB::one('SELECT ld.*, p.ref_no, p.party_ledger_id, p.item_id FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id WHERE ld.id = ? FOR UPDATE OF ld', [$loadId]);
+        if ($l['status'] !== 'posted') return null;
+        $ex = DB::one('SELECT * FROM exceptions WHERE id = ? FOR UPDATE', [$exceptionId]);
+        if (!$ex || !in_array($ex['status'], ['yes', 'alter'], true) || $ex['voucher_id']) return null;
         if (!in_array($ex['kind'], ['weight_shortage', 'rate_difference', 'quality'], true)) return null;
         $amount = round((float)$ex['amount'], 2);
         if ($amount <= 0) return null;
-        $l = DB::one('SELECT ld.*, p.ref_no, p.party_ledger_id, p.item_id FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id WHERE ld.id = ?', [$ex['load_id']]);
-        if ($l['status'] !== 'posted') return null;
         $d = json_decode((string)$ex['detail'], true) ?: [];
         $what = match ($ex['kind']) {
             'weight_shortage' => 'Shortage ' . ($d['short_kg'] ?? '') . ' kg @ ₹' . ($d['rate'] ?? ''),
@@ -278,16 +546,17 @@ final class Loads
         $tds = round($base * $rate / 100, 0);
         if ($tds <= 0) return null;
         $tdsLedger = Books::ledgerId('TDS Payable (194Q)', 'Duties & Taxes');
-        $jid = Books::post(['type' => 'Journal', 'date' => $date, 'party_ledger_id' => $party, 'po_id' => DB::value('SELECT po_id FROM vouchers WHERE id = ?', [$voucherId]),
+        $source = DB::one('SELECT po_id, load_id FROM vouchers WHERE id = ?', [$voucherId]);
+        $jid = Books::post(['type' => 'Journal', 'date' => $date, 'party_ledger_id' => $party, 'po_id' => $source['po_id'], 'load_id' => $source['load_id'],
                             'narration' => "TDS 194Q {$rate}% For Bill Number $billNo"],
             [[$party, $tds, 'agst', $billNo], [$tdsLedger, -$tds]], [], 'auto');
-        DB::insert('tds_entries', ['section' => '194Q', 'fy' => $fy, 'party_ledger_id' => $party, 'pan' => $pan, 'voucher_id' => $jid,
+        DB::insert('tds_entries', ['section' => '194Q', 'fy' => $fy, 'party_ledger_id' => $party, 'pan' => $pan, 'voucher_id' => $jid, 'source_voucher_id' => $voucherId,
             'base_amount' => $base, 'rate_pct' => $rate, 'tds_amount' => $tds]);
         return ['journal_id' => $jid, 'base' => $base, 'tds' => $tds];
     }
 
     /** Freight is booked once per lorry per deal (database-enforced). Spot delivery = our cost; Theni delivery = recover from supplier. */
-    public static function bookFreight(array $po, array $l, ?int $voucherId, string $via): int
+    private static function bookFreight(array $po, array $l, string $via): int
     {
         $amount = (float)$l['freight_amount'];
         $paidBy = $po['delivery_place'] === 'spot' ? 'mill_cost' : 'mill_for_supplier';
@@ -296,20 +565,14 @@ final class Loads
         $jid = Books::post(['type' => 'Journal', 'date' => $l['bill_date'] ?: date('Y-m-d'), 'po_id' => $po['id'], 'load_id' => $l['id'],
                             'narration' => "Freight LR {$l['lr_no']} - {$l['vehicle_no']} - Ref {$po['ref_no']}"],
             [[$debit, $amount], [$freightPayable, -$amount]], [], $via);
-        try {
-            DB::insert('freight_bookings', ['voucher_id' => $jid, 'po_id' => $po['id'], 'load_id' => $l['id'], 'vehicle_no' => $l['vehicle_no'],
-                'lr_no' => $l['lr_no'], 'amount' => $amount, 'paid_by' => $paidBy]);
-        } catch (\PDOException $e) {
-            throw new HttpError(DB::friendly($e) ?? 'Freight could not be booked', 409);
-        }
+        Books::bookFreight($jid, $l['vehicle_no'], $l['lr_no'], $amount, $paidBy, (int)$po['id'], (int)$l['id']);
         return $jid;
     }
 
     public static function maybeComplete(int $poId): void
     {
-        $p = DB::one('SELECT p.qty_kg, pg.billed_kg FROM purchase_orders p JOIN po_progress pg ON pg.po_id = p.id WHERE p.id = ?', [$poId]);
-        $open = (int)DB::value("SELECT COUNT(*) FROM loads WHERE po_id = ? AND status NOT IN ('posted','rejected')", [$poId]);
-        if ($p && (float)$p['billed_kg'] >= (float)$p['qty_kg'] * 0.98 && $open === 0) {
+        $p = DB::one('SELECT qty_kg, billed_kg, pending_kg, pending_loads FROM po_progress WHERE po_id = ?', [$poId]);
+        if ($p && (float)$p['billed_kg'] + (float)$p['pending_kg'] >= (float)$p['qty_kg'] * 0.98 && (int)$p['pending_loads'] === 0) {
             DB::exec("UPDATE purchase_orders SET status = 'complete' WHERE id = ? AND status = 'open'", [$poId]);
         }
     }

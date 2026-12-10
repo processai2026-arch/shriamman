@@ -1,24 +1,27 @@
 import { Link, useParams } from 'react-router-dom'
+import { useState } from 'react'
+import { toast } from 'sonner'
 import { ListChecks, FileText, History } from 'lucide-react'
 import { Check, AlertTriangle, CircleDashed, Minus, ShoppingCart, Package, HandCoins, MapPin, User, Sparkles, Scale, Truck, ReceiptText, TrendingDown } from 'lucide-react'
 import { useApi } from '@/lib/useApi'
 import { useAuth } from '@/contexts/Auth'
 import { date, dateTime, inr, kg, num, words } from '@/lib/format'
-import { Stat, Section, Pill, Table, td, tdNum, Loadable } from '@/components/page'
+import { Choice, Stat, Section, Pill, Table, td, tdNum, Loadable, ErrorBox } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { askAI } from '@/components/layout/AppShell'
 import { RecordDetailPage } from '@/components/shared/RecordDetailPage'
 import { RecordProfileHeader } from '@/components/shared/RecordProfileHeader'
 import { DetailStats } from '@/components/shared/DetailStats'
 import { cn } from '@/lib/utils'
-import { fileUrl } from '@/lib/api'
-import { SectionLoader } from '@/components/ui/loader'
+import { api, fileUrl } from '@/lib/api'
+import { BusyLabel, SectionLoader } from '@/components/ui/loader'
 import { RecordTabs, ActivityTab, useTab } from '@/components/record'
 
 const PAY: Record<string, string> = { advance: 'Advance', against_lr: 'Against LR', cad: 'Cash against documents', credit: 'Credit' }
 const CL_ICON: Record<string, JSX.Element> = {
   ok: <Check className="h-3.5 w-3.5 text-success" />, issue: <AlertTriangle className="h-3.5 w-3.5 text-destructive" />, pending: <CircleDashed className="h-3.5 w-3.5 text-muted-foreground" />, na: <Minus className="h-3.5 w-3.5 text-muted-foreground" />,
 }
+const TERMS = [{ value: 'ok', label: 'OK' }, { value: 'issue', label: 'Issue' }, { value: 'na', label: 'Not needed' }]
 
 export default function DealDetail() {
   const { id } = useParams()
@@ -27,11 +30,27 @@ export default function DealDetail() {
   const cl = useApi<any>(seesMoney ? `/purchase/deals/${id}/clearance` : null)
   const docsQ = useApi<any[]>('/documents')
   const [tab, setTab] = useTab('loads', ['loads', 'clearance', 'checklist', 'documents', 'activity'] as const)
+  const [saving, setSaving] = useState(false)
+  const setTerms = async (key?: string, status?: string) => {
+    setSaving(true)
+    try {
+      const path = `/purchase/deals/${id}/checklist`
+      if (key) await api(`${path}/${key}`, { method: 'PUT', body: { status } })
+      else await api(`${path}/confirm`, { method: 'POST' })
+      await q.reload()
+      toast.success(key ? 'Checklist updated' : 'Pending terms confirmed')
+    } catch (e: any) { toast.error(e.message) } finally { setSaving(false) }
+  }
   return (
     <Loadable loading={q.loading && !q.data} error={q.error}>{() => {
       const po = q.data
       const docs = (docsQ.data ?? []).filter((d) => d.ref_no === po.ref_no)
       const pct = Number(po.qty_kg) > 0 ? Math.min(100, (Number(po.received_kg) / Number(po.qty_kg)) * 100) : 0
+      const loads = [
+        { title: 'Posted lorries', rows: po.loads_list.filter((l: any) => l.status === 'posted') },
+        { title: 'Not yet in the books', rows: po.loads_list.filter((l: any) => !['posted', 'rejected'].includes(l.status)) },
+        { title: 'Rejected lorries', rows: po.loads_list.filter((l: any) => l.status === 'rejected') },
+      ]
       return (
         <RecordDetailPage>
           <RecordProfileHeader backTo="/purchase/deals" backLabel="Purchase deals" crumb={`Ref ${po.ref_no}`} icon={ShoppingCart}
@@ -46,7 +65,7 @@ export default function DealDetail() {
             actions={<Button variant="outline" onClick={() => askAI(`Ref ${po.ref_no} full status and clearance kanakku`)}><Sparkles className="h-4 w-4 text-primary" />Ask AI</Button>} />
           <DetailStats>
             <Stat label="Ordered" value={kg(po.qty_kg)} icon={Scale} hint={seesMoney ? `₹${Number(po.rate_per_kg).toFixed(2)} / kg${po.rate_unit !== 'kg' ? ` (₹${po.rate_input}/${po.rate_unit})` : ''}` : undefined} />
-            <Stat label="Received at Theni" value={kg(po.received_kg)} icon={Truck} tone="good" hint={`${po.loads} loads · ${num(pct, 1)}% of the deal`} />
+            <Stat label="Received at Theni" value={kg(po.received_kg)} icon={Truck} tone="good" hint={`${po.loads} posted · ${num(pct, 1)}% of the deal`} />
             <Stat label="Billed weight" value={kg(po.billed_kg)} icon={ReceiptText} hint="Billing is on origin net weight" />
             <Stat label="Shortage" value={kg(po.short_kg)} icon={TrendingDown} tone={Number(po.short_kg) > 0 ? 'warn' : undefined} hint="Origin minus Theni weighbridge" />
           </DetailStats>
@@ -60,9 +79,9 @@ export default function DealDetail() {
             { value: 'activity', label: 'Activity', icon: History, hidden: !seesMoney },
           ]}>
             {tab === 'loads' && <>
-              <Section title="Loads" flush>
-                <Table head={['Load', 'Lorry', 'Bill', 'Bags', 'Origin kg', 'Theni kg', 'Short', ...(seesMoney ? ['Amount'] : []), 'Status']} empty={!po.loads_list.length}>
-                  {po.loads_list.map((l: any) => (
+              {loads.filter((g, index) => index === 0 || g.rows.length).map(({ title, rows }) => <Section key={title} title={title} flush>
+                <Table head={['Load', 'Lorry', 'Bill', 'Bags', 'Origin kg', 'Theni kg', 'Short', ...(seesMoney ? ['Amount'] : []), 'Status']} empty={!rows.length}>
+                  {rows.map((l: any) => (
                     <tr key={l.id} className="hover:bg-muted/40">
                       <td className={td}>{l.load_no}</td>
                       <td className={cn(td, 'font-medium')}><Link className="hover:underline" to={`/purchase/lorries/${l.id}`}>{l.vehicle_no}</Link></td>
@@ -76,7 +95,7 @@ export default function DealDetail() {
                     </tr>
                   ))}
                 </Table>
-              </Section>
+              </Section>)}
               {po.note && <Section title="Note"><p className="whitespace-pre-wrap text-sm">{po.note}</p><p className="mt-1 text-xs text-muted-foreground">Source: {words(po.source)}</p></Section>}
             </>}
             {tab === 'clearance' && <>
@@ -92,20 +111,26 @@ export default function DealDetail() {
                     {Number(cl.data.freight_recovered) > 0 && <div className="flex justify-between"><dt className="text-muted-foreground">Freight recovered</dt><dd className="tabular-nums">− {inr(cl.data.freight_recovered)}</dd></div>}
                     {Number(cl.data.debit_notes) > 0 && <div className="flex justify-between"><dt className="text-muted-foreground">Debit notes (shortage, rate, quality)</dt><dd className="tabular-nums">− {inr(cl.data.debit_notes)}</dd></div>}
                     <div className="flex justify-between border-t pt-2 text-base font-semibold"><dt>Balance payable</dt><dd className="tabular-nums">{inr(cl.data.balance_payable)}</dd></div>
-                    {!cl.data.matches_ledger && <p className="pt-1 text-xs text-muted-foreground">Includes loads not yet posted to books. The party ledger shows only posted vouchers.</p>}
+                    {!cl.data.matches_ledger && <p className="pt-1 text-xs text-muted-foreground">Party Ledger balance across all deals is {inr(cl.data.ledger_balance)}.</p>}
                   </dl>
                 </Section>
               )}
-              {seesMoney && !cl.data && <SectionLoader label="Working out the clearance" />}
+              {seesMoney && Number(cl.data?.pending_loads) > 0 && <Section title="Not yet in the books">
+                <p className="text-sm">{cl.data.pending_loads} pending {cl.data.pending_loads === 1 ? 'lorry' : 'lorries'} · {kg(cl.data.pending_kg)} · {inr(cl.data.pending_amount)}</p>
+              </Section>}
+              {seesMoney && cl.error && <ErrorBox>{cl.error}</ErrorBox>}
+              {seesMoney && cl.loading && !cl.data && <SectionLoader label="Working out the clearance" />}
             </>}
             {tab === 'checklist' && <>
-              <Section title="Permanent checklist" flush>
+              <Section title="Deal terms" flush actions={seesMoney && <Button size="sm" onClick={() => void setTerms()}
+                disabled={saving || !po.checklist.some((c: any) => c.status === 'pending')}><BusyLabel busy={saving}>Confirm all terms</BusyLabel></Button>}>
                 <ol className="divide-y">
-                  {po.checklist.map((c: any, i: number) => (
-                    <li key={c.key} className="flex items-start gap-2.5 px-4 py-2 text-sm">
-                      <span className="mt-0.5 w-4 shrink-0 text-right text-xs tabular-nums text-muted-foreground">{i + 1}</span>
+                  {po.checklist.map((c: any) => (
+                    <li key={c.key} className="flex flex-wrap items-center gap-3 px-4 py-2 text-sm">
                       <span className="min-w-0 flex-1"><span className="font-medium">{c.label}</span>{c.value && <span className="block text-xs text-muted-foreground">{c.value}</span>}</span>
-                      <span className="mt-0.5">{CL_ICON[c.status] ?? CL_ICON.pending}</span>
+                      {seesMoney ? <Choice className="w-36" value={c.status === 'pending' ? '' : c.status} options={TERMS}
+                        ariaLabel={c.label} placeholder={c.status === 'pending' ? 'Pending' : undefined} disabled={saving} onChange={(value) => { if (value) void setTerms(c.key, value) }} />
+                        : <span className="flex items-center gap-1.5">{CL_ICON[c.status] ?? CL_ICON.pending}{TERMS.find((t) => t.value === c.status)?.label ?? 'Pending'}</span>}
                     </li>
                   ))}
                 </ol>
@@ -124,7 +149,7 @@ export default function DealDetail() {
                 </Table>
               </Section>
             )}
-            {tab === 'activity' && <ActivityTab entity="purchase_order" id={po.id}
+            {tab === 'activity' && seesMoney && <ActivityTab entity="purchase_order" id={po.id}
               extra={po.revisions.map((r: any) => ({ at: r.created_at, title: `Changed${r.reason ? ` · ${r.reason}` : ''}` }))} />}
           </RecordTabs>
         </RecordDetailPage>

@@ -1,10 +1,10 @@
-import { useNavigate, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { useState } from 'react'
 import {
   FileText, Printer, Ban, Sparkles, CalendarDays, User, Truck, Waypoints, IndianRupee, Scale, Package, BookOpen, Boxes, History, ShoppingCart, Mail,
 } from 'lucide-react'
-import { api } from '@/lib/api'
+import { api, ApiError } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
 import { date, inr, num, words } from '@/lib/format'
 import { Stat, Section, Table, td, tdNum, Loadable, Pill } from '@/components/page'
@@ -37,10 +37,20 @@ export default function VoucherDetail() {
   const q = useApi<any>(`/vouchers/${id}`)
   const [tab, setTab] = useTab('entries', ['entries', 'items', 'stock', 'activity'] as const)
   const [busy, setBusy] = useState<string | null>(null)
+  const [cancelBlock, setCancelBlock] = useState<{ message: string; link: string } | null>(null)
   const cancel = async () => {
     if (!confirm('Cancel this voucher? It stays in the books marked cancelled, and its entries and stock are reversed. This cannot be undone.')) return
     setBusy('cancel')
-    try { await api(`/vouchers/${id}/cancel`, { method: 'POST', body: {} }); toast.success('Voucher cancelled'); q.reload() } catch (e: any) { toast.error(e.message) } finally { setBusy(null) }
+    setCancelBlock(null)
+    try {
+      await api(`/vouchers/${id}/cancel`, { method: 'POST', body: {} })
+      toast.success('Voucher cancelled')
+      q.reload()
+    } catch (e: any) {
+      const link = e instanceof ApiError ? (e.extra as { link?: string } | undefined)?.link : undefined
+      if (link) setCancelBlock({ message: e.message, link })
+      else toast.error(e.message)
+    } finally { setBusy(null) }
   }
   const email = async () => {
     setBusy('email')
@@ -70,6 +80,10 @@ export default function VoucherDetail() {
               {v.base_type === 'Sales' && v.party_email && v.status === 'active' && <Button variant="outline" onClick={email} disabled={!!busy}><BusyLabel busy={busy === 'email'}><Mail className="h-4 w-4" />Email</BusyLabel></Button>}
               {v.status === 'active' && <Button variant="outline" className="text-destructive" onClick={cancel} disabled={!!busy}><BusyLabel busy={busy === 'cancel'}><Ban className="h-4 w-4" />Cancel</BusyLabel></Button>}
             </>} />
+          {cancelBlock && <Section title="Cancel lorry posting">
+            <p className="text-sm">{cancelBlock.message}</p>
+            <Link className="mt-2 inline-block text-sm font-medium text-primary hover:underline" to={cancelBlock.link}>Open lorry</Link>
+          </Section>}
           <DetailStats>
             <Stat label="Amount" value={inr(dr, 2)} icon={IndianRupee} />
             <Stat label={v.lines.length ? 'Quantity billed' : 'Stock in'} value={kg ? `${num(kg)} kg` : '—'} icon={Scale} />

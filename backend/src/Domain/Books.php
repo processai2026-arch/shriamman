@@ -6,6 +6,7 @@ namespace App\Domain;
 use App\Core\DB;
 use App\Core\HttpError;
 use App\Core\Audit;
+use App\Core\V;
 
 /** Posting into the books: vouchers with balanced entries and stock moves. Callers wrap in DB::tx(). */
 final class Books
@@ -68,10 +69,74 @@ final class Books
         return $id;
     }
 
+    /** Post a voucher from Voucher Entry, reserving a freight booking when it uses freight ledgers. */
+    public static function postManual(array $v, array $entries, array $freight): int
+    {
+        $ids = DB::arr(array_map(fn($e) => (int)$e[0], $entries));
+        $freightLedgers = array_fill_keys(array_column(DB::all("SELECT id FROM ledgers WHERE id = ANY(?::bigint[]) AND name ILIKE '%freight%'", [$ids]), 'id'), true);
+        if (!$freightLedgers) return DB::tx(fn() => self::post($v, $entries));
+        $vehicle = V::vehicle(V::str($freight, 'vehicle_no', false, 20));
+        $lr = V::str($freight, 'lr_no', false, 60);
+        if ($vehicle === null || $lr === null) throw new HttpError('Enter the lorry number and LR number for this freight Voucher', 422);
+
+        $dr = $cr = 0;
+        foreach ($entries as [$ledger, $amount]) {
+            if (!isset($freightLedgers[$ledger])) continue;
+            if ($amount > 0) $dr += $amount;
+            else $cr -= $amount;
+        }
+        return DB::tx(function () use ($v, $entries, $vehicle, $lr, $dr, $cr) {
+            $loads = DB::all("SELECT id, po_id, lr_no FROM loads WHERE vehicle_no = ? AND status <> 'rejected' ORDER BY id DESC", [$vehicle]);
+            $exact = array_values(array_filter($loads, fn($l) => strcasecmp(trim($l['lr_no'] ?? ''), $lr) === 0));
+            $candidates = $exact ?: $loads;
+            $poIds = array_unique(array_column($candidates, 'po_id'));
+            $poId = count($poIds) === 1 ? (int)reset($poIds) : null;
+            $loadId = count($candidates) === 1 ? (int)$candidates[0]['id'] : null;
+            $id = self::post($v, $entries);
+            self::bookFreight($id, $vehicle, $lr, max($dr, $cr), 'mill_cost', $poId, $loadId);
+            return $id;
+        });
+    }
+
+    /** Shared by lorry posting and Voucher Entry. The caller owns the voucher transaction. */
+    public static function bookFreight(int $voucherId, string $vehicle, ?string $lr, float $amount, string $paidBy, ?int $poId, ?int $loadId): void
+    {
+        $lr = $lr === null ? null : strtoupper(trim($lr));
+        $findExisting = fn() => DB::one("SELECT t.name, v.voucher_no FROM freight_bookings f
+            LEFT JOIN vouchers v ON v.id = f.voucher_id LEFT JOIN voucher_types t ON t.id = v.voucher_type_id
+            WHERE f.status = 'active' AND f.vehicle_no = ? AND (upper(trim(f.lr_no)) = ? OR f.po_id = ?)
+            ORDER BY f.id LIMIT 1", [$vehicle, $lr, $poId]);
+        $existing = $findExisting();
+        if (!$existing && DB::one("INSERT INTO freight_bookings (voucher_id, vehicle_no, lr_no, amount, paid_by, po_id, load_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id", [$voucherId, $vehicle, $lr, $amount, $paidBy, $poId, $loadId])) return;
+        $existing ??= $findExisting();
+        $receipt = $lr ? " LR $lr" : '';
+        $where = isset($existing['voucher_no']) ? " in {$existing['name']} {$existing['voucher_no']}" : '';
+        throw new HttpError("Freight for $vehicle$receipt is already booked$where", 409);
+    }
+
+    public static function cancelStandalone(int $voucherId, string $reason): void
+    {
+        DB::tx(function () use ($voucherId, $reason) {
+            $l = DB::one("SELECT l.id, l.vehicle_no, l.status FROM loads l
+                JOIN vouchers v ON v.id = ? AND (v.load_id = l.id OR v.id = l.purchase_voucher_id)
+                JOIN voucher_types t ON t.id = v.voucher_type_id
+                WHERE v.status = 'active' AND (t.base_type = 'Purchase' OR EXISTS (
+                    SELECT 1 FROM tds_entries e WHERE e.voucher_id = v.id
+                ) OR EXISTS (SELECT 1 FROM freight_bookings f WHERE f.voucher_id = v.id))
+                FOR UPDATE OF l", [$voucherId]);
+            if (($l['status'] ?? null) === 'posted') {
+                throw new HttpError("This voucher belongs to lorry {$l['vehicle_no']}: cancel the lorry posting instead", 409,
+                    ['extra' => ['link' => "/purchase/lorries/{$l['id']}"]]);
+            }
+            self::cancel($voucherId, $reason);
+        });
+    }
+
     /** Cancel: stock comes back exactly (moves deleted → balances reversed by trigger), entries kept for history. */
     public static function cancel(int $voucherId, string $reason): void
     {
-        $v = DB::one('SELECT * FROM vouchers WHERE id = ?', [$voucherId]);
+        $v = DB::one('SELECT * FROM vouchers WHERE id = ? FOR UPDATE', [$voucherId]);
         if (!$v || $v['status'] !== 'active') throw new HttpError('Voucher not found or already cancelled', 404);
         $moves = DB::all('SELECT * FROM stock_moves WHERE voucher_id = ?', [$voucherId]);
         DB::exec('DELETE FROM stock_moves WHERE voucher_id = ?', [$voucherId]);

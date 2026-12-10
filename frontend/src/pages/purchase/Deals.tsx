@@ -36,7 +36,9 @@ export default function Deals() {
     { key: 'party', label: 'Party', sortKey: 'party', render: (r) => <StackedCell primary={r.party} secondary={r.broker ? `Broker ${r.broker}` : undefined} /> },
     { key: 'item', label: 'Item', render: (r) => r.item },
     { key: 'qty', label: 'Ordered', sortKey: 'qty', align: 'right', render: (r) => tonnes(r.qty_kg) },
-    { key: 'received', label: 'Received', sortKey: 'received', align: 'right', render: (r) => <StackedCell primary={tonnes(r.received_kg)} secondary={`${r.loads} loads`} /> },
+    { key: 'received', label: 'Received', sortKey: 'received', align: 'right', render: (r) => <StackedCell primary={tonnes(r.received_kg)} secondary={`${r.loads} posted`} /> },
+    { key: 'pending', label: 'Pending', align: 'right', render: (r) => Number(r.pending_loads) > 0
+      ? <StackedCell primary={tonnes(r.pending_kg)} secondary={`${r.pending_loads} ${Number(r.pending_loads) === 1 ? 'lorry' : 'lorries'}`} /> : '—' },
     { key: 'short', label: 'Short', align: 'right', render: (r) => (Number(r.short_kg) > 0 ? `${Number(r.short_kg)} kg` : '—') },
     ...(seesMoney ? [
       { key: 'rate', label: 'Rate / kg', align: 'right', render: (r: any) => <StackedCell primary={`₹${Number(r.rate_per_kg).toFixed(2)}`} secondary={r.rate_unit !== 'kg' ? `₹${r.rate_input}/${r.rate_unit}` : undefined} /> },
@@ -48,7 +50,7 @@ export default function Deals() {
 
   return (
     <Page>
-      <PageHeader title="Purchase deals" sub="Every deal gets a Ref number and the 12-point checklist. New lorries fill the oldest open deal of that party first."
+      <PageHeader title="Purchase deals" sub="Track posted and pending lorries by deal."
         ask="Show open deals and what is pending on each"
         actions={seesMoney && <Button onClick={() => nav('/purchase/deals/new')}><Plus className="h-4 w-4" />New deal <kbd className="ml-1 rounded bg-white/20 px-1 text-[10px]">F9</kbd></Button>} />
       {q.error ? <ErrorBox>{q.error}</ErrorBox> : (

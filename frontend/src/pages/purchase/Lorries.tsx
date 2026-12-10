@@ -1,7 +1,14 @@
 import { User } from 'lucide-react'
+import { useState } from 'react'
+import { Link } from 'react-router-dom'
+import { toast } from 'sonner'
+import { api, fileUrl } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
-import { dateTime, num } from '@/lib/format'
-import { Page, PageHeader, Pill, ErrorBox } from '@/components/page'
+import { dateTime, num, words } from '@/lib/format'
+import { Choice, Page, PageHeader, Pill, ErrorBox, Section, Table, td } from '@/components/page'
+import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { BusyLabel } from '@/components/ui/loader'
 import { ListShell, type Column } from '@/components/shared/ListShell'
 import { ListTabs } from '@/components/shared/ListTabs'
 import { StackedCell } from '@/components/shared/StackedCell'
@@ -12,6 +19,30 @@ const TABS = [['', 'All'], ['needs_you', 'Needs you'], ['reading', 'Reading'], [
 
 export default function Lorries() {
   const q = useApi<any[]>('/purchase/lorries')
+  const waiting = useApi<any[]>('/documents/unmatched')
+  const [document, setDocument] = useState<any>(null)
+  const [dealId, setDealId] = useState('')
+  const [loadId, setLoadId] = useState('')
+  const [busy, setBusy] = useState(false)
+  const deals = useApi<any[]>(document ? '/purchase/deals' : null)
+  const deal = useApi<any>(document && dealId ? `/purchase/deals/${dealId}` : null)
+  const loadOptions = String(deal.data?.id) === dealId
+    ? deal.data.loads_list.filter((l: any) => ['arriving', 'reading', 'needs_you', 'accepted'].includes(l.status))
+      .map((l: any) => ({ value: String(l.id), label: `${l.vehicle_no} · Load ${l.load_no}${l.bill_no ? ` · Bill ${l.bill_no}` : ''}` }))
+    : []
+  const canCreate = document?.vehicle_no && ['open', 'draft'].includes(deal.data?.status) && String(deal.data?.id) === dealId
+  const assign = async () => {
+    if (!dealId || (!canCreate && !loadId)) return
+    setBusy(true)
+    try {
+      const result = await api<{ load_id: number }>(`/documents/${document.id}/assign`, { body: {
+        po_id: Number(dealId), ...(loadId ? { load_id: Number(loadId) } : {}),
+      } })
+      toast.success('Document assigned', { description: <Link to={`/purchase/lorries/${result.load_id}`} className="text-primary underline">Open lorry</Link> })
+      setDocument(null)
+      await Promise.all([waiting.reload(), q.reload()])
+    } catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
+  }
   const rows = q.data ?? []
   const list = useClientList(rows, {
     loading: q.loading && !q.data,
@@ -50,6 +81,33 @@ export default function Lorries() {
             rowHref={(l) => `/purchase/lorries/${l.id}`} empty="No lorries yet" />
         </div>
       )}
+      <Section title="Documents waiting for a lorry" flush>
+        {waiting.error ? <ErrorBox>{waiting.error}</ErrorBox> : <Table head={['Document', 'Lorry number', 'Why it is waiting', '']} empty={!waiting.loading && !waiting.data?.length}>
+          {(waiting.data ?? []).map((d) => <tr key={d.id}>
+            <td className={td}><a href={fileUrl(d.id)} target="_blank" rel="noreferrer" className="font-medium text-primary hover:underline">{d.original_name || words(d.doc_type)}</a>
+              {d.page_no && <span className="ml-2 text-xs text-muted-foreground">Page {d.page_no}</span>}</td>
+            <td className={td}>{d.vehicle_no || 'Unread'}</td>
+            <td className={td}>{d.match_reason}</td>
+            <td className={td}><Button variant="outline" size="sm" onClick={() => { setDocument(d); setDealId(d.po_id ? String(d.po_id) : ''); setLoadId('') }}>Assign</Button></td>
+          </tr>)}
+        </Table>}
+      </Section>
+      <Dialog open={!!document} onOpenChange={(open) => { if (!open && !busy) setDocument(null) }}>
+        <DialogContent>
+          <DialogHeader><DialogTitle>Assign document to a lorry</DialogTitle></DialogHeader>
+          {document && <p className="text-sm text-muted-foreground">{document.match_reason}</p>}
+          {(deals.error || deal.error) && <ErrorBox>{deals.error || deal.error}</ErrorBox>}
+          <Choice ariaLabel="Purchase deal" value={dealId} placeholder="Choose a deal" disabled={busy || deals.loading}
+            options={(deals.data ?? []).filter((d) => !['cancelled', 'settled'].includes(d.status))
+              .map((d) => ({ value: d.id, label: `Ref ${d.ref_no} · ${d.party}`, hint: d.item }))}
+            onChange={(value) => { setDealId(value); setLoadId('') }} />
+          {dealId && <Choice ariaLabel="Lorry" value={loadId} placeholder={canCreate ? `New lorry · ${document.vehicle_no}` : 'Choose an existing lorry'}
+            options={loadOptions} disabled={busy || deal.loading} onChange={setLoadId} />}
+          <div className="flex justify-end">
+            <Button disabled={busy || !dealId || (!canCreate && !loadId)} onClick={() => void assign()}><BusyLabel busy={busy}>Assign document</BusyLabel></Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </Page>
   )
 }
