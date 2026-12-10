@@ -173,7 +173,7 @@ if [ ! -f $VH/$DOM-ssl.conf ]; then
     Header always set X-Content-Type-Options "nosniff"
     Header always set Referrer-Policy "same-origin"
     Header always set Permissions-Policy "camera=(self), microphone=(self), geolocation=()"
-    Header always set Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+    Header always set Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' wss://generativelanguage.googleapis.com; worker-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
     <LocationMatch "^/(index\.html|sw\.js|manifest\.webmanifest)?$">
         Header set Cache-Control "no-cache"
     </LocationMatch>
@@ -192,6 +192,7 @@ APACHE
   systemctl reload apache2
 else
   sed -i -E '/^[[:space:]]*(LimitRequestBody|ProxyTimeout)[[:space:]]/d; /<VirtualHost \*:443>/a\    LimitRequestBody 115343360\n    ProxyTimeout 300' "$VH/$DOM-ssl.conf"
+  sed -i -E "/Content-Security-Policy/s|connect-src 'self';|connect-src 'self' wss://generativelanguage.googleapis.com;|" "$VH/$DOM-ssl.conf"
   apache2ctl configtest
   systemctl reload apache2
 fi

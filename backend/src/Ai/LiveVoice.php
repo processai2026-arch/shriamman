@@ -1,0 +1,313 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Ai;
+
+use App\Ai\Providers\GeminiLive;
+use App\Core\Audit;
+use App\Core\Auth;
+use App\Core\DB;
+use App\Core\HttpError;
+use App\Core\V;
+
+final class LiveVoice
+{
+    private const PRICES = ['in_usd', 'out_usd', 'audio_in_usd', 'audio_out_usd'];
+
+    public static function enabled(): bool
+    {
+        return DB::value("SELECT value FROM rules WHERE key = 'live_voice_enabled'") === 'true';
+    }
+
+    public static function models(?string $provider = null): array
+    {
+        $models = [];
+        $checked = false;
+        $error = null;
+        foreach (DB::all("SELECT id, key AS provider_key, label, api_keys_enc FROM ai_providers WHERE kind = 'gemini' AND is_active ORDER BY id") as $p) {
+            if ($provider !== null && $p['provider_key'] !== $provider) continue;
+            foreach (ModelRouter::keys($p) as $key) {
+                try {
+                    $available = GeminiLive::models($key);
+                    foreach ($available as $m) $models[] = $m + ['provider' => $p['provider_key'], 'provider_label' => $p['label']];
+                    $checked = true;
+                    break;
+                } catch (HttpError $e) {
+                    $error = $e;
+                }
+            }
+        }
+        if (!$checked) throw $error ?? new HttpError('Connect a Google Gemini key in AI settings first.', 422);
+        return $models;
+    }
+
+    public static function saveSettings(array $in): array
+    {
+        if (!is_bool($in['enabled'] ?? null)) throw new HttpError('Choose On or Off for Live voice.', 422);
+        $enabled = $in['enabled'];
+        $changeModel = array_key_exists('model', $in);
+        $choice = null;
+        if ($changeModel && $in['model'] !== null) {
+            if (!is_array($in['model'])) throw new HttpError('Choose a Gemini Live voice model.', 422);
+            $provider = V::str($in['model'], 'provider', true, 60);
+            $modelId = V::str($in['model'], 'model_id', true, 120);
+            foreach (self::models($provider) as $m) if ($m['model_id'] === $modelId) { $choice = $m; break; }
+            if (!$choice) throw new HttpError('Choose a model that supports Live voice for this Gemini key.', 422);
+        }
+        return DB::tx(function () use ($enabled, $changeModel, $choice) {
+            $ids = DB::value("SELECT model_ids FROM ai_routes WHERE task = 'voice_live' FOR UPDATE");
+            $before = ['enabled' => self::enabled(), 'model_id' => (int)(DB::arrOut($ids)[0] ?? 0) ?: null];
+            $id = $before['model_id'];
+            if ($changeModel) {
+                $id = $choice ? (int)DB::value("INSERT INTO ai_models (provider_id, model_id, label, context_tokens, audio, tools, is_free_tier)
+                    SELECT id, ?, ?, ?, true, true, (key = 'gemini') FROM ai_providers WHERE key = ?
+                    ON CONFLICT (provider_id, model_id) DO UPDATE SET audio = true, tools = true, is_active = true RETURNING id",
+                    [$choice['model_id'], $choice['label'], $choice['context_tokens'], $choice['provider']]) : null;
+                DB::exec("UPDATE ai_routes SET model_ids = ?, updated_at = now() WHERE task = 'voice_live'", [DB::arr($id ? [$id] : [])]);
+            }
+            DB::exec("UPDATE rules SET value = ?, updated_by = ?, updated_at = now() WHERE key = 'live_voice_enabled'", [json_encode($enabled), Auth::id()]);
+            $after = ['enabled' => $enabled, 'model_id' => $id];
+            Audit::log('set_live_voice', 'ai_route', null, $before, $after);
+            return $after;
+        });
+    }
+
+    public static function savePrices(int $id, array $in): array
+    {
+        $prices = [];
+        foreach (self::PRICES as $field) {
+            $price = $in[$field] ?? null;
+            if (!is_numeric($price) || (float)$price < 0 || (float)$price > 999999.9999) {
+                throw new HttpError('Enter a valid price for each token type.', 422);
+            }
+            $prices[$field] = round((float)$price, 4);
+        }
+        return DB::tx(function () use ($id, $prices) {
+            $model = DB::one("SELECT m.* FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id
+                WHERE m.id = ? AND m.audio AND p.kind = 'gemini' FOR UPDATE OF m", [$id]);
+            if (!$model) throw new HttpError('Pick a Gemini audio model to set its prices.', 404);
+            DB::update('ai_models', $id, $prices);
+            Audit::log('set_prices', 'ai_model', $id, array_intersect_key($model, $prices), $prices);
+            return $prices;
+        });
+    }
+
+    public static function start(array $in): array
+    {
+        if (!self::enabled()) throw new HttpError('Live voice is off. Ask the owner to turn it on in Settings under AI assistant.', 422);
+        $wallet = Wallet::state();
+        if ($wallet['available_inr'] <= 0) throw new HttpError('The AI wallet is empty. Top up to start Live voice.', 402);
+        if ($wallet['available_inr'] < (float)$wallet['low_alert_inr']) throw new HttpError('The AI wallet is below its low balance limit. Top up to start Live voice.', 402);
+        $m = ModelRouter::liveModel() ?? throw new HttpError('Choose a Gemini Live voice model in Settings under AI assistant.', 422);
+        $keys = ModelRouter::keys($m);
+        if (!$keys) throw new HttpError('Connect the Gemini key for the selected Live voice model in AI settings.', 422);
+
+        $sessionId = self::sessionId($in) ?? DB::value('SELECT gen_random_uuid()');
+        $uid = Auth::id();
+        $cid = V::int($in, 'conversation_id', false);
+        $conv = $cid ? DB::one('SELECT * FROM ai_conversations WHERE id = ? AND user_id = ? AND NOT archived', [$cid, $uid]) : null;
+        if ($cid && !$conv) throw new HttpError('Open one of your own chats or start a new chat to use Live voice.', 404);
+        $mode = $conv['approval_mode'] ?? V::oneOf($in, 'approval_mode', ['auto', 'manual'], 'manual');
+        $now = time();
+        $token = null;
+        $error = null;
+        foreach ($keys as $key) {
+            try {
+                $token = GeminiLive::mint($key, $m['model_id'], Agent::liveInstruction($mode), Agent::tools(), $now);
+                break;
+            } catch (HttpError $e) {
+                $error = $e;
+            }
+        }
+        if (!$token) throw $error ?? new HttpError('Check the Gemini connection in AI settings.', 502);
+
+        return DB::tx(function () use ($sessionId, $cid, $uid, $m, $mode, $now, $token) {
+            if ($cid) {
+                if (!DB::exec("UPDATE ai_conversations SET channel = 'voice', updated_at = now() WHERE id = ? AND user_id = ? AND NOT archived", [$cid, $uid])) {
+                    throw new HttpError('Open a chat before starting Live voice.', 404);
+                }
+            } else {
+                $cid = DB::insert('ai_conversations', ['user_id' => $uid, 'title' => 'Live voice', 'channel' => 'voice', 'approval_mode' => $mode]);
+            }
+            $prices = array_intersect_key($m, array_flip([...self::PRICES, 'cache_read_usd', 'cache_write_usd', 'label']));
+            DB::insert('ai_live_sessions', ['id' => $sessionId, 'conversation_id' => $cid, 'model_id' => $m['id'], 'user_role' => Auth::user()['role'],
+                'prices' => $prices, 'expires_at' => date('c', $now + 900)], false);
+            Audit::log('live_start', 'ai_conversation', $cid, null, ['model_id' => (int)$m['id'], 'approval_mode' => $mode], 'agent');
+            return ['token' => $token, 'model' => 'models/' . $m['model_id'], 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL];
+        });
+    }
+
+    public static function tool(array $in): array
+    {
+        $id = self::eventId($in, 'id');
+        $name = V::str($in, 'name', true, 60);
+        $schema = array_column(Agent::tools(), 'schema', 'name')[$name] ?? throw new HttpError('Ask for an available agent action.', 422);
+        $args = $in['args'] ?? [];
+        if (strlen(json_encode($args, JSON_THROW_ON_ERROR)) > 32000 || !self::matches($args, $schema)) {
+            throw new HttpError('Ask again with the details needed for this action.', 422);
+        }
+        return DB::tx(function () use ($in, $id, $name, $args) {
+            $s = self::lock($in);
+            if ($s['ended_at'] || strtotime($s['expires_at']) <= time() || !self::enabled()) {
+                throw new HttpError('Live voice has ended. Start a new session or use chat.', 410);
+            }
+            if ($s['user_role'] !== Auth::user()['role']) throw new HttpError('Your access changed. Start a new Live voice session.', 403);
+            $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
+            if (isset($calls[$id])) {
+                if ($calls[$id]['name'] !== $name || $calls[$id]['args'] != $args) throw new HttpError('Ask again to start a new action.', 409);
+                return $calls[$id]['response'];
+            }
+            $cid = (int)$s['conversation_id'];
+            // Both conversation approval modes use the chat proposal path. Voice never calls Agent::execute.
+            if ($name === 'draft_purchase_order') $args['source'] = 'voice';
+            [$result, $card, $action] = Agent::runTool($name, $args, $cid);
+            if ($action) $result['confirmation_required'] = true;
+            $response = ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $card];
+            $calls[$id] = ['name' => $name, 'args' => $in['args'] ?? [], 'response' => $response];
+            DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
+            return $response;
+        });
+    }
+
+    public static function end(array $in): array
+    {
+        $transcript = $in['transcript'] ?? null;
+        if (!is_array($transcript) || !array_is_list($transcript) || strlen(json_encode($transcript, JSON_THROW_ON_ERROR)) > 1_000_000) {
+            throw new HttpError('The Live voice transcript could not be read. Try saving it again.', 422);
+        }
+        return DB::tx(function () use ($in, $transcript) {
+            $s = self::lock($in);
+            if ($s['ended_at']) return ['ok' => true];
+            $cid = (int)$s['conversation_id'];
+            $masker = new Masker($cid);
+            $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
+            $title = null;
+            $shown = [];
+            foreach ($transcript as $entry) {
+                $role = $entry['role'] ?? null;
+                if ($role === 'tool') {
+                    $id = self::eventId($entry, 'id');
+                    if (isset($shown[$id])) continue;
+                    $shown[$id] = true;
+                    if (isset($calls[$id])) {
+                        self::saveTool($cid, $id, $calls[$id], $masker);
+                        unset($calls[$id]);
+                    } elseif (is_string($entry['name'] ?? null) && in_array($entry['name'], array_column(Agent::tools(), 'name'), true)) {
+                        $args = is_array($entry['args'] ?? null) ? $entry['args'] : [];
+                        DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'tool',
+                            'content' => json_encode(['id' => $id, 'name' => $entry['name'], 'args' => $args, 'completed' => false], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)]);
+                        DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'assistant',
+                            'steps' => [['kind' => 'tool', 'label' => 'A Live voice request did not complete']]]);
+                    }
+                    continue;
+                }
+                if (!in_array($role, ['user', 'assistant'], true) || !is_string($entry['text'] ?? null)) {
+                    throw new HttpError('The Live voice transcript could not be read. Try saving it again.', 422);
+                }
+                $text = trim($entry['text']);
+                if ($text === '') continue;
+                DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => $role, 'content' => $text, 'masked_content' => $masker->mask($text)]);
+                if ($role === 'user') $title ??= mb_substr($text, 0, 60);
+            }
+            // Keep tool cards that arrived after the browser started stopping the session.
+            foreach ($calls as $id => $call) self::saveTool($cid, (string)$id, $call, $masker);
+            DB::exec("UPDATE ai_live_sessions SET ended_at = now(), tool_calls = '{}' WHERE id = ?", [$s['id']]);
+            DB::exec("UPDATE ai_conversations SET updated_at = now(), title = CASE WHEN title = 'Live voice' THEN COALESCE(?, title) ELSE title END WHERE id = ?", [$title, $cid]);
+            return ['ok' => true];
+        });
+    }
+
+    public static function usage(array $in): array
+    {
+        $reportId = self::eventId($in, 'report_id');
+        $metadata = $in['usageMetadata'] ?? null;
+        if (!is_array($metadata)) throw new HttpError('Live voice usage could not be read.', 422);
+        $usage = self::tokenUsage($metadata);
+        return DB::tx(function () use ($in, $reportId, $usage) {
+            $s = self::lock($in);
+            $previous = DB::one('SELECT charge_inr FROM ai_model_calls WHERE live_session_id = ? AND live_report_id = ?', [$s['id'], $reportId]);
+            if ($previous) return ['charge_inr' => (float)$previous['charge_inr'], 'can_continue' => Wallet::canSpend()];
+            $prices = json_decode($s['prices'], true, flags: JSON_THROW_ON_ERROR);
+            $cost = Wallet::costUsd($prices, $usage);
+            $call = DB::insert('ai_model_calls', ['task' => 'voice_live', 'model_id' => $s['model_id'], 'conversation_id' => $s['conversation_id'],
+                'user_id' => Auth::id(), 'input_tokens' => $usage['in'], 'output_tokens' => $usage['out'],
+                'audio_input_tokens' => $usage['audio_in'], 'audio_output_tokens' => $usage['audio_out'], 'cache_read_tokens' => $usage['cache_read'],
+                'cost_usd' => $cost, 'ok' => true, 'live_session_id' => $s['id'], 'live_report_id' => $reportId]);
+            $charge = Wallet::charge($call, $cost, 'Live voice - ' . $prices['label']);
+            return ['charge_inr' => $charge, 'can_continue' => Wallet::canSpend()];
+        });
+    }
+
+    private static function lock(array $in): array
+    {
+        $id = self::sessionId($in);
+        return DB::one('SELECT s.* FROM ai_live_sessions s JOIN ai_conversations c ON c.id = s.conversation_id
+            WHERE c.id = ? AND c.user_id = ?' . ($id ? ' AND s.id = ?' : '') . ' ORDER BY s.started_at DESC LIMIT 1 FOR UPDATE OF s, c',
+            [V::int($in, 'conversation_id'), Auth::id(), ...($id ? [$id] : [])])
+            ?? throw new HttpError('This Live voice session is unavailable. Start a new session.', 404);
+    }
+
+    private static function sessionId(array $in): ?string
+    {
+        $id = $in['session_id'] ?? null;
+        if ($id === null) return null;
+        if (!is_string($id) || !preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iD', $id)) {
+            throw new HttpError('Start a Live voice session first.', 422);
+        }
+        return $id;
+    }
+
+    private static function eventId(array $in, string $field): string
+    {
+        $id = $in[$field] ?? '';
+        if (!is_string($id) || !preg_match('/^[\w.:-]{1,128}$/D', $id)) throw new HttpError('This Live voice event could not be read.', 422);
+        return $id;
+    }
+
+    private static function matches(mixed $value, array $schema): bool
+    {
+        if (isset($schema['enum']) && !in_array($value, $schema['enum'], true)) return false;
+        if ($schema['type'] === 'object') {
+            if (!is_array($value) || array_diff($schema['required'] ?? [], array_keys($value))) return false;
+            foreach ($value as $key => $item) if (!isset($schema['properties'][$key]) || !self::matches($item, $schema['properties'][$key])) return false;
+            return true;
+        }
+        return match ($schema['type']) {
+            'string' => is_string($value),
+            'integer' => is_int($value),
+            'number' => is_int($value) || is_float($value),
+            default => false,
+        };
+    }
+
+    private static function saveTool(int $cid, string $id, array $call, Masker $masker): void
+    {
+        DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'tool',
+            'content' => json_encode(['id' => $id, 'name' => $call['name'], 'args' => $call['args'], 'result' => $call['response']['result']], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)]);
+        $step = Agent::stepLabel($call['name'], $call['args']);
+        DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'assistant', 'steps' => [['kind' => 'tool', 'label' => $step]],
+            'cards' => $call['response']['card'] ? [$call['response']['card']] : null, 'masked_content' => $masker->mask($step)]);
+    }
+
+    private static function tokenUsage(array $u): array
+    {
+        $count = static function (mixed $n): int {
+            if (!is_int($n) || $n < 0 || $n > 10_000_000) throw new HttpError('Live voice token counts could not be read.', 422);
+            return $n;
+        };
+        $audio = static function (mixed $details) use ($count): int {
+            if (!is_array($details)) throw new HttpError('Live voice token details could not be read.', 422);
+            $total = 0;
+            foreach ($details as $d) if (($d['modality'] ?? '') === 'AUDIO') $total += $count($d['tokenCount'] ?? 0);
+            return $total;
+        };
+        $prompt = $count($u['promptTokenCount'] ?? 0) + $count($u['toolUsePromptTokenCount'] ?? 0);
+        $response = $count($u['responseTokenCount'] ?? $u['candidatesTokenCount'] ?? 0);
+        $cached = min($prompt, $count($u['cachedContentTokenCount'] ?? 0));
+        $audioIn = $audio($u['promptTokensDetails'] ?? []) + $audio($u['toolUsePromptTokensDetails'] ?? []) - $audio($u['cacheTokensDetails'] ?? []);
+        return ['in' => $prompt - $cached, 'out' => $response + $count($u['thoughtsTokenCount'] ?? 0),
+            'audio_in' => min($prompt - $cached, max(0, $audioIn)),
+            'audio_out' => min($response, $audio($u['responseTokensDetails'] ?? $u['candidatesTokensDetails'] ?? [])),
+            'cache_read' => $cached, 'cache_write' => 0];
+    }
+}

@@ -1,0 +1,78 @@
+// The browser renders at its device rate. Gemini takes 16 kHz PCM and returns 24 kHz PCM.
+class VoiceCapture extends AudioWorkletProcessor {
+  inputPerSample = sampleRate / 16000
+  remaining = this.inputPerSample
+  sum = 0
+  chunk = new ArrayBuffer(640)
+  pcm = new DataView(this.chunk)
+  position = 0
+  energy = 0
+
+  process(inputs) {
+    const channel = inputs[0]?.[0]
+    if (!channel) return true
+    for (const input of channel) {
+      // Average fractional input frames so downsampling works at both 44.1 and 48 kHz.
+      let left = 1
+      while (left > 0) {
+        const weight = Math.min(left, this.remaining)
+        this.sum += input * weight
+        this.remaining -= weight
+        left -= weight
+        if (this.remaining > 1e-8) continue
+        const sample = Math.max(-1, Math.min(1, this.sum / this.inputPerSample))
+        this.pcm.setInt16(this.position * 2, Math.round(sample * (sample < 0 ? 32768 : 32767)), true)
+        this.energy += sample * sample
+        this.position++
+        this.remaining = this.inputPerSample
+        this.sum = 0
+        if (this.position === 320) {
+          this.port.postMessage({ pcm: this.chunk, level: Math.sqrt(this.energy / this.position) }, [this.chunk])
+          this.chunk = new ArrayBuffer(640)
+          this.pcm = new DataView(this.chunk)
+          this.position = 0
+          this.energy = 0
+        }
+      }
+    }
+    return true
+  }
+}
+
+class VoicePlayback extends AudioWorkletProcessor {
+  queue = []
+  position = 0
+  step = 24000 / sampleRate
+
+  constructor() {
+    super()
+    this.port.onmessage = ({ data }) => {
+      if (data === 'clear') {
+        this.queue = []
+        this.position = 0
+      } else if (data.byteLength >= 2) {
+        this.queue.push(new DataView(data, 0, data.byteLength - data.byteLength % 2))
+      }
+    }
+  }
+
+  process(_, outputs) {
+    const output = outputs[0][0]
+    for (let i = 0; i < output.length && this.queue.length; i++) {
+      const current = this.queue[0]
+      const index = Math.floor(this.position) * 2
+      const a = current.getInt16(index, true)
+      const b = index + 2 < current.byteLength ? current.getInt16(index + 2, true) : this.queue[1]?.getInt16(0, true) ?? a
+      output[i] = (a + (b - a) * (this.position % 1)) / 32768
+      this.position += this.step
+      while (this.queue.length && this.position * 2 >= this.queue[0].byteLength) {
+        this.position -= this.queue.shift().byteLength / 2
+      }
+      if (!this.queue.length) this.position = 0
+    }
+    return true
+  }
+}
+
+registerProcessor('voice-capture', VoiceCapture)
+registerProcessor('voice-playback', VoicePlayback)
