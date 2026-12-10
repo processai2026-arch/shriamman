@@ -681,3 +681,16 @@ fresh database. To use them: Kynetropo enters the Razorpay keys and sets the web
 owner creates and gets approved a WhatsApp template with two body variables (title, text) and enters the Meta
 phone number ID and token.
 
+## V. Live voice agent (brief J, deployed as `e207f65` at about 22:31 IST, 10 Dec 2026)
+
+- **Talk** in the Agent panel opens a Gemini Live session over one streaming WebSocket (native audio both ways,
+  captions, tool calls). Model is chosen in Settings → AI assistant → Live voice from the models the Gemini key
+  lists (`bidiGenerateContent`); `gemini-4-live` is suggested by default (owner's choice).
+- The server mints a one-use ephemeral token locked to the model, audio, transcription, instruction and tools; the
+  API key never reaches the browser. Tools run through `Agent::runTool` with the user's role; anything that changes
+  the books is a card confirmed on screen.
+- Live voice is Off by default; 15-minute sessions; usage debited from the AI wallet; transcript saved in chat history.
+- Migration 021. Server: amman SSL vhost CSP now allows `connect-src wss://generativelanguage.googleapis.com`
+  (backup `/root/amman-ssl.conf.bak-*`); pre-deploy DB dump `backups/pre-voice-db-*.dump`.
+- All 54 scenarios pass (A–F, H, I, J). Not yet tried with a real Gemini key and a real voice session.
+
