@@ -10,6 +10,8 @@ import { api, fileUrl } from '@/lib/api'
 import { ago, inr, words } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useAuth } from '@/contexts/Auth'
+import { useAudioRecorder } from '@/hooks/useAudioRecorder'
+import { AUDIO_FILES, DOCUMENT_FILES, DocumentUploadDialog, isAudioFile, uploadDocument, type Attachment } from '@/components/DocumentUploadDialog'
 import { SectionLoader } from '@/components/ui/loader'
 import { ActivityLoader, activityPlan, type Activity } from './ActivityLoader'
 import { AgentCard, type Card, type CardActions } from './Cards'
@@ -74,6 +76,7 @@ function Steps({ steps }: { steps: Step[] }) {
 
 // ── Side tabs ────────────────────────────────────────────────────────────────
 function FilesTab({ onAsk }: { onAsk: (t: string) => void }) {
+  const { seesMoney } = useAuth()
   const [rows, setRows] = useState<any[] | null>(null)
   useEffect(() => { api<any[]>('/documents').then(setRows).catch(() => setRows([])) }, [])
   if (!rows) return <SectionLoader label="Loading files" />
@@ -87,6 +90,8 @@ function FilesTab({ onAsk }: { onAsk: (t: string) => void }) {
             <a href={fileUrl(d.id)} target="_blank" rel="noreferrer" className="block truncate text-[13px] font-medium hover:underline">{words(d.doc_type)}</a>
             <span className="block truncate text-[11px] text-muted-foreground">{d.vehicle_no ? `${d.vehicle_no} · ` : ''}{d.ref_no ? `Ref ${d.ref_no} · ` : ''}{d.status} · {ago(d.created_at)}</span>
           </span>
+          {seesMoney && (d.doc_type === 'purchase_register' || d.upload_category === 'purchase_register') && <Link to={`/purchase/deals/capture/register?document=${d.id}`}
+            className="text-xs text-primary hover:underline">Review register</Link>}
           {d.vehicle_no && <button className="text-[11px] font-medium text-primary hover:underline" onClick={() => onAsk(`Check lorry ${d.vehicle_no}`)}>Ask</button>}
         </li>
       ))}
@@ -133,7 +138,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull }: { open: boolea
   const [msgs, setMsgs] = useState<Msg[]>([])
   const [loadingConv, setLoadingConv] = useState(false)
   const [text, setText] = useState('')
-  const [files, setFiles] = useState<File[]>([])
+  const [files, setFiles] = useState<Attachment[]>([])
+  const [chooseFiles, setChooseFiles] = useState(false)
   const [pending, setPending] = useState<Activity[] | null>(null)
   const [phase, setPhase] = useState(0)
   const [approval, setApproval] = useState<'manual' | 'auto'>('manual')
@@ -142,12 +148,9 @@ export function AgentPanel({ open, onClose, full, onToggleFull }: { open: boolea
   const [wallet, setWallet] = useState<number | null>(null)
   const [pickMany, setPickMany] = useState(false)
   const [picked, setPicked] = useState<string[]>([])
-  const [listening, setListening] = useState(false)
   const [approvalCount, setApprovalCount] = useState<number | null>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
-  const fileRef = useRef<HTMLInputElement>(null)
-  const recRef = useRef<any>(null)
 
   const loadConvs = useCallback(() => api<Conv[]>('/agent/conversations').then(setConvs).catch(() => {}), [])
   useEffect(() => { if (open) { void loadConvs(); if (isOwner) api<any>('/wallet').then((w) => setWallet(w.available_inr)).catch(() => {}) ; api<any>('/exceptions').then((r) => setApprovalCount(r.count)).catch(() => {}) } }, [open, loadConvs, isOwner])
@@ -180,27 +183,29 @@ export function AgentPanel({ open, onClose, full, onToggleFull }: { open: boolea
   useEffect(() => { if (cid) localStorage.setItem('amman_ai_conv', String(cid)) }, [cid])
   const newChat = () => { localStorage.removeItem('amman_ai_conv'); setCid(null); setMsgs([]); setView('chat'); setCtx({ tokens: 0, window: 1_000_000 }); setTimeout(() => inputRef.current?.focus(), 50) }
 
-  const send = useCallback(async (raw?: string) => {
+  const send = useCallback(async (raw?: string, recorded?: File) => {
     const body = (raw ?? text).trim()
-    if ((!body && !files.length) || pending) return
-    const sending = files
+    const sending = recorded ? [...files, { file: recorded }] : files
+    if ((!body && !sending.length) || pending) return
     setText(''); setFiles([]); setPicked([]); setPickMany(false); setView('chat')
-    setMsgs((m) => [...m, { role: 'user', at: new Date().toISOString(), content: body || (sending.every((f) => f.type.startsWith('audio/')) ? 'Voice note' : 'Read these documents'), files: sending.map((f) => f.name) }])
-    const hasAudio = sending.some((f) => f.type.startsWith('audio/') || /\.(ogg|opus|m4a|mp3|wav|webm)$/i.test(f.name))
+    setMsgs((m) => [...m, { role: 'user', at: new Date().toISOString(), content: body || (sending.every(({ file }) => isAudioFile(file)) ? 'Voice note' : 'Read these documents'), files: sending.map(({ file }) => file.name) }])
+    const hasAudio = sending.some(({ file }) => isAudioFile(file))
     setPending(hasAudio ? ['listening', 'thinking', 'writing'] : activityPlan(body, sending.length > 0))
     try {
       const ids: number[] = []
       const heard: string[] = []
-      for (const f of sending) {
-        const fd = new FormData(); fd.append('file', f); fd.append('source', 'agent')
-        const d = await api<any>('/documents', { form: fd })
-        ids.push(d.id)
-        if (d.doc_type === 'voice_note') {
-          if (d.fields?.transcript) heard.push(`Voice note (${f.name}):\n${d.fields.transcript}${d.fields.deal ? `\nDeal heard: ${d.fields.deal}` : ''}`)
+      for (const attachment of sending) {
+        const d = await uploadDocument(attachment, { source: 'agent' })
+        if (d.status !== 'read' || d.error) {
+          setMsgs((m) => [...m, { role: 'assistant', content: d.error ?? 'The file was stored on the server.' }])
           continue
         }
-        if (d.status !== 'read') { try { await api(`/documents/${d.id}/read`, { method: 'POST' }) } catch { /* reading reported by the agent */ } }
+        ids.push(d.id)
+        if (d.doc_type === 'voice_note') {
+          if (d.fields?.transcript) heard.push(`Voice note (${attachment.file.name}):\n${d.fields.transcript}${d.fields.deal ? `\nDeal heard: ${d.fields.deal}` : ''}`)
+        }
       }
+      if (!body && !ids.length) return
       if (heard.length) setMsgs((m) => [...m, { role: 'assistant', content: heard.join('\n\n'), cards: [{ type: 'notice', text: 'Transcribed. Working on it now.' }] }])
       const screen = location.pathname
       const fallback = heard.length ? 'Here is a voice note. If it has a purchase deal, draft it.' : 'I attached documents. Read them and tell me what you found.'
@@ -259,30 +264,10 @@ export function AgentPanel({ open, onClose, full, onToggleFull }: { open: boolea
     setMsgs((all) => all.map((x, j) => (j === i ? { ...x, feedback: v } : x)))
     await api(`/agent/messages/${m.id}/feedback`, { body: { value: v } }).catch(() => {})
   }
-  /** Mic: record a voice note in the browser; Gemini transcribes it (Tamil, Tanglish or English). */
-  const [recSecs, setRecSecs] = useState(0)
-  const toggleMic = async () => {
-    if (listening) { recRef.current?.stop(); return }
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') { toast('Recording needs a recent Chrome, Edge or the phone app. You can attach a voice note instead.'); return }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-      const type = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : ''
-      const rec = new MediaRecorder(stream, type ? { mimeType: type } : undefined)
-      const chunks: Blob[] = []
-      const started = Date.now()
-      const tick = window.setInterval(() => setRecSecs(Math.round((Date.now() - started) / 1000)), 500)
-      rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data) }
-      rec.onstop = () => {
-        window.clearInterval(tick); stream.getTracks().forEach((t) => t.stop()); setListening(false); setRecSecs(0)
-        if (Date.now() - started < 800 || !chunks.length) return
-        const file = new File(chunks, `voice-note-${new Date().toTimeString().slice(0, 5).replace(':', '')}.webm`, { type: 'audio/webm' })
-        setFiles((fs) => [...fs, file])
-        setTimeout(() => sendRef.current?.(), 50)
-      }
-      recRef.current = rec; rec.start(); setListening(true)
-      window.setTimeout(() => { if (rec.state === 'recording') rec.stop() }, 5 * 60 * 1000)
-    } catch { toast('Microphone permission was not given.') }
-  }
+  const { recording: listening, starting: micStarting, seconds: recSecs, toggle: toggleMic } = useAudioRecorder((file) => {
+    if (pending) setFiles((current) => [...current, { file }])
+    else void send(undefined, file)
+  })
   /** Read a reply aloud in the browser (Tamil voice when the reply is in Tamil script). */
   const speak = (i: number) => {
     const synth = window.speechSynthesis
@@ -295,9 +280,6 @@ export function AgentPanel({ open, onClose, full, onToggleFull }: { open: boolea
     setSpeaking(i); synth.speak(u)
   }
   useEffect(() => () => window.speechSynthesis?.cancel(), [])
-  const sendRef = useRef<(() => void) | null>(null)
-  useEffect(() => { sendRef.current = () => void send() }, [send])
-
   if (!open) return null
   const first = me?.name?.split(' ')[0] ?? ''
   const activity: Activity | null = listening ? 'listening' : pending ? pending[phase] : null
@@ -406,11 +388,11 @@ export function AgentPanel({ open, onClose, full, onToggleFull }: { open: boolea
 
         {/* composer */}
         <div className={cn('shrink-0 p-3 pt-2', full && 'mx-auto w-full max-w-3xl')}>
-          {listening && <div className="mb-2 flex items-center justify-between"><ActivityLoader kind="listening" label={`Recording ${Math.floor(recSecs / 60)}:${String(recSecs % 60).padStart(2, '0')} · tap the mic to send`} /></div>}
+          {listening && <div className="mb-2 flex items-center justify-between"><ActivityLoader kind="listening" label={`Recording ${Math.floor(recSecs / 60)}:${String(recSecs % 60).padStart(2, '0')} · ${recSecs >= 55 * 60 ? 'stops at 60 minutes' : 'tap the mic to send'}`} /></div>}
           <div className="rounded-2xl border bg-card shadow-sm focus-within:ring-2 focus-within:ring-ring">
             {files.length > 0 && (
               <div className="flex flex-wrap gap-1 px-3 pt-2">
-                {files.map((f, i) => (
+                {files.map(({ file: f }, i) => (
                   <span key={i} className="inline-flex items-center gap-1 rounded-md border bg-muted/50 px-1.5 py-0.5 text-[11px]"><FileText className="h-3 w-3" />{f.name}
                     <button onClick={() => setFiles((fs) => fs.filter((_, j) => j !== i))} title="Remove" aria-label={`Remove ${f.name}`}><X className="h-3 w-3" /></button></span>
                 ))}
@@ -422,16 +404,14 @@ export function AgentPanel({ open, onClose, full, onToggleFull }: { open: boolea
               className="block max-h-40 min-h-[48px] w-full resize-none bg-transparent px-3.5 pt-3 text-[13.5px] outline-none placeholder:text-muted-foreground"
               style={{ height: Math.min(160, 48 + Math.max(0, text.split('\n').length - 1) * 20) }} />
             <div className="flex items-center gap-1 px-2 pb-2">
-              <input ref={fileRef} type="file" multiple accept="image/jpeg,image/png,image/webp,application/pdf,audio/*,.ogg,.opus,.m4a" className="hidden"
-                onChange={(e) => { setFiles((fs) => [...fs, ...Array.from(e.target.files ?? [])]); e.target.value = '' }} />
-              <button className="grid h-8 w-8 place-items-center rounded-full border text-muted-foreground hover:bg-muted hover:text-foreground" title="Attach bills, slips, photos or voice notes" aria-label="Attach files" onClick={() => fileRef.current?.click()}><Plus className="h-4 w-4" /></button>
+              <button className="grid h-8 w-8 place-items-center rounded-full border text-muted-foreground hover:bg-muted hover:text-foreground" title="Attach bills, slips, photos or voice notes" aria-label="Attach files" onClick={() => setChooseFiles(true)}><Plus className="h-4 w-4" /></button>
               <button onClick={() => setMode(approval === 'manual' ? 'auto' : 'manual')} aria-pressed={approval === 'auto'}
                 title={approval === 'manual' ? 'Manual: every change waits for your OK. Click for Auto.' : 'Auto: lorries that pass every check are accepted by themselves. Click for Manual.'}
                 className={cn('inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium', approval === 'auto' ? 'border-amber-300 bg-amber-50 text-amber-700' : 'text-muted-foreground hover:bg-muted')}>
                 {approval === 'auto' ? <ShieldOff className="h-3.5 w-3.5" /> : <ShieldCheck className="h-3.5 w-3.5" />}{approval === 'auto' ? 'Auto' : 'Manual'}
               </button>
               <div className="flex-1" />
-              <button className={cn('grid h-8 w-8 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground', listening && 'bg-destructive/10 text-destructive')} title={listening ? 'Stop and send' : 'Record a voice note'} aria-label={listening ? 'Stop and send voice note' : 'Record a voice note'} onClick={toggleMic}><Mic className="h-4 w-4" /></button>
+              <button className={cn('grid h-8 w-8 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground', listening && 'bg-destructive/10 text-destructive')} title={listening ? 'Stop and send' : 'Record a voice note'} aria-label={listening ? 'Stop and send voice note' : 'Record a voice note'} onClick={() => void toggleMic()} disabled={micStarting || (!listening && !!pending)}><Mic className="h-4 w-4" /></button>
               <button onClick={() => void send()} disabled={(!text.trim() && !files.length) || !!pending} aria-label="Send"
                 className="grid h-8 w-8 place-items-center rounded-full bg-primary text-primary-foreground transition-opacity disabled:opacity-40" title="Send">
                 <ArrowUp className="h-4 w-4" />
@@ -441,6 +421,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull }: { open: boolea
           <p className="mt-2 text-center text-[11px] text-muted-foreground">AI can make mistakes. Double-check replies.</p>
         </div>
       </div>
+      {chooseFiles && <DocumentUploadDialog title="Attach files" accept={`${DOCUMENT_FILES},${AUDIO_FILES}`} multiple submitLabel="Attach files"
+        onClose={() => setChooseFiles(false)} onSubmit={(attachments) => { setFiles((current) => [...current, ...attachments]) }} />}
     </aside>
   )
 }

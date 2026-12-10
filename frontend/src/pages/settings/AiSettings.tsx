@@ -4,13 +4,14 @@ import { toast } from 'sonner'
 import { Bot, CheckCircle2, ChevronDown, CircleAlert, ExternalLink, KeyRound, Sparkles, Trash2, Wallet, Zap, Gem, Crown } from 'lucide-react'
 import { api } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
-import { inr, num } from '@/lib/format'
-import { Page, PageHeader, Section, Stat, Loadable } from '@/components/page'
+import { dateTime, inr, num } from '@/lib/format'
+import { Choice, ErrorBox, Page, PageHeader, Section, Stat, Loadable } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { BusyLabel } from '@/components/ui/loader'
 import { cn } from '@/lib/utils'
 import { AiAdvanced } from './AiModels'
+import type { ReadingMode } from '@/components/DocumentUploadDialog'
 
 /*
  * The AI assistant, set up in three steps: paste a key, test it, pick Free or Best quality.
@@ -111,6 +112,48 @@ function ModeCard({ active, title, sub, icon: Icon, warn, onPick, busy }: { acti
   )
 }
 
+const privacyModes = [
+  { value: 'paid', label: 'Paid AI only' },
+  { value: 'any', label: 'Any connected AI (testing)' },
+  { value: 'off', label: 'Off' },
+]
+
+type Privacy = { mode: ReadingMode; automatic: boolean; accepted_name: string | null; accepted_at: string | null }
+
+function DocumentPrivacySettings({ providers }: { providers: string[] }) {
+  const q = useApi<Privacy>('/ai/document-privacy')
+  const [mode, setMode] = useState<ReadingMode | null>(null)
+  const [accept, setAccept] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const save = async () => {
+    setBusy(true); setError('')
+    try {
+      q.setData(await api<Privacy>('/ai/document-privacy', { method: 'PUT', body: { mode: mode ?? undefined, accept } }))
+      setMode(null); setAccept(false); toast.success('Document reading settings saved')
+    } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
+  }
+  return <Section title="Reading documents with AI">
+    <Loadable loading={q.loading && !q.data} error={q.error}>{() => <div className="space-y-3 text-sm">
+      <Choice value={mode ?? q.data?.mode ?? ''} onChange={(value) => setMode(value as ReadingMode)} options={privacyModes}
+        ariaLabel="Reading documents with AI" className="max-w-sm" disabled={busy} />
+      {q.data?.automatic && <p className="text-muted-foreground">The default changes to Paid AI only when a paid key is connected.</p>}
+      <p>For reading or transcription, the full photo, PDF or recording goes to the AI service configured for that task. The original may contain personal details.</p>
+      <p>{providers.length ? `These tasks can use ${providers.join(', ')}.` : 'Connect a service in AI settings to read documents or transcribe recordings.'} Free plans may use what you send to improve their AI. Use them with sample data.</p>
+      <p>The ERP keeps the original file privately and redacts identity and bank numbers in extracted fields. Deal extraction can send the transcript as masked text to the configured text AI.</p>
+      <p>Paid AI only skips free models. The owner must approve each bank file before sending it in this mode. With Off, files stay on the server and staff enter the figures by hand.</p>
+      {(mode ?? q.data?.mode) === 'paid' && <p className="text-muted-foreground">For paid call transcription, add your billed Google Gemini connection and audio model under Advanced, then choose that model for Voice notes to text.</p>}
+      {q.data?.accepted_at && <p className="text-muted-foreground">Accepted by {q.data.accepted_name ?? 'the owner'} on {dateTime(q.data.accepted_at)}.</p>}
+      {!q.data?.accepted_at && <label className="flex items-start gap-2">
+        <input type="checkbox" className="mt-1" checked={accept} onChange={(e) => setAccept(e.target.checked)} disabled={busy} />
+        I accept how documents and recordings are shared and stored.
+      </label>}
+      {error && <ErrorBox>{error}</ErrorBox>}
+      <Button onClick={() => void save()} disabled={busy || (!accept && (!mode || (mode === q.data?.mode && !q.data?.automatic)))}><BusyLabel busy={busy}>Save document settings</BusyLabel></Button>
+    </div>}</Loadable>
+  </Section>
+}
+
 export default function AiSettings() {
   const q = useApi<any>('/ai/models')
   const w = useApi<any>('/wallet')
@@ -128,6 +171,11 @@ export default function AiSettings() {
       const prov = Object.fromEntries(d.providers.map((p: any) => [p.key, p]))
       const byId = Object.fromEntries(d.models.map((m: any) => [m.id, m]))
       const chat = d.routes.find((r: any) => r.task === 'agent_chat')
+      const documentProviders = [...new Set<string>(d.routes
+        .filter((r: any) => ['ocr_document', 'voice_transcribe', 'extract_entities'].includes(r.task))
+        .flatMap((r: any) => idsOf(r.model_ids).map((id) => byId[id]?.provider))
+        .filter((key: string) => key && prov[key]?.is_active && hasKey(prov[key]))
+        .map((key: string) => prov[key].label))]
       const quality = chat?.mode === 'production'
       // Who answers a chat now: the first model in line whose provider has a key (the built-in one needs none).
       const answering = chat ? idsOf(chat.model_ids).map((id) => byId[id]).find((m: any) => m && (m.provider === 'scripted' || hasKey(prov[m.provider]))) : null
@@ -167,6 +215,8 @@ export default function AiSettings() {
                 warn={!hasKey(prov.anthropic) ? 'Connect Claude above first; until then Gemini answers.' : undefined} />
             </div>
           </Section>
+
+          <DocumentPrivacySettings providers={documentProviders} />
 
           <Section title={<span className="inline-flex items-center gap-2"><Wallet className="h-4 w-4" />AI wallet</span>}
             actions={<Button asChild variant="outline" size="sm"><Link to="/settings/wallet">Usage details</Link></Button>}>

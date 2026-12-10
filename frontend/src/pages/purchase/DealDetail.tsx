@@ -157,10 +157,13 @@ export default function DealDetail() {
             facts={[
               { icon: Package, label: 'Commodity', value: po.item },
               { icon: HandCoins, label: 'Payment terms', value: PAY[po.payment_terms] ?? po.payment_terms },
-              { icon: MapPin, label: 'Delivery', value: po.delivery_place === 'spot' ? `Spot${po.spot_location ? ' - ' + po.spot_location : ''}` : 'Theni delivery' },
+              { icon: MapPin, label: 'Delivery', value: po.delivery_place === 'spot' ? `Spot${po.spot_location ? ' - ' + po.spot_location : ''}` : po.delivery_place === 'theni' ? 'Theni delivery' : '' },
               { icon: User, label: 'Broker', value: po.broker ?? '' },
             ]}
-            actions={<Button variant="outline" onClick={() => askAI(`Ref ${po.ref_no} full status and clearance kanakku`)}><Sparkles className="h-4 w-4 text-primary" />Ask AI</Button>} />
+            actions={<>
+              {seesMoney && po.status === 'draft' && po.capture_document_id && <Button asChild><Link to={`/purchase/deals/${po.id}/edit`}>Edit draft</Link></Button>}
+              <Button variant="outline" onClick={() => askAI(`Ref ${po.ref_no} full status and clearance kanakku`)}><Sparkles className="h-4 w-4 text-primary" />Ask AI</Button>
+            </>} />
           <DetailStats>
             <Stat label="Ordered" value={kg(po.qty_kg)} icon={Scale} hint={seesMoney ? `₹${Number(po.rate_per_kg).toFixed(2)} / kg${po.rate_unit !== 'kg' ? ` (₹${po.rate_input}/${po.rate_unit})` : ''}` : undefined} />
             <Stat label="Received at Theni" value={kg(po.received_kg)} icon={Truck} tone="good" hint={`${po.loads} posted · ${num(pct, 1)}% of the deal`} />
@@ -226,6 +229,9 @@ export default function DealDetail() {
             </>}
             {tab === 'settlement' && seesMoney && <SettlementTab key={po.id} id={po.id} canBuild={['open', 'complete'].includes(po.status)} onChange={cl.reload} />}
             {tab === 'checklist' && <>
+              {seesMoney && po.status === 'draft' && po.capture_document_id && <p className="text-sm text-muted-foreground">
+                Fill in the missing terms using Edit draft, then confirm the checklist to open the deal for posting.
+              </p>}
               <Section title="Deal terms" flush actions={seesMoney && <Button size="sm" onClick={() => void setTerms()}
                 disabled={saving || !po.checklist.some((c: any) => c.status === 'pending')}><BusyLabel busy={saving}>Confirm all terms</BusyLabel></Button>}>
                 <ol className="divide-y">
@@ -245,7 +251,9 @@ export default function DealDetail() {
                 <Table head={['Document', 'Lorry', 'Status', 'Source', 'Received']} empty={!docsQ.loading && !docs.length}>
                   {docs.map((d: any) => (
                     <tr key={d.id} className="hover:bg-muted/40">
-                      <td className={td}><a href={fileUrl(d.id)} target="_blank" rel="noreferrer" className="font-medium capitalize text-primary hover:underline">{words(d.doc_type)}</a><div className="text-xs text-muted-foreground">{d.original_name}</div></td>
+                      <td className={td}><a href={fileUrl(d.id)} target="_blank" rel="noreferrer" className="font-medium capitalize text-primary hover:underline">{words(d.doc_type)}</a><div className="text-xs text-muted-foreground">{d.original_name}</div>
+                        {seesMoney && (d.doc_type === 'purchase_register' || d.upload_category === 'purchase_register') &&
+                          <Link className="text-primary hover:underline" to={`/purchase/deals/capture/register?document=${d.id}`}>Review register</Link>}</td>
                       <td className={td}>{d.load_id ? <Link className="hover:underline" to={`/purchase/lorries/${d.load_id}`}>{d.vehicle_no}</Link> : '—'}</td>
                       <td className={td}><Pill s={d.status} /></td><td className={cn(td, 'capitalize')}>{words(d.source)}</td><td className={cn(td, 'whitespace-nowrap')}>{dateTime(d.created_at)}</td>
                     </tr>

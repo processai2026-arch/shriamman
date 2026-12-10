@@ -17,7 +17,7 @@ final class ScriptedProvider implements Provider
         $usage = ['in' => (int)(strlen(json_encode($req)) / 4), 'out' => 60, 'cache_read' => 0, 'cache_write' => 0];
 
         return match ($task) {
-            'extract_entities' => ['text' => json_encode(self::extract($text)), 'tool_calls' => [], 'usage' => $usage],
+            'extract_entities' => ['text' => json_encode(!empty($req['capture']) ? self::capture($text) : self::extract($text)), 'tool_calls' => [], 'usage' => $usage],
             'ocr_document' => ['text' => json_encode(self::fixture($req['meta']['file_name'] ?? '', $req['meta']['sha256'] ?? '')), 'tool_calls' => [], 'usage' => $usage],
             'voice_transcribe' => ['text' => $req['meta']['transcript_hint'] ?? '', 'tool_calls' => [], 'usage' => $usage],
             'compact', 'digest' => ['text' => mb_substr(preg_replace('/\s+/', ' ', $text), 0, 1200), 'tool_calls' => [], 'usage' => $usage],
@@ -78,6 +78,48 @@ final class ScriptedProvider implements Provider
         elseif (preg_match('/spot|camp|chennai deliver/u', $t)) $out['delivery_place'] = 'spot';
         if (preg_match('/(\d)\s*%\s*(?:cd|cash)/u', $t, $m)) $out['cd_percent'] = (float)$m[1];
         if (preg_match('/^\s*"?([^—\-,:]+?)\s*[—\-:]/u', $text, $m)) $out['party'] = trim($m[1], " \"");
+        return $out;
+    }
+
+    public static function capture(string $text): array
+    {
+        $out = ['evidence' => []];
+        $patterns = [
+            'party' => '/^\s*(PARTY_\d+|[^:\n]+?)\s*(?:[:–—]| - )/u',
+            'broker' => '/\bbroker\s+([\w]+(?:[ .&-]+[\w]+)*)(?=[,.;\n]|$)/iu',
+            'commodity' => '/\b(urad|orid|ulundu|toor|moong)\b/i',
+            'grade' => '/\b(faq|sq|nadu|machine cleaned)\b/i',
+            'delivery_place' => '/\b(theni delivery|spot)\b/i',
+            'payment_terms' => '/\b(cash against documents|against LR|advance|credit|CAD)\b/i',
+            'cd_percent' => '/\b(\d+(?:\.\d+)?)\s*%\s*(?:CD|cash discount)\b/i',
+        ];
+        foreach ($patterns as $field => $pattern) {
+            if (preg_match($pattern, $text, $m)) {
+                $out[$field] = trim($m[1]);
+                $out['evidence'][$field] = trim($m[0]);
+            }
+        }
+        if (isset($out['delivery_place'])) $out['delivery_place'] = strtolower($out['delivery_place']) === 'spot' ? 'spot' : 'theni';
+        if (isset($out['payment_terms'])) {
+            $out['payment_terms'] = match (strtolower($out['payment_terms'])) {
+                'against lr' => 'against_lr', 'cash against documents', 'cad' => 'cad', default => strtolower($out['payment_terms']),
+            };
+        }
+        if (preg_match('/\b(\d+(?:\.\d+)?)\s*(kg|qtl|quintals?|tons?|tonnes?|mt|box(?:es)?|bags?)\b/i', $text, $m)) {
+            $out['qty_input'] = (float)$m[1];
+            $out['qty_unit'] = match (strtolower($m[2])) {
+                'mt', 'tons', 'tonne', 'tonnes' => 'ton', 'quintal', 'quintals' => 'qtl', 'boxes' => 'box', 'bags' => 'bag', default => strtolower($m[2]),
+            };
+            $out['evidence']['qty_input'] = $out['evidence']['qty_unit'] = $m[0];
+        }
+        if (preg_match('/(?:rate\s+|₹\s*|rs\.?\s*)(\d+(?:\.\d+)?)(?:\s*(?:\/|per\s+)(kg|qtl|mt))?/iu', $text, $m)) {
+            $out['rate_input'] = (float)$m[1];
+            $out['evidence']['rate_input'] = $m[0];
+            if (isset($m[2])) {
+                $out['rate_unit'] = strtolower($m[2]);
+                $out['evidence']['rate_unit'] = $m[0];
+            }
+        }
         return $out;
     }
 

@@ -8,10 +8,124 @@ final class GeminiProvider implements Provider
 {
     /** Seconds before giving up and letting the next model in the chain answer. */
     private const TIMEOUT = 25;
+    private const AUDIO_TIMEOUT = 150;
+    // Base64 expands the bytes by a third. Leave room for the rest of the 20 MB request.
+    public const INLINE_AUDIO_BYTES = 14 * 1024 * 1024;
 
     public function __construct(private string $baseUrl) {}
 
     public function chat(array $model, array $req, string $apiKey): array
+    {
+        $uploaded = [];
+        try {
+            foreach ($req['messages'] as &$message) {
+                foreach ($message['parts'] as &$part) {
+                    if (!isset($part['audio']['path'])) continue;
+                    $audio = $part['audio'];
+                    if ($audio['bytes'] <= self::INLINE_AUDIO_BYTES) {
+                        $part['audio']['b64'] = base64_encode(self::audioBytes($audio['path']));
+                        continue;
+                    }
+                    $file = $this->uploadAudio($audio, $apiKey);
+                    $uploaded[] = $file['name'];
+                    $file = $this->waitForAudio($file, $apiKey);
+                    $part = ['audio_file' => ['mime' => $audio['mime'], 'uri' => $file['uri']]];
+                }
+                unset($part);
+            }
+            unset($message);
+            return $this->generate($model, $req, $apiKey);
+        } finally {
+            foreach ($uploaded as $name) {
+                for ($attempt = 0; $attempt < 2; $attempt++) {
+                    try {
+                        self::fileRequest(rtrim($this->baseUrl, '/') . '/' . $name, 'DELETE', ['x-goog-api-key: ' . $apiKey], 5);
+                        break;
+                    } catch (ProviderError $e) {
+                        if ($e->getCode() === 404) break;
+                        if ($attempt === 1) error_log('Gemini could not delete an uploaded audio file.');
+                    }
+                }
+            }
+        }
+    }
+
+    public static function audioBytes(string $path): string
+    {
+        $bytes = @file_get_contents($path);
+        if ($bytes === false || $bytes === '') throw new ProviderError('Recording could not be opened. Upload it again.', 0);
+        return $bytes;
+    }
+
+    private function uploadAudio(array $audio, string $key): array
+    {
+        $base = rtrim($this->baseUrl, '/');
+        $origin = substr($base, 0, (int)strrpos($base, '/'));
+        $start = self::fileRequest($origin . '/upload/' . basename($base) . '/files', 'POST', [
+            'x-goog-api-key: ' . $key, 'Content-Type: application/json',
+            'X-Goog-Upload-Protocol: resumable', 'X-Goog-Upload-Command: start',
+            'X-Goog-Upload-Header-Content-Length: ' . $audio['bytes'],
+            'X-Goog-Upload-Header-Content-Type: ' . $audio['mime'],
+        ], 10, [CURLOPT_POSTFIELDS => '{"file":{"display_name":"ERP call recording"}}']);
+        $url = $start['headers']['x-goog-upload-url'] ?? '';
+        if (!str_starts_with($url, $origin . '/')) throw new ProviderError('Gemini did not provide an audio upload URL.', 0);
+        $stream = @fopen($audio['path'], 'rb');
+        if (!$stream) throw new ProviderError('Recording could not be opened. Upload it again.', 0);
+        try {
+            $response = self::fileRequest($url, 'POST', [
+                'Content-Type: ' . $audio['mime'], 'Content-Length: ' . $audio['bytes'],
+                'X-Goog-Upload-Offset: 0', 'X-Goog-Upload-Command: upload, finalize',
+            ], 60, [CURLOPT_UPLOAD => true, CURLOPT_INFILE => $stream, CURLOPT_INFILESIZE => $audio['bytes']]);
+        } finally {
+            fclose($stream);
+        }
+        $file = $response['body']['file'] ?? [];
+        if (!preg_match('#^files/[A-Za-z0-9_-]+$#D', $file['name'] ?? '')) {
+            throw new ProviderError('Gemini did not return an audio file reference.', 0);
+        }
+        return $file;
+    }
+
+    private function waitForAudio(array $file, string $key): array
+    {
+        $url = rtrim($this->baseUrl, '/') . '/' . $file['name'];
+        $deadline = microtime(true) + 55;
+        while (($file['state'] ?? '') === 'PROCESSING' && microtime(true) < $deadline) {
+            sleep(2);
+            $file = self::fileRequest($url, 'GET', ['x-goog-api-key: ' . $key], 5)['body'];
+        }
+        if (($file['state'] ?? '') !== 'ACTIVE' || empty($file['uri'])) {
+            throw new ProviderError('Gemini could not prepare this recording. Try again or upload a shorter recording.', 0);
+        }
+        return $file;
+    }
+
+    private static function fileRequest(string $url, string $method, array $headers, int $timeout, array $options = []): array
+    {
+        $responseHeaders = [];
+        $ch = curl_init($url);
+        curl_setopt_array($ch, $options + [
+            CURLOPT_CUSTOMREQUEST => $method,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT => $timeout,
+            CURLOPT_CONNECTTIMEOUT => 5,
+            CURLOPT_HTTPHEADER => $headers,
+            CURLOPT_HEADERFUNCTION => static function ($ch, string $line) use (&$responseHeaders): int {
+                $parts = explode(':', $line, 2);
+                if (count($parts) === 2) $responseHeaders[strtolower($parts[0])] = trim($parts[1]);
+                return strlen($line);
+            },
+        ]);
+        $raw = curl_exec($ch);
+        $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+        if ($raw === false || $status < 200 || $status >= 300) {
+            throw new ProviderError($status ? "Gemini Files request failed (HTTP $status)." : 'Gemini Files could not be reached.', $status);
+        }
+        return ['headers' => $responseHeaders, 'body' => json_decode($raw, true) ?: []];
+    }
+
+    private function generate(array $model, array $req, string $apiKey): array
     {
         $body = [
             'contents' => array_map([$this, 'content'], $req['messages']),
@@ -27,7 +141,11 @@ final class GeminiProvider implements Provider
         if (!empty($req['json']) && empty($req['tools'])) $body['generationConfig']['responseMimeType'] = 'application/json';
 
         $url = rtrim($this->baseUrl, '/') . '/models/' . rawurlencode($model['model_id']) . ':generateContent';
-        $res = Http::postJson($url, $body, ['x-goog-api-key: ' . $apiKey], self::TIMEOUT);
+        $isAudio = ($req['task'] ?? '') === 'voice_transcribe';
+        $res = Http::postJson($url, $body, ['x-goog-api-key: ' . $apiKey], $isAudio ? self::AUDIO_TIMEOUT : self::TIMEOUT);
+        if ($isAudio && ($res['candidates'][0]['finishReason'] ?? '') === 'MAX_TOKENS') {
+            throw new ProviderError('This recording needs more transcript space. Ask the owner to increase the transcription output limit or split the recording.', 0);
+        }
 
         $text = ''; $calls = [];
         foreach ($res['candidates'][0]['content']['parts'] ?? [] as $i => $p) {
@@ -51,6 +169,7 @@ final class GeminiProvider implements Provider
             if (isset($p['text'])) $parts[] = ['text' => $p['text']];
             elseif (isset($p['image'])) $parts[] = ['inlineData' => ['mimeType' => $p['image']['mime'], 'data' => $p['image']['b64']]];
             elseif (isset($p['audio'])) $parts[] = ['inlineData' => ['mimeType' => $p['audio']['mime'], 'data' => $p['audio']['b64']]];
+            elseif (isset($p['audio_file'])) $parts[] = ['fileData' => ['mimeType' => $p['audio_file']['mime'], 'fileUri' => $p['audio_file']['uri']]];
             elseif (isset($p['tool_call'])) {
                 $fc = ['functionCall' => ['name' => $p['tool_call']['name'], 'args' => (object)($p['tool_call']['args'] ?: [])]];
                 if (!empty($p['tool_call']['signature'])) $fc['thoughtSignature'] = $p['tool_call']['signature'];

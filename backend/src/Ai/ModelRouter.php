@@ -23,11 +23,15 @@ final class ModelRouter
     /** @param array $need e.g. ['vision' => true] */
     public static function call(string $task, array $req, array $need = [], ?int $conversationId = null, ?int $userId = null): array
     {
+        $privacy = DocumentPrivacy::forTask($task, $req);
+        $longAudio = !empty($req['long_audio']);
         $route = DB::one('SELECT * FROM ai_routes WHERE task = ?', [$task]) ?? throw new HttpError("No AI route for $task", 500);
         $ids = array_map('intval', explode(',', trim($route['model_ids'], '{}')));
         $req['task'] = $task;
         $req['max_tokens'] ??= (int)$route['max_tokens'];
         $errors = [];
+        $acceptanceNeeded = false;
+        $canTakeLongAudio = false;
         $walletOk = Wallet::canSpend();
 
         foreach ($ids as $mid) {
@@ -35,11 +39,20 @@ final class ModelRouter
                             FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id WHERE m.id = ?', [$mid]);
             if (!$m || !$m['is_active'] || !$m['provider_active']) continue;
             foreach ($need as $cap => $want) if ($want && empty($m[$cap]) ) { $errors[] = "{$m['label']}: no $cap"; continue 2; }
+            if (!empty($need['audio']) && $m['kind'] === 'anthropic') continue;
+            if ($privacy && $privacy['mode'] === 'paid' && !self::isPaidModel($m)) continue;
+            if ($longAudio && $m['kind'] !== 'gemini') continue;
+            if ($acceptanceNeeded && $m['kind'] === 'scripted') continue;
             if (DB::value('SELECT 1 FROM ai_cooldowns WHERE model_id = ? AND until_at > now()', [$mid])) { $errors[] = "{$m['label']}: resting after rate limit"; continue; }
             $paid = (float)$m['in_usd'] > 0 || (float)$m['out_usd'] > 0;
             if ($paid && !$walletOk) { $errors[] = "{$m['label']}: wallet empty"; continue; }
             $keys = self::keys($m);
             if ($m['kind'] !== 'scripted' && !$keys) { $errors[] = "{$m['label']}: no API key"; continue; }
+            if ($longAudio) $canTakeLongAudio = true;
+            if ($privacy && !$privacy['accepted_at'] && $m['kind'] !== 'scripted') {
+                $acceptanceNeeded = true;
+                continue;
+            }
 
             foreach ($m['kind'] === 'scripted' ? [''] : $keys as $key) {
                 $t0 = microtime(true);
@@ -70,7 +83,37 @@ final class ModelRouter
                     [$mid, $slow ? 300 : 60, $slow ? 'too slow' : 'rate limit']);
             }
         }
+        if ($acceptanceNeeded) throw new HttpError('Ask the owner to accept document sharing in Settings under AI assistant, or enter the figures by hand.', 422);
+        if ($longAudio) {
+            $message = $canTakeLongAudio
+                ? 'The Gemini audio route could not transcribe this long recording. Check the selected model or try a shorter recording.'
+                : 'No available model can transcribe this long recording. Ask the owner to connect and route a Gemini audio model allowed by the document settings.';
+            throw new HttpError($message, 503);
+        }
+        if ($privacy && $privacy['mode'] === 'paid') {
+            throw new HttpError('No paid model could read this file. Check the AI route and wallet in Settings, or enter the figures by hand.', 503);
+        }
         throw new HttpError('No AI model could answer right now. ' . implode(' | ', array_slice($errors, -4)), 503, ['ai_errors' => $errors]);
+    }
+
+    public static function hasPaidKey(): bool
+    {
+        $paidGemini = DB::one("SELECT key AS provider_key, api_keys_enc FROM ai_providers WHERE key = 'gemini_paid' AND is_active");
+        if ($paidGemini && self::keys($paidGemini)) return true;
+        $models = DB::all("SELECT DISTINCT p.key AS provider_key, p.kind, p.api_keys_enc, m.is_free_tier, m.in_usd, m.out_usd
+            FROM ai_providers p JOIN ai_models m ON m.provider_id = p.id
+            WHERE p.is_active AND m.is_active AND p.kind <> 'scripted' AND NOT m.is_free_tier");
+        foreach ($models as $model) {
+            if (self::isPaidModel($model) && self::keys($model)) return true;
+        }
+        return false;
+    }
+
+    private static function isPaidModel(array $model): bool
+    {
+        return $model['kind'] !== 'scripted' && !$model['is_free_tier']
+            && ($model['kind'] !== 'gemini' || $model['provider_key'] === 'gemini_paid')
+            && ((float)$model['in_usd'] > 0 || (float)$model['out_usd'] > 0);
     }
 
     private static function provider(array $m): Provider

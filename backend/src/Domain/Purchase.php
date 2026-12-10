@@ -56,6 +56,31 @@ final class Purchase
         $row = self::clean($in);
         $row['source'] = $source;
         $row['status'] = 'open';
+        return self::insert($row, $via);
+    }
+
+    public static function createCapturedDraft(array $in, int $documentId, int $rowNo, string $source): array
+    {
+        $row = self::clean(self::captureTerms($in));
+        if (empty($row['order_date'])) unset($row['order_date']);
+        $row['delivery_place'] ??= null;
+        $row['payment_terms'] ??= null;
+        $row['cd_percent'] = $in['cd_percent'] ?? null;
+        if ($row['cd_percent'] === '') $row['cd_percent'] = null;
+        return self::insert($row + ['status' => 'draft', 'source' => $source, 'capture_document_id' => $documentId,
+            'capture_row_no' => $rowNo, 'voice_document_id' => $source === 'voice' ? $documentId : null], 'screen');
+    }
+
+    private static function captureTerms(array $in): array
+    {
+        foreach (['delivery_place', 'payment_terms'] as $term) {
+            if (($in[$term] ?? null) === '') $in[$term] = null;
+        }
+        return $in;
+    }
+
+    private static function insert(array $row, string $via): array
+    {
         $row['created_by'] = Auth::id();
         return DB::tx(function () use ($row, $via) {
             $id = DB::insert('purchase_orders', $row);
@@ -68,10 +93,18 @@ final class Purchase
     /** Rate / qty / dates stay changeable until settled; every change is kept (FR-1.2). */
     public static function update(int $id, array $in, ?string $reason, string $via = 'screen'): array
     {
-        $po = DB::one('SELECT * FROM purchase_orders WHERE id = ?', [$id]) ?? throw new HttpError('Deal not found', 404);
-        if (in_array($po['status'], ['settled', 'cancelled'], true)) throw new HttpError('This deal is ' . $po['status'] . ' and cannot change', 409);
-        $row = self::clean($in, true);
-        return DB::tx(function () use ($id, $po, $row, $reason, $via) {
+        return DB::tx(function () use ($id, $in, $reason, $via) {
+            $po = DB::one('SELECT * FROM purchase_orders WHERE id = ? FOR UPDATE', [$id]) ?? throw new HttpError('Deal not found', 404);
+            if (in_array($po['status'], ['settled', 'cancelled'], true)) throw new HttpError('This deal is ' . $po['status'] . ' and cannot change', 409);
+            $draft = $po['status'] === 'draft' && $po['capture_document_id'];
+            $row = self::clean($draft ? self::captureTerms($in) : $in, true);
+            if (array_key_exists('order_date', $row) && $row['order_date'] === null) throw new HttpError('Enter the deal date.', 422);
+            $terms = $row + $po;
+            if ($terms['delivery_from'] && $terms['delivery_to'] && $terms['delivery_to'] < $terms['delivery_from']) {
+                throw new HttpError('Choose a delivery end date on or after the start date.', 422);
+            }
+            if ($draft && array_key_exists('cd_percent', $in) && in_array($in['cd_percent'], ['', null], true)) $row['cd_percent'] = null;
+            if (isset($row['cd_percent']) && $row['cd_percent'] > 10) throw new HttpError('Enter a cash discount between 0% and 10%.', 422);
             foreach ($row as $k => $v) {
                 if ((string)$po[$k] === (string)$v) { unset($row[$k]); continue; }
                 DB::insert('po_revisions', ['po_id' => $id, 'field' => $k, 'old_value' => $po[$k], 'new_value' => $v, 'reason' => $reason, 'by_user' => Auth::id()]);
@@ -91,8 +124,11 @@ final class Purchase
         $po = DB::one('SELECT p.*, b.name AS broker FROM purchase_orders p LEFT JOIN ledgers b ON b.id = p.broker_ledger_id WHERE p.id = ?', [$poId]);
         $rate = number_format((float)$po['rate_per_kg'], 2);
         $values = [
-            'delivery_place' => $po['delivery_place'] === 'spot' ? 'Spot' . ($po['spot_location'] ? ' - ' . $po['spot_location'] : '') . ' - freight is our cost' : 'Theni delivery - freight is supplier\'s',
-            'cash_discount' => (float)$po['cd_percent'] > 0 ? $po['cd_percent'] . '% on this deal' : 'none on this deal',
+            'delivery_place' => match ($po['delivery_place']) {
+                'spot' => 'Spot' . ($po['spot_location'] ? ' - ' . $po['spot_location'] : '') . ' - freight is our cost',
+                'theni' => 'Theni delivery - freight is supplier\'s', default => null,
+            },
+            'cash_discount' => $po['cd_percent'] === null ? null : ((float)$po['cd_percent'] > 0 ? $po['cd_percent'] . '% on this deal' : 'none on this deal'),
             'weight_shortage' => 'Theni slip vs bill, every load',
             'quality' => 'ask on arrival',
             'advance' => 'round-figure advances tracked',
@@ -119,7 +155,11 @@ final class Purchase
             throw new HttpError('Choose OK, Issue or Not needed', 422);
         }
         return DB::tx(function () use ($id, $key, $status) {
-            DB::one('SELECT id FROM purchase_orders WHERE id = ? FOR UPDATE', [$id]) ?? throw new HttpError('Deal not found', 404);
+            $po = DB::one('SELECT * FROM purchase_orders WHERE id = ? FOR UPDATE', [$id]) ?? throw new HttpError('Deal not found', 404);
+            $capturedDraft = $po['status'] === 'draft' && $po['capture_document_id'];
+            if ($capturedDraft && ($key === null || $status !== 'issue') && self::missing($po)) {
+                throw new HttpError('Fill in the missing terms before confirming the checklist. ' . implode(', ', self::missing($po)) . '.', 422);
+            }
             if ($key === null) {
                 $changed = DB::all("UPDATE po_checklist SET status = 'ok' WHERE po_id = ? AND status = 'pending' RETURNING key", [$id]);
                 if ($changed) Audit::log('confirm terms', 'purchase_order', $id, ['status' => 'pending'], ['status' => 'ok', 'lines' => array_column($changed, 'key')]);
@@ -131,14 +171,22 @@ final class Purchase
                     Audit::log('checklist', 'purchase_order', $id, $line, ['key' => $key, 'status' => $status]);
                 }
             }
+            if ($capturedDraft && !self::checklistBlocks($id, true)) {
+                DB::update('purchase_orders', $id, ['status' => 'open', 'last_activity_at' => date('c')]);
+                Audit::log('open draft', 'purchase_order', $id, ['status' => 'draft'], ['status' => 'open']);
+            }
             return self::get($id);
         });
     }
 
-    public static function checklistBlocks(int $id): array
+    public static function checklistBlocks(int $id, bool $termsOnly = false): array
     {
-        return array_column(DB::all("SELECT c.label FROM po_checklist c JOIN checklist_templates t ON t.key = c.key
+        $blocks = array_column(DB::all("SELECT c.label FROM po_checklist c JOIN checklist_templates t ON t.key = c.key
             WHERE c.po_id = ? AND c.status IN ('pending', 'issue') ORDER BY t.sort", [$id]), 'label');
+        if (!$termsOnly && !$blocks && DB::value("SELECT 1 FROM purchase_orders WHERE id = ? AND status = 'draft' AND capture_document_id IS NOT NULL", [$id])) {
+            $blocks[] = 'Purchase deal checklist';
+        }
+        return $blocks;
     }
 
     public static function isMoneyField(string $key): bool

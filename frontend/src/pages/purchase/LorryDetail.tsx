@@ -1,6 +1,6 @@
 import { Gavel, History } from 'lucide-react'
 import { RecordTabs, ActivityTab, useTab } from '@/components/record'
-import { useRef, useState } from 'react'
+import { useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import { FileText, Upload, RefreshCw, BookCheck, Truck, User, ReceiptText, Package, ShieldCheck, Sparkles, Scale, TrendingDown, IndianRupee } from 'lucide-react'
@@ -8,7 +8,7 @@ import { api, fileUrl } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
 import { useAuth } from '@/contexts/Auth'
 import { date, dateTime, inr, issue, kg, num, words } from '@/lib/format'
-import { Stat, Section, Pill, Loadable, Choice } from '@/components/page'
+import { Stat, Section, Pill, Loadable, Choice, ErrorBox } from '@/components/page'
 import { askAI } from '@/components/layout/AppShell'
 import { RecordDetailPage } from '@/components/shared/RecordDetailPage'
 import { RecordProfileHeader } from '@/components/shared/RecordProfileHeader'
@@ -23,6 +23,7 @@ import { CheckRow } from '@/components/agent/Cards'
 import { ActivityLoader } from '@/components/agent/ActivityLoader'
 import { ClaimActions } from '@/components/ClaimActions'
 import { Textarea } from '@/components/ui/textarea'
+import { DOCUMENT_FILES, DocumentUploadDialog, uploadDocument } from '@/components/DocumentUploadDialog'
 
 const QUALITY_REASONS = [
   { value: 'moisture', label: 'Moisture' }, { value: 'mesh_size', label: 'Mesh / size' },
@@ -96,6 +97,51 @@ function Thumb({ d }: { d: any }) {
   return <img src={fileUrl(d.id)} alt={words(d.doc_type)} className="h-full w-full object-cover transition-transform group-hover:scale-105" loading="lazy" onError={() => setBad(true)} />
 }
 
+function LorryFigures({ lorry, seesMoney, onClose, onSaved }: {
+  lorry: any; seesMoney: boolean; onClose: () => void; onSaved: () => void
+}) {
+  const fields = [
+    { key: 'bill_no', label: 'Bill number' }, { key: 'lr_no', label: 'LR number' },
+    { key: 'bags', label: 'Bags', step: '1' }, { key: 'origin_net_kg', label: 'Origin net weight (kg)', step: '0.001' },
+    { key: 'theni_net_kg', label: 'Theni net weight (kg)', step: '0.001' },
+    ...(seesMoney ? [
+      { key: 'bill_rate_per_kg', label: 'Bill rate per kg', step: '0.0001' },
+      { key: 'bill_amount', label: 'Bill amount', step: '0.01' },
+      { key: 'freight_amount', label: 'Freight', step: '0.01' },
+    ] : []),
+  ]
+  const [values, setValues] = useState<Record<string, string>>({})
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault()
+    setBusy(true); setError('')
+    try {
+      await api(`/purchase/lorries/${lorry.id}`, { method: 'PUT', body: values })
+      toast.success('Lorry figures saved')
+      onSaved()
+    } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
+  }
+  return <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose() }}>
+    <DialogContent>
+      <DialogHeader><DialogTitle>Enter lorry figures</DialogTitle></DialogHeader>
+      <form onSubmit={submit} className="space-y-4">
+        <div className="grid gap-3 sm:grid-cols-2">{fields.map(({ key, label, step }) =>
+          <label key={key} className="space-y-1 text-sm">
+            <span>{label}</span>
+            <Input type={step ? 'number' : 'text'} min={step ? 0 : undefined} step={step} value={values[key] ?? lorry[key] ?? ''}
+              disabled={busy} onChange={(e) => setValues((current) => ({ ...current, [key]: e.target.value }))} />
+          </label>)}</div>
+        {error && <ErrorBox>{error}</ErrorBox>}
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={onClose} disabled={busy}>Cancel</Button>
+          <Button type="submit" disabled={busy || !Object.values(values).some((value) => value.trim())}><BusyLabel busy={busy}>Save figures</BusyLabel></Button>
+        </DialogFooter>
+      </form>
+    </DialogContent>
+  </Dialog>
+}
+
 export default function LorryDetail() {
   const { id } = useParams()
   const { seesMoney, isOwner } = useAuth()
@@ -106,21 +152,12 @@ export default function LorryDetail() {
   const [postingAction, setPostingAction] = useState<'approve' | 'cancel-posting' | null>(null)
   const [reason, setReason] = useState('')
   const [quality, setQuality] = useState(false)
-  const fileRef = useRef<HTMLInputElement>(null)
+  const [upload, setUpload] = useState(false)
+  const [manual, setManual] = useState(false)
 
   const run = async (k: string, fn: () => Promise<unknown>, ok: string) => {
     setBusy(k)
     try { await fn(); toast.success(ok); await q.reload() } catch (e: any) { toast.error(e.message) } finally { setBusy(null) }
-  }
-  const upload = (files: FileList | null) => {
-    if (!files?.length) return
-    void run('upload', async () => {
-      for (const f of Array.from(files)) {
-        const fd = new FormData(); fd.append('file', f); fd.append('load_id', String(id)); fd.append('source', 'upload')
-        const d = await api<any>('/documents', { form: fd })
-        if (d.status !== 'read') await api(`/documents/${d.id}/read`, { method: 'POST' })
-      }
-    }, 'Documents read and checked')
   }
   return (
     <Loadable loading={q.loading && !q.data} error={q.error}>{() => {
@@ -142,9 +179,8 @@ export default function LorryDetail() {
               { icon: ShieldCheck, label: 'Checks passed', value: `${passed} of ${l.checks.length}` },
             ]}
             actions={<>
-              <input ref={fileRef} type="file" multiple accept="image/jpeg,image/png,image/webp,application/pdf" className="hidden" onChange={(e) => { upload(e.target.files); e.target.value = '' }} />
               <Button variant="outline" onClick={() => askAI(`Lorry ${l.vehicle_no} check pannu, what is wrong?`)}><Sparkles className="h-4 w-4 text-primary" />Ask AI</Button>
-              <Button variant="outline" onClick={() => fileRef.current?.click()} disabled={!!busy}><Upload className="h-4 w-4" />Add documents</Button>
+              <Button variant="outline" onClick={() => setUpload(true)} disabled={!!busy}><Upload className="h-4 w-4" />Add documents</Button>
               {l.status !== 'posted' && l.status !== 'rejected' && <Button variant="outline" onClick={() => run('check', () => api(`/purchase/lorries/${id}/check`, { method: 'POST' }), 'Checked again')} disabled={!!busy}><BusyLabel busy={busy === 'check'}><RefreshCw className="h-4 w-4" />Check again</BusyLabel></Button>}
               {seesMoney && l.status !== 'rejected' && <Button variant="outline" onClick={() => setQuality(true)}>Raise quality claim</Button>}
               {l.can_post && <Button onClick={() => run('post', () => api(`/purchase/lorries/${id}/post`, { method: 'POST' }), 'Posted to books')} disabled={!!busy}><BusyLabel busy={busy === 'post'}><BookCheck className="h-4 w-4" />Post to books</BusyLabel></Button>}
@@ -213,7 +249,8 @@ export default function LorryDetail() {
               </ul> : <p className="px-4 py-4 text-sm text-muted-foreground">No decisions or claims on this lorry.</p>}
             </Section>}
             {tab === 'details' && <>
-              <Section title="Lorry details">
+              <Section title="Lorry details" actions={l.status !== 'posted' && l.status !== 'rejected' &&
+                <Button variant="outline" size="sm" onClick={() => setManual(true)}>Enter figures</Button>}>
                 <DetailFieldGrid cols={3}>
                   {[['Bill no', l.bill_no], ['Proforma', l.proforma_no], ['LR no', l.lr_no], ['Bags', l.bags], ['Delivery', l.delivery_place === 'spot' ? 'Spot' : 'Theni delivery'], ['Bag count from', words(l.bag_count_source)], ['Accepted by', l.accepted_by ?? '-'],
                     ...(seesMoney ? [['Freight', inr(l.freight_amount)], ['Bill rate', l.bill_rate_per_kg ? `₹${l.bill_rate_per_kg}/kg` : '-']] : []),
@@ -249,6 +286,20 @@ export default function LorryDetail() {
             </DialogContent>
           </Dialog>
           {quality && seesMoney && <QualityClaimDialog id={l.id} onClose={() => setQuality(false)} onSaved={() => { setTab('decisions'); void q.reload() }} />}
+          {manual && <LorryFigures lorry={l} seesMoney={seesMoney} onClose={() => setManual(false)} onSaved={() => { setManual(false); void q.reload() }} />}
+          {upload && <DocumentUploadDialog title="Add documents" accept={DOCUMENT_FILES} multiple submitLabel="Upload documents" onClose={() => setUpload(false)}
+            onSubmit={async (files) => {
+              setBusy('upload')
+              let read = 0
+              try {
+                for (const file of files) {
+                  const result = await uploadDocument(file, { load_id: String(l.id), source: 'upload' })
+                  if (result.error) toast.error(result.error)
+                  if (result.status === 'read') read++
+                }
+                toast.success(read === files.length ? 'Documents read' : 'Documents uploaded')
+              } finally { setBusy(null); await q.reload() }
+            }} />}
           <Dialog open={!!doc} onOpenChange={(o) => !o && setDoc(null)}>
             <DialogContent className="max-w-3xl">
               <DialogHeader><DialogTitle className="capitalize">{doc && words(doc.doc_type)}</DialogTitle></DialogHeader>
@@ -258,6 +309,8 @@ export default function LorryDetail() {
                     {doc.mime?.startsWith('image/') ? <img src={fileUrl(doc.id)} alt="" className="max-h-[60vh] w-full object-contain" /> : <div className="grid h-48 place-items-center text-sm text-primary">Open PDF</div>}
                   </a>
                   <dl className="space-y-1.5 text-sm">
+                    {seesMoney && doc.doc_type === 'purchase_register' && <Link to={`/purchase/deals/capture/register?document=${doc.id}`} className="text-primary hover:underline">Review register</Link>}
+                    {doc.error && <ErrorBox>{doc.error}</ErrorBox>}
                     <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">What Kynetropo Agent read</div>
                     {Object.entries(doc.fields ?? {}).map(([k, v]) => (
                       <div key={k} className="flex justify-between gap-3 border-b pb-1"><dt className="capitalize text-muted-foreground">{words(k)}</dt><dd className="text-right font-medium">{Array.isArray(v) ? v.join(', ') : typeof v === 'object' && v ? JSON.stringify(v) : typeof v === 'number' ? num(v, v % 1 ? 2 : 0) : String(v)}</dd></div>

@@ -21,6 +21,16 @@ final class OpenAiCompatProvider implements Provider
             foreach ($m['parts'] as $p) {
                 if (isset($p['text'])) $content[] = ['type' => 'text', 'text' => $p['text']];
                 elseif (isset($p['image'])) $content[] = ['type' => 'image_url', 'image_url' => ['url' => 'data:' . $p['image']['mime'] . ';base64,' . $p['image']['b64']]];
+                elseif (isset($p['audio'])) {
+                    $audio = $p['audio'];
+                    $format = match ($audio['mime']) {
+                        'audio/mpeg' => 'mp3', 'audio/wav' => 'wav',
+                        default => throw new ProviderError('This audio model takes MP3 or WAV. Choose a Gemini audio model for this file.', 0),
+                    };
+                    $bytes = isset($audio['path']) ? @file_get_contents($audio['path']) : null;
+                    if (!isset($audio['b64']) && !$bytes) throw new ProviderError('Recording could not be opened. Upload it again.', 0);
+                    $content[] = ['type' => 'input_audio', 'input_audio' => ['data' => $audio['b64'] ?? base64_encode($bytes), 'format' => $format]];
+                }
                 elseif (isset($p['tool_call'])) $calls[] = ['id' => $p['tool_call']['id'], 'type' => 'function',
                     'function' => ['name' => $p['tool_call']['name'], 'arguments' => json_encode($p['tool_call']['args'] ?: new \stdClass())]];
                 elseif (isset($p['tool_result'])) $messages[] = ['role' => 'tool', 'tool_call_id' => $p['tool_result']['id'], 'content' => $p['tool_result']['content']];
