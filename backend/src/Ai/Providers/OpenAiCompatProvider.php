@@ -21,6 +21,7 @@ final class OpenAiCompatProvider implements Provider
             foreach ($m['parts'] as $p) {
                 if (isset($p['text'])) $content[] = ['type' => 'text', 'text' => $p['text']];
                 elseif (isset($p['image'])) $content[] = ['type' => 'image_url', 'image_url' => ['url' => 'data:' . $p['image']['mime'] . ';base64,' . $p['image']['b64']]];
+                elseif (isset($p['pdf'])) throw new ProviderError('PDF reading is unavailable for this provider', 400);
                 elseif (isset($p['tool_call'])) $calls[] = ['id' => $p['tool_call']['id'], 'type' => 'function',
                     'function' => ['name' => $p['tool_call']['name'], 'arguments' => json_encode($p['tool_call']['args'] ?: new \stdClass())]];
                 elseif (isset($p['tool_result'])) $messages[] = ['role' => 'tool', 'tool_call_id' => $p['tool_result']['id'], 'content' => $p['tool_result']['content']];

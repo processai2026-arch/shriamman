@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom'
-import { ArrowLeftRight, Bot, ChevronRight, Mail, ScrollText, SlidersHorizontal } from 'lucide-react'
+import { ArrowLeftRight, Bot, ChevronRight, Mail, ScrollText, SlidersHorizontal, AlarmClock } from 'lucide-react'
 import { useApi } from '@/lib/useApi'
 import { useAuth } from '@/contexts/Auth'
 import { Page, PageHeader } from '@/components/page'
@@ -49,6 +49,7 @@ export default function SettingsHome() {
       <div className="grid gap-4 md:grid-cols-2">
         {isOwner && <OwnerCards />}
         {seesMoney && <Card to="/settings/rules" icon={SlidersHorizontal} title="Checks & limits" sub="How much shortage or rate difference a lorry may have before the agent asks you, TDS, and report times." />}
+        {isOwner && <Card to="/settings/automations" icon={AlarmClock} title="Automations" sub="See when checks, payment follow-ups and business reviews run." />}
         {seesMoney && <Card to="/settings/import-export" icon={ArrowLeftRight} title="Import / Export" sub="Bring masters and vouchers in from Tally, or send them back out." />}
         {isOwner && <Card to="/settings/audit" icon={ScrollText} title="Audit log" sub="Who changed what and when, including every change made by the agent." />}
       </div>

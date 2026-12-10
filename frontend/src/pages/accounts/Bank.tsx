@@ -1,8 +1,8 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import { Upload, Check, X, RefreshCw } from 'lucide-react'
-import { api } from '@/lib/api'
+import { api, ApiError, fileUrl } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
 import { date, inr } from '@/lib/format'
 import { Page, PageHeader, Section, Stat, Pill, Table, td, tdNum, Choice } from '@/components/page'
@@ -16,10 +16,20 @@ import { DealPaymentFields, dealPaymentBody, emptyDealPayment } from '@/componen
 
 type Line = {
   id: number; line_date: string; description: string; ref_no: string | null; debit: string; credit: string; balance: string | null
-  status: 'unmatched' | 'suggested' | 'matched' | 'ignored'; suggestion: { ledger_id?: number; name?: string; kind: 'payment' | 'receipt' } | string | null
+  status: 'unmatched' | 'suggested' | 'matched' | 'ignored'; suggestion: Suggestion | string | null
   voucher_id: number | null; voucher_no: string | null; voucher_type: string | null; voucher_party: string | null
 }
-const sug = (l: Line) => (typeof l.suggestion === 'string' ? JSON.parse(l.suggestion) : l.suggestion) ?? {}
+type Suggestion = { ledger_id?: number; name?: string; kind?: 'payment' | 'receipt'; po_id?: number; ref_no?: number; payment_kind?: 'advance' | 'final' }
+const sug = (l: Line): Suggestion => (typeof l.suggestion === 'string' ? JSON.parse(l.suggestion) : l.suggestion) ?? {}
+const scanColumns = [
+  ['date', 'Date'], ['description', 'Description'], ['ref', 'Reference or cheque'],
+  ['debit', 'Debit'], ['credit', 'Credit'], ['balance', 'Balance'],
+] as const
+type ScanRow = { page: number } & Record<(typeof scanColumns)[number][0], string>
+type Scan = { id: number; status: string; fields: { rows: ScanRow[] } | null; error: string | null }
+type RowCheck = { issues: Record<number, string[]>; transactions: number }
+type ImportResult = { lines: number; matched: number; suggested: number; skipped_duplicates: number }
+type Bills = { parties: { ledger_id: number; bills: { bill: string; pending: number }[] }[] }
 
 /** Bank statement (Excel / CSV) to rows. Banks put a title block above the table: start at the row that has a date column. */
 async function readStatement(f: File): Promise<Record<string, unknown>[]> {
@@ -35,19 +45,94 @@ async function readStatement(f: File): Promise<Record<string, unknown>[]> {
   return grid.slice(headerAt + 1).map((r) => Object.fromEntries(head.map((h, i) => [h, r[i] ?? ''])))
 }
 
+function ScanPreview({ scan, bank, onImport, onClose }: {
+  scan: Scan; bank: number; onImport: (result: ImportResult) => void; onClose: () => void
+}) {
+  const [rows, setRows] = useState(scan.fields?.rows ?? [])
+  const [checked, setChecked] = useState<{ rows: ScanRow[]; result: RowCheck } | null>(null)
+  const [checkError, setCheckError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const current = checked?.rows === rows ? checked.result : null
+  const hasIssues = !!current && Object.keys(current.issues).length > 0
+  useEffect(() => {
+    let active = true
+    setCheckError('')
+    const timer = window.setTimeout(() => {
+      api<RowCheck>('/bank/check-rows', { body: { rows } })
+        .then((result) => { if (active) setChecked({ rows, result }) })
+        .catch((e: Error) => { if (active) setCheckError(e.message) })
+    }, 250)
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [rows])
+
+  const save = async () => {
+    setBusy(true)
+    try {
+      onImport(await api<ImportResult>('/bank/import', { body: { bank_ledger_id: bank, document_id: scan.id, rows } }))
+      onClose()
+    } catch (e) {
+      if (e instanceof ApiError && e.extra) setChecked({ rows, result: e.extra as RowCheck })
+      toast.error(e instanceof Error ? e.message : 'The import failed. Try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose() }}>
+      <DialogContent className="max-w-6xl">
+        <DialogHeader><DialogTitle>Review scanned statement</DialogTitle></DialogHeader>
+        <p className="text-sm text-muted-foreground">Fix highlighted rows and remove any extra rows before importing.{' '}
+          <a href={fileUrl(scan.id)} target="_blank" rel="noreferrer" className="font-medium text-primary hover:underline">Open the statement</a>
+        </p>
+        <div className="max-h-[60vh] overflow-auto rounded-md border">
+          <Table head={['Page', ...scanColumns.map(([, label]) => label), 'Check', '']} empty={!rows.length}>
+            {rows.map((row, index) => {
+              const issues = current?.issues[index]
+              return <tr key={index} className={cn(issues && 'bg-amber-50 dark:bg-amber-950/30')}>
+                <td className={td}>{row.page}</td>
+                {scanColumns.map(([key, label]) => (
+                  <td key={key} className={td}>
+                    <Input className={cn('h-8 min-w-24', key === 'description' && 'min-w-48')}
+                      aria-label={`${label}, row ${index + 1}`} value={row[key]} disabled={busy}
+                      onChange={(e) => setRows((old) => old.map((entry, i) => i === index ? { ...entry, [key]: e.target.value } : entry))} />
+                  </td>
+                ))}
+                <td className={cn(td, 'min-w-36 text-xs')}>{issues?.join(' ')}</td>
+                <td className={td}><Button size="icon" variant="ghost" disabled={busy} aria-label={`Remove row ${index + 1}`}
+                  onClick={() => setRows((old) => old.filter((_, i) => i !== index))}><X className="h-4 w-4" /></Button></td>
+              </tr>
+            })}
+          </Table>
+        </div>
+        <p className={cn('text-sm', (hasIssues || checkError) ? 'text-destructive' : 'text-muted-foreground')} role="status">
+          {checkError || (!current ? 'Checking running balances…' : hasIssues ? 'Check the highlighted amounts, dates and balances.'
+            : current.transactions ? `${current.transactions} transactions ready to import. The balance check uses the first printed balance as its starting point.`
+              : 'No transactions to import.')}
+        </p>
+        <DialogFooter>
+          <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
+          <Button disabled={busy || !current?.transactions || hasIssues} onClick={save}><BusyLabel busy={busy}>Import these lines</BusyLabel></Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 function PostLine({ line, onClose, onSaved }: { line: Line; onClose: () => void; onSaved: () => void }) {
   const s = sug(line)
   const ledgers = useApi<any[]>('/masters/ledgers')
-  const dues = useApi<any[]>('/sales/dues')
   const [ledger, setLedger] = useState<string>(s.ledger_id ? String(s.ledger_id) : '')
   const [ref, setRef] = useState('')
-  const [dealPayment, setDealPayment] = useState(emptyDealPayment)
+  const [dealPayment, setDealPayment] = useState(() => s.ledger_id && s.po_id && s.payment_kind
+    ? { key: `${s.ledger_id}:Payment`, deal: String(s.po_id), kind: s.payment_kind, reason: '' } : emptyDealPayment)
   const [busy, setBusy] = useState(false)
   const isIn = Number(line.credit) > 0
   const amount = isIn ? Number(line.credit) : Number(line.debit)
-  const bills = (dues.data ?? []).filter((d) => String(d.ledger_id) === ledger)
   const options = (ledgers.data ?? []).filter((l) => !['Bank Accounts', 'Bank OD A/c'].includes(l.group_name))
-  const supplier = options.find((l) => String(l.id) === ledger && l.group_name === 'Sundry Creditors')
+  const party = options.find((l) => String(l.id) === ledger)
+  const supplier = party?.group_name === 'Sundry Creditors' ? party : undefined
+  const dues = useApi<Bills>(supplier ? '/reports/outstandings/payables' : party?.group_name === 'Sundry Debtors' ? '/reports/outstandings/receivables' : null)
+  const bills = dues.data?.parties.find((p) => String(p.ledger_id) === ledger)?.bills.filter((bill) => bill.pending > 0) ?? []
   const type = isIn ? 'Receipt' : 'Payment'
   const supplierKey = supplier ? `${ledger}:${type}` : ''
   const save = async () => {
@@ -65,7 +150,7 @@ function PostLine({ line, onClose, onSaved }: { line: Line; onClose: () => void;
         <div className="max-h-[60vh] space-y-3 overflow-y-auto">
           <div className="space-y-1.5"><Label>{isIn ? 'Received from' : 'Paid to'} (ledger)</Label>
             <Choice value={ledger} onChange={(v) => { setLedger(v); setRef(''); setDealPayment(emptyDealPayment) }} placeholder="Choose ledger…" options={options.map((l) => ({ value: l.id, label: l.name, meta: l.group_name }))} />
-            {s.name && <p className="text-xs text-muted-foreground">Suggested from the narration: {s.name}</p>}
+            {s.name && <p className="text-xs text-muted-foreground">Suggested {s.name}{s.ref_no ? `, Ref ${s.ref_no}` : ''}. Check before posting.</p>}
           </div>
           {supplier && <DealPaymentFields key={supplierKey} ledger={supplier.id} type={type} amount={amount} value={dealPayment} onChange={setDealPayment} />}
           <div className="space-y-1.5"><Label>Against bill (optional)</Label>
@@ -74,7 +159,7 @@ function PostLine({ line, onClose, onSaved }: { line: Line; onClose: () => void;
           </div>
         </div>
         <DialogFooter><Button variant="outline" onClick={onClose}>Cancel</Button>
-          <Button onClick={save} disabled={busy || !ledger}><BusyLabel busy={busy}>Post {isIn ? 'Receipt' : 'Payment'}</BusyLabel></Button></DialogFooter>
+          <Button onClick={save} disabled={busy || !party}><BusyLabel busy={busy}>Post {isIn ? 'Receipt' : 'Payment'}</BusyLabel></Button></DialogFooter>
       </DialogContent>
     </Dialog>
   )
@@ -88,20 +173,33 @@ export default function Bank() {
   const [filter, setFilter] = useState<'open' | 'all' | 'matched'>('open')
   const [busy, setBusy] = useState(false)
   const [post, setPost] = useState<Line | null>(null)
+  const [confirming, setConfirming] = useState<number | null>(null)
+  const [scan, setScan] = useState<{ document: Scan; bank: number } | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
 
   const all = lines.data ?? []
   const shown = useMemo(() => all.filter((l) => filter === 'all' || (filter === 'matched' ? l.status === 'matched' : ['unmatched', 'suggested'].includes(l.status))), [all, filter])
   const count = (st: string[]) => all.filter((l) => st.includes(l.status)).length
 
+  const imported = (r: ImportResult) => {
+    toast.success(`${r.lines} lines imported · ${r.matched} matched to vouchers · ${r.suggested} with a suggested party${r.skipped_duplicates ? ` · ${r.skipped_duplicates} already imported` : ''}`)
+    lines.reload()
+  }
+
   const upload = async (f: File | undefined) => {
     if (!f || !bankId) return
     setBusy(true)
     try {
-      const rows = await readStatement(f)
-      const r = await api<any>('/bank/import', { body: { bank_ledger_id: Number(bankId), rows } })
-      toast.success(`${r.lines} lines imported · ${r.matched} matched to vouchers · ${r.suggested} with a suggested party${r.skipped_duplicates ? ` · ${r.skipped_duplicates} already imported` : ''}`)
-      lines.reload()
+      if (/\.(pdf|jpe?g|png|webp)$/i.test(f.name)) {
+        const form = new FormData()
+        form.append('file', f)
+        const document = await api<Scan>('/bank/scan', { form })
+        if (document.status !== 'read' || !document.fields?.rows.length) throw new Error(document.error ?? 'Could not read the statement. Try a clearer copy.')
+        setScan({ document, bank: Number(bankId) })
+      } else {
+        const rows = await readStatement(f)
+        imported(await api<ImportResult>('/bank/import', { body: { bank_ledger_id: Number(bankId), rows } }))
+      }
     } catch (e: any) { toast.error(e.message) } finally { setBusy(false); if (fileRef.current) fileRef.current.value = '' }
   }
   const rematch = async () => {
@@ -115,15 +213,28 @@ export default function Bank() {
   const ignore = async (l: Line) => {
     try { await api(`/bank/lines/${l.id}/ignore`, { method: 'POST' }); lines.reload() } catch (e: any) { toast.error(e.message) }
   }
+  const confirmPayment = async (line: Line, suggestion: Suggestion) => {
+    setConfirming(line.id)
+    try {
+      await api(`/bank/lines/${line.id}/post`, { body: { ledger_id: suggestion.ledger_id, po_id: suggestion.po_id,
+        payment_kind: suggestion.payment_kind, confirm_suggestion: true } })
+      toast.success('Payment posted')
+      lines.reload()
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Review the bank line before posting.')
+    } finally {
+      setConfirming(null)
+    }
+  }
 
   return (
     <Page>
-      <PageHeader title="Bank reconciliation" sub="Upload the bank statement (Excel or CSV). Lines are matched to vouchers already in the books; post the rest in one click."
+      <PageHeader title="Bank reconciliation" sub="Upload an Excel or CSV statement, PDF or photo. Review scanned lines before import and confirm suggested payments before posting."
         ask="Which bank lines are still not matched?"
         actions={<>
-          <Choice className="w-56" value={bankId} onChange={setBank} placeholder="Choose bank…" options={(banks.data ?? []).map((b) => ({ value: b.id, label: b.name }))} />
+          <Choice className="w-56" value={bankId} onChange={(next) => { if (!busy) setBank(next) }} placeholder="Choose bank…" options={(banks.data ?? []).map((b) => ({ value: b.id, label: b.name }))} />
           <Button size="sm" variant="outline" disabled={busy || !bankId} onClick={rematch} title="Match open lines to vouchers entered since the upload"><RefreshCw className="h-4 w-4" />Match again</Button>
-          <input ref={fileRef} type="file" accept=".xlsx,.xls,.csv" className="hidden" onChange={(e) => upload(e.target.files?.[0])} />
+          <input ref={fileRef} type="file" accept=".xlsx,.xls,.csv,.pdf,.jpg,.jpeg,.png,.webp" className="hidden" onChange={(e) => upload(e.target.files?.[0])} />
           <Button size="sm" disabled={busy || !bankId} onClick={() => fileRef.current?.click()}><BusyLabel busy={busy}><Upload className="h-4 w-4" />Upload statement</BusyLabel></Button>
         </>} />
       <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
@@ -141,6 +252,7 @@ export default function Bank() {
         <Table head={['Date', 'Narration', 'Withdrawal', 'Deposit', 'Status', 'Voucher / suggestion', '']} empty={!lines.loading && shown.length === 0}>
           {shown.map((l) => {
             const s = sug(l)
+            const suggestedPayment = s.kind === 'payment' && !!s.po_id && !!s.payment_kind
             return (
               <tr key={l.id} className="hover:bg-muted/30">
                 <td className={cn(td, 'whitespace-nowrap')}>{date(l.line_date)}</td>
@@ -150,12 +262,17 @@ export default function Bank() {
                 <td className={td}><Pill s={l.status} /></td>
                 <td className={cn(td, 'text-xs')}>
                   {l.status === 'matched' && l.voucher_id ? <Link className="text-primary hover:underline" to={`/vouchers/${l.voucher_id}/print`}>{l.voucher_type} {l.voucher_no}{l.voucher_party ? ` · ${l.voucher_party}` : ''}</Link>
-                    : s.name ? <span>{s.kind === 'receipt' ? 'Receipt from' : 'Payment to'} {s.name}</span> : <span className="text-muted-foreground">{l.status === 'ignored' ? 'Not for the books' : 'No party found'}</span>}
+                    : s.name ? <span>{s.kind === 'receipt' ? 'Receipt from' : 'Payment to'} {s.name}{s.ref_no ? ` · Ref ${s.ref_no}` : ''}
+                      {suggestedPayment && <span className="block text-muted-foreground">{s.payment_kind === 'final' ? 'Final payment' : 'Advance'}</span>}
+                    </span> : <span className="text-muted-foreground">{l.status === 'ignored' ? 'Not for the books' : 'No party found'}</span>}
                 </td>
                 <td className={cn(td, 'whitespace-nowrap text-right')}>
                   {['unmatched', 'suggested'].includes(l.status) && <>
-                    <Button size="sm" variant="outline" className="h-7" onClick={() => setPost(l)}><Check className="h-3.5 w-3.5" />Post</Button>
-                    <Button size="sm" variant="ghost" className="ml-1 h-7 px-2" title="Ignore (not for the books)" onClick={() => ignore(l)}><X className="h-3.5 w-3.5" /></Button>
+                    {suggestedPayment && <Button size="sm" className="mr-1 h-7" disabled={confirming !== null} onClick={() => confirmPayment(l, s)}>
+                      <BusyLabel busy={confirming === l.id}><Check className="h-3.5 w-3.5" />Confirm payment</BusyLabel>
+                    </Button>}
+                    <Button size="sm" variant="outline" className="h-7" disabled={confirming === l.id} onClick={() => setPost(l)}>{suggestedPayment ? 'Review' : 'Post'}</Button>
+                    <Button size="sm" variant="ghost" className="ml-1 h-7 px-2" title="Ignore (not for the books)" disabled={confirming === l.id} onClick={() => ignore(l)}><X className="h-3.5 w-3.5" /></Button>
                   </>}
                 </td>
               </tr>
@@ -164,6 +281,7 @@ export default function Bank() {
         </Table>
       </Section>
       {post && <PostLine line={post} onClose={() => setPost(null)} onSaved={lines.reload} />}
+      {scan && <ScanPreview scan={scan.document} bank={scan.bank} onImport={imported} onClose={() => setScan(null)} />}
     </Page>
   )
 }

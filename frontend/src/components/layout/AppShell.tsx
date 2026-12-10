@@ -1,5 +1,6 @@
 import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { toast } from 'sonner'
 import {
   LayoutDashboard, BellRing, ShoppingCart, Truck, BookOpen, Users, Boxes, Factory, Bot, Wallet, SlidersHorizontal, ScrollText,
   Sparkles, LogOut, Search, Bell, ArrowLeftRight, ReceiptIndianRupee, Landmark, BarChart3, Mail, KeyRound, ChevronDown, ChevronRight,
@@ -71,6 +72,7 @@ const MODULES: Module[] = [
     { to: '/settings', label: 'All settings', icon: Settings, money: true },
     { to: '/settings/ai', label: 'AI assistant', icon: Bot, owner: true },
     { to: '/settings/rules', label: 'Checks & limits', icon: SlidersHorizontal, money: true },
+    { to: '/settings/automations', label: 'Automations', icon: AlarmClock, owner: true },
     { to: '/settings/email', label: 'Email', icon: Mail, owner: true },
     { to: '/settings/import-export', label: 'Import / Export', icon: ArrowLeftRight, money: true },
     { to: '/settings/audit', label: 'Audit log', icon: ScrollText, owner: true },
@@ -273,7 +275,22 @@ function TopNavbar({ notes, aiOpen, onToggleAi }: { notes: any[]; aiOpen: boolea
               <div className="border-b px-3 py-2 text-sm font-semibold">Notifications</div>
               <ul className="max-h-80 divide-y overflow-y-auto">
                 {notes.length === 0 && <li className="px-3 py-4 text-sm text-muted-foreground">Nothing new.</li>}
-                {notes.map((n) => <li key={n.id} className="px-3 py-2"><div className="text-[13px] font-medium">{n.title}</div>{n.body && <div className="text-xs text-muted-foreground">{n.body}</div>}<div className="text-[11px] text-muted-foreground">{ago(n.created_at)}</div></li>)}
+                {notes.map((n) => (
+                  <li key={n.id} className="px-3 py-2">
+                    <div className="text-[13px] font-medium">{n.title}</div>
+                    {n.body && <div className="whitespace-pre-line text-xs text-muted-foreground">{n.body}</div>}
+                    <div className="mt-1 flex items-center gap-3 text-xs">
+                      <span className="text-muted-foreground">{ago(n.created_at)}</span>
+                      {n.link && <Link to={n.link} className="font-medium text-primary hover:underline">Open</Link>}
+                      {n.kind === 'customer_follow_ups' && <button className="font-medium text-primary hover:underline" onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(n.body.split('\n\n').slice(1).join('\n\n'))
+                          toast.success('Reminder copied')
+                        } catch { toast.error('Select the reminder text and copy it.') }
+                      }}>Copy reminder</button>}
+                    </div>
+                  </li>
+                ))}
               </ul>
             </PopoverContent>
           </Popover>

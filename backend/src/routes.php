@@ -17,12 +17,15 @@ use App\Core\Request;
 use App\Core\Response;
 use App\Core\V;
 use App\Domain\Books;
+use App\Domain\Bank;
 use App\Domain\Claims;
 use App\Domain\Loads;
+use App\Domain\OwnerReports;
 use App\Domain\Purchase;
 use App\Domain\Settlement;
 use App\Domain\Stock;
 use App\Domain\StockCounts;
+use App\Domain\TallyIO;
 
 const OWNER = ['owner'];
 const MONEY = ['manager', 'accountant'];
@@ -274,7 +277,7 @@ $router->post('/documents', function () {
 }, PURCHASE_ROLES);
 $router->get('/documents', fn() => Response::json(DB::all("SELECT d.id, d.doc_type, d.original_name, d.mime, d.status, d.source, d.created_at, d.load_id, ld.vehicle_no, p.ref_no
         FROM documents d LEFT JOIN loads ld ON ld.id = d.load_id LEFT JOIN purchase_orders p ON p.id = COALESCE(d.po_id, ld.po_id)
-        WHERE d.parent_id IS NULL ORDER BY d.id DESC LIMIT 100")), PURCHASE_ROLES);
+        WHERE d.parent_id IS NULL AND d.doc_type IS DISTINCT FROM 'bank_statement' ORDER BY d.id DESC LIMIT 100")), PURCHASE_ROLES);
 $router->get('/documents/unmatched', fn() => Response::json(Documents::unmatched()), PURCHASE_ROLES);
 $router->get('/documents/{id}', fn($p) => Response::json(Documents::get((int)$p['id'])), PURCHASE_ROLES);
 $router->post('/documents/{id}/assign', function ($p) {
@@ -607,17 +610,30 @@ $router->get('/reports/daily-profit', fn() => Response::json(\App\Domain\Reports
     V::date(['d' => Request::query('from') ?: date('Y-m-01')], 'd'), V::date(['d' => Request::query('to') ?: date('Y-m-d')], 'd'))), MONEY);
 $router->get('/reports/unit-cost-by-batch', fn() => Response::json(\App\Domain\Reports::unitCosts(
     V::date(['d' => Request::query('from')], 'd', false), V::date(['d' => Request::query('to')], 'd', false))), MONEY);
+$router->get('/reports/monthly-review', fn() => Response::json(OwnerReports::monthlyReview(
+    (string)(Request::query('month') ?: date('Y-m', strtotime('first day of previous month'))))), MONEY);
 
 // ── Bank statements ──────────────────────────────────────────────────────────
 $router->post('/bank/import', function () {
     $in = Request::body();
-    if (count((array)($in['rows'] ?? [])) > 10000) throw new HttpError('Up to 10,000 lines at a time', 422);
-    Response::json(\App\Domain\Bank::import(V::int($in, 'bank_ledger_id'), (array)($in['rows'] ?? [])), 201);
+    $rows = (array)($in['rows'] ?? []);
+    if (count($rows) > 10000 || array_filter($rows, fn($row) => !is_array($row))) throw new HttpError('Choose a statement with up to 10,000 lines.', 422);
+    Response::json(Bank::import(V::int($in, 'bank_ledger_id'), $rows, V::int($in, 'document_id', false)), 201);
+}, MONEY);
+$router->post('/bank/scan', function () {
+    if (empty($_FILES['file'])) throw new HttpError('Choose a PDF or photo of the bank statement.', 422);
+    Response::json(Documents::upload($_FILES['file'], null, null, docType: 'bank_statement'), 201);
+}, MONEY);
+$router->post('/bank/check-rows', function () {
+    $rows = (array)(Request::body()['rows'] ?? []);
+    if (count($rows) > 10000 || array_filter($rows, fn($row) => !is_array($row))) throw new HttpError('Check up to 10,000 statement lines at a time.', 422);
+    Response::json(Bank::checkRows($rows));
 }, MONEY);
 $router->post('/bank/rematch', function () {
     $bank = V::int(Request::body(), 'bank_ledger_id');
     $t = ['matched' => 0, 'suggested' => 0];
     DB::tx(function () use ($bank, &$t) {
+        DB::value("SELECT pg_advisory_xact_lock(hashtext('bank_import'), hashtext(?))", [(string)$bank]);
         foreach (DB::all('SELECT id FROM bank_statements WHERE bank_ledger_id = ?', [$bank]) as $st) {
             $m = \App\Domain\Bank::autoMatch((int)$st['id']);
             $t['matched'] += $m['matched']; $t['suggested'] += $m['suggested'];
@@ -641,7 +657,19 @@ $download = function (string $body, string $name, string $mime): void {
     exit;
 };
 $range = fn() => [V::date(['d' => Request::query('from')], 'd', false) ?? date('Y-04-01', strtotime(date('n') >= 4 ? 'now' : '-1 year')), V::date(['d' => Request::query('to')], 'd', false) ?? date('Y-m-d')];
-$router->get('/export/vouchers.xml', function () use ($download, $range) { [$f, $t] = $range(); $download(\App\Domain\TallyIO::vouchersXml($f, $t), "daybook-$f-to-$t.xml", 'application/xml'); }, MONEY);
+$router->get('/export/vouchers.xml', function () use ($download, $range) {
+    [$f, $t] = $range();
+    $mode = (string)(Request::query('mode') ?? 'full');
+    $xml = TallyIO::vouchersXml($f, $t, $mode);
+    $prefix = $mode === 'changes' ? 'daybook-changes' : 'daybook';
+    $download($xml, "$prefix-$f-to-$t.xml", 'application/xml');
+}, MONEY);
+$router->get('/export/voucher-reconciliation.csv', function () use ($download, $range) {
+    [$f, $t] = $range();
+    $rows = array_map('array_values', TallyIO::reconciliation($f, $t));
+    $download(TallyIO::csv(['Voucher type', 'Active vouchers', 'Cancelled vouchers', 'Debit', 'Credit', 'Stock in value', 'Stock out value'], $rows),
+        "voucher-reconciliation-$f-to-$t.csv", 'text/csv');
+}, MONEY);
 $router->get('/export/vouchers.csv', function () use ($download, $range) {
     [$f, $t] = $range();
     $rows = array_map('array_values', \App\Domain\TallyIO::dayBookRows($f, $t));
@@ -672,6 +700,19 @@ $router->post('/import/items', function () {
     if (count($rows) > 5000) throw new HttpError('Up to 5,000 rows at a time', 422);
     Response::json(\App\Domain\TallyIO::importItems($rows, !empty($in['apply'])));
 }, MONEY);
+foreach (['opening-bills' => 'importOpeningBills', 'opening-stock' => 'importOpeningStock'] as $path => $method) {
+    $router->post("/import/$path", function () use ($method) {
+        $in = Request::body();
+        $rows = (array)($in['rows'] ?? []);
+        if (!$rows || count($rows) > 5000 || array_filter($rows, fn($row) => !is_array($row))) {
+            throw new HttpError('Choose a sheet with 1 to 5,000 rows.', 422);
+        }
+        $apply = !empty($in['apply']);
+        Response::json($method === 'importOpeningBills'
+            ? TallyIO::importOpeningBills($rows, $apply, !empty($in['confirm_difference']), V::str($in, 'difference_token', false, 64))
+            : TallyIO::importOpeningStock($rows, $apply));
+    }, MONEY);
+}
 
 // ── Automations (the jobs worker runs these; the AI panel's Jobs tab lists them) ──
 $router->get('/jobs', function () {
@@ -679,6 +720,9 @@ $router->get('/jobs', function () {
         ['kind' => 'po_watch', 'title' => 'Deal watch', 'when' => 'Every hour', 'what' => 'Flags any open deal with no lorry, document or payment for ' . (int)\App\Core\Rules::num('po_inactivity_hours', 24) . ' hours'],
         ['kind' => 'morning_checklist', 'title' => 'Morning checklist', 'when' => 'Daily ' . date('g:i A', strtotime((string)\App\Core\Rules::get('morning_checklist_time', '07:30'))), 'what' => 'What needs you today: open issues, lorries due, payments due'],
         ['kind' => 'evening_report', 'title' => 'Evening report', 'when' => 'Daily ' . date('g:i A', strtotime((string)\App\Core\Rules::get('evening_report_time', '20:00'))), 'what' => 'Lorries received, stock, milling output and cash for the day'],
+        ['kind' => 'month_end_ledger_check', 'title' => 'Month-end ledger check', 'when' => 'First day of each month', 'what' => 'Balances to review for the previous month'],
+        ['kind' => 'customer_follow_ups', 'title' => 'Customer payment follow-ups', 'when' => 'Daily', 'what' => 'Overdue bills and a reminder draft. Remind each customer at most every ' . max(1, (int)\App\Core\Rules::num('customer_followup_every_days', 3)) . ' days'],
+        ['kind' => 'monthly_review', 'title' => 'Monthly buying and selling review', 'when' => 'First day of each month', 'what' => 'Compare purchases and sales with earlier periods, with buying rates and gross margins'],
         ['kind' => 'wallet_low', 'title' => 'AI wallet watch', 'when' => 'After every AI call', 'what' => 'Alerts the owner when the AI wallet falls below the low mark'],
     ];
     foreach ($defs as &$d) {

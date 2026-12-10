@@ -39,6 +39,7 @@ const EmailSettings = lazy(() => import('@/pages/settings/EmailSettings'))
 const Statement = lazy(() => import('@/pages/accounts/Statement'))
 const AiSettings = lazy(() => import('@/pages/settings/AiSettings'))
 const SettingsHome = lazy(() => import('@/pages/settings/SettingsHome'))
+const Automations = lazy(() => import('@/pages/settings/Automations'))
 const WalletPage = lazy(() => import('@/pages/settings/WalletPage'))
 const Rules = lazy(() => import('@/pages/settings/Rules'))
 const Audit = lazy(() => import('@/pages/settings/Audit'))
@@ -96,6 +97,7 @@ function Gate() {
           <Route path="settings/ai" element={<AiSettings />} />
           <Route path="settings/wallet" element={<WalletPage />} />
           <Route path="settings/rules" element={<Rules />} />
+          <Route path="settings/automations" element={<Automations />} />
           <Route path="settings/email" element={<EmailSettings />} />
           <Route path="settings/audit" element={<Audit />} />
           <Route path="settings/import-export" element={<ImportExport />} />

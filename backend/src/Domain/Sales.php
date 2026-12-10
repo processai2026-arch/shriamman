@@ -97,18 +97,14 @@ final class Sales
     /** Bill-wise outstanding for buyers (Sundry Debtors), oldest first, with days overdue. */
     public static function dues(): array
     {
-        $rows = DB::all("SELECT l.id AS ledger_id, l.name AS party, e.bill_ref_no AS bill, SUM(e.amount) AS pending,
-                                MIN(v.voucher_date) FILTER (WHERE e.bill_ref_kind = 'new') AS bill_date,
-                                MIN(v.due_date) FILTER (WHERE e.bill_ref_kind = 'new') AS due_date
-                           FROM voucher_entries e JOIN vouchers v ON v.id = e.voucher_id AND v.status = 'active'
-                           JOIN ledgers l ON l.id = e.ledger_id JOIN ledger_groups g ON g.id = l.group_id
-                          WHERE g.name = 'Sundry Debtors' AND e.bill_ref_no IS NOT NULL
-                          GROUP BY l.id, l.name, e.bill_ref_no HAVING abs(SUM(e.amount)) > 0.5
-                          ORDER BY MIN(v.voucher_date) NULLS LAST");
+        $rows = Reports::billBalances('Sundry Debtors');
+        $defaultCredit = max(0, (int)\App\Core\Rules::num('customer_credit_days', 30));
         $today = new \DateTimeImmutable('today');
         foreach ($rows as &$r) {
-            $due = $r['due_date'] ?: $r['bill_date'];
+            $due = Reports::billDueDate($r, $defaultCredit);
+            $r['due_date'] = $due;
             $r['days_overdue'] = $due ? max(0, (int)(new \DateTimeImmutable($due))->diff($today)->format('%r%a')) : null;
+            unset($r['credit_days']);
         }
         return $rows;
     }

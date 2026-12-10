@@ -20,6 +20,7 @@ const TYPES: { t: VType; hint: string }[] = [
 ]
 const CASH = ['Bank Accounts', 'Bank OD A/c', 'Cash-in-Hand']
 type Line = { ledger: string; dr: string; cr: string; ref: string }
+type Outstanding = { parties: { ledger_id: number; bills: { bill: string; pending: number }[] }[] }
 const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 const blank = (): Line => ({ ledger: '', dr: '', cr: '', ref: '' })
 const n = (s: string) => Number(s.replace(/,/g, '')) || 0
@@ -46,6 +47,8 @@ export default function VoucherEntry() {
   const diff = Math.round((dr - cr) * 100) / 100
   const supplier = lines.map((l) => byName.get(l.ledger)).find((l) => l?.group_name === 'Sundry Creditors')
   const transfer = type === 'Payment' || type === 'Receipt'
+  const payables = useApi<Outstanding>(transfer ? '/reports/outstandings/payables' : null)
+  const receivables = useApi<Outstanding>(transfer ? '/reports/outstandings/receivables' : null)
   const supplierKey = transfer && supplier ? `${supplier.id}:${type}` : ''
   const supplierAmount = lines.filter((l) => l.ledger === supplier?.name).reduce((sum, l) => sum + n(l.dr) - n(l.cr), 0)
   const set = (i: number, patch: Partial<Line>) => setLines((ls) => ls.map((l, j) => (j === i ? { ...l, ...patch } : l)))
@@ -53,7 +56,7 @@ export default function VoucherEntry() {
   // Tally fills the balancing amount on the next line: do the same when a ledger is chosen on an empty line.
   const pickLedger = (i: number, name: string) => {
     const l = lines[i]
-    const patch: Partial<Line> = { ledger: name }
+    const patch: Partial<Line> = { ledger: name, ref: name === l.ledger ? l.ref : '' }
     if (byName.has(name) && !n(l.dr) && !n(l.cr) && diff !== 0) { if (diff > 0) patch.cr = String(diff); else patch.dr = String(-diff) }
     set(i, patch)
   }
@@ -102,6 +105,8 @@ export default function VoucherEntry() {
           </div>
           {lines.map((l, i) => {
             const led = byName.get(l.ledger)
+            const outstanding = led?.group_name === 'Sundry Creditors' ? payables.data : receivables.data
+            const bills = outstanding?.parties.find((p) => p.ledger_id === Number(led?.id))?.bills.filter((b) => b.pending > 0) ?? []
             return (
               <div key={i} className="grid grid-cols-2 gap-2 rounded-lg border p-2 md:grid-cols-[minmax(0,1fr)_140px_140px_140px_36px] md:border-0 md:p-0">
                 <div className="col-span-2 md:col-span-1">
@@ -110,7 +115,10 @@ export default function VoucherEntry() {
                 </div>
                 <Input inputMode="decimal" className="text-right" placeholder="Dr" value={l.dr} onChange={(e) => set(i, { dr: e.target.value, cr: e.target.value ? '' : l.cr })} aria-label="Debit" />
                 <Input inputMode="decimal" className="text-right" placeholder="Cr" value={l.cr} onChange={(e) => set(i, { cr: e.target.value, dr: e.target.value ? '' : l.dr })} aria-label="Credit" />
-                <Input placeholder="Agst bill no." value={l.ref} onChange={(e) => set(i, { ref: e.target.value })} aria-label="Bill reference" />
+                <div>
+                  <Input placeholder="Agst bill no." list={bills.length ? `voucher-bills-${i}` : undefined} value={l.ref} onChange={(e) => set(i, { ref: e.target.value })} aria-label="Bill reference" />
+                  {bills.length > 0 && <datalist id={`voucher-bills-${i}`}>{bills.map((b) => <option key={b.bill} value={b.bill}>{inr(b.pending, 2)} pending</option>)}</datalist>}
+                </div>
                 <Button variant="ghost" size="icon" className="h-10 w-9" disabled={lines.length <= 2} onClick={() => setLines((ls) => ls.filter((_, j) => j !== i))} aria-label="Remove line"><Trash2 className="h-4 w-4" /></Button>
               </div>
             )

@@ -29,6 +29,7 @@ final class AnthropicProvider implements Provider
             foreach ($m['parts'] as $p) {
                 if (isset($p['text'])) $content[] = ['type' => 'text', 'text' => $p['text']];
                 elseif (isset($p['image'])) $content[] = ['type' => 'image', 'source' => ['type' => 'base64', 'mediaType' => $p['image']['mime'], 'data' => $p['image']['b64']]];
+                elseif (isset($p['pdf'])) $content[] = ['type' => 'document', 'source' => ['type' => 'base64', 'mediaType' => $p['pdf']['mime'], 'data' => $p['pdf']['b64']]];
                 elseif (isset($p['tool_call'])) $content[] = ['type' => 'tool_use', 'id' => $p['tool_call']['id'], 'name' => $p['tool_call']['name'], 'input' => (object)($p['tool_call']['args'] ?: [])];
                 elseif (isset($p['tool_result'])) $content[] = ['type' => 'tool_result', 'toolUseID' => $p['tool_result']['id'], 'content' => $p['tool_result']['content']];
             }

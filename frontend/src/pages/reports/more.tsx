@@ -6,6 +6,7 @@ import { ErrorBox, Section, Stat, Table, td, tdNum, Pill } from '@/components/pa
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import { saveCsv } from './views'
+import { SectionLoader } from '@/components/ui/loader'
 
 /*
  * Reports from the module lists and the posted cost and profit figures.
@@ -13,6 +14,73 @@ import { saveCsv } from './views'
 
 const xl = (onClick: () => void, disabled: boolean) => <Button size="sm" variant="outline" onClick={onClick} disabled={disabled}><FileSpreadsheet className="h-4 w-4" />Excel</Button>
 const sum = (rows: any[], k: string) => rows.reduce((s, r) => s + Number(r[k] ?? 0), 0)
+
+const comparisonPeriods = ['current', 'previous', 'last_year'] as const
+type MonthPeriod = typeof comparisonPeriods[number]
+type ReviewTotals = Record<MonthPeriod, { amount: number; kg: number }>
+type ReviewRow = ReviewTotals & { item: string; party: string }
+type Margin = { item: string; sales: number; cost: number; margin: number; percent: number }
+type Review = {
+  months: Record<MonthPeriod, string>; totals: { purchases: ReviewTotals; sales: ReviewTotals }
+  purchases: ReviewRow[]; sales: ReviewRow[]
+  buying_rates: { item: string; rates: Record<number, number | null> }[]
+  best_margin: Margin | null; worst_margin: Margin | null; margins: Margin[]; notes: string[]
+}
+
+export function MonthlyReview({ month }: { month: string }) {
+  const q = useApi<Review>(`/reports/monthly-review?month=${month}`)
+  if (q.error) return <ErrorBox>{q.error}</ErrorBox>
+  if (!q.data) return <SectionLoader label="Loading monthly review" />
+  const review = q.data
+  const monthName = (value: string) => new Date(`${value}-01T00:00:00`).toLocaleDateString('en-IN', { month: 'short', year: 'numeric' })
+  const cells = (row: ReviewTotals) => comparisonPeriods.map((key) => (
+    <td key={key} className={tdNum}>{inr(row[key].amount, 2)}
+      {row[key].kg > 0 && <div className="text-xs text-muted-foreground">{num(row[key].kg, 3)} kg</div>}
+    </td>
+  ))
+  return (
+    <>
+      <Section title="What changed">
+        <ul className="list-disc space-y-1 pl-5 text-sm">{review.notes.map((note) => <li key={note}>{note}</li>)}</ul>
+      </Section>
+      {(['purchases', 'sales'] as const).map((kind) => {
+        const title = kind === 'purchases' ? 'Purchases' : 'Sales'
+        const periods = comparisonPeriods.map((key) => monthName(review.months[key]))
+        const rows = review[kind]
+        return (
+          <Section key={kind} title={`${title} by item and party`} flush
+            actions={xl(() => saveCsv(`monthly-${kind}-${month}.csv`, ['Item', 'Party', ...periods.flatMap((period) => [`${period} value`, `${period} kg`])],
+              rows.map((r) => [r.item, r.party, ...comparisonPeriods.flatMap((key) => [r[key].amount, r[key].kg])])), !rows.length)}>
+            <Table head={['Item', 'Party', ...periods]} empty={!rows.length}>
+              {rows.map((row) => <tr key={JSON.stringify([row.item, row.party])}><td className={td}>{row.item}</td><td className={td}>{row.party}</td>{cells(row)}</tr>)}
+              {!!rows.length && <tr className="font-semibold"><td className={td} colSpan={2}>Total</td>{cells(review.totals[kind])}</tr>}
+            </Table>
+          </Section>
+        )
+      })}
+      <Section title="Average buying rate per kg" flush>
+        <Table head={['Item', '30 days', '60 days', '90 days']} empty={!review.buying_rates.length}>
+          {review.buying_rates.map((row) => (
+            <tr key={row.item}><td className={td}>{row.item}</td>
+              {[30, 60, 90].map((days) => <td key={days} className={tdNum}>{inr(row.rates[days], 2)}</td>)}</tr>
+          ))}
+        </Table>
+      </Section>
+      <Section title="Gross margin by item" flush>
+        <Table head={['Item', 'Taxable sales', 'Cost of stock sold', 'Gross margin', 'Gross margin %']} empty={!review.margins.length}>
+          {review.margins.map((row) => <tr key={row.item}>
+            <td className={td}>{row.item}
+              {review.margins.length > 1 && row.item === review.best_margin?.item && <div className="text-xs text-muted-foreground">Highest margin</div>}
+              {review.margins.length > 1 && row.item === review.worst_margin?.item && <div className="text-xs text-muted-foreground">Lowest margin</div>}
+            </td>
+            <td className={tdNum}>{inr(row.sales, 2)}</td><td className={tdNum}>{inr(row.cost, 2)}</td>
+            <td className={tdNum}>{inr(row.margin, 2)}</td><td className={tdNum}>{num(row.percent, 2)}%</td>
+          </tr>)}
+        </Table>
+      </Section>
+    </>
+  )
+}
 
 const profitFields = [
   ['sales', 'Taxable sales'], ['cogs', 'Cost of goods sold'], ['gross_margin', 'Gross margin'],

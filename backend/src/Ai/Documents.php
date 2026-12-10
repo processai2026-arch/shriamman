@@ -10,6 +10,7 @@ use App\Core\Fmt;
 use App\Core\HttpError;
 use App\Core\Rules;
 use App\Core\V;
+use App\Domain\Bank;
 use App\Domain\Loads;
 use App\Domain\Purchase;
 
@@ -23,14 +24,22 @@ final class Documents
         'audio/ogg' => 'ogg', 'audio/mpeg' => 'mp3', 'audio/mp4' => 'm4a', 'audio/wav' => 'wav', 'audio/webm' => 'webm'];
     private const MAX_BYTES = 15 * 1024 * 1024;
 
-    public static function upload(array $file, ?int $loadId, ?int $poId, string $source = 'upload'): array
+    public static function upload(array $file, ?int $loadId, ?int $poId, string $source = 'upload', ?string $docType = null): array
     {
         if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) throw new HttpError('Upload failed', 422);
         if ($file['size'] > self::MAX_BYTES) throw new HttpError('File is larger than 15 MB', 422);
         $mime = self::sniff($file['tmp_name']);
         if (!isset(self::TYPES[$mime])) throw new HttpError('Only photos (JPG, PNG, WebP), PDF files and voice notes (OGG, OPUS, M4A, MP3, WAV, WebM)', 422);
+        if ($docType === 'bank_statement') {
+            self::bankAccess($docType);
+            if (str_starts_with($mime, 'audio/')) throw new HttpError('Choose a PDF, JPG, PNG or WebP statement.', 422);
+        }
         $sha = hash_file('sha256', $file['tmp_name']);
-        if ($dup = DB::one('SELECT id, load_id FROM documents WHERE sha256 = ? AND page_no IS NULL', [$sha])) {
+        if ($dup = DB::one('SELECT id, doc_type, status FROM documents WHERE sha256 = ? AND page_no IS NULL', [$sha])) {
+            if ($docType === 'bank_statement' && $dup['doc_type'] !== $docType) {
+                throw new HttpError('This file is already stored with the purchase documents. Choose the bank statement file.', 409);
+            }
+            if ($docType === 'bank_statement' && $dup['status'] !== 'read') return self::read((int)$dup['id']);
             return ['duplicate' => true] + self::get((int)$dup['id']);
         }
         $rel = 'docs/' . date('Y/m') . "/$sha." . self::TYPES[$mime];
@@ -39,7 +48,8 @@ final class Documents
         if (!move_uploaded_file($file['tmp_name'], $abs) && !rename($file['tmp_name'], $abs)) throw new HttpError('Could not store the file', 500);
         $audio = str_starts_with($mime, 'audio/');
         $id = DB::insert('documents', ['load_id' => $loadId, 'po_id' => $poId, 'file_path' => $rel, 'original_name' => mb_substr((string)$file['name'], 0, 200),
-            'mime' => $mime, 'size_bytes' => (int)$file['size'], 'sha256' => $sha, 'source' => $source, 'uploaded_by' => Auth::id()] + ($audio ? ['doc_type' => 'voice_note'] : []));
+            'mime' => $mime, 'size_bytes' => (int)$file['size'], 'sha256' => $sha, 'source' => $source, 'uploaded_by' => Auth::id()]
+            + ($docType || $audio ? ['doc_type' => $docType ?? 'voice_note'] : []));
         Audit::log('upload', 'document', $id, null, ['name' => $file['name'], 'mime' => $mime]);
         return $audio ? self::transcribe($id) : self::read($id);
     }
@@ -57,6 +67,7 @@ TXT;
     public static function transcribe(int $id): array
     {
         $doc = DB::one('SELECT * FROM documents WHERE id = ?', [$id]) ?? throw new HttpError('Not found', 404);
+        self::bankAccess($doc['doc_type']);
         if (!str_starts_with((string)$doc['mime'], 'audio/')) throw new HttpError('Not a voice note', 422);
         if ($doc['status'] === 'read' && !empty($doc['fields'])) return self::get($id);
         DB::exec("UPDATE documents SET status = 'reading' WHERE id = ?", [$id]);
@@ -105,13 +116,15 @@ TXT;
         $d = DB::one('SELECT id, po_id, load_id, doc_type, original_name, mime, status, fields, confidence, error, page_no, parent_id, created_at,
             match_status, match_reason FROM documents WHERE id = ?', [$id])
             ?? throw new HttpError('Document not found', 404);
+        self::bankAccess($d['doc_type']);
         $d['fields'] = $d['fields'] ? json_decode($d['fields'], true) : null;
         return Auth::seesMoney() ? $d : Purchase::withoutMoney($d);
     }
 
     public static function path(int $id): array
     {
-        $d = DB::one('SELECT file_path, mime, original_name FROM documents WHERE id = ?', [$id]) ?? throw new HttpError('Document not found', 404);
+        $d = DB::one('SELECT file_path, mime, original_name, doc_type FROM documents WHERE id = ?', [$id]) ?? throw new HttpError('Document not found', 404);
+        self::bankAccess($d['doc_type']);
         return [storage_path($d['file_path']), $d['mime'], $d['original_name']];
     }
 
@@ -119,6 +132,8 @@ TXT;
     public static function read(int $id): array
     {
         $doc = DB::one('SELECT * FROM documents WHERE id = ?', [$id]) ?? throw new HttpError('Document not found', 404);
+        self::bankAccess($doc['doc_type']);
+        if ($doc['doc_type'] === 'bank_statement') return self::readBankStatement($doc);
         if (str_starts_with((string)$doc['mime'], 'audio/')) return self::transcribe($id);
         DB::exec("UPDATE documents SET status = 'reading' WHERE id = ?", [$id]);
         $abs = storage_path($doc['file_path']);
@@ -144,6 +159,60 @@ TXT;
         }
         return DB::tx(fn() => self::saveRead($doc, $docs, $res['model']['label'] ?? null));
     }
+
+    private static function bankAccess(?string $type): void
+    {
+        if ($type === 'bank_statement' && !Auth::seesMoney()) throw new HttpError('Document not found', 404);
+    }
+
+    private static function readBankStatement(array $doc): array
+    {
+        $id = (int)$doc['id'];
+        if ($doc['status'] === 'read') return self::get($id);
+        DB::update('documents', $id, ['status' => 'reading', 'error' => null]);
+        try {
+            $bytes = file_get_contents(storage_path($doc['file_path']));
+            if ($bytes === false) throw new HttpError('The stored file is missing. Choose another copy of the statement.', 422);
+            $media = $doc['mime'] === 'application/pdf' ? 'pdf' : 'image';
+            $response = ModelRouter::call('ocr_document', [
+                'system' => [['text' => self::BANK_PROMPT, 'cache' => true]],
+                'messages' => [['role' => 'user', 'parts' => [
+                    [$media => ['mime' => $doc['mime'], 'b64' => base64_encode($bytes)]],
+                    ['text' => 'Read all the statement pages in order.'],
+                ]]],
+                'json' => true, 'max_tokens' => 16000,
+            ], ['vision' => true], null, Auth::id(), privateDocument: true);
+            $json = json_decode(preg_match('/\{.*\}/s', $response['text'], $m) ? $m[0] : $response['text'], true, flags: JSON_BIGINT_AS_STRING);
+            $pages = is_array($json['pages'] ?? null) ? $json['pages'] : [];
+            $numbers = array_map(fn($page) => (int)($page['page'] ?? 0), $pages);
+            sort($numbers);
+            if (!$numbers || count($numbers) !== (int)($json['page_count'] ?? 0) || $numbers !== range(1, count($numbers))) {
+                throw new HttpError('Some statement pages could not be read. Try a shorter PDF, clearer scans or Excel or CSV.', 422);
+            }
+            $rows = Bank::ocrRows($json);
+            if (!$rows) throw new HttpError('No statement rows could be read. Try a clearer scan or use Excel or CSV.', 422);
+            DB::tx(function () use ($id, $rows) {
+                DB::update('documents', $id, ['fields' => ['rows' => $rows], 'status' => 'read', 'error' => null]);
+                Audit::log('read', 'document', $id, null, ['rows' => count($rows)]);
+            });
+        } catch (HttpError $e) {
+            $error = $e->status === 422 ? $e->getMessage()
+                : 'Statement reading is unavailable. Ask the owner to check the production document reader, or use Excel or CSV.';
+            DB::update('documents', $id, ['status' => 'failed', 'error' => $error]);
+        }
+        return self::get($id);
+    }
+
+    private const BANK_PROMPT = <<<'TXT'
+Transcribe the transaction tables of this bank statement. Return only JSON in this shape:
+{"page_count":1,"pages":[{"page":1,"rows":[{"date":"YYYY-MM-DD","description":"","ref":"","debit":"","credit":"","balance":""}]}]}
+Give the total physical page count and use one entry per physical page, with an empty rows list for pages without
+transactions. Keep rows in printed order, including opening and closing balance rows. Read every
+transaction once. Keep the transaction reference, cheque number or UTR as text, including leading zeros. Remove bank
+account numbers and personal identity numbers from descriptions, but keep party names and transfer details. Use decimal
+amounts without commas and signed balances (negative for debit balances). Use an empty string for unreadable or blank
+cells. Do not infer missing amounts or repeat page headers.
+TXT;
 
     private static function saveRead(array $doc, array $docs, ?string $model): array
     {
@@ -356,7 +425,7 @@ TXT;
     }
 
     private const DOC_TYPES = ['bill_of_supply', 'tax_invoice', 'proforma', 'origin_weighbridge', 'theni_weighbridge', 'lorry_receipt', 'declaration_194c',
-        'rc', 'gps_photo', 'mill_voucher', 'bank_page', 'material_report', 'purchase_register', 'settlement_sheet', 'bank_statement', 'other'];
+        'rc', 'gps_photo', 'mill_voucher', 'bank_page', 'material_report', 'purchase_register', 'settlement_sheet', 'other'];
 
     private const PROMPT = <<<TXT
 You read purchase documents of Shri Amman Dhall Mill (Theni) for urad (black matpe) lorries. Photos may be rotated, faint, or show

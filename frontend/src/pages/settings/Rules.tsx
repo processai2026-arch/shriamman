@@ -41,6 +41,8 @@ const GROUPS: { title: string; sub: string; icon: any; fields: Field[] }[] = [
     { key: 'po_inactivity_hours', label: 'Alert when a deal has been quiet for', help: 'No lorry, payment or message on an open deal.', kind: 'number', unit: 'hours' },
     { key: 'morning_checklist_time', label: 'Morning checklist at', help: 'What needs doing today.', kind: 'time' },
     { key: 'evening_report_time', label: 'Evening report at', help: 'What happened today.', kind: 'time' },
+    { key: 'customer_credit_days', label: 'Default customer credit days', help: 'Used when the bill has no due date and the customer ledger has no credit days.', kind: 'number', unit: 'days' },
+    { key: 'customer_followup_every_days', label: 'Days between customer follow-ups', help: 'The owner gets a reminder draft at most once per customer during this period.', kind: 'number', unit: 'days' },
   ] },
 ]
 const KNOWN = new Set(GROUPS.flatMap((g) => g.fields.map((f) => f.key)))

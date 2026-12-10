@@ -69,10 +69,10 @@ TXT;
              'schema' => ['type' => 'object', 'properties' => ['vehicle_no' => ['type' => 'string']], 'required' => ['vehicle_no']]],
             ['name' => 'post_lorry', 'description' => 'Prepare posting an accepted lorry into the books (purchase voucher, stock in, TDS, freight once).',
              'schema' => ['type' => 'object', 'properties' => ['load_id' => ['type' => 'integer']], 'required' => ['load_id']]],
-            ['name' => 'read_data', 'description' => 'Read business data. Datasets: needs_you (everything waiting for the owner), open_deals, deal (filters.ref_no), stock, party_balances (filters.name), lorries_recent, unit_cost, buyer_dues (filters.name), sales_recent, bank_open (bank statement lines not yet in the books), books_summary (this year purchases, sales, profit with closing stock, TDS 194Q).',
+            ['name' => 'read_data', 'description' => 'Read business data. Datasets: needs_you (everything waiting for the owner), open_deals, deal (filters.ref_no), stock, party_balances (filters.name), lorries_recent, unit_cost, buyer_dues (filters.name), sales_recent, bank_open (bank statement lines not yet in the books), books_summary (this year purchases, sales, profit with closing stock, TDS 194Q), monthly_review (buying, selling, rates and margins for filters.month in YYYY-MM format).',
              'schema' => ['type' => 'object', 'properties' => [
-                 'dataset' => ['type' => 'string', 'enum' => ['bank_open', 'books_summary', 'buyer_dues', 'deal', 'lorries_recent', 'needs_you', 'open_deals', 'party_balances', 'sales_recent', 'stock', 'unit_cost']],
-                 'filters' => ['type' => 'object', 'properties' => ['ref_no' => ['type' => 'integer'], 'name' => ['type' => 'string']]]],
+                 'dataset' => ['type' => 'string', 'enum' => ['bank_open', 'books_summary', 'buyer_dues', 'deal', 'lorries_recent', 'monthly_review', 'needs_you', 'open_deals', 'party_balances', 'sales_recent', 'stock', 'unit_cost']],
+                 'filters' => ['type' => 'object', 'properties' => ['ref_no' => ['type' => 'integer'], 'name' => ['type' => 'string'], 'month' => ['type' => 'string']]]],
                  'required' => ['dataset']]],
             ['name' => 'start_milling', 'description' => 'Prepare starting a milling batch from raw stock.',
              'schema' => ['type' => 'object', 'properties' => ['input_kg' => ['type' => 'number'], 'item' => ['type' => 'string']], 'required' => ['input_kg']]],
