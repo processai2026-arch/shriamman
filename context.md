@@ -128,6 +128,12 @@ All times are IST, approximate.
 22. **"Mention everything up to deployment, A to Z, leave nothing out"**, with the repo
     https://github.com/processai2026-arch/shriamman.git → This file was written, the full git history was scanned
     for secrets, the remote was added and `build/erp-v1` was pushed.
+23. **"Check this review (23 points from another agent), false or mismatch, don't assume."** → All 23 points were
+    checked against the code; all were true. This file's own claim that a lorry "posts by itself" in Auto mode was
+    also wrong at the time (it was only marked accepted). Fixed below.
+24. **"Fix this, use Codex account 2 (processai2026) to complete and fix all."** → Six briefs in `docs/tasks/`
+    (A to F). Codex account 2 wrote each one in its own git worktree (no network, no secrets); Claude reviewed,
+    ran each brief's test script on a copy of the database, fixed what was wrong and merged. See section T.
 
 ## C. Owner decisions (the owner is the only decision-maker)
 
@@ -208,6 +214,12 @@ README.md, context.md
 | 010_email_outbox.sql | Email outbox with retry |
 | 011_email_settings.sql | Email settings (SMTP account encrypted, alert recipients and kinds) |
 | 012_login_throttle.sql | Login lockout after repeated failures |
+| 013_purchase_posting.sql | Deal progress counts posted lorries only (pending shown apart), owner approval and lorry-voucher links, document matching state, `cleared` exceptions, GPS distance and OCR confidence rules |
+| 014_settlement_claims.sql | Settlement chart per deal (cash discount, shortage, quality lines), deal-linked payments with payment kind, deferred and reopened claims with history, supplier letters |
+| 015_stock_production.sql | Stock moves carry the lorry (`load_id`), `raw_lots` view, milling by lot with the promised yield, batch expense allocation and cost, stock counts and the Physical Stock voucher |
+| 016_bank_tally_reports.sql | Scanned bank statements, opening bills and opening stock from Tally, Tally export log with stable GUIDs, owner report automations |
+| 017_capture_privacy.sql | Document AI privacy setting (Paid only / Any / Off), call-recording and register-photo capture |
+| 018_sales_orders_dispatch.sql | Sales orders, dispatches with bag counts, customer visits, credit terms; invoices raised from a dispatch |
 
 ## G. API routes (all under `/api`)
 
@@ -378,8 +390,12 @@ Every chain ends with `scripted-v1`.
   - origin weight against Theni weight, giving the shortage in kg and ₹;
   - bill rate against the deal rate.
 
-  If every check passes and Auto is on, the lorry posts by itself: purchase voucher, stock in, TDS and freight
-  (once only). Anything else goes to **Needs you**.
+  Every check must pass (GPS plate, time and distance from the mill, the 194C declaration for the bill's year, OCR
+  confidence, proforma bags and kg). If they all pass and Auto is on, the lorry posts by itself: purchase voucher,
+  stock in with its lorry lot, TDS and freight (once per lorry, from any screen). If posting fails, the reason goes
+  to **Needs you**. Otherwise the owner approves with a reason. Posting also needs every deal checklist line OK or
+  Not needed. A posted lorry is cancelled as a whole (purchase, TDS, freight, stock, Debit Notes), never one voucher
+  at a time. Mill and store staff never see or change rates or amounts.
 - **Needs you:** Yes = recover from the supplier (a Debit Note once the lorry is posted), No = let it go,
   Alter = recover a different amount.
 - **Accounts in Tally terms:**
@@ -541,6 +557,7 @@ safely: each step checks first. It:
 | `b7e43ad` | 7 Dec 12:22 | DF dashboard; Needs you list only on Needs you; `/dashboard` with from/to |
 | `cb90b77` | 7 Dec 15:22 | Settings home; 3-step AI page (connect a key with Save, Test and Remove; Free or Best quality; wallet; Advanced); `POST /ai/providers/{key}/test`, `PUT /ai/preset`, `append` keys, `server_key`; Checks & limits grouped with units and one Save bar; simpler Email page; shorter Settings menu |
 | `f0c18de` and later | 10 Dec | context.md |
+| `8b40879` to `01b0ff8` | 10 Dec | The 23 review fixes, briefs A to F (section T) |
 
 ## P. Problems met and how they were fixed
 
@@ -609,3 +626,38 @@ safely: each step checks first. It:
   - `.env` and `.env.*` (except `.env.example`);
   - `backend/storage/`, `*.tsbuildinfo`.
 - `deploy.sh` copies `backend/vendor` from the build PC, so run `composer install` in `backend/` after a fresh clone.
+
+## T. Review fixes, 10 Dec 2026 (briefs A to F)
+
+An outside 23-point review was checked line by line against the code: every point was true. The fixes were split
+into six briefs in `docs/tasks/` (worker rules in `docs/tasks/README.md`). Codex CLI account 2 (processai2026,
+model gpt-6.2-sol, high reasoning) wrote each brief in its own worktree `D:\startup\amman-w<X>` on branch
+`fix/<x>`, sandboxed with no network and no secrets (`D:\codex\run-amman-worker.ps1`). Claude reviewed each change,
+ran its scenario script on a throwaway copy of the database, fixed problems, and merged into `build/erp-v1`.
+
+| Brief | Review points | What changed | Tests |
+|---|---|---|---|
+| A purchase posting | 2–10, 13, 22 | Strict checks, real auto-post, owner approval, whole-lorry cancel, posted-only deal progress, document matching queue, freight once per lorry from any screen, checklist gating, money hidden from mill and store | 11 |
+| B settlement and claims | 11–14 | Settlement chart approved by the owner before the final payment (cash discount Journal, Debit Notes), payments linked to a deal or On account, defer / reopen claims with history, quality dispute letters | 8 |
+| C stock and production | 15–18 | Milling by lorry lot with lot cost and Material Report yield, repack keeps loose remainder, item stock ledger, stock count with owner approval, batch costing, Daily profit and Unit cost by batch reports | 6 |
+| D bank, Tally, reports, handover | 19–21, 23 | Scanned bank statements with suggestions, Tally opening bills and stock, re-export with cancellations, month-end and customer follow-ups, monthly review, `docs/HANDOVER.md`, `deploy/restore.sh` (dry run, `--force`) | 6 |
+| E capture and privacy | 1, 2, 23 | Recordings up to 100 MB / 60 min to an editable draft deal, purchase register photos to draft deals, document AI privacy setting enforced in ModelRouter | 4 |
+| F sales | 22 | Sales orders, store dispatch with bag checks, customer visits, invoice from a dispatch | 3 |
+
+Run the tests on a copy, never on live: `DB_NAME=<copy> php backend/scripts/migrate.php`, then
+`DB_NAME=<copy> php backend/tests/<X>_scenarios.php` (each rolls back). All 38 pass on a database built from
+scratch with `seed_dev.php`.
+
+Fixed by Claude during review: stock-count approval allowed the owner's own count with a required note; the demo
+seeds mill by lorry lot; freight guard on deal-linked payments; lorry-then-exception lock order; duplicate column in
+016; broken lines in `restore.sh`; bank statements follow the privacy setting.
+
+**Before deploying these:**
+1. Owner decision: the document privacy setting defaults to *Any connected AI* while no paid key is connected.
+   Real bills, bank and RC pages should use *Paid AI only* (needs a paid key) or *Off*.
+2. Re-run `deploy/server-setup.sh` on the VPS (PHP-FPM and Apache upload limits for 100 MB recordings), then
+   `deploy/deploy.sh` (applies migrations 013–018).
+3. Existing live lorries keep their status; deal progress now counts posted lorries only.
+4. Tally re-export of cancellations and live OCR of scanned statements are still to be confirmed with Tally and a
+   real statement. `restore.sh` still needs a rehearsal on Ubuntu.
+
