@@ -235,27 +235,39 @@ final class Loads
      * Debit Note for a recovery the owner agreed to: Dr party against the bill, Cr purchase. Only for a posted
      * lorry (the bill must be in the books first); a decision taken earlier is booked when the lorry is posted.
      */
-    public static function bookRecovery(int $exceptionId, string $via = 'screen'): ?int
+    public static function bookRecovery(int $exceptionId, string $via = 'screen', ?float $approvedAmount = null): ?int
     {
-        $ex = DB::one('SELECT * FROM exceptions WHERE id = ?', [$exceptionId]);
-        if (!$ex || !in_array($ex['status'], ['yes', 'alter'], true) || $ex['voucher_id'] || !$ex['load_id']) return null;
-        if (!in_array($ex['kind'], ['weight_shortage', 'rate_difference', 'quality'], true)) return null;
-        $amount = round((float)$ex['amount'], 2);
-        if ($amount <= 0) return null;
-        $l = DB::one('SELECT ld.*, p.ref_no, p.party_ledger_id, p.item_id FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id WHERE ld.id = ?', [$ex['load_id']]);
-        if ($l['status'] !== 'posted') return null;
-        $d = json_decode((string)$ex['detail'], true) ?: [];
-        $what = match ($ex['kind']) {
-            'weight_shortage' => 'Shortage ' . ($d['short_kg'] ?? '') . ' kg @ ₹' . ($d['rate'] ?? ''),
-            'rate_difference' => 'Rate difference ₹' . ($d['diff_per_kg'] ?? '') . '/kg',
-            default => 'Quality deduction',
-        };
-        $purchase = Books::ledgerId('Purchase - ' . DB::value('SELECT commodity FROM stock_items WHERE id = ?', [$l['item_id']]), 'Purchase Accounts');
-        $vid = Books::post(['type' => 'Debit Note', 'date' => date('Y-m-d'), 'party_ledger_id' => (int)$l['party_ledger_id'], 'po_id' => $l['po_id'], 'load_id' => $l['id'],
-                            'narration' => "$what - {$l['vehicle_no']} - Bill {$l['bill_no']} - Ref {$l['ref_no']}" . ($ex['status'] === 'alter' ? ' (altered)' : '')],
-            [[(int)$l['party_ledger_id'], $amount, 'agst', $l['bill_no']], [$purchase, -$amount]], [], $via);
-        DB::exec('UPDATE exceptions SET voucher_id = ? WHERE id = ?', [$vid, $exceptionId]);
-        return $vid;
+        return DB::tx(function () use ($exceptionId, $via, $approvedAmount) {
+            $ex = DB::one('SELECT * FROM exceptions WHERE id = ? FOR UPDATE', [$exceptionId]);
+            if (!$ex || !in_array($ex['status'], ['yes', 'alter'], true) || !in_array($ex['kind'], ['weight_shortage', 'rate_difference', 'quality'], true)) return null;
+            if ($ex['voucher_id'] && DB::value('SELECT status FROM vouchers WHERE id = ?', [$ex['voucher_id']]) === 'active') return null;
+            $amount = round($approvedAmount ?? (float)$ex['amount'], 2);
+            if ($amount <= 0) return null;
+            $load = $ex['load_id'] ? DB::one('SELECT * FROM loads WHERE id = ?', [$ex['load_id']]) : null;
+            if ($load && $load['status'] !== 'posted') return null;
+            if (!$load && ($approvedAmount === null || !$ex['po_id'])) return null;
+            $po = DB::one('SELECT * FROM purchase_orders WHERE id = ?', [$load['po_id'] ?? $ex['po_id']]);
+            if (!DB::value("SELECT 1 FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
+                            WHERE v.po_id = ? AND v.status = 'active' AND t.base_type = 'Purchase'
+                              AND (?::bigint IS NULL OR v.load_id = ?) LIMIT 1", [$po['id'], $load['id'] ?? null, $load['id'] ?? null])) return null;
+            $d = json_decode((string)$ex['detail'], true) ?: [];
+            $what = match ($ex['kind']) {
+                'weight_shortage' => 'Weight shortage',
+                'rate_difference' => 'Rate difference',
+                default => $d['reason_label'] ?? 'Quality deduction',
+            };
+            $bill = $load['bill_no'] ?? null;
+            $lorry = $load ? " - {$load['vehicle_no']}" : '';
+            $purchase = Books::ledgerId('Purchase - ' . DB::value('SELECT commodity FROM stock_items WHERE id = ?', [$po['item_id']]), 'Purchase Accounts');
+            $party = (int)$po['party_ledger_id'];
+            $vid = Books::post(['type' => 'Debit Note', 'date' => date('Y-m-d'), 'party_ledger_id' => $party, 'po_id' => $po['id'],
+                'load_id' => $load['id'] ?? null, 'supplier_inv_no' => $bill, 'supplier_inv_date' => $load['bill_date'] ?? null,
+                'narration' => "$what$lorry - Ref {$po['ref_no']}" . ($ex['status'] === 'alter' ? ' (altered)' : ''), 'created_by' => Auth::id()],
+                [[$party, $amount, $bill ? 'agst' : null, $bill], [$purchase, -$amount]], [], $via);
+            DB::update('exceptions', $exceptionId, ['voucher_id' => $vid]);
+            Claims::event($exceptionId, 'recovery_booked', null, ['voucher_id' => $ex['voucher_id']], ['voucher_id' => $vid, 'amount' => $amount]);
+            return $vid;
+        });
     }
 
     /** 194Q: 0.1 % on purchase value above ₹50 L per PAN per financial year. */
@@ -317,18 +329,14 @@ final class Loads
     /** Yes / No / Alter on an exception (FR-2.2). Alter = new values, e.g. split a shortage 50/50. */
     public static function decide(int $exceptionId, string $decision, ?array $alter, ?string $note): array
     {
-        $ex = DB::one('SELECT * FROM exceptions WHERE id = ?', [$exceptionId]) ?? throw new HttpError('Not found', 404);
-        if ($ex['status'] !== 'open') throw new HttpError('Already decided', 409);
-        if (!in_array($decision, ['yes', 'no', 'alter'], true)) throw new HttpError('Decision must be yes, no or alter', 422);
-        $amount = $ex['amount'];
-        if ($decision === 'alter') {
-            if (!isset($alter['amount']) || !is_numeric($alter['amount']) || $alter['amount'] < 0) throw new HttpError('Alter needs the new amount', 422);
-            $amount = (float)$alter['amount'];
-        }
-        return DB::tx(function () use ($ex, $exceptionId, $decision, $alter, $note, $amount) {
-            DB::exec('UPDATE exceptions SET status = ?, decided_by = ?, decided_at = now(), decision_note = ?, alter_values = ?, amount = ? WHERE id = ?',
-                [$decision, Auth::id(), $note, $alter ? json_encode($alter) : null, $amount, $exceptionId]);
-            Audit::log('decide', 'exception', $exceptionId, $ex, ['status' => $decision, 'amount' => $amount, 'alter' => $alter], 'screen', $note);
+        if (!in_array($decision, ['yes', 'no', 'alter'], true)) throw new HttpError('Choose Yes, No or Alter.', 422);
+        return DB::tx(function () use ($exceptionId, $decision, $alter, $note) {
+            $ex = Claims::lock($exceptionId);
+            if (!in_array($ex['status'], ['open', 'deferred'], true)) throw new HttpError('Reopen this claim before deciding it again.', 409);
+            $amount = $decision === 'alter' ? Settlement::money($alter ?? [], 'amount') : $ex['amount'];
+            DB::update('exceptions', $exceptionId, ['status' => $decision, 'decided_by' => Auth::id(), 'decided_at' => date('c'),
+                'decision_note' => $note, 'alter_values' => $alter ?: null, 'amount' => $amount, 'follow_up_on' => null, 'follow_up_note' => null]);
+            Claims::event($exceptionId, 'decide', $note, $ex, DB::one('SELECT * FROM exceptions WHERE id = ?', [$exceptionId]));
             self::bookRecovery($exceptionId);
             return DB::one('SELECT * FROM exceptions WHERE id = ?', [$exceptionId]);
         });

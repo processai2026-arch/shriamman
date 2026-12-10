@@ -48,6 +48,7 @@ final class Books
             'voucher_date' => $v['date'],
             'party_ledger_id' => $v['party_ledger_id'] ?? null,
             'po_id' => $v['po_id'] ?? null,
+            'payment_kind' => $v['payment_kind'] ?? null,
             'load_id' => $v['load_id'] ?? null,
             'supplier_inv_no' => $v['supplier_inv_no'] ?? null,
             'supplier_inv_date' => $v['supplier_inv_date'] ?? null,
@@ -64,7 +65,8 @@ final class Books
             DB::insert('stock_moves', ['voucher_id' => $id, 'item_id' => $m[0], 'godown_id' => $m[1], 'state' => $m[2],
                 'direction' => $m[3], 'bags' => $m[4], 'kg' => $m[5], 'rate_per_kg' => $m[6] ?? null, 'value' => round((float)($m[7] ?? 0), 2)]);
         }
-        Audit::log('post', 'voucher', $id, null, ['type' => $v['type'], 'entries' => $entries, 'moves' => $moves], $via);
+        Audit::log('post', 'voucher', $id, null, ['type' => $v['type'], 'entries' => $entries, 'moves' => $moves,
+            'po_id' => $v['po_id'] ?? null, 'payment_kind' => $v['payment_kind'] ?? null], $via);
         return $id;
     }
 

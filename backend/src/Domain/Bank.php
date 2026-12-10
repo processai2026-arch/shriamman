@@ -123,18 +123,23 @@ final class Bank
     /** Post an open line as a Payment (money out) or Receipt (money in) against the chosen ledger. */
     public static function post(int $lineId, array $in): array
     {
-        $l = DB::one('SELECT b.*, s.bank_ledger_id FROM bank_lines b JOIN bank_statements s ON s.id = b.statement_id WHERE b.id = ?', [$lineId]) ?? throw new HttpError('Line not found', 404);
-        if ($l['status'] === 'matched') throw new HttpError('Already matched', 409);
         $ledger = V::int($in, 'ledger_id');
         $ref = V::str($in, 'agst_ref', false, 40);
-        $in2 = (float)$l['credit'] > 0;
-        $amt = $in2 ? (float)$l['credit'] : (float)$l['debit'];
-        $narr = trim(($l['ref_no'] ? $l['ref_no'] . ' ' : '') . $l['description']);
-        $vid = DB::tx(function () use ($l, $ledger, $ref, $in2, $amt, $narr, $lineId) {
-            $vid = Books::post(['type' => $in2 ? 'Receipt' : 'Payment', 'date' => $l['line_date'], 'party_ledger_id' => $ledger, 'narration' => mb_substr($narr, 0, 300), 'created_by' => Auth::id()],
-                $in2 ? [[(int)$l['bank_ledger_id'], $amt], [$ledger, -$amt, $ref ? 'agst' : 'on_account', $ref]]
-                     : [[$ledger, $amt, $ref ? 'agst' : 'on_account', $ref], [(int)$l['bank_ledger_id'], -$amt]]);
+        $vid = DB::tx(function () use ($lineId, $in, $ledger, $ref) {
+            $l = DB::one('SELECT b.*, s.bank_ledger_id FROM bank_lines b JOIN bank_statements s ON s.id = b.statement_id
+                           WHERE b.id = ? FOR UPDATE OF b', [$lineId]) ?? throw new HttpError('Bank line not found.', 404);
+            if ($l['status'] === 'matched') throw new HttpError('This bank line is already matched. Choose a different line.', 409);
+            $isReceipt = (float)$l['credit'] > 0;
+            $amount = (float)($isReceipt ? $l['credit'] : $l['debit']);
+            $narr = trim(($l['ref_no'] ? $l['ref_no'] . ' ' : '') . $l['description']);
+            $kind = $ref ? 'agst' : (($in['payment_kind'] ?? '') === 'advance' && !$isReceipt ? 'advance' : 'on_account');
+            $vid = Settlement::postTransfer(
+                ['type' => $isReceipt ? 'Receipt' : 'Payment', 'date' => $l['line_date'], 'party_ledger_id' => $ledger,
+                    'narration' => mb_substr($narr, 0, 300), 'created_by' => Auth::id()],
+                $isReceipt ? [[(int)$l['bank_ledger_id'], $amount], [$ledger, -$amount, $kind, $ref]]
+                           : [[$ledger, $amount, $kind, $ref], [(int)$l['bank_ledger_id'], -$amount]], $in);
             DB::exec("UPDATE bank_lines SET status = 'matched', voucher_id = ? WHERE id = ?", [$vid, $lineId]);
+            Audit::log('post', 'bank_line', $lineId, ['status' => $l['status']], ['status' => 'matched', 'voucher_id' => $vid]);
             return $vid;
         });
         return ['voucher_id' => $vid];

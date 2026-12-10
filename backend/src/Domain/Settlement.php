@@ -1,0 +1,457 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Domain;
+
+use App\Core\Audit;
+use App\Core\Auth;
+use App\Core\DB;
+use App\Core\Fmt;
+use App\Core\HttpError;
+use App\Core\V;
+
+/** A deal's settlement proposal and its connection to the posted books. */
+final class Settlement
+{
+    private const FACTS = ['bill', 'tds', 'advance_adjust', 'payment', 'receipt'];
+    private const TRANSFERS = ['advance_adjust', 'payment', 'receipt'];
+
+    public static function get(int $poId): ?array
+    {
+        $chart = self::current($poId);
+        if (!$chart) return null;
+        $chart['lines'] = self::lines((int)$chart['id']);
+        $approved = $chart['status'] === 'approved';
+        $live = $approved ? self::sources(self::deal($poId)) : [];
+        // The approval keeps its original lines. Subsequent payments still reduce the current balance.
+        if ($approved) {
+            $transfers = array_filter($live, fn($l) => in_array($l['kind'], self::TRANSFERS, true));
+            $chart['lines'] = array_merge(array_filter($chart['lines'], fn($l) => !in_array($l['kind'], self::TRANSFERS, true)),
+                array_map(fn($l) => $l + ['id' => 'voucher-' . $l['voucher_id'], 'editable' => false, 'waiver_note' => null], $transfers));
+        }
+        $chart['totals'] = self::totals($chart['lines']);
+        $chart['stale'] = $approved && !self::isCurrent($chart, $live);
+        return $chart;
+    }
+
+    public static function build(int $poId): array
+    {
+        return DB::tx(function () use ($poId) {
+            $po = self::deal($poId, true);
+            self::assertOpen($po);
+            $chart = self::current($poId);
+            if ($chart && $chart['status'] === 'approved') return self::get($poId);
+            $chartId = $chart ? (int)$chart['id'] : DB::insert('deduction_charts', ['po_id' => $poId, 'party_ledger_id' => $po['party_ledger_id']]);
+            self::refresh($po, $chartId);
+            Audit::log($chart ? 'refresh' : 'create', 'purchase_order', $poId, null, ['settlement_id' => $chartId]);
+            return self::get($poId);
+        });
+    }
+
+    public static function editLine(int $poId, int $lineId, array $in): array
+    {
+        self::owner();
+        return DB::tx(function () use ($poId, $lineId, $in) {
+            self::deal($poId, true);
+            $chart = self::draft($poId);
+            $line = DB::one('SELECT * FROM deduction_lines WHERE id = ? AND chart_id = ?', [$lineId, $chart['id']])
+                ?? throw new HttpError('Refresh the settlement to see its current lines.', 404);
+            if (in_array($line['kind'], self::FACTS, true)) throw new HttpError('This amount comes from a posted voucher.', 422);
+            $decision = $in['decision'] ?? null;
+            if (!in_array($decision, ['apply', 'waive'], true)) throw new HttpError('Choose Apply or Waive.', 422);
+            $applied = $decision === 'apply';
+            $note = $applied ? null : V::str($in, 'note', false);
+            if (!$applied && !$note) throw new HttpError('Enter a note explaining why you are waiving this line.', 422);
+            $amount = self::money($in, 'amount', false);
+            $source = (float)$line['source_amount'];
+            $edited = $amount !== null && $amount !== $source ? $amount : null;
+            $patch = ['applied' => $applied, 'waiver_note' => $note, 'edited_amount' => $edited, 'amount' => $edited ?? $source];
+            DB::update('deduction_lines', $lineId, $patch);
+            Audit::log('settlement_line', 'purchase_order', $poId, $line, $patch + ['id' => $lineId], 'screen', $note);
+            return self::get($poId);
+        });
+    }
+
+    public static function approve(int $poId): array
+    {
+        self::owner();
+        return DB::tx(function () use ($poId) {
+            $po = self::deal($poId, true);
+            self::assertOpen($po);
+            $chart = self::draft($poId);
+            $id = (int)$chart['id'];
+            // Require a fresh review if a bill, claim or other deduction changed after the draft was shown.
+            if (self::basis(self::sources($po)) !== self::basis(self::lines($id))) {
+                throw new HttpError('The bills or deductions changed. Refresh the settlement and review it again.', 409);
+            }
+            self::refresh($po, $id);
+            $lines = self::lines($id);
+            if (self::totals($lines)['billed'] <= 0) throw new HttpError('Post a purchase bill before approving the settlement.', 422);
+            foreach ($lines as $line) {
+                if (in_array($line['kind'], self::FACTS, true)) continue;
+                $vid = self::bookLine($po, $line);
+                if ($vid) DB::update('deduction_lines', (int)$line['id'], ['voucher_id' => $vid, 'approval_voucher_id' => $vid]);
+            }
+            DB::update('deduction_charts', $id, ['status' => 'approved', 'approved_by' => Auth::id(),
+                'approved_at' => date('c'), 'approval_basis' => self::basis(self::sources($po))]);
+            Audit::log('settlement_approved', 'purchase_order', $poId, $chart, ['settlement_id' => $id, 'status' => 'approved']);
+            return self::get($poId);
+        });
+    }
+
+    public static function cancel(int $poId, string $reason): void
+    {
+        self::owner();
+        $reason = V::str(['reason' => $reason], 'reason');
+        DB::tx(function () use ($poId, $reason) {
+            self::deal($poId, true);
+            $chart = self::current($poId);
+            if (!$chart || $chart['status'] !== 'approved') throw new HttpError('There is no approved settlement to cancel.', 409);
+            foreach (self::lines((int)$chart['id']) as $line) {
+                $vid = $line['approval_voucher_id'];
+                if (!$vid) continue;
+                if (DB::value('SELECT status FROM vouchers WHERE id = ? FOR UPDATE', [$vid]) === 'active') Books::cancel((int)$vid, $reason);
+                if (isset($line['source_ref']['exception_id'])) {
+                    $exceptionId = (int)$line['source_ref']['exception_id'];
+                    $before = DB::one('SELECT * FROM exceptions WHERE id = ? AND voucher_id = ? FOR UPDATE', [$exceptionId, $vid]);
+                    if ($before) {
+                        DB::update('exceptions', $exceptionId, ['voucher_id' => null]);
+                        Claims::event($exceptionId, 'recovery_cancelled', $reason, $before, array_replace($before, ['voucher_id' => null]));
+                    }
+                }
+            }
+            DB::update('deduction_charts', (int)$chart['id'], ['status' => 'cancelled']);
+            Audit::log('settlement_cancelled', 'purchase_order', $poId, $chart, ['status' => 'cancelled'], 'screen', $reason);
+        });
+    }
+
+    public static function openFor(int $ledgerId): array
+    {
+        $deals = DB::all("SELECT p.*, i.name AS item FROM purchase_orders p JOIN stock_items i ON i.id = p.item_id
+                           WHERE p.party_ledger_id = ? AND p.status IN ('open','complete') ORDER BY p.order_date DESC, p.id DESC", [$ledgerId]);
+        return array_map(function ($po) {
+            $sources = self::sources($po);
+            $values = self::bookValues($po, $sources);
+            $chart = self::current((int)$po['id']);
+            return ['id' => $po['id'], 'ref_no' => $po['ref_no'], 'date' => $po['order_date'], 'item' => $po['item'],
+                'qty_kg' => $po['qty_kg'], 'balance' => $values['balance_payable'],
+                'settlement_approved' => $chart && $chart['status'] === 'approved' && self::isCurrent($chart, $sources)];
+        }, $deals);
+    }
+
+    /** Shared entry point for direct and bank payments. The deal lock covers balance check and posting. */
+    public static function postTransfer(array $voucher, array $entries, array $in, array $moves = []): int
+    {
+        return DB::tx(function () use ($voucher, $entries, $in, $moves) {
+            $poId = V::int($in, 'po_id', false);
+            $kind = $in['payment_kind'] ?? ($poId ? 'advance' : null);
+            if ($kind !== null && !in_array($kind, ['advance', 'final', 'on_account'], true)) {
+                throw new HttpError('Choose Advance, Final payment or On account.', 422);
+            }
+            if (($poId && $kind === 'on_account') || (!$poId && in_array($kind, ['advance', 'final'], true))) {
+                throw new HttpError('Pick the deal this payment is for, or mark it On account.', 422);
+            }
+            $payment = $voucher['type'] === 'Payment';
+            if (!$payment && $kind === 'final') throw new HttpError('Final payment is only available on Payment vouchers.', 422);
+            $net = [];
+            foreach ($entries as [$ledger, $amount]) $net[$ledger] = ($net[$ledger] ?? 0) + round($amount, 2);
+            $override = null;
+            if ($poId) {
+                $po = self::deal($poId, true);
+                self::assertOpen($po);
+                $party = (int)$po['party_ledger_id'];
+                $amount = round(($net[$party] ?? 0) * ($payment ? 1 : -1), 2);
+                if ($amount <= 0 || (isset($in['party_ledger_id']) && (int)$in['party_ledger_id'] !== $party)
+                    || (isset($in['ledger_id']) && (int)$in['ledger_id'] !== $party)) {
+                    throw new HttpError('Choose a deal for the supplier on this voucher.', 422);
+                }
+                foreach (self::supplierLedgers($net, $payment) as $supplier) {
+                    if ((int)$supplier !== $party) throw new HttpError('Enter a separate voucher for each supplier when linking a deal.', 422);
+                }
+                $voucher['party_ledger_id'] = $party;
+                if ($kind === 'final') {
+                    $chart = self::current($poId);
+                    if (!$chart || $chart['status'] !== 'approved') throw new HttpError('Ask the owner to approve the settlement before posting a final payment.', 409);
+                    $live = self::sources($po);
+                    if (!self::isCurrent($chart, $live)) throw new HttpError('The books changed after approval. Ask the owner to cancel the approval and approve a fresh settlement.', 409);
+                    $balance = self::bookValues($po, $live)['balance_payable'];
+                    if ($amount > max(0, $balance)) {
+                        $reason = V::str($in, 'override_reason', false);
+                        if (!Auth::is('owner') || !$reason) throw new HttpError('This payment exceeds the balance to pay. Reduce the amount or ask the owner to enter an override reason.', 422);
+                        $override = ['reason' => $reason, 'amount' => $amount, 'balance_to_pay' => $balance];
+                    }
+                }
+            } elseif ($payment && $kind !== 'on_account') {
+                foreach (self::supplierLedgers($net, true) as $supplier) {
+                    if (DB::value("SELECT 1 FROM purchase_orders WHERE party_ledger_id = ? AND status IN ('open','complete') LIMIT 1", [$supplier])) {
+                        throw new HttpError('Pick the deal this payment is for, or mark it On account.', 422);
+                    }
+                }
+            }
+            $vid = Books::post(array_replace($voucher, ['po_id' => $poId, 'payment_kind' => $kind ?? 'on_account']), $entries, $moves);
+            if ($poId) DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$poId]);
+            if ($override) Audit::log('final_payment_override', 'voucher', $vid, ['po_id' => $poId, 'balance_to_pay' => $override['balance_to_pay']],
+                ['amount' => $override['amount']], 'screen', $override['reason']);
+            return $vid;
+        });
+    }
+
+    public static function bookValues(array $po, ?array $sources = null): array
+    {
+        $sources ??= self::sources($po);
+        $totals = self::totals($sources);
+        $recovered = 0.0;
+        $freight = 0.0;
+        $discount = 0.0;
+        $discountStatus = 'pending';
+        $bookedClaims = [];
+        foreach ($sources as $line) {
+            if (isset($line['source_ref']['exception_id'])) {
+                $recovered += $line['booked'];
+                if ($line['voucher_id']) $bookedClaims[$line['voucher_id']] = true;
+            }
+            if ($line['kind'] === 'lorry_freight') $freight += $line['booked'];
+        }
+        $chart = self::current((int)$po['id']);
+        if ($chart && $chart['status'] === 'approved') {
+            if (self::isCurrent($chart, $sources)) $discountStatus = 'waived';
+            foreach (self::lines((int)$chart['id']) as $line) {
+                if (!$line['approval_voucher_id']) continue;
+                $amount = self::voucherAmount((int)$line['approval_voucher_id'], (int)$po['party_ledger_id']);
+                if ($amount === null) continue;
+                if ($line['kind'] === 'cash_discount') {
+                    $discount = $amount;
+                    $discountStatus = 'booked';
+                } elseif ($line['kind'] === 'lorry_freight') {
+                    $freight += $amount;
+                } elseif (!isset($bookedClaims[$line['approval_voucher_id']])) {
+                    $recovered += $amount;
+                }
+            }
+        }
+        return ['billed' => $totals['billed'], 'tds' => $totals['tds'], 'paid' => $totals['paid'],
+            'freight_recovered' => round($freight, 2), 'debit_notes' => round($recovered, 2), 'cash_discount' => $discount,
+            'cash_discount_expected' => round($totals['billed'] * (float)$po['cd_percent'] / 100, 2),
+            'cash_discount_status' => $discountStatus,
+            'balance_payable' => round($totals['billed'] - $totals['tds'] - $totals['paid'] - $freight - $recovered - $discount, 2)];
+    }
+
+    private static function sources(array $po): array
+    {
+        $id = (int)$po['id'];
+        $party = (int)$po['party_ledger_id'];
+        $out = [];
+        $billed = 0.0;
+        $rows = DB::all("SELECT v.id, v.voucher_no, v.voucher_date, v.supplier_inv_no, v.payment_kind, t.base_type, SUM(e.amount) AS net
+            FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id JOIN voucher_entries e ON e.voucher_id = v.id AND e.ledger_id = ?
+            WHERE v.po_id = ? AND v.status = 'active' AND t.base_type IN ('Purchase','Payment','Receipt')
+            GROUP BY v.id, t.base_type ORDER BY v.id", [$party, $id]);
+        foreach ($rows as $v) {
+            $vid = (int)$v['id'];
+            $kind = match ($v['base_type']) {
+                'Purchase' => 'bill', 'Receipt' => 'receipt',
+                default => $v['payment_kind'] === 'advance' ? 'advance_adjust' : 'payment',
+            };
+            $amount = (float)$v['net'] * ($kind === 'bill' || $kind === 'receipt' ? -1 : 1);
+            if ($amount <= 0) continue;
+            if ($kind === 'bill') $billed += $amount;
+            $label = match ($kind) {
+                'bill' => 'Purchase bill', 'advance_adjust' => 'Advance paid', 'receipt' => 'Supplier refund', default => 'Payment',
+            };
+            $out[] = self::source($kind, $label, ($v['supplier_inv_no'] ?: $v['voucher_no']) . ' · ' . $v['voucher_date'], $amount, ['voucher_id' => $vid], $vid);
+        }
+        $percent = (float)$po['cd_percent'];
+        if ($percent > 0 && $billed > 0) $out[] = self::source('cash_discount', 'Cash discount',
+            "$percent % of " . Fmt::inr($billed, $billed === floor($billed) ? 0 : 2), round($billed * $percent / 100, 2), ['po_id' => $id]);
+        foreach (DB::all("SELECT e.*, ld.vehicle_no, ld.bill_no, ld.shortage_kg,
+                (SELECT SUM(ve.amount) FROM vouchers v JOIN voucher_entries ve ON ve.voucher_id = v.id AND ve.ledger_id = ?
+                  WHERE v.id = e.voucher_id AND v.status = 'active') AS booked
+            FROM exceptions e LEFT JOIN loads ld ON ld.id = e.load_id
+            WHERE COALESCE(e.po_id, ld.po_id) = ? AND e.status IN ('yes','alter')
+              AND e.kind IN ('weight_shortage','rate_difference','quality') AND e.amount >= 0 ORDER BY e.id", [$party, $id]) as $ex) {
+            $label = match ($ex['kind']) { 'weight_shortage' => 'Weight shortage', 'rate_difference' => 'Rate difference', default => 'Quality claim' };
+            $detail = json_decode((string)$ex['detail'], true) ?: [];
+            $basis = match ($ex['kind']) {
+                'weight_shortage' => isset($detail['short_kg'], $detail['rate']) ? $detail['short_kg'] . ' kg × ' . Fmt::inr((float)$detail['rate'], 2) . ' / kg' : null,
+                'rate_difference' => isset($detail['diff_per_kg']) ? Fmt::inr((float)$detail['diff_per_kg'], 2) . ' / kg rate difference' : null,
+                default => $detail['basis'] ?? null,
+            };
+            $basis = implode(' · ', array_filter([$basis, $ex['vehicle_no'], $ex['bill_no'] ? 'Bill ' . $ex['bill_no'] : null])) ?: 'Agreed supplier recovery';
+            $vid = $ex['booked'] === null ? null : (int)$ex['voucher_id'];
+            $out[] = self::source($ex['kind'], $label, $basis, (float)$ex['amount'], ['exception_id' => (int)$ex['id']], $vid, (float)$ex['booked']);
+        }
+        foreach (DB::all("SELECT f.*, v.id AS active_voucher, (SELECT SUM(e.amount) FROM voucher_entries e WHERE e.voucher_id = v.id AND e.ledger_id = ?) AS booked
+             FROM freight_bookings f LEFT JOIN vouchers v ON v.id = f.voucher_id AND v.status = 'active'
+             WHERE f.po_id = ? AND f.status = 'active' AND f.paid_by = 'mill_for_supplier' ORDER BY f.id", [$party, $id]) as $f) {
+            $vid = $f['active_voucher'] ? (int)$f['active_voucher'] : null;
+            $out[] = self::source('lorry_freight', 'Freight to recover', $f['vehicle_no'] . ($f['lr_no'] ? ' · LR ' . $f['lr_no'] : ''),
+                (float)$f['amount'], ['freight_id' => (int)$f['id'], 'voucher_id' => $vid], $vid, (float)$f['booked']);
+        }
+        foreach (DB::all("SELECT t.id, t.section, t.tds_amount, v.id AS voucher_id, v.voucher_no
+             FROM tds_entries t JOIN vouchers v ON v.id = t.voucher_id AND v.status = 'active'
+             WHERE v.po_id = ? AND t.party_ledger_id = ? ORDER BY t.id", [$id, $party]) as $t) {
+            $vid = (int)$t['voucher_id'];
+            $out[] = self::source('tds', 'TDS ' . $t['section'], 'Voucher ' . $t['voucher_no'], (float)$t['tds_amount'], ['tds_id' => (int)$t['id'], 'voucher_id' => $vid], $vid);
+        }
+        return $out;
+    }
+
+    private static function source(string $kind, string $label, string $basis, float $amount, array $ref, ?int $voucher = null, float $booked = 0): array
+    {
+        return ['kind' => $kind, 'label' => $label, 'basis' => $basis, 'amount' => $amount, 'source_amount' => $amount,
+            'applied' => true, 'source_ref' => $ref, 'voucher_id' => $voucher, 'booked' => $booked];
+    }
+
+    private static function bookLine(array $po, array $line): ?int
+    {
+        $party = (int)$po['party_ledger_id'];
+        $target = $line['applied'] ? (float)$line['amount'] : 0.0;
+        $booked = $line['voucher_id'] ? (self::voucherAmount((int)$line['voucher_id'], $party) ?? 0.0) : 0.0;
+        $delta = round($target - $booked, 2);
+        if (!$delta) return null;
+        $exceptionId = $line['source_ref']['exception_id'] ?? null;
+        if ($exceptionId && $booked === 0.0) {
+            $vid = Loads::bookRecovery((int)$exceptionId, 'screen', $target);
+            if (!$vid) throw new HttpError('Post the lorry bill before applying its claim, or waive the line.', 409);
+            return $vid;
+        }
+        $type = $delta > 0 ? 'Debit Note' : 'Credit Note';
+        if ($line['kind'] === 'cash_discount') {
+            $type = 'Journal';
+            $offset = Books::ledgerId('Cash Discount Received', 'Indirect Incomes');
+        } elseif ($line['kind'] === 'lorry_freight') {
+            $offset = Books::ledgerId('Lorry Freight Inward', 'Direct Expenses');
+        } else {
+            $offset = Books::ledgerId('Purchase - ' . DB::value('SELECT commodity FROM stock_items WHERE id = ?', [$po['item_id']]), 'Purchase Accounts');
+        }
+        $bill = $exceptionId ? DB::one('SELECT l.id, l.bill_no FROM exceptions e JOIN loads l ON l.id = e.load_id WHERE e.id = ?', [$exceptionId]) : null;
+        $vid = Books::post(['type' => $type, 'date' => date('Y-m-d'), 'party_ledger_id' => $party, 'po_id' => $po['id'],
+            'load_id' => $bill['id'] ?? null, 'supplier_inv_no' => $bill['bill_no'] ?? null, 'created_by' => Auth::id(),
+            'narration' => "Ref {$po['ref_no']} - {$line['label']} - {$line['basis']}"],
+            [[$party, $delta, $bill && $bill['bill_no'] ? 'agst' : null, $bill['bill_no'] ?? null], [$offset, -$delta]]);
+        if ($exceptionId) Claims::event((int)$exceptionId, 'settlement_adjusted', $line['waiver_note'], null, ['voucher_id' => $vid, 'amount' => $delta]);
+        return $vid;
+    }
+
+    private static function voucherAmount(int $voucherId, int $party): ?float
+    {
+        $value = DB::value("SELECT SUM(e.amount) FROM vouchers v JOIN voucher_entries e ON e.voucher_id = v.id
+                             WHERE v.id = ? AND v.status = 'active' AND e.ledger_id = ?", [$voucherId, $party]);
+        return $value === null ? null : (float)$value;
+    }
+
+    private static function refresh(array $po, int $chartId): void
+    {
+        DB::update('deduction_charts', $chartId, ['party_ledger_id' => $po['party_ledger_id']]);
+        $existing = [];
+        foreach (self::lines($chartId) as $line) $existing[self::key($line)] = $line;
+        foreach (self::sources($po) as $line) {
+            $key = self::key($line);
+            unset($line['booked']);
+            if (isset($existing[$key])) {
+                $old = $existing[$key];
+                $line['amount'] = $old['edited_amount'] ?? $line['amount'];
+                unset($line['applied']);
+                DB::update('deduction_lines', (int)$old['id'], $line);
+                unset($existing[$key]);
+            } else {
+                DB::insert('deduction_lines', ['chart_id' => $chartId] + $line);
+            }
+        }
+        foreach ($existing as $line) DB::exec('DELETE FROM deduction_lines WHERE id = ?', [$line['id']]);
+    }
+
+    private static function basis(array $lines): array
+    {
+        $out = [];
+        foreach ($lines as $line) {
+            if (in_array($line['kind'], self::TRANSFERS, true)) continue;
+            $out[self::key($line)] = [(string)$line['basis'], number_format((float)$line['source_amount'], 2, '.', ''), (int)$line['voucher_id']];
+        }
+        ksort($out);
+        return $out;
+    }
+
+    private static function key(array $line): string
+    {
+        $ref = $line['source_ref'] ?? [];
+        $id = $ref['exception_id'] ?? $ref['freight_id'] ?? $ref['tds_id'] ?? $ref['voucher_id'] ?? $ref['po_id'] ?? 0;
+        return $line['kind'] . ':' . $id;
+    }
+
+    private static function isCurrent(array $chart, array $sources): bool
+    {
+        if (json_decode((string)$chart['approval_basis'], true) != self::basis($sources)) return false;
+        return !DB::value("SELECT 1 FROM deduction_lines l JOIN vouchers v ON v.id = l.approval_voucher_id
+                            WHERE l.chart_id = ? AND v.status <> 'active' LIMIT 1", [$chart['id']]);
+    }
+
+    private static function totals(array $lines): array
+    {
+        $out = ['billed' => 0, 'deductions' => 0, 'tds' => 0, 'paid' => 0];
+        foreach ($lines as $line) {
+            if (!$line['applied']) continue;
+            $bucket = match ($line['kind']) {
+                'bill' => 'billed', 'tds' => 'tds', 'advance_adjust', 'payment', 'receipt' => 'paid', default => 'deductions',
+            };
+            $out[$bucket] += (float)$line['amount'] * ($line['kind'] === 'receipt' ? -1 : 1);
+        }
+        $out = array_map(fn($v) => round($v, 2), $out);
+        $out['balance_to_pay'] = round($out['billed'] - $out['deductions'] - $out['tds'] - $out['paid'], 2);
+        return $out;
+    }
+
+    private static function lines(int $chartId): array
+    {
+        $lines = DB::all('SELECT * FROM deduction_lines WHERE chart_id = ? ORDER BY id', [$chartId]);
+        foreach ($lines as &$line) {
+            $line['source_ref'] = json_decode((string)$line['source_ref'], true);
+            $line['editable'] = !in_array($line['kind'], self::FACTS, true);
+        }
+        return $lines;
+    }
+
+    private static function supplierLedgers(array $net, bool $payment): array
+    {
+        $ids = array_keys(array_filter($net, fn($v) => $payment ? $v > 0 : $v < 0));
+        if (!$ids) return [];
+        return array_column(DB::all("SELECT l.id FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
+                                     WHERE g.name = 'Sundry Creditors' AND l.id = ANY(?::bigint[])", [DB::arr($ids)]), 'id');
+    }
+
+    private static function current(int $id): ?array
+    {
+        return DB::one("SELECT * FROM deduction_charts WHERE po_id = ? AND status IN ('draft','approved')", [$id]);
+    }
+
+    private static function draft(int $id): array
+    {
+        $chart = self::current($id);
+        if (!$chart || $chart['status'] !== 'draft') throw new HttpError('Build a draft or cancel the existing approval before making changes.', 409);
+        return $chart;
+    }
+
+    private static function deal(int $id, bool $lock = false): array
+    {
+        return DB::one('SELECT * FROM purchase_orders WHERE id = ?' . ($lock ? ' FOR UPDATE' : ''), [$id])
+            ?? throw new HttpError('Deal not found', 404);
+    }
+
+    private static function assertOpen(array $po): void
+    {
+        if (!in_array($po['status'], ['open', 'complete'], true)) throw new HttpError('Choose an open or completed deal that is awaiting settlement.', 409);
+    }
+
+    private static function owner(): void
+    {
+        if (!Auth::is('owner')) throw new HttpError('Ask the owner to make this settlement change.', 403);
+    }
+
+    public static function money(array $in, string $key, bool $required = true): ?float
+    {
+        $amount = V::num($in, $key, $required, 0);
+        if ($amount === null) return null;
+        if (!is_finite($amount) || round($amount, 2) >= 100000000000000) throw new HttpError('Enter an amount within the voucher limit.', 422);
+        return round($amount, 2);
+    }
+}

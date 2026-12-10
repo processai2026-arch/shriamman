@@ -50,6 +50,7 @@ export default function VoucherDetail() {
     <Loadable loading={q.loading && !q.data} error={q.error}>{() => {
       const v = q.data
       const back = listOf(v)
+      const paymentKind = !v.po_id ? 'On account' : v.payment_kind === 'final' ? 'Final payment' : v.payment_kind === 'advance' ? 'Advance' : 'Linked to deal'
       const dr = v.entries.filter((e: any) => Number(e.amount) > 0).reduce((s: number, e: any) => s + Number(e.amount), 0)
       const kg = v.lines.length ? v.lines.reduce((s: number, l: any) => s + Number(l.kg), 0) : v.moves.reduce((s: number, m: any) => s + (m.direction > 0 ? Number(m.kg) : 0), 0)
       const tax = v.lines.reduce((s: number, l: any) => s + Number(l.cgst) + Number(l.sgst) + Number(l.igst), 0)
@@ -61,7 +62,9 @@ export default function VoucherDetail() {
             facts={[
               { icon: CalendarDays, label: 'Date', value: date(v.voucher_date) },
               { icon: User, label: 'Party', value: v.party ?? '' },
-              { icon: v.ref_no ? ShoppingCart : Truck, label: v.ref_no ? 'Deal' : 'Lorry', value: v.ref_no ? `Ref ${v.ref_no}` : (v.vehicle_no ?? '') },
+              { icon: v.ref_no ? ShoppingCart : Truck, label: v.ref_no ? 'Deal' : 'Lorry', value: v.ref_no ? `Ref ${v.ref_no}` : (v.vehicle_no ?? ''),
+                href: v.po_id ? `/purchase/deals/${v.po_id}?tab=clearance` : undefined },
+              ...(v.base_type === 'Payment' && v.party ? [{ icon: IndianRupee, label: 'Payment kind', value: paymentKind }] : []),
               { icon: Waypoints, label: 'Entered via', value: words(v.via) },
             ]}
             actions={<>

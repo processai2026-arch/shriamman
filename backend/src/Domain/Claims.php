@@ -1,0 +1,303 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Domain;
+
+use App\Core\Audit;
+use App\Core\Auth;
+use App\Core\DB;
+use App\Core\Fmt;
+use App\Core\HttpError;
+use App\Core\Mailer;
+use App\Core\V;
+
+final class Claims
+{
+    private const QUALITY = [
+        'moisture' => 'Moisture', 'mesh_size' => 'Mesh / size', 'damaged' => 'Damaged or rain-hit',
+        'foreign_matter' => 'Foreign matter', 'outturn' => 'Outturn below promise', 'other' => 'Other quality issue',
+    ];
+
+    /** Acquire the deal lock before changing a claim that can affect settlement. */
+    public static function lock(int $id): array
+    {
+        DB::value('SELECT p.id FROM exceptions e LEFT JOIN loads l ON l.id = e.load_id
+                   JOIN purchase_orders p ON p.id = COALESCE(e.po_id, l.po_id) WHERE e.id = ? FOR UPDATE OF p', [$id]);
+        return self::lockException($id);
+    }
+
+    public static function lockException(int $id): array
+    {
+        return DB::one('SELECT * FROM exceptions WHERE id = ? FOR UPDATE', [$id])
+            ?? throw new HttpError('Claim not found.', 404);
+    }
+
+    public static function event(int $id, string $action, ?string $note, ?array $before = null, ?array $after = null): int
+    {
+        $eventId = DB::insert('exception_events', ['exception_id' => $id, 'by_user' => Auth::id(),
+            'action' => $action, 'note' => $note, 'before' => $before, 'after' => $after]);
+        $auditAfter = $after;
+        if ($auditAfter) unset($auditAfter['pdf_hash']);
+        Audit::log($action, 'exception', $id, $before, $auditAfter, 'screen', $note);
+        return $eventId;
+    }
+
+    public static function board(array $base): array
+    {
+        if (!Auth::seesMoney()) return $base;
+        $rows = DB::all("SELECT e.id AS exception_id, e.kind, e.amount, e.status, e.follow_up_on, e.follow_up_note,
+                                e.load_id, p.ref_no, l.vehicle_no, s.name AS party, e.detail->>'reason_label' AS reason_label
+                           FROM exceptions e LEFT JOIN loads l ON l.id = e.load_id
+                           LEFT JOIN purchase_orders p ON p.id = COALESCE(e.po_id,l.po_id)
+                           LEFT JOIN ledgers s ON s.id = p.party_ledger_id
+                          WHERE e.status IN ('open','deferred','yes','no','alter')
+                          ORDER BY e.follow_up_on NULLS LAST, e.id DESC");
+        $byId = array_column($rows, null, 'exception_id');
+        foreach ($base['items'] as &$item) {
+            $extra = $byId[$item['exception_id'] ?? 0] ?? [];
+            $item += $extra;
+            if (!empty($extra['reason_label'])) $item['text'] = self::summary($extra);
+        }
+        unset($item);
+        $groups = ['waiting' => [], 'decided' => []];
+        foreach ($rows as $row) {
+            if ($row['status'] === 'open') continue;
+            $row['text'] = self::summary($row);
+            $groups[$row['status'] === 'deferred' ? 'waiting' : 'decided'][] = $row;
+        }
+        return $base + $groups;
+    }
+
+    private static function summary(array $row): string
+    {
+        return implode(' · ', array_filter([$row['party'], $row['vehicle_no'], $row['reason_label']]));
+    }
+
+    public static function history(int $id): array
+    {
+        $ex = self::context($id);
+        $events = DB::all("SELECT e.id, e.at, e.action, e.note, e.after - 'pdf_hash' AS after, u.name AS actor,
+                                  o.status AS delivery_status
+                             FROM exception_events e JOIN users u ON u.id = e.by_user
+                             LEFT JOIN email_outbox o ON o.id::text = e.after->>'outbox_id'
+                            WHERE e.exception_id = ? ORDER BY e.id", [$id]);
+        foreach ($events as &$event) $event['after'] = json_decode((string)$event['after'], true);
+        return ['id' => $id, 'status' => $ex['status'], 'amount' => $ex['amount'], 'kind' => $ex['kind'],
+            'follow_up_on' => $ex['follow_up_on'], 'follow_up_note' => $ex['follow_up_note'],
+            'voucher_id' => $ex['active_voucher'], 'can_letter' => (bool)$ex['vehicle_no'], 'has_email' => (bool)trim((string)$ex['email']),
+            'events' => $events];
+    }
+
+    public static function defer(int $id, string $date, string $note): array
+    {
+        return DB::tx(function () use ($id, $date, $note) {
+            $before = self::lock($id);
+            if (!in_array($before['status'], ['open', 'deferred'], true)) {
+                throw new HttpError('Reopen this claim before setting a follow-up.', 409);
+            }
+            return self::change($before, 'defer', $note, ['status' => 'deferred',
+                'follow_up_on' => V::date(['date' => $date], 'date'), 'follow_up_note' => V::str(['note' => $note], 'note')]);
+        });
+    }
+
+    public static function reopen(int $id, string $reason): array
+    {
+        $reason = V::str(['reason' => $reason], 'reason');
+        if (!Auth::is('owner')) throw new HttpError('Ask the owner to reopen this claim.', 403);
+        return DB::tx(function () use ($id, $reason) {
+            $before = self::lock($id);
+            if (!in_array($before['status'], ['yes', 'no', 'alter', 'deferred'], true)) {
+                throw new HttpError('Only a decided claim or one waiting for the supplier can be reopened.', 409);
+            }
+            $vouchers = DB::all("SELECT v.id FROM vouchers v WHERE v.status = 'active' AND
+                    (v.id = ? OR v.id IN (SELECT dl.approval_voucher_id FROM deduction_lines dl JOIN deduction_charts c ON c.id = dl.chart_id
+                        WHERE c.status = 'approved' AND dl.source_ref->>'exception_id' = ?))
+                    ORDER BY v.id FOR UPDATE", [$before['voucher_id'], (string)$id]);
+            foreach ($vouchers as $v) Books::cancel((int)$v['id'], $reason);
+            return self::change($before, 'reopen', $reason, ['status' => 'open', 'voucher_id' => null, 'decided_by' => null,
+                'decided_at' => null, 'decision_note' => null, 'alter_values' => null, 'follow_up_on' => null,
+                'follow_up_note' => null, 'reopened_count' => (int)$before['reopened_count'] + 1]);
+        });
+    }
+
+    private static function change(array $before, string $action, string $note, array $patch): array
+    {
+        $id = (int)$before['id'];
+        DB::update('exceptions', $id, $patch);
+        $after = DB::one('SELECT * FROM exceptions WHERE id = ?', [$id]);
+        self::event($id, $action, $note, $before, $after);
+        return $after;
+    }
+
+    public static function reply(int $id, string $note): array
+    {
+        $note = V::str(['note' => $note], 'note', true, 3000);
+        return DB::tx(function () use ($id, $note) {
+            self::lockException($id);
+            self::event($id, 'supplier_reply', $note);
+            return self::history($id);
+        });
+    }
+
+    public static function materialReport(int $loadId): ?array
+    {
+        return DB::one('SELECT check_date, origin_kg, theni_kg, mesh6_g, mesh4_g, mesh_size_alt, moisture_pct, quality_notes,
+                              flour_note, outturn_min, outturn_max FROM quality_checks WHERE load_id = ? ORDER BY check_date DESC, id DESC LIMIT 1', [$loadId]);
+    }
+
+    public static function raiseQuality(int $loadId, array $in): array
+    {
+        $reason = V::oneOf($in, 'reason', array_keys(self::QUALITY));
+        if (!$reason) throw new HttpError('Pick a reason for the quality claim.', 422);
+        $note = V::str($in, 'note', true, 3000);
+        $mode = V::oneOf($in, 'basis', ['amount', 'weight'], 'amount');
+        if ($mode === 'weight') {
+            $kg = V::num($in, 'kg', true, 0.001);
+            $rate = V::num($in, 'rate', true, 0.0001);
+            $amount = Settlement::money(['amount' => $kg * $rate], 'amount');
+            $basis = "$kg kg × " . Fmt::inr($rate, 4) . ' / kg';
+        } else {
+            $amount = Settlement::money($in, 'amount');
+            $basis = 'Fixed claim amount: ' . Fmt::inr($amount, 2);
+        }
+        if ($amount <= 0) throw new HttpError('Enter a claim amount of at least one paisa.', 422);
+        return DB::tx(function () use ($loadId, $reason, $note, $amount, $basis) {
+            $load = DB::one('SELECT po_id, status FROM loads WHERE id = ?', [$loadId]) ?? throw new HttpError('Lorry not found.', 404);
+            DB::value('SELECT id FROM purchase_orders WHERE id = ? FOR UPDATE', [$load['po_id']]);
+            if ($load['status'] === 'rejected') throw new HttpError('Open a lorry that is still on the deal to raise a quality claim.', 409);
+            $id = DB::insert('exceptions', ['load_id' => $loadId, 'po_id' => $load['po_id'], 'kind' => 'quality', 'amount' => $amount,
+                'detail' => ['reason' => $reason, 'reason_label' => self::QUALITY[$reason], 'note' => $note,
+                    'basis' => $basis, 'report' => self::materialReport($loadId)]]);
+            $after = DB::one('SELECT * FROM exceptions WHERE id = ?', [$id]);
+            self::event($id, 'raised', $note, null, $after);
+            return $after;
+        });
+    }
+
+    public static function draftLetter(int $exceptionId, ?string $editedText = null): array
+    {
+        return DB::tx(function () use ($exceptionId, $editedText) {
+            self::lockException($exceptionId);
+            $c = self::context($exceptionId);
+            if (!$c['vehicle_no']) throw new HttpError('Open the lorry claim to prepare a supplier letter.', 422);
+            $latest = self::latestLetter($exceptionId);
+            if ($editedText === null && $latest) return $latest;
+            if ($editedText !== null && !Auth::is('owner')) throw new HttpError('Ask the owner to edit and approve the letter.', 403);
+            $text = $editedText === null ? self::letterText($c) : V::str(['letter' => $editedText], 'letter', true, 12000);
+            $id = self::event($exceptionId, 'letter_drafted', null, $latest ? ['text' => $latest['text']] : null, ['text' => $text]);
+            return ['id' => $id, 'text' => $text];
+        });
+    }
+
+    public static function sendLetter(int $id, int $draftId): array
+    {
+        if (!Auth::is('owner')) throw new HttpError('Ask the owner to approve and send this letter.', 403);
+        return DB::tx(function () use ($id, $draftId) {
+            self::lockException($id);
+            $c = self::context($id);
+            $draft = self::latestLetter($id);
+            if (!$draft || (int)$draft['id'] !== $draftId) throw new HttpError('Open the latest letter draft and approve it before sending.', 409);
+            $email = trim((string)$c['email']);
+            if (!$email) throw new HttpError('This supplier has no email address. Print the saved letter, or add an email to the supplier ledger and try again.', 422);
+            $already = DB::value("SELECT 1 FROM exception_events WHERE exception_id = ? AND action = 'letter_sent' AND after->>'draft_id' = ?", [$id, (string)$draftId]);
+            if ($already) throw new HttpError('This draft is already in the email outbox. Check its delivery in the claim history.', 409);
+            $vid = $c['active_voucher'] ? (int)$c['active_voucher'] : null;
+            $html = '<div style="white-space:pre-wrap;font-family:Arial,sans-serif">' . htmlspecialchars($draft['text'], ENT_QUOTES) . '</div>';
+            $hash = null;
+            if ($vid) {
+                $token = bin2hex(random_bytes(32));
+                $hash = hash('sha256', $token);
+                $url = rtrim((string)env('PUBLIC_APP_URL', 'https://amman.kynetropo.com'), '/') . "/api/claim-debit-notes/$vid?token=$token";
+                $html .= '<p><a href="' . htmlspecialchars($url, ENT_QUOTES) . '">Download the Debit Note (PDF)</a></p>';
+            }
+            $mail = Mailer::queue($email, "Claim on Ref {$c['ref_no']} - {$c['vehicle_no']} - Shri Amman Dhall Mill", $html, 'claim_letter', $vid, false);
+            self::event($id, 'letter_sent', null, null, ['draft_id' => $draftId, 'outbox_id' => $mail['id'],
+                'voucher_id' => $vid, 'pdf_hash' => $hash]);
+            return $mail;
+        });
+    }
+
+    /** A mailed link grants temporary access to just the Debit Note that was sent. */
+    public static function debitNotePdf(int $voucherId, ?string $token): string
+    {
+        if ($token === null || !preg_match('/^[a-f0-9]{64}$/D', $token)) throw new HttpError('This Debit Note link is invalid or has expired.', 404);
+        $v = DB::one("SELECT v.*, c.name AS company_name, c.gstin AS company_gstin, p.name AS party, l.vehicle_no
+            FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id JOIN ledgers p ON p.id = v.party_ledger_id
+            LEFT JOIN loads l ON l.id = v.load_id CROSS JOIN company c
+            WHERE v.id = ? AND v.status = 'active' AND t.base_type = 'Debit Note' AND c.id = 1 AND EXISTS
+              (SELECT 1 FROM exception_events e WHERE e.action = 'letter_sent' AND e.after->>'voucher_id' = v.id::text
+                 AND e.after->>'pdf_hash' = ? AND e.at > now() - interval '30 days')", [$voucherId, hash('sha256', $token)]);
+        if (!$v) throw new HttpError('This Debit Note link is invalid or has expired.', 404);
+        $lines = [$v['company_name'], 'GSTIN ' . $v['company_gstin'], '', 'DEBIT NOTE ' . $v['voucher_no'],
+            'Date: ' . $v['voucher_date'], 'To: ' . $v['party'], 'Lorry: ' . $v['vehicle_no'],
+            'Supplier bill: ' . $v['supplier_inv_no'], '', 'We have debited your account as detailed below.', ''];
+        foreach (DB::all('SELECT l.name, e.amount FROM voucher_entries e JOIN ledgers l ON l.id = e.ledger_id WHERE e.voucher_id = ? ORDER BY e.sort', [$voucherId]) as $entry) {
+            $amount = (float)$entry['amount'];
+            $lines[] = $entry['name'] . ($amount > 0 ? ' - Debit INR ' : ' - Credit INR ') . number_format(abs($amount), 2);
+        }
+        $lines[] = '';
+        $lines[] = (string)$v['narration'];
+        return self::plainPdf($lines);
+    }
+
+    private static function plainPdf(array $lines): string
+    {
+        $stream = "BT /F1 11 Tf 15 TL 48 790 Td\n";
+        foreach ($lines as $line) {
+            $ascii = preg_replace('/[^\x20-\x7e\n]/', '', strtr($line, ['₹' => 'INR ', '×' => 'x', '·' => '-', '–' => '-']));
+            foreach (explode("\n", wordwrap($ascii, 78, "\n", true)) as $part) {
+                $stream .= '(' . addcslashes($part, '\\()') . ") Tj T*\n";
+            }
+        }
+        $stream .= 'ET';
+        $objects = ['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+            '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+            '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+            '<< /Length ' . strlen($stream) . " >>\nstream\n" . $stream . "\nendstream"];
+        $pdf = "%PDF-1.4\n";
+        $xref = "0000000000 65535 f \n";
+        foreach ($objects as $i => $object) {
+            $xref .= sprintf("%010d 00000 n \n", strlen($pdf));
+            $pdf .= ($i + 1) . " 0 obj\n$object\nendobj\n";
+        }
+        $start = strlen($pdf);
+        return $pdf . "xref\n0 6\n{$xref}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n$start\n%%EOF\n";
+    }
+
+    private static function latestLetter(int $id): ?array
+    {
+        return DB::one("SELECT id, after->>'text' AS text FROM exception_events
+                         WHERE exception_id = ? AND action = 'letter_drafted' ORDER BY id DESC LIMIT 1", [$id]);
+    }
+
+    private static function context(int $id): array
+    {
+        return DB::one("SELECT e.*, l.vehicle_no, l.bill_no, l.bill_date, p.ref_no, s.name AS party, s.email, v.id AS active_voucher
+            FROM exceptions e LEFT JOIN loads l ON l.id = e.load_id LEFT JOIN purchase_orders p ON p.id = COALESCE(e.po_id,l.po_id)
+            LEFT JOIN ledgers s ON s.id = p.party_ledger_id LEFT JOIN vouchers v ON v.id = e.voucher_id AND v.status = 'active'
+            WHERE e.id = ?", [$id]) ?? throw new HttpError('Claim not found.', 404);
+    }
+
+    private static function letterText(array $c): string
+    {
+        $d = json_decode((string)$c['detail'], true) ?: [];
+        $issue = $d['reason_label'] ?? match ($c['kind']) {
+            'weight_shortage' => 'Weight shortage', 'rate_difference' => 'Rate difference', 'quality' => 'Quality issue', default => 'Delivery discrepancy',
+        };
+        $figures = array_filter([$d['basis'] ?? null,
+            isset($d['short_kg']) ? "Weight short: {$d['short_kg']} kg" : null,
+            isset($d['agreed'], $d['billed']) ? 'Agreed rate: ' . Fmt::inr((float)$d['agreed'], 2) . ' / kg. Billed rate: ' . Fmt::inr((float)$d['billed'], 2) . ' / kg.' : null]);
+        $report = $d['report'] ?? self::materialReport((int)$c['load_id']) ?? [];
+        foreach (['origin_kg' => ['Origin weight', ' kg'], 'theni_kg' => ['Theni weight', ' kg'], 'moisture_pct' => ['Moisture', '%'],
+            'mesh6_g' => ['6-mesh sample', ' g/kg'], 'mesh4_g' => [($report['mesh_size_alt'] ?? 4) . '-mesh sample', ' g/kg'],
+            'outturn_min' => ['Outturn from', '%'], 'outturn_max' => ['Outturn to', '%']] as $key => [$label, $unit]) {
+            if (isset($report[$key])) $figures[] = "$label: {$report[$key]}$unit";
+        }
+        $bill = $c['bill_no'] ?: 'Pending';
+        if ($c['bill_date']) $bill .= ' dated ' . $c['bill_date'];
+        return date('d M Y') . "\nTo: {$c['party']}\n\nSubject: Claim on Ref {$c['ref_no']}\nLorry: {$c['vehicle_no']}\nSupplier bill: $bill\n\n"
+            . "Dear Supplier,\n\nWe found the following issue on this delivery: $issue.\n"
+            . (isset($d['note']) ? $d['note'] . "\n" : '') . ($figures ? implode("\n", $figures) . "\n" : '')
+            . 'Amount claimed: ' . Fmt::inr((float)$c['amount'], 2) . "\n\nPlease confirm the claim and let us know how you propose to settle it.\n\nRegards,\nShri Amman Dhall Mill";
+    }
+}

@@ -12,6 +12,7 @@ import { Label } from '@/components/ui/label'
 import { BusyLabel } from '@/components/ui/loader'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
+import { DealPaymentFields, dealPaymentBody, emptyDealPayment } from '@/components/DealPaymentFields'
 
 type Line = {
   id: number; line_date: string; description: string; ref_no: string | null; debit: string; credit: string; balance: string | null
@@ -40,15 +41,19 @@ function PostLine({ line, onClose, onSaved }: { line: Line; onClose: () => void;
   const dues = useApi<any[]>('/sales/dues')
   const [ledger, setLedger] = useState<string>(s.ledger_id ? String(s.ledger_id) : '')
   const [ref, setRef] = useState('')
+  const [dealPayment, setDealPayment] = useState(emptyDealPayment)
   const [busy, setBusy] = useState(false)
   const isIn = Number(line.credit) > 0
   const amount = isIn ? Number(line.credit) : Number(line.debit)
   const bills = (dues.data ?? []).filter((d) => String(d.ledger_id) === ledger)
   const options = (ledgers.data ?? []).filter((l) => !['Bank Accounts', 'Bank OD A/c'].includes(l.group_name))
+  const supplier = options.find((l) => String(l.id) === ledger && l.group_name === 'Sundry Creditors')
+  const type = isIn ? 'Receipt' : 'Payment'
+  const supplierKey = supplier ? `${ledger}:${type}` : ''
   const save = async () => {
     setBusy(true)
     try {
-      await api(`/bank/lines/${line.id}/post`, { body: { ledger_id: Number(ledger), agst_ref: ref || null } })
+      await api(`/bank/lines/${line.id}/post`, { body: { ledger_id: Number(ledger), agst_ref: ref || null, ...dealPaymentBody(dealPayment, supplierKey) } })
       toast.success(`${isIn ? 'Receipt' : 'Payment'} posted`); onSaved(); onClose()
     } catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
   }
@@ -57,13 +62,14 @@ function PostLine({ line, onClose, onSaved }: { line: Line; onClose: () => void;
       <DialogContent className="max-w-md">
         <DialogHeader><DialogTitle>Post as {isIn ? 'Receipt' : 'Payment'} · {inr(amount, 2)}</DialogTitle></DialogHeader>
         <p className="text-sm text-muted-foreground">{date(line.line_date)} · {line.description}</p>
-        <div className="space-y-3">
+        <div className="max-h-[60vh] space-y-3 overflow-y-auto">
           <div className="space-y-1.5"><Label>{isIn ? 'Received from' : 'Paid to'} (ledger)</Label>
-            <Choice value={ledger} onChange={(v) => { setLedger(v); setRef('') }} placeholder="Choose ledger…" options={options.map((l) => ({ value: l.id, label: l.name, meta: l.group_name }))} />
+            <Choice value={ledger} onChange={(v) => { setLedger(v); setRef(''); setDealPayment(emptyDealPayment) }} placeholder="Choose ledger…" options={options.map((l) => ({ value: l.id, label: l.name, meta: l.group_name }))} />
             {s.name && <p className="text-xs text-muted-foreground">Suggested from the narration: {s.name}</p>}
           </div>
+          {supplier && <DealPaymentFields key={supplierKey} ledger={supplier.id} type={type} amount={amount} value={dealPayment} onChange={setDealPayment} />}
           <div className="space-y-1.5"><Label>Against bill (optional)</Label>
-            <Input list="bank-bills" value={ref} onChange={(e) => setRef(e.target.value)} placeholder="Leave empty for On Account" />
+            <Input list="bank-bills" value={ref} onChange={(e) => setRef(e.target.value)} placeholder="Bill number" />
             <datalist id="bank-bills">{bills.map((b) => <option key={b.bill} value={b.bill}>{inr(b.pending)} pending</option>)}</datalist>
           </div>
         </div>

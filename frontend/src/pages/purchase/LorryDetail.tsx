@@ -7,8 +7,8 @@ import { FileText, Upload, RefreshCw, BookCheck, Truck, User, ReceiptText, Packa
 import { api, fileUrl } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
 import { useAuth } from '@/contexts/Auth'
-import { dateTime, inr, issue, kg, num, words } from '@/lib/format'
-import { Stat, Section, Pill, Loadable } from '@/components/page'
+import { date, dateTime, inr, issue, kg, num, words } from '@/lib/format'
+import { Stat, Section, Pill, Loadable, Choice } from '@/components/page'
 import { askAI } from '@/components/layout/AppShell'
 import { RecordDetailPage } from '@/components/shared/RecordDetailPage'
 import { RecordProfileHeader } from '@/components/shared/RecordProfileHeader'
@@ -16,9 +16,78 @@ import { DetailStats } from '@/components/shared/DetailStats'
 import { DetailFieldGrid, InlineField } from '@/components/shared/DetailFieldGrid'
 import { Button } from '@/components/ui/button'
 import { BusyLabel } from '@/components/ui/loader'
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { CheckRow, DecideButtons } from '@/components/agent/Cards'
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { CheckRow } from '@/components/agent/Cards'
 import { ActivityLoader } from '@/components/agent/ActivityLoader'
+import { ClaimActions } from '@/components/ClaimActions'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
+
+const QUALITY_REASONS = [
+  { value: 'moisture', label: 'Moisture' }, { value: 'mesh_size', label: 'Mesh / size' },
+  { value: 'damaged', label: 'Damaged or rain-hit' }, { value: 'foreign_matter', label: 'Foreign matter' },
+  { value: 'outturn', label: 'Outturn below promise' }, { value: 'other', label: 'Other' },
+]
+
+function QualityClaimDialog({ id, onClose, onSaved }: { id: number; onClose: () => void; onSaved: () => void }) {
+  const q = useApi<{ report: Record<string, string> | null }>(`/purchase/lorries/${id}/material-report`)
+  const r = q.data?.report
+  const [reason, setReason] = useState('')
+  const [note, setNote] = useState('')
+  const [basis, setBasis] = useState('amount')
+  const [amount, setAmount] = useState('')
+  const [weight, setWeight] = useState('')
+  const [rate, setRate] = useState('')
+  const [busy, setBusy] = useState(false)
+  const claim = basis === 'weight' ? Number(weight) * Number(rate) : Number(amount)
+  const save = async () => {
+    setBusy(true)
+    try {
+      await api(`/purchase/lorries/${id}/quality-claim`, { body: { reason, note, basis, amount, kg: weight, rate } })
+      toast.success('Quality claim raised'); onSaved(); onClose()
+    } catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
+  }
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose() }}>
+      <DialogContent className="max-w-lg">
+        <DialogHeader><DialogTitle>Raise quality claim</DialogTitle></DialogHeader>
+        <div className="max-h-[65vh] space-y-3 overflow-y-auto">
+          {q.error && <p className="text-xs text-destructive">{q.error}</p>}
+          {r && <div className="rounded-lg border bg-muted/20 p-3 text-sm">
+            <p className="mb-1 font-medium">Material Report · {date(r.check_date)}</p>
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-1">
+              {([
+                ['Origin weight', 'origin_kg', ' kg'], ['Theni weight', 'theni_kg', ' kg'], ['Moisture', 'moisture_pct', '%'],
+                ['6-mesh', 'mesh6_g', ' g/kg'], [`${r.mesh_size_alt ?? 4}-mesh`, 'mesh4_g', ' g/kg'],
+                ['Outturn from', 'outturn_min', '%'], ['Outturn to', 'outturn_max', '%'],
+                ['Quality notes', 'quality_notes', ''], ['Black gram flour', 'flour_note', ''],
+              ]).filter(([, key]) => r[key] != null).map(([label, key, unit]) => <div key={key}><dt className="text-xs text-muted-foreground">{label}</dt><dd>{r[key]}{unit}</dd></div>)}
+            </dl>
+          </div>}
+          <div className="space-y-1.5"><Label>Reason</Label><Choice value={reason} onChange={setReason} placeholder="Choose a reason…" options={QUALITY_REASONS} /></div>
+          <label className="block space-y-1.5 text-sm"><span>What did you find?</span><Textarea value={note} onChange={(e) => setNote(e.target.value)} maxLength={3000} /></label>
+          <div className="space-y-1.5"><Label>Claim basis</Label><Choice value={basis} onChange={setBasis}
+            options={[{ value: 'amount', label: 'Fixed amount (₹)' }, { value: 'weight', label: 'Weight × rate' }]} /></div>
+          {basis === 'amount' ? <label className="block space-y-1.5 text-sm"><span>Claim amount (₹)</span>
+            <Input type="number" min="0.01" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} /></label> : <>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="space-y-1.5 text-sm"><span>Weight (kg)</span><Input type="number" min="0.001" step="0.001" value={weight} onChange={(e) => setWeight(e.target.value)} /></label>
+              <label className="space-y-1.5 text-sm"><span>Rate (₹ / kg)</span><Input type="number" min="0.0001" step="0.0001" value={rate} onChange={(e) => setRate(e.target.value)} /></label>
+            </div>
+            <p className="text-sm">Claim amount {inr(claim, 2)}</p>
+          </>}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
+          <Button onClick={save} disabled={busy || !reason || !note.trim() || claim < 0.01 || !Number.isFinite(claim) || (basis === 'weight' && (Number(weight) <= 0 || Number(rate) <= 0))}>
+            <BusyLabel busy={busy}>Raise claim</BusyLabel>
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
 
 /** A document's picture, or an icon when it is a PDF or the file cannot be shown. */
 function Thumb({ d }: { d: any }) {
@@ -34,6 +103,7 @@ export default function LorryDetail() {
   const [tab, setTab] = useTab('documents', ['documents', 'checks', 'decisions', 'details', 'activity'] as const)
   const [busy, setBusy] = useState<string | null>(null)
   const [doc, setDoc] = useState<any | null>(null)
+  const [quality, setQuality] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
 
   const run = async (k: string, fn: () => Promise<unknown>, ok: string) => {
@@ -50,18 +120,9 @@ export default function LorryDetail() {
       }
     }, 'Documents read and checked')
   }
-  const act = {
-    execute: async () => {}, ask: () => {},
-    decide: async (eid: number, decision: 'yes' | 'no' | 'alter', amount?: number) => {
-      try { await api(`/exceptions/${eid}/decide`, { body: { decision, alter: decision === 'alter' ? { amount } : null } }); toast.success('Saved'); setTimeout(() => q.reload(), 800) }
-      catch (e: any) { toast.error(e.message); throw e }
-    },
-  }
-
   return (
     <Loadable loading={q.loading && !q.data} error={q.error}>{() => {
       const l = q.data
-      const open = l.exceptions.filter((e: any) => e.status === 'open')
       const passed = l.checks.filter((c: any) => c.result === 'match').length
       return (
         <RecordDetailPage>
@@ -79,6 +140,7 @@ export default function LorryDetail() {
               <Button variant="outline" onClick={() => askAI(`Lorry ${l.vehicle_no} check pannu, what is wrong?`)}><Sparkles className="h-4 w-4 text-primary" />Ask AI</Button>
               <Button variant="outline" onClick={() => fileRef.current?.click()} disabled={!!busy}><Upload className="h-4 w-4" />Add documents</Button>
               <Button variant="outline" onClick={() => run('check', () => api(`/purchase/lorries/${id}/check`, { method: 'POST' }), 'Checked again')} disabled={!!busy}><BusyLabel busy={busy === 'check'}><RefreshCw className="h-4 w-4" />Check again</BusyLabel></Button>
+              {seesMoney && l.status !== 'rejected' && <Button variant="outline" onClick={() => setQuality(true)}>Raise quality claim</Button>}
               {seesMoney && l.status !== 'posted' && <Button onClick={() => run('post', () => api(`/purchase/lorries/${id}/post`, { method: 'POST' }), 'Posted to books')} disabled={!!busy}><BusyLabel busy={busy === 'post'}><BookCheck className="h-4 w-4" />Post to books</BusyLabel></Button>}
             </>} />
           {busy === 'upload' && <ActivityLoader kind="reading" />}
@@ -117,26 +179,21 @@ export default function LorryDetail() {
                 <ul className="divide-y">{l.checks.map((c: any) => <CheckRow key={c.check_key} c={c} />)}</ul>
               </Section>
             </>}
-            {tab === 'decisions' && <>
-              {seesMoney && open.length > 0 && (
-                <Section title="Needs you" flush>
-                  <ul className="divide-y">
-                    {open.map((e: any) => (
-                      <li key={e.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-sm">
-                        <span><span className="font-medium">{issue(e.kind)}</span>{e.amount ? <span className="text-muted-foreground"> · {inr(e.amount)}</span> : null}</span>
-                        <DecideButtons id={e.id} amount={e.amount ? Number(e.amount) : null} act={act} />
-                      </li>
-                    ))}
-                  </ul>
-                </Section>
-              )}
-              {l.exceptions.some((e: any) => e.status !== 'open') && (
-                <Section title="Decided" flush>
-                  <ul className="divide-y text-sm">{l.exceptions.filter((e: any) => e.status !== 'open').map((e: any) => <li key={e.id} className="flex justify-between px-4 py-2"><span>{issue(e.kind)}</span><span className="flex items-center gap-2">{e.amount ? inr(e.amount) : ''}<Pill s={e.status} /></span></li>)}</ul>
-                </Section>
-              )}
-              {l.exceptions.length === 0 && <Section title="Decisions"><p className="text-sm text-muted-foreground">Every check passed: nothing needed your decision.</p></Section>}
-            </>}
+            {tab === 'decisions' && seesMoney && <Section title="Decisions and claims" flush>
+              {l.exceptions.length ? <ul className="divide-y">
+                {l.exceptions.map((e: any) => {
+                  const d = typeof e.detail === 'string' ? JSON.parse(e.detail) : e.detail
+                  return <li key={e.id} className="space-y-2 px-4 py-3 text-sm">
+                    <div className="flex flex-wrap justify-between gap-2">
+                      <div><p className="font-medium">{d?.reason_label || issue(e.kind)}</p>{d?.basis && <p className="text-xs text-muted-foreground">{d.basis}</p>}</div>
+                      <div className="flex items-center gap-2">{e.amount ? inr(e.amount, 2) : ''}<Pill s={e.status} label={e.status === 'deferred' ? 'Waiting for supplier' : undefined} /></div>
+                    </div>
+                    {e.status !== 'cleared' && <ClaimActions id={e.id} status={e.status} amount={e.amount} canLetter
+                      initialHistory={e.kind === 'quality'} onChange={q.reload} />}
+                  </li>
+                })}
+              </ul> : <p className="px-4 py-4 text-sm text-muted-foreground">No decisions or claims on this lorry.</p>}
+            </Section>}
             {tab === 'details' && <>
               <Section title="Lorry details">
                 <DetailFieldGrid cols={3}>
@@ -148,6 +205,7 @@ export default function LorryDetail() {
             </>}
             {tab === 'activity' && <ActivityTab entity="load" id={l.id} />}
           </RecordTabs>
+          {quality && seesMoney && <QualityClaimDialog id={l.id} onClose={() => setQuality(false)} onSaved={() => { setTab('decisions'); void q.reload() }} />}
           <Dialog open={!!doc} onOpenChange={(o) => !o && setDoc(null)}>
             <DialogContent className="max-w-3xl">
               <DialogHeader><DialogTitle className="capitalize">{doc && words(doc.doc_type)}</DialogTitle></DialogHeader>
