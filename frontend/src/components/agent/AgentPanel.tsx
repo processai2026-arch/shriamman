@@ -16,7 +16,7 @@ import { AUDIO_FILES, DOCUMENT_FILES, DocumentUploadDialog, isAudioFile, uploadD
 import { SectionLoader } from '@/components/ui/loader'
 import { Button } from '@/components/ui/button'
 import { ActivityLoader, activityPlan, type Activity } from './ActivityLoader'
-import { AgentCard, type Card, type CardActions } from './Cards'
+import { AgentCard, WorkflowCard, type Card, type CardActions } from './Cards'
 import { VoiceSession, type VoiceState } from './liveVoice'
 import { correctionText, useCorrectionFlow } from './CorrectionFlow'
 
@@ -150,6 +150,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
   const [convs, setConvs] = useState<Conv[]>([])
   const [cid, setCid] = useState<number | null>(null)
   const [msgs, setMsgs] = useState<Msg[]>([])
+  const [chatWorkflow, setChatWorkflow] = useState<Card | null>(null)
+  const [chatReceipt, setChatReceipt] = useState<{ text: string; destination?: string } | null>(null)
   const [loadingConv, setLoadingConv] = useState(false)
   const [text, setText] = useState('')
   const [files, setFiles] = useState<Attachment[]>([])
@@ -196,6 +198,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
     try {
       const r = await api<any>(`/agent/conversations/${id}`)
       setMsgs(r.messages.map((m: any) => ({ id: m.id, at: m.created_at, role: m.role, content: m.content ?? '', cards: m.cards, steps: m.steps, feedback: m.feedback })))
+      setChatWorkflow(r.workflow_card ?? null)
+      setChatReceipt(null)
       setApproval(r.conversation.approval_mode ?? 'manual')
       setCtx((c) => ({ ...c, tokens: r.conversation.tokens_in_context ?? 0 }))
     } catch (e: any) {
@@ -215,10 +219,10 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
   useEffect(() => { if (cid) localStorage.setItem('amman_ai_conv', String(cid)) }, [cid])
   const newChat = () => {
     if (voiceRef.current) return
-    localStorage.removeItem('amman_ai_conv'); setCid(null); setMsgs([]); setVoiceError(''); setView('chat'); setCtx({ tokens: 0, window: 1_000_000 }); setTimeout(() => inputRef.current?.focus(), 50)
+    localStorage.removeItem('amman_ai_conv'); setCid(null); setMsgs([]); setChatWorkflow(null); setChatReceipt(null); setVoiceError(''); setView('chat'); setCtx({ tokens: 0, window: 1_000_000 }); setTimeout(() => inputRef.current?.focus(), 50)
   }
 
-  const send = useCallback(async (raw?: string, recorded?: File) => {
+  const send = useCallback(async (raw?: string, recorded?: File, questionStep?: string) => {
     const body = (raw ?? text).trim()
     const issue = recorded ? null : correctionText(body, false)
     if (issue !== null) {
@@ -253,14 +257,20 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
       const screen = location.pathname
       const fallback = heard.length ? 'Here is a voice note. If it has a purchase deal, draft it.' : 'I attached documents. Read them and tell me what you found.'
       const text = [body || fallback, ...heard].join('\n\n')
-      const r = await api<any>('/agent/message', { body: { text, conversation_id: cid, attachments: ids, screen } })
+      const r = await api<any>('/agent/message', { body: { text, conversation_id: cid, attachments: ids, screen, question_step: questionStep } })
       if (!cid) { setCid(r.conversation_id); void loadConvs() }
+      setChatWorkflow(r.workflow_card ?? r.message.cards?.find((card: Card) => card.type === 'purchase_question') ?? null)
       setMsgs((m) => [...m, { id: r.message.id, at: new Date().toISOString(), role: 'assistant', content: r.message.content, cards: r.message.cards, steps: r.message.steps, model: r.model?.label, charge: r.charge_inr }])
       if (r.context?.window) setCtx({ tokens: r.context.tokens, window: r.context.window })
       if (r.wallet) setWallet(r.wallet.available_inr)
+      if (r.destination) setChatReceipt({ text: r.message.content, destination: r.destination })
       showSavedRecord(r.destination)
     } catch (e: any) {
       setMsgs((m) => [...m, { role: 'assistant', content: e.message, cards: [{ type: 'notice', tone: 'warn', text: e.status === 402 ? 'The AI wallet is empty. Top up to continue with paid models.' : 'That did not go through. Try again in a moment.' }] }])
+      if (questionStep && cid && e.status === 409) {
+        const current = await api<{ workflow_card: Card | null }>(`/agent/conversations/${cid}`).catch(() => null)
+        if (current) setChatWorkflow(current.workflow_card)
+      }
     } finally { setPending(null) }
   }, [text, files, pending, cid, location.pathname, loadConvs, msgs, reportCorrection, showSavedRecord])
 
@@ -282,8 +292,9 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
         if (r.declined) toast('Declined')
         else {
           showSavedRecord(r.destination)
-          toast.success('Done')
+          if (r.destination) setChatReceipt({ text: r.text, destination: r.destination })
         }
+        setChatWorkflow(r.workflow_card ?? (r.card?.type === 'purchase_question' ? r.card : null))
       } finally { setPending(null) }
     },
     decide: async (id, decision, amount) => {
@@ -297,7 +308,14 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
       if (voiceRef.current) voiceRef.current.answer(t)
       else void send(t)
     },
-  }), [send, showSavedRecord])
+    answer: (t, step) => {
+      if (voiceRef.current) voiceRef.current.answer(t, step)
+      else void send(t, undefined, step)
+    },
+    busy: !!pending || !!voice?.answering || (!!voice && voice.phase !== 'live'),
+  }), [send, showSavedRecord, pending, voice?.answering, voice?.phase])
+  const currentWorkflow = voice ? voice.workflowCard ?? voice.followUp?.card : chatWorkflow
+  const receipt = voice ? voice.receipt : chatReceipt
 
   const setMode = async (mode: 'manual' | 'auto') => {
     setApproval(mode)
@@ -463,7 +481,9 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
                     <div key={i} className="space-y-2 ai-fade-in">
                       {m.steps && m.steps.length > 0 && <Steps steps={m.steps} />}
                       {m.content && <Md text={m.content} />}
-                      {m.cards?.map((c, j) => <AgentCard key={j} card={c} act={act} />)}
+                      {m.cards?.filter((c) => c.type !== 'purchase_question' && (c.type !== 'confirm'
+                        || (!c.workflow && !voice && !currentWorkflow && m === msgs.at(-1))))
+                        .map((c, j) => <AgentCard key={j} card={c} act={act} />)}
                       <div className="flex flex-wrap items-center gap-0.5 text-muted-foreground">
                         <button className="rounded p-1 hover:bg-muted hover:text-foreground" title="Copy" aria-label="Copy reply" onClick={() => { void navigator.clipboard.writeText(m.content); toast('Copied') }}><Copy className="h-3.5 w-3.5" /></button>
                         <button className={cn('rounded p-1 hover:bg-muted hover:text-foreground', speaking === i && 'text-primary')} title={speaking === i ? 'Stop reading' : 'Read aloud'} aria-label={speaking === i ? 'Stop reading' : 'Read reply aloud'} onClick={() => speak(i)}><Volume2 className="h-3.5 w-3.5" /></button>
@@ -474,9 +494,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
                       </div>
                     </div>
                   ))}
-                  {voice?.cards.map(({ id, card }) => <AgentCard key={id} card={card} act={act} />)}
-                  {voice?.followUp && !voice.cards.some(({ card }) => card.type === 'confirm' || card.type === 'purchase_question')
-                    && <AgentCard key={voice.followUp.card.text} card={voice.followUp.card} act={act} />}
+                  {voice?.cards.filter(({ card }) => card !== currentWorkflow && card.type !== 'purchase_question')
+                    .map(({ id, card }) => <AgentCard key={id} card={card} act={act} />)}
                   {activity && !listening && <ActivityLoader kind={activity} />}
                 </div>
               )}
@@ -485,11 +504,19 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
 
         {/* composer */}
         <div className={cn('shrink-0 p-3 pt-2', full && 'mx-auto w-full max-w-3xl')}>
+          {view === 'chat' && (currentWorkflow || receipt || voice?.workflowError) && <div className="mb-2 space-y-2">
+            {receipt && <div role="status" className="rounded-lg border bg-muted/40 px-3 py-2 text-sm">
+              <span>{receipt.text}</span>
+              {receipt.destination && <Link to={receipt.destination} className="ml-2 font-medium text-primary hover:underline">Open record</Link>}
+            </div>}
+            {voice?.workflowError && <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">{voice.workflowError}</p>}
+            {currentWorkflow && <WorkflowCard card={currentWorkflow} act={act} />}
+          </div>}
           {voiceError && !voice && <div className="mb-2 space-y-2 rounded-lg border border-destructive/30 p-3 text-sm">
             <p role="alert">{voiceError}</p>
             {correction && <Button size="sm" variant="outline" onClick={reportLiveProblem}>Report a problem</Button>}
           </div>}
-          {voice && <div className="space-y-3 rounded-xl border bg-card p-3 shadow-sm">
+          {voice && <div className="max-h-[35vh] space-y-3 overflow-y-auto rounded-xl border bg-card p-3 shadow-sm">
             <div className="flex items-center justify-between gap-3">
               <div>
                 <p role="status" className="text-sm font-semibold">{voice.phase === 'connecting' ? 'Connecting to Live voice…' : voice.phase === 'saving' ? 'Saving Live voice…' : voice.phase === 'retry' ? 'Live voice ended' : 'Live voice'}</p>
@@ -516,7 +543,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
             {correction && <Button size="sm" variant="outline" onClick={reportLiveProblem}>Report a problem</Button>}
             {(voice.user || voice.assistant) && <div aria-label="Live captions" className="max-h-40 space-y-1 overflow-y-auto break-words text-sm">
               {voice.user && <p><span className="font-medium">You</span> · {voice.user}</p>}
-              {voice.assistant && <p><span className="font-medium">Kynetropo Agent</span> · {voice.assistant}</p>}
+              {voice.assistant && <p><span className="font-medium">AI caption</span> · {voice.assistant}</p>}
             </div>}
           </div>}
           {!voice && <>

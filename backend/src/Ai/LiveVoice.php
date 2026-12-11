@@ -151,7 +151,8 @@ final class LiveVoice
             DB::insert('ai_live_sessions', ['id' => $sessionId, 'conversation_id' => $cid, 'model_id' => $m['id'], 'user_role' => Auth::user()['role'],
                 'prices' => $prices, 'purpose' => $purpose, 'expires_at' => date('c', $now + $seconds)], false);
             Audit::log('live_start', 'ai_conversation', $cid, null, ['model_id' => (int)$m['id'], 'approval_mode' => $mode, 'purpose' => $purpose], 'agent');
-            return ['token' => $token, 'model' => 'models/' . $m['model_id'], 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL];
+            return ['token' => $token, 'model' => 'models/' . $m['model_id'], 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL,
+                'workflow_card' => $correction ? null : PurchaseConversation::currentCard($cid)];
         });
     }
 
@@ -219,7 +220,8 @@ final class LiveVoice
     {
         $id = self::eventId($in, 'id');
         $name = V::str($in, 'name', true, 60);
-        $typed = $name === 'purchase_answer';
+        $skip = $name === 'purchase_skip';
+        $typed = $name === 'purchase_answer' || $skip;
         $schema = $typed ? ['type' => 'object', 'properties' => []]
             : (array_column(Agent::liveTools(), 'schema', 'name')[$name] ?? throw new HttpError('Ask for an available agent action.', 422));
         $args = $in['args'] ?? [];
@@ -227,7 +229,8 @@ final class LiveVoice
             throw new HttpError('Ask again with the details needed for this action.', 422);
         }
         $words = V::str($in, 'user_words', false, 4000) ?? '';
-        return DB::tx(function () use ($in, $id, $name, $args, $words, $typed) {
+        $stepId = V::str($in, 'question_step', false, 24);
+        return DB::tx(function () use ($in, $id, $name, $args, $words, $typed, $skip, $stepId) {
             $s = self::activeTalk($in);
             $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
             if (isset($calls[$id])) {
@@ -237,12 +240,15 @@ final class LiveVoice
                 return $calls[$id]['response'];
             }
             $cid = (int)$s['conversation_id'];
+            PurchaseConversation::lock($cid);
+            if ($typed) PurchaseConversation::assertStep($cid, $stepId);
             $masker = new Masker($cid);
             $arrival = self::arrivalState($s);
+            $explicitSkip = PurchaseConversation::skipInput($cid, $words);
             [$tool, $fields] = $typed
-                ? (self::arrivalAnswer($arrival, $words) ?? PurchaseConversation::input($cid, $words)
+                ? (($skip ? $explicitSkip : (self::arrivalAnswer($arrival, $words) ?? PurchaseConversation::input($cid, $words)))
                     ?? throw new HttpError('Answer the current question or say the details aloud.', 422))
-                : [$name, $masker->unmaskDeep($args)];
+                : (($explicitSkip && $explicitSkip[0] === $name) ? $explicitSkip : [$name, $masker->unmaskDeep($args)]);
             $actionName = PurchaseConversation::ACTIONS[$tool] ?? null;
             $step = $tool === 'purchase_step' ? (string)($fields['stage'] ?? '') : PurchaseRules::stageFor($tool);
             $lastRuleStep = array_values(array_filter(array_column(array_reverse($calls), 'rule_stage')))[0] ?? null;
@@ -256,6 +262,10 @@ final class LiveVoice
                     : Agent::runTool($tool, $fields, $cid, 'voice', $words);
             }
             if ($action) $result['confirmation_required'] = true;
+            if ($explicitSkip && $card && !$rules && $tool === $explicitSkip[0]) {
+                $result['draft_updated'] = true;
+                $result['record_saved'] = false;
+            }
             $phrase = $action && $actionName ? PurchaseConversation::PHRASES[$actionName] : null;
             if ($phrase !== null) $result['voice_confirmation'] = $phrase;
             $response = ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $card,

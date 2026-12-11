@@ -547,7 +547,8 @@ $router->get('/ledgers/{id}/statement', function ($p) {
 $router->post('/agent/message', function () {
     $in = Request::body();
     $text = V::str($in, 'text', true, 4000);
-    Response::json(Agent::message(isset($in['conversation_id']) ? (int)$in['conversation_id'] : null, $text, array_map('intval', (array)($in['attachments'] ?? [])), $in['screen'] ?? null));
+    Response::json(Agent::message(isset($in['conversation_id']) ? (int)$in['conversation_id'] : null, $text,
+        array_map('intval', (array)($in['attachments'] ?? [])), $in['screen'] ?? null, V::str($in, 'question_step', false, 24)));
 });
 $router->post('/agent/execute', function () {
     $in = Request::body();
@@ -584,7 +585,7 @@ $router->get('/agent/conversations/{id}', function ($p) {
     $c = DB::one('SELECT * FROM ai_conversations WHERE id = ? AND user_id = ?', [(int)$p['id'], Auth::id()]) ?? throw new HttpError('Not found', 404);
     $msgs = DB::all("SELECT id, role, content, cards, steps, feedback, created_at FROM ai_messages WHERE conversation_id = ? AND role IN ('user','assistant') ORDER BY id", [(int)$p['id']]);
     foreach ($msgs as &$m) { $m['cards'] = $m['cards'] ? json_decode($m['cards'], true) : []; $m['steps'] = $m['steps'] ? json_decode($m['steps'], true) : []; }
-    Response::json(['conversation' => $c, 'messages' => $msgs]);
+    Response::json(['conversation' => $c, 'messages' => $msgs, 'workflow_card' => \App\Ai\PurchaseConversation::currentCard((int)$p['id'])]);
 });
 $router->put('/agent/conversations/{id}', function ($p) {
     $in = Request::body();

@@ -45,7 +45,8 @@ Rules:
 - Names, GSTIN, phone and bank numbers reach you as codes like PARTY_07; use the codes as given, never guess real names.
 - Never invent a figure. Every rupee or kg you state must come from a tool result.
 - To show data, call read_data. To create or change anything, call the matching action tool; it only prepares a
-  card that the owner confirms. Never say something is saved.
+  card that the owner confirms. A question, a filled field and a skipped field only update a draft. Only an ERP
+  confirmation receipt can say a record was saved. If a tool returns an error, report the error and the next available step.
 - Ask only for what is missing. If a tool result already answers the question, reply in one or two sentences.
 TXT;
 
@@ -95,7 +96,7 @@ TXT;
         ];
     }
 
-    public static function message(?int $conversationId, string $text, array $attachmentIds = [], ?string $screen = null): array
+    public static function message(?int $conversationId, string $text, array $attachmentIds = [], ?string $screen = null, ?string $questionStep = null): array
     {
         $uid = Auth::id();
         $conv = $conversationId ? DB::one('SELECT * FROM ai_conversations WHERE id = ? AND user_id = ?', [$conversationId, $uid]) : null;
@@ -104,6 +105,13 @@ TXT;
             $conv = DB::one('SELECT * FROM ai_conversations WHERE id = ?', [$cid]);
         }
         $cid = (int)$conv['id'];
+        if ($questionStep !== null) {
+            return DB::tx(function () use ($cid, $text, $attachmentIds, $screen, $questionStep) {
+                PurchaseConversation::lock($cid);
+                PurchaseConversation::assertStep($cid, $questionStep);
+                return self::message($cid, $text, $attachmentIds, $screen);
+            });
+        }
         $masker = new Masker($cid);
         $masked = $masker->mask(PurchaseConversation::maskVendorReply($cid, $text));
         DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'user', 'content' => $text, 'masked_content' => $masked,
@@ -111,10 +119,11 @@ TXT;
 
         $steps = [];
         $cards = [];
-        $input = PurchaseConversation::input($cid, $text);
+        $skip = PurchaseConversation::skipInput($cid, $text);
+        $input = $skip ?? PurchaseConversation::input($cid, $text);
         $step = PurchaseRules::stageFor($input[0] ?? (PurchaseConversation::state($cid)['active'] ?? null));
         $rules = $step ? PurchaseRules::forStage($step) : [];
-        $direct = self::purchaseReply($cid, $text, $rules ? null : $input);
+        $direct = self::purchaseReply($cid, $text, $skip ?? ($rules ? null : $input));
         if ($direct !== null) {
             [$reply, $card, $destination] = $direct + [2 => null];
             return self::reply($cid, $reply, $masker, $card ? [$card] : [], [], null, 0.0, (int)$conv['tokens_in_context']) + ($destination ? ['destination' => $destination] : []);
@@ -172,7 +181,7 @@ TXT;
             }
             if ($stop || $hop === self::MAX_HOPS - 1) {
                 // An action card waits for the owner; or we ran out of hops: one short closing line.
-                $reply = $res['text'] ?: ($stop ? 'Check the details and confirm.' : '');
+                $reply = $stop ? 'Review the details and confirm on screen.' : $res['text'];
                 break;
             }
         }
@@ -187,9 +196,7 @@ TXT;
             $state = PurchaseConversation::state($cid);
             $tool = $state['active'] ?? null;
             $token = $state[$tool]['token'] ?? null;
-            $last = DB::value("SELECT cards FROM ai_messages WHERE conversation_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1", [$cid]);
-            $latest = $last ? array_column(json_decode($last, true), 'token') : [];
-            if ($token && in_array($token, $latest, true) && (in_array($words, ['yes', 'no'], true)
+            if ($token && $token === (PurchaseConversation::currentCard($cid)['token'] ?? null) && (in_array($words, ['yes', 'no'], true)
                 || $words === PurchaseConversation::PHRASES[PurchaseConversation::ACTIONS[$tool]])) {
                 try {
                     $result = self::execute($token, ['decline' => $words === 'no']);
@@ -221,13 +228,13 @@ TXT;
     private static function reply(int $cid, string $reply, Masker $masker, array $cards, array $steps, ?array $model, float $charge, int $tokens): array
     {
         $shown = $masker->unmask($reply);
-        if ($shown === '' && !$cards) $shown = 'Done.';
+        if ($shown === '' && !$cards) $shown = 'No ERP action was completed. Tell me what to check or change.';
         $mid = DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'assistant', 'content' => $shown, 'masked_content' => $masker->mask($shown),
             'cards' => $cards ?: null, 'steps' => $steps ?: null]);
         DB::exec('UPDATE ai_conversations SET updated_at = now(), tokens_in_context = ? WHERE id = ?', [$tokens, $cid]);
         return ['conversation_id' => $cid, 'message' => ['id' => $mid, 'role' => 'assistant', 'content' => $shown, 'cards' => $cards, 'steps' => $steps],
                 'model' => $model, 'charge_inr' => round($charge, 4), 'context' => ['tokens' => $tokens, 'window' => $model['context_tokens'] ?? 0],
-                'wallet' => Wallet::state()];
+                'wallet' => Wallet::state(), 'workflow_card' => PurchaseConversation::currentCard($cid)];
     }
 
     /** @return array{0: array, 1: ?array, 2: bool} result for the model, card for the user, is-action */
@@ -244,7 +251,8 @@ TXT;
                 $question = $name === 'draft_purchase_plan' && $source !== 'voice' ? PurchaseConversation::planningQuestion($cid, $a) : null;
                 if (($a['planned_on'] ?? null) === 'unknown') unset($a['planned_on']);
                 $proposal = $question ? [$question['result'], $question['card'], false] : self::preparePurchaseAction($name, $a, $cid);
-                PurchaseConversation::activate($cid, $name, $proposal[1]['token'] ?? null);
+                if (isset($proposal[1]['token'])) $proposal[1]['workflow'] = 'Purchase workflow';
+                PurchaseConversation::activate($cid, $name, $proposal[1]['token'] ?? null, $proposal[1]);
                 return $proposal;
             });
         }
@@ -437,6 +445,7 @@ TXT;
                     if ($destination !== null) $result['destination'] = $destination;
                     $result = PurchaseConversation::advanceArrivalQuestions($cid, $t['action'], $payload, $result);
                 }
+                $result['workflow_card'] = PurchaseConversation::currentCard($cid);
                 DB::exec('UPDATE ai_confirm_tokens SET used_at = now(), result = ? WHERE token = ?',
                     [json_encode($result, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE), $token]);
                 $masker = new Masker($cid);

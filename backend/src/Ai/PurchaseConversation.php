@@ -96,16 +96,35 @@ final class PurchaseConversation
             'content' => self::MARKER . json_encode($state, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)]);
     }
 
-    public static function activate(int $cid, string $tool, ?string $token): void
+    public static function activate(int $cid, string $tool, ?string $token, ?array $card = null): void
     {
         $state = self::state($cid);
         if ($previous = $state['active'] ?? null) unset($state[$previous]['token']);
         if ($token === null) unset($state['active'], $state[$tool]);
         else {
             $state['active'] = $tool;
-            $state[$tool] = ['token' => $token];
+            $state[$tool] = ['token' => $token, 'card' => $card];
         }
         self::save($cid, $state);
+    }
+
+    public static function currentCard(int $cid): ?array
+    {
+        $state = self::state($cid);
+        $draft = $state[$state['active'] ?? ''] ?? [];
+        if (isset($draft['card'])) return $draft['card'];
+        // Older conversations already have a question or approval stored in their history.
+        if (!$draft) return $state['arrival_question']['card'] ?? null;
+        $rows = DB::all("SELECT cards FROM ai_messages WHERE conversation_id = ? AND role = 'assistant'
+            AND cards IS NOT NULL ORDER BY id DESC LIMIT 25", [$cid]);
+        foreach ($rows as $row) {
+            foreach (json_decode($row['cards'], true) ?? [] as $card) {
+                if (isset($draft['token']) && ($card['token'] ?? null) === $draft['token']) return $card;
+                if (isset($draft['question']) && ($card['type'] ?? null) === 'purchase_question'
+                    && ($card['field'] ?? null) === $draft['question']) return $card;
+            }
+        }
+        return $state['arrival_question']['card'] ?? null;
     }
 
     public static function hint(int $cid): string
@@ -148,11 +167,13 @@ final class PurchaseConversation
             self::save($cid, $state);
             return $result;
         }
-        $state['arrival_question'] = ['load_id' => $id, 'step' => $step];
-        self::save($cid, $state);
         $card = $step === 'quality' ? self::question('Quality', 'Was there a quality dispute with this lorry?', ['No dispute'])['card']
             : self::question('Material plan', 'Will this material go into production or stay in inventory?', ['Production', 'Storage'])['card'];
         $card['reply_label'] = $card['field'];
+        $card['workflow'] = $step === 'quality' ? 'Arrival quality' : 'Material plan';
+        $card['step_id'] = bin2hex(random_bytes(12));
+        $state['arrival_question'] = ['load_id' => $id, 'step' => $step, 'card' => $card];
+        self::save($cid, $state);
         if ($action === 'record_lorry_arrival') {
             $result['text'] = "Arrival recorded for {$load['vehicle_no']} on Ref {$load['ref_no']}. Upload the receipt documents for cross-checking.";
         }
@@ -171,10 +192,14 @@ final class PurchaseConversation
         if (!empty($fields['planned_on'])) return null;
         $disposition = V::oneOf($fields, 'disposition', ['production','storage']);
         if (!$disposition) return self::question('Material plan', 'Will this material go into production or stay in inventory?', ['Production', 'Storage']);
-        $state['arrival_question']['disposition'] = $disposition;
-        self::save($cid, $state);
-        return self::question('Plan date', $disposition === 'production' ? 'When should this load go into production?'
+        $question = self::question('Plan date', $disposition === 'production' ? 'When should this load go into production?'
             : 'When should we review this load in storage?', ['Date undecided']);
+        $question['card']['workflow'] = 'Material plan';
+        $question['card']['step_id'] = bin2hex(random_bytes(12));
+        $state['arrival_question']['disposition'] = $disposition;
+        $state['arrival_question']['card'] = $question['card'];
+        self::save($cid, $state);
+        return $question;
     }
 
     public static function prepare(string $name, array $a, int $cid, string $source, string $words): array
@@ -241,8 +266,7 @@ final class PurchaseConversation
             }
             $fields = array_replace($fields, $provided);
             $skip = array_fill_keys($draft['skip'] ?? [], true);
-            $optional = $name === 'draft_vendor' ? self::OPTIONAL_VENDOR_FIELDS
-                : ['broker', 'note', 'spot_location', 'credit_days', 'advance_terms', 'cd_percent'];
+            $optional = self::optionalFields($name);
             foreach (self::explicitSkips((string)($a['skip'] ?? ''), $words, $previous['question'] ?? null, $optional) as $key) {
                 if (in_array($key, $optional, true) && !isset($provided[$key])) {
                     unset($fields[$key]);
@@ -274,9 +298,24 @@ final class PurchaseConversation
                     ? $previous['token'] : Agent::mint($action, $payload, $cid);
                 $card['token'] = $draft['token'];
             }
+            $card['workflow'] = match ($name) {
+                'draft_vendor' => 'Supplier draft',
+                'draft_purchase_order' => 'Purchase order draft',
+                'draft_purchase_revision' => 'Purchase revision',
+                'draft_lorry_arrival' => 'Lorry arrival draft',
+            };
+            if ($card['type'] === 'purchase_question') {
+                $card['draft_lines'] = self::draftLines($name, $draft);
+                $card['skipped'] = array_map([self::class, 'replyLabel'], $draft['skip']);
+                $prior = $previous['card'] ?? [];
+                $step = $prior['step_id'] ?? null;
+                unset($prior['step_id']);
+                $card['step_id'] = $step && $prior === $card ? $step : bin2hex(random_bytes(12));
+            }
             // A follow-up or a switch of task supersedes the previous approval, even when it needs more details.
             if (($old = $state['active'] ?? null) && $old !== $name) unset($state[$old]['token']);
             $state['active'] = $name;
+            $draft['card'] = $card;
             $state[$name] = $draft;
             self::save($cid, $state);
             $result = $proposal['result'];
@@ -342,6 +381,8 @@ final class PurchaseConversation
             && (in_array(trim($words, " \t.!?"), ['skip', 'omit', 'none', 'leave blank'], true) || Agent::approvalWords($words) === 'no')) {
             return [$question];
         }
+        $named = self::namedSkip($words, $optional);
+        if ($named !== null) return [$named];
         if ($requested === '') return [];
         if (!preg_match('/\b(skip|omit|none|no|unavailable|unknown|not available|vendam|venam|illa|illai|leave blank)\b|வேண்டாம்|இல்லை/u', $words)) return [];
         $keys = array_map('trim', explode(',', $requested));
@@ -349,6 +390,49 @@ final class PurchaseConversation
             'credit_days' => 'credit days', 'spot_location' => 'spot|location'];
         return array_values(array_filter($keys, fn($key) => $key === $question
             || (in_array($key, $optional, true) && preg_match('/\b(?:' . ($labels[$key] ?? $key) . ')\b/u', $words))));
+    }
+
+    private static function optionalFields(string $tool): array
+    {
+        return match ($tool) {
+            'draft_vendor' => self::OPTIONAL_VENDOR_FIELDS,
+            'draft_purchase_order' => ['broker', 'note', 'spot_location', 'credit_days', 'advance_terms', 'cd_percent'],
+            default => [],
+        };
+    }
+
+    private static function namedSkip(string $words, array $optional): ?string
+    {
+        $words = trim(mb_strtolower($words), " \t\r\n.!?,");
+        $fields = ['pan' => 'pan(?:\s+(?:card|number|no\.?))?|பான்(?:\s+எண்)?',
+            'phone' => '(?:phone|mobile)(?:\s+number)?', 'email' => 'e-?mail(?:\s+address)?',
+            'address' => '(?:postal\s+)?address', 'state_name' => 'state(?:\s+name)?',
+            'opening_balance' => 'opening balance', 'broker' => 'broker', 'note' => 'notes?', 'spot_location' => '(?:spot\s+)?location',
+            'credit_days' => 'credit days', 'advance_terms' => 'advance(?:\s+terms)?', 'cd_percent' => 'cash cutting|cash discount|cd'];
+        foreach (array_intersect_key($fields, array_flip($optional)) as $key => $label) {
+            if (preg_match('/^(?:(?:please\s+)?(?:skip|omit|leave out)\s+(?:the\s+)?(?:' . $label . ')(?:\s+(?:please|for now))?'
+                . '|(?:' . $label . ')\s*(?::\s*)?(?:skip|omit|none|skip pannunga|vendam|vendaam|venam|illa|illai|வேண்டாம்|இல்லை))$/u', $words)) return $key;
+        }
+        return null;
+    }
+
+    private static function draftLines(string $name, array $draft): array
+    {
+        $fields = $draft['fields'];
+        $keys = match ($name) {
+            'draft_vendor' => ['name', 'place', 'gst_status', 'gstin', 'pan', 'phone', 'email', 'address', 'state_name', 'opening_balance'],
+            'draft_lorry_arrival' => ['ref_no', 'vendor', 'commodity', 'grade', 'theni_net_kg', 'vehicle_no', 'proforma_no', 'delivery_place', 'delivery_plan_no'],
+            'draft_purchase_order', 'draft_purchase_revision' => ['ref_no', 'party', 'commodity', 'grade', 'qty_kg', 'qty_input', 'qty_unit',
+                'rate_input', 'rate_unit', 'delivery_place', 'delivery_from', 'delivery_to', 'payment_terms', 'credit_days', 'broker'],
+        };
+        $labels = ['name' => 'Supplier name', 'place' => 'Town', 'qty_kg' => 'Quantity (kg)', 'qty_input' => 'Quantity',
+            'qty_unit' => 'Quantity unit', 'rate_input' => 'Rate', 'rate_unit' => 'Rate unit'];
+        $lines = [];
+        foreach ($keys as $key) {
+            if (!isset($fields[$key])) continue;
+            $lines[] = [$labels[$key] ?? self::replyLabel($key), in_array($key, self::PRIVATE_FIELDS, true) ? 'Entered' : (string)$fields[$key]];
+        }
+        return $lines;
     }
 
     private static function question(string $field, string $prompt, array $choices = [], bool $skip = false, array $extra = []): array
@@ -890,7 +974,7 @@ final class PurchaseConversation
 
     public static function resolved(int $cid, array $state, string $tool, array $result, bool $declined): void
     {
-        unset($state[$tool]['token'], $state['active']);
+        unset($state[$tool]['token'], $state[$tool]['card'], $state['active']);
         if (!$declined) {
             if ($tool === 'draft_vendor' && isset($state['draft_purchase_order'])) {
                 $pending = &$state['draft_purchase_order'];
@@ -907,6 +991,7 @@ final class PurchaseConversation
                 if ($result['arrival_order_selected'] ?? false) {
                     $state[$tool]['mapped'] = true;
                     $state[$tool]['question'] = 'vehicle_no';
+                    $state[$tool]['card'] = $result['card'];
                 }
             } else {
                 unset($state[$tool]);
@@ -927,6 +1012,7 @@ final class PurchaseConversation
         $state = self::state($cid);
         $tool = $state['active'] ?? null;
         $field = $state[$tool]['question'] ?? null;
+        if ($skip = self::skipInput($cid, $words, $state)) return $skip;
         if (preg_match('/^(?:please\s+)?(?:add|create)\s+(?:a\s+)?(?:new\s+)?(?:supplier|vendor)(?:\s+(.+))?$/iu', $words, $m)) {
             return ['draft_vendor', array_filter(['name' => $m[1] ?? ($state['draft_purchase_order']['fields']['party'] ?? null)])];
         }
@@ -973,6 +1059,33 @@ final class PurchaseConversation
         if (!$field) return null;
         $answer = self::answer($field, $words, (bool)$explicit, $tool);
         return $answer ? [$tool, $answer] : null;
+    }
+
+    public static function skipInput(int $cid, string $words, ?array $state = null): ?array
+    {
+        $state ??= self::state($cid);
+        $tool = $state['active'] ?? null;
+        if (!$tool || isset($state[$tool]['token'])) return null;
+        $optional = self::optionalFields($tool);
+        $field = $state[$tool]['question'] ?? null;
+        if (!$field || !$optional) return null;
+        $named = self::namedSkip($words, $optional);
+        if ($named !== null) return [$tool, ['skip' => $named]];
+        if (preg_match('/^(?:please\s+)?(?:skip|omit)\s+(?:all\s+)?(?:the\s+)?optional(?:\s+(?:fields|details))?[.!]?$/iD', trim($words))) {
+            return [$tool, ['skip' => implode(',', $optional)]];
+        }
+        if (in_array($field, $optional, true)
+            && (in_array(Agent::approvalWords($words), ['skip', 'omit', 'none', 'leave blank', 'no'], true))) {
+            return [$tool, ['skip' => $field]];
+        }
+        return null;
+    }
+
+    public static function assertStep(int $cid, ?string $step): void
+    {
+        if ($step !== null && (self::currentCard($cid)['step_id'] ?? null) !== $step) {
+            throw new HttpError('The workflow moved to another question. Use the current question on screen.', 409);
+        }
     }
 
     public static function maskVendorReply(int $cid, string $text): string

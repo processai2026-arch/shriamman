@@ -743,3 +743,12 @@ The developer staging branch is `develop`. Production releases use `build/erp-v1
 - Supplier email queues with the recipient on the owner’s quality approval card. The staging sender and
   inbox test are configured separately. See [Purchase workflow acceptance guide](docs/PURCHASE-WORKFLOW.md).
 
+## Z. Visible ERP steps in Chat and Talk
+
+- The Agent keeps the current purchase question or approval above the composer. Draft details show captured
+  values and skipped fields. It restores the current question when the owner reopens the conversation.
+- The ERP handles “skip the PAN” directly from typed chat or a Live Talk transcript. It advances to the next
+  question, rejects answers from superseded questions, and keeps the supplier in draft until approval.
+- The Agent opens the actual record after the ERP confirms a save. The ERP status stays visible beside Live
+  captions throughout the purchase workflow.
+

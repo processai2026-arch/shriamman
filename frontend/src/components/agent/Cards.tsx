@@ -14,6 +14,8 @@ export type CardActions = {
   decide: (exceptionId: number, decision: 'yes' | 'no' | 'alter', amount?: number) => Promise<void>
   /** Send a follow-up message on the user's behalf (e.g. "Post lorry …"). */
   ask: (text: string) => void
+  answer?: (text: string, questionStep?: string) => void
+  busy?: boolean
 }
 
 const shell = 'rounded-xl border bg-card text-card-foreground shadow-sm overflow-hidden ai-fade-in'
@@ -210,21 +212,23 @@ function ChecklistCard({ c }: { c: Card }) {
 function PurchaseQuestion({ c, act }: { c: Card; act: CardActions }) {
   const [answer, setAnswer] = useState('')
   const submit = (value: string) => {
-    act.ask(`${c.reply_label ?? c.field}: ${value}`)
-    setAnswer('')
+    const text = `${c.reply_label ?? c.field}: ${value}`
+    if (act.answer) act.answer(text, c.step_id)
+    else act.ask(text)
   }
   return (
     <div className={cn(shell, 'space-y-2 px-3 py-2 text-[13px]')}>
       <p>{c.text}</p>
       {c.link && <OpenLink to={c.link} label="Open lorry" />}
       <div className="flex flex-wrap gap-1.5">
-        {(c.choices ?? []).map((choice: string) => <Button key={choice} size="sm" variant="outline" onClick={() => submit(choice)}>{choice}</Button>)}
-        {c.skip && <Button size="sm" variant="ghost" onClick={() => submit('skip')}>Skip</Button>}
+        {(c.choices ?? []).map((choice: string) => <Button key={choice} size="sm" variant="outline" onClick={() => submit(choice)} disabled={act.busy}>{choice}</Button>)}
+        {c.skip && <Button size="sm" variant="outline" onClick={() => submit('skip')} disabled={act.busy}>Skip {c.reply_label ?? c.field}</Button>}
       </div>
       {c.field && c.field !== 'evidence' && (
         <form className="flex gap-1.5" onSubmit={(e) => { e.preventDefault(); if (answer.trim()) submit(answer.trim()) }}>
-          <input className="h-8 min-w-0 flex-1 rounded-md border bg-field px-2" value={answer} onChange={(e) => setAnswer(e.target.value)} aria-label={c.text} />
-          <Button size="sm" variant="outline" type="submit" disabled={!answer.trim()}>Send</Button>
+          <input className="h-8 min-w-0 flex-1 rounded-md border bg-field px-2" value={answer} onChange={(e) => setAnswer(e.target.value)}
+            aria-label={c.reply_label ?? c.field} disabled={act.busy} />
+          <Button size="sm" variant="outline" type="submit" disabled={!answer.trim() || act.busy}>Send answer</Button>
         </form>
       )}
     </div>
@@ -241,20 +245,45 @@ function ConfirmCard({ c, act }: { c: Card; act: CardActions }) {
   }
   return (
     <div className={cn(shell, 'border-primary/40')}>
-      <div className={head}><span>{c.title}</span><span className="text-[11px] font-normal text-muted-foreground">Needs your OK</span></div>
+      <div className={head}><span>{c.title}</span><span className="text-[11px] font-normal text-muted-foreground">
+        {state === 'open' ? 'Awaiting confirmation' : state === 'done' ? 'ERP confirmed' : 'Declined'}
+      </span></div>
       <dl className="space-y-1 px-3 py-2 text-[13px]">
-        {(c.lines ?? []).map(([k, v]: [string, string]) => <div key={k} className="flex justify-between gap-3"><dt className="text-muted-foreground">{k}</dt><dd className="tabular-nums">{v}</dd></div>)}
+        {(c.lines ?? []).map(([k, v]: [string, string], index: number) => <div key={`${k}-${index}`} className="flex justify-between gap-3"><dt className="text-muted-foreground">{k}</dt><dd className="text-right [overflow-wrap:anywhere] tabular-nums">{v}</dd></div>)}
       </dl>
       {err && <div className="mx-3 mb-2 rounded-md bg-destructive/10 px-2 py-1.5 text-xs text-destructive">{err}</div>}
       <div className="flex justify-end gap-2 border-t px-3 py-2">
         {state === 'open' && <>
-          <Button size="sm" variant="ghost" className="h-8" onClick={() => c.decline ? void go(true) : setState('cancelled')} disabled={busy}>{c.decline ? 'No' : 'Cancel'}</Button>
-          <Button size="sm" className="h-8" onClick={() => void go()} disabled={busy}><BusyLabel busy={busy}>{c.button ?? 'Confirm'}</BusyLabel></Button>
+          <Button size="sm" variant="ghost" className="h-8" onClick={() => c.decline ? void go(true) : setState('cancelled')} disabled={busy || act.busy}>{c.decline ? 'No' : 'Cancel'}</Button>
+          <Button size="sm" className="h-8" onClick={() => void go()} disabled={busy || act.busy}><BusyLabel busy={busy}>{c.button ?? 'Confirm'}</BusyLabel></Button>
         </>}
-        {state === 'done' && <span className="text-xs font-medium text-success">Done</span>}
+        {state === 'done' && <span className="text-xs font-medium text-success">Confirmed by the ERP</span>}
         {state === 'cancelled' && <span className="text-xs text-muted-foreground">Cancelled</span>}
       </div>
     </div>
+  )
+}
+
+export function WorkflowCard({ card, act }: { card: Card; act: CardActions }) {
+  const question = card.type === 'purchase_question'
+  return (
+    <section aria-label="Current ERP step" className="max-h-[42vh] overflow-y-auto rounded-xl border bg-background p-2">
+      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1 px-1 text-xs">
+        <span className="font-semibold">{card.workflow ?? 'Current ERP step'}</span>
+        <span className="text-muted-foreground" role="status">{act.busy ? 'Waiting for the ERP…' : question ? 'Draft · needs your answer' : 'Draft · review required'}</span>
+      </div>
+      {question && (card.draft_lines?.length > 0 || card.skipped?.length > 0) && (
+        <details className="mb-1.5 rounded-lg border bg-muted/30 p-2 text-xs">
+          <summary className="cursor-pointer font-medium">Draft details{card.skipped?.length ? ` · Skipped ${card.skipped.join(', ')}` : ''}</summary>
+          <dl className="mt-2 space-y-1">
+            {(card.draft_lines ?? []).map(([label, value]: [string, string]) => <div key={label} className="flex justify-between gap-2">
+              <dt className="text-muted-foreground">{label}</dt><dd className="text-right [overflow-wrap:anywhere]">{value}</dd>
+            </div>)}
+          </dl>
+        </details>
+      )}
+      <AgentCard key={card.token ?? card.step_id ?? card.text} card={card} act={act} />
+    </section>
   )
 }
 

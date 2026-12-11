@@ -163,7 +163,8 @@ try {
         verify(count($tools) === count(Agent::liveTools()), 'Tool declarations were added or omitted');
         $mask = explode(',', $body['fieldMask']);
         verify($mask === ['model', 'generationConfig.responseModalities', 'inputAudioTranscription', 'outputAudioTranscription', 'systemInstruction', 'tools'], 'Session constraints are not all locked');
-        verify($response === ['token' => $token, 'model' => "models/$model", 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL], 'Unexpected token response fields');
+        verify($response === ['token' => $token, 'model' => "models/$model", 'conversation_id' => (int)$cid,
+            'ws_url' => GeminiLive::WS_URL, 'workflow_card' => null], 'Unexpected token response fields');
         verify(!str_contains(json_encode($response), $key), 'API key leaked to the browser');
         verify(DB::value('SELECT channel FROM ai_conversations WHERE id = ?', [$cid]) === 'voice', 'Existing chat was not marked as voice');
         verify((bool)DB::value("SELECT 1 FROM audit_log WHERE action = 'live_start' AND entity = 'ai_conversation' AND entity_id = ?", [$cid]), 'Session start was not audited');
@@ -299,7 +300,27 @@ try {
             && array_column($ready['card']['lines'], 1, 0)['Lorry freight'] === 'Supplier pays', 'The review did not show freight and approval.');
         $approve = fn() => LiveVoice::confirm($session + ['id' => 'ready', 'spoken' => 'Yes']);
         $saved = $approve();
-        verify($saved['card']['type'] === 'checklist' && $saved === $approve(), 'Spoken approval did not save once and return the checklist.');
+        verify($saved['card']['type'] === 'checklist' && $saved == $approve(), 'Spoken approval did not save once and return the checklist.');
+    });
+
+    $scenario('A spoken PAN skip updates the ERP draft and survives reopening the conversation', function () use ($selectModel) {
+        $selectModel();
+        [$session] = startVoice();
+        $initial = LiveVoice::tool($session + ['id' => 'supplier', 'name' => 'draft_vendor',
+            'args' => ['name' => 'Visible Test Supplier', 'place' => 'Fixture Town', 'gst_status' => 'unregistered']]);
+        $question = $initial['card'];
+        verify($question['field'] === 'pan' && $question['workflow'] === 'Supplier draft', 'Expected the supplier PAN question.');
+        $count = (int)DB::value('SELECT count(*) FROM ledgers');
+        $input = $session + ['id' => 'spoken-skip', 'name' => 'purchase_skip', 'user_words' => 'Please skip the PAN.',
+            'question_step' => $question['step_id']];
+        $next = LiveVoice::tool($input);
+        verify($next['card']['field'] === 'phone' && $next['card']['skipped'] === ['PAN'] && $next['result']['record_saved'] === false,
+            'The spoken skip did not update the current ERP draft.');
+        verify($next == LiveVoice::tool($input), 'Retrying the same spoken answer changed the draft.');
+        refused(fn() => LiveVoice::tool(array_replace($input, ['id' => 'stale-skip', 'user_words' => 'Skip'])), 409, 'current question');
+        [, $opened] = startVoice(['conversation_id' => $session['conversation_id']]);
+        verify($opened['workflow_card']['step_id'] === $next['card']['step_id']
+            && (int)DB::value('SELECT count(*) FROM ledgers') === $count, 'The next question was lost or the supplier was saved early.');
     });
 
     $scenario('Live evidence stays in its own conversation, omits private text, and links only after review', function () use ($selectModel) {
