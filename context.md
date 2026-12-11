@@ -16,11 +16,11 @@ document set and the Tally findings).
 
 | | |
 |---|---|
-| Last updated | 2026-12-10 |
+| Last updated | 2026-12-12 |
 | Live site | https://amman.kynetropo.com |
-| Live version | `cb90b77` (settings simplification) |
+| Live version | `9ba9e08` on amman.kynetropo.com (production). Staging dallmill-test.kynetropo.com runs `develop-purchase-workflow` (`81c14a5`, the agent rebuild) |
 | Git branch | `build/erp-v1` |
-| GitHub | https://github.com/processai2026-arch/shriamman (private) |
+| GitHub | https://github.com/processai2026-arch/shriamman (**public**: checked 12 Dec 2026; only `build/erp-v1` is pushed) |
 | Project folder on the build PC | `D:\startup\shri amman dall mill` |
 
 ---
@@ -618,7 +618,7 @@ safely: each step checks first. It:
 
 ## S. Git and GitHub
 
-- Local branch `build/erp-v1`, pushed to `origin` = https://github.com/processai2026-arch/shriamman.git (private) on
+- Local branch `build/erp-v1`, pushed to `origin` = https://github.com/processai2026-arch/shriamman.git (public, checked 12 Dec 2026) on
   10 Dec 2026, after a secret scan of the full history.
 - `.gitignore` excludes:
   - `client-docs/`, `_notes/`, `.dev/`;
@@ -830,3 +830,11 @@ resumption or compression; tests ran against scripted replies only. See `docs/AG
 - Tests: 130 database scenarios (11 in `Agent_scenarios.php`, Live resumption and fallback in J), browser checks
   for chat, Live skips, Tamil approval, resumption and the phone review against the real ERP. Not yet verified: a
   real Gemini Live call and the eval against a real model on staging.
+
+### Deployed to staging (12 Dec 2026, about 00:00 IST)
+
+- `81c14a5` on dallmill-test.kynetropo.com through `~/.local/share/shriamman-staging/deploy-staging.sh` (database
+  dump before migration 033, health check passed). The correction worker's staging history was advanced to `81c14a5`.
+- `php scripts/agent_eval.php` on staging with the free Gemini key passed 32 of 32 sentences (Gemini 3.5 Flash, then
+  Flash-Lite once the free tier rate-limited Flash). Production is unchanged on `9ba9e08`.
+- The repository is public. Infrastructure details in this file (server address, paths) are readable by anyone.
