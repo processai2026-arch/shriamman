@@ -284,6 +284,16 @@ try {
         }
         check(!DB::value('SELECT used_at FROM ai_confirm_tokens WHERE token = ?', [$repack['token']]), 'A refused action used up its card.');
 
+        [$badGst] = Agent::runTool($tool, ['action' => 'create_customer', 'name' => "New Buyer $tag", 'place' => 'Theni', 'gstin' => '33ABC'], $cid);
+        check(str_contains(implode(' ', $badGst['missing']), 'GSTIN: it should be 15 characters'), 'A bad GSTIN was not explained.');
+        [, $newCustomer] = Agent::runTool($tool, ['action' => 'create_customer', 'name' => "New Buyer $tag", 'place' => 'Theni', 'gstin' => '33 abcde 1234 f1z5'], $cid);
+        $created = Agent::execute($newCustomer['token']);
+        check(DB::value("SELECT g.name FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id WHERE l.name = ?", ["Theni - New Buyer $tag"]) === 'Sundry Debtors'
+            && DB::value('SELECT gstin FROM ledgers WHERE name = ?', ["Theni - New Buyer $tag"]) === '33ABCDE1234F1Z5' && $created['text'] === 'Customer saved.',
+            'The customer ledger was not created as Town - Name under Sundry Debtors.');
+        [$again] = Agent::runTool($tool, ['action' => 'create_customer', 'name' => "New Buyer $tag", 'place' => 'Theni'], $cid);
+        check(str_contains(implode(' ', $again['missing']), 'already exists'), 'A duplicate customer ledger was offered.');
+
         Auth::actAs('mill');
         refusal(fn() => Agent::runTool($tool, ['action' => 'record_customer_receipt', 'customer' => 'x', 'amount' => 1, 'received_into' => 'x'], conversation()), 403, 'role');
     });

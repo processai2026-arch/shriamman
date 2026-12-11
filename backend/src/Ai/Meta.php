@@ -487,13 +487,14 @@ final class Meta
             if (!$fields) $problems[] = "$at: fields are required.";
             foreach ($fields as $key => $f) {
                 if (!in_array($f['type'] ?? null, self::ACTION_FIELD_TYPES, true)) $problems[] = "$at.fields.$key: type must be one of " . implode(', ', self::ACTION_FIELD_TYPES) . '.';
+                if (isset($f['pattern']) && (@preg_match('/' . $f['pattern'] . '/', '') === false || !isset($f['format']))) $problems[] = "$at.fields.$key: a pattern must be valid and have a format.";
                 foreach (['label', 'description'] as $k) if (!is_string($f[$k] ?? null) || $f[$k] === '') $problems[] = "$at.fields.$key: $k is required.";
                 $resolve = $f['resolve'] ?? null;
                 if ($resolve !== null && !(is_array($resolve) && count($resolve) === 1 && in_array(array_key_first($resolve), ['ledger', 'item', 'milling_batch', 'claim'], true))) {
                     $problems[] = "$at.fields.$key: resolve must be one of ledger, item, milling_batch or claim.";
                 }
             }
-            preg_match_all('/\{(\w+)\}/', json_encode($a['body'] ?? null) . ' ' . $route[2], $used);
+            preg_match_all('/\{(\w+)\}/', json_encode($a['body'] ?? null) . ' ' . $route[2] . ' ' . ($a['unique_ledger'] ?? ''), $used);
             foreach (array_unique($used[1]) as $name) if (!isset($fields[$name])) $problems[] = "$at: {{$name}} is not a field.";
             preg_match_all('/\{(\w+)\}/', $route[2], $inPath);
             foreach ($inPath[1] as $name) if (empty($fields[$name]['required'])) $problems[] = "$at: path value {$name} must be required.";

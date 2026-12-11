@@ -1010,6 +1010,67 @@
   },
   "actions_about": "draft_erp_action: one generic tool for these actions. Each one calls the screen's own POST route as the user after the card is approved. body is the route's JSON with {field} placeholders; route path placeholders come from fields too.",
   "actions": {
+    "create_customer": {
+      "label": "New customer",
+      "title": "Create this customer ledger?",
+      "approval_phrase": "confirm customer",
+      "roles": [
+        "manager",
+        "accountant"
+      ],
+      "route": "POST /masters/ledgers",
+      "description": "Add a customer (Sundry Debtors ledger) that is not in the master yet, before a receipt or sales order for them.",
+      "body": {
+        "name": "{place} - {name}",
+        "group": "Sundry Debtors",
+        "gstin": "{gstin}",
+        "phone": "{phone}",
+        "address": "{address}",
+        "state_name": "{state_name}"
+      },
+      "unique_ledger": "{place} - {name}",
+      "done": "Customer saved.",
+      "open": "/sales/customers",
+      "fields": {
+        "name": {
+          "type": "string",
+          "label": "Customer name",
+          "required": true,
+          "description": "Business name as the user said it, without the town."
+        },
+        "place": {
+          "type": "string",
+          "label": "Town",
+          "required": true,
+          "description": "Town for the ledger name, for example Madurai."
+        },
+        "gstin": {
+          "type": "string",
+          "label": "GSTIN",
+          "code": true,
+          "pattern": "^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$",
+          "format": "15 characters, for example 33ABCDE1234F1Z5.",
+          "description": "GSTIN if the customer is registered."
+        },
+        "phone": {
+          "type": "string",
+          "label": "Phone",
+          "pattern": "^\\+?[0-9 ()-]{7,20}$",
+          "format": "At least 7 digits.",
+          "description": "Phone number, if given."
+        },
+        "address": {
+          "type": "string",
+          "label": "Postal address",
+          "description": "Postal address, if given."
+        },
+        "state_name": {
+          "type": "string",
+          "label": "State",
+          "description": "State, for example Tamil Nadu."
+        }
+      }
+    },
     "record_customer_receipt": {
       "label": "Customer receipt",
       "title": "Record this receipt?",
@@ -1019,7 +1080,7 @@
         "accountant"
       ],
       "route": "POST /vouchers/receipt",
-      "description": "Money received from a customer, in cash or into a bank. Never for money paid out.",
+      "description": "Money received from a customer, in cash or into a bank. Never for money paid out. If the ERP finds no such customer, offer create_customer first.",
       "body": {
         "party_ledger_id": "{customer}",
         "bank_ledger_id": "{received_into}",
@@ -1161,7 +1222,7 @@
         "accountant"
       ],
       "route": "POST /sales/orders",
-      "description": "A customer's order for one item. The order stays a draft until the manager confirms it.",
+      "description": "A customer's order for one item. The order stays a draft until the manager confirms it. If the ERP finds no such customer, offer create_customer first.",
       "body": {
         "customer_ledger_id": "{customer}",
         "order_date": "{date}",

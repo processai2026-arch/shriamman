@@ -814,10 +814,11 @@ resumption or compression; tests ran against scripted replies only. See `docs/AG
 - **Live Talk**: sessions start with context compression and session resumption (up to 60 minutes); a dropped
   connection resumes up to three times with Google's handle; a model that refuses the durable setup falls back to a
   plain 15-minute session. Approval words come from the glossary in the session reply.
-- **Eval**: `backend/tests/eval/agent_utterances.json` holds 32 real sentences (English, Tamil, Tanglish) with the
+- **Eval**: `backend/tests/eval/agent_utterances.json` holds 33 real sentences (English, Tamil, Tanglish) with the
   expected first tool call; `php backend/scripts/agent_eval.php` scores the configured model (rolled back).
 - **ERP actions beyond purchase** through one tool, `draft_erp_action` (`RouteActions`, `workflows.json` →
-  `actions`): customer receipt, expense payment, sales order, repack, milling output and claim follow-up. Names are
+  `actions`): new customer, customer receipt, expense payment, sales order, repack, milling output and claim
+  follow-up. Names are
   matched word by word to ledgers, items, running batches or open claims; anything missing is asked for; the card
   saves through the screen's own POST route as the user, so the screen's roles and checks apply. A refused action
   keeps its card for a retry. 19 tools in all.
@@ -838,3 +839,6 @@ resumption or compression; tests ran against scripted replies only. See `docs/AG
 - `php scripts/agent_eval.php` on staging with the free Gemini key passed 32 of 32 sentences (Gemini 3.5 Flash, then
   Flash-Lite once the free tier rate-limited Flash). Production is unchanged on `9ba9e08`.
 - The repository is public. Infrastructure details in this file (server address, paths) are readable by anyone.
+- After a live multi-turn check on staging: replies follow the language of the latest message, the step list names
+  the ERP action, and `create_customer` lets the agent add a customer it could not find (Town - Name, Sundry Debtors,
+  duplicate names refused).

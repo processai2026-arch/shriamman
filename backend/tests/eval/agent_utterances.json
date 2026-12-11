@@ -516,6 +516,20 @@
           "from_bags": 10
         }
       }
+    },
+    {
+      "id": "customer-create",
+      "lang": "en",
+      "state": "none",
+      "say": "Add a new customer Kannan Stores from Theni, phone 9443012345",
+      "expect": {
+        "tool": "draft_erp_action",
+        "args": {
+          "action": "create_customer",
+          "name": "Kannan Stores",
+          "place": "Theni"
+        }
+      }
     }
   ]
 }

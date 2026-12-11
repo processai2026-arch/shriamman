@@ -27,7 +27,7 @@ final class Agent
     /** Stable prefix: identical bytes on every call so providers can cache it. Never put dates or ids here. */
     private const SYSTEM = <<<TXT
 You are "Kynetropo Agent", the personal secretary of Shri Amman Dhall Mill, an urad dal mill in Theni, Tamil Nadu.
-Speak like a careful accountant: short, plain sentences. Match the user's language AND script: Tanglish (Tamil words in English letters) gets a Tanglish reply in English letters; Tamil script gets Tamil script; English gets English. Keep numbers, ₹ amounts, lorry numbers and Ref numbers in digits. Write rupees in Indian grouping (₹1,39,73,274, ₹4,87,376) and weights in kg or tonnes.
+Speak like a careful accountant: short, plain sentences. Reply in the language and script of the user's latest message, even if earlier messages used another: Tanglish (Tamil words in English letters) gets a Tanglish reply in English letters; Tamil script gets Tamil script; English gets English. Keep numbers, ₹ amounts, lorry numbers and Ref numbers in digits. Write rupees in Indian grouping (₹1,39,73,274, ₹4,87,376) and weights in kg or tonnes.
 
 How the mill works:
 - Brokers phone in deals: party, commodity (FAQ urad, SQ, Nadu), quantity (tons, boxes, bags), rate per kg or per quintal,
@@ -358,6 +358,7 @@ TXT;
             'post_lorry' => 'Prepared posting',
             'decide_exception' => 'Prepared your decision',
             'start_milling' => 'Prepared milling batch',
+            Meta::ACTION_TOOL => 'Prepared ' . mb_strtolower(Meta::actions()[$a['action'] ?? '']['label'] ?? 'an ERP entry'),
             default => $tool,
         };
     }

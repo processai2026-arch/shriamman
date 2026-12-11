@@ -57,6 +57,10 @@ final class RouteActions
                 $missing[] = 'one of ' . implode(', ', array_map(fn($k) => $def['fields'][$k]['label'], $group));
             }
         }
+        if (!$missing && isset($def['unique_ledger'])) {
+            $name = self::text($def['unique_ledger'], $values);
+            if (DB::value('SELECT id FROM ledgers WHERE lower(name) = lower(?)', [$name])) $missing[] = "a different name: the ledger $name already exists, so use it";
+        }
         if ($missing) {
             return [['action' => $action, 'missing' => $missing, 'ask' => 'Ask the user for ' . implode('; ', $missing) . '.']
                 + ($choices ? ['choices' => $choices] : []), null, false];
@@ -80,10 +84,17 @@ final class RouteActions
             + ($open !== null && !str_contains($open, '{') ? ['destination' => $open] : []);
     }
 
+    /** "{place} - {name}" with the values filled in. */
+    private static function text(string $template, array $values): string
+    {
+        return preg_replace_callback('/\{(\w+)\}/', fn($m) => (string)($values[$m[1]] ?? ''), $template);
+    }
+
     /** Replaces "{field}" placeholders with values and drops what the user did not give. */
     private static function fill(mixed $template, array $values): mixed
     {
         if (is_string($template) && preg_match('/^\{(\w+)\}$/', $template, $m)) return $values[$m[1]] ?? null;
+        if (is_string($template) && str_contains($template, '{')) return self::text($template, $values);
         if (!is_array($template)) return $template;
         $out = [];
         foreach ($template as $key => $item) {
@@ -148,7 +159,10 @@ final class RouteActions
                 $d = \DateTimeImmutable::createFromFormat('!Y-m-d', (string)$raw);
                 return $d && $d->format('Y-m-d') === $raw ? [$raw, null] : [null, 'give the date as YYYY-MM-DD'];
             default:
-                return [mb_substr((string)$raw, 0, 300), null];
+                $text = mb_substr((string)$raw, 0, 300);
+                if (!empty($f['code'])) $text = Meta::code($text);
+                if (isset($f['pattern']) && !preg_match('/' . $f['pattern'] . '/uD', $text)) return [null, 'it should be ' . rtrim($f['format'] ?? 'in the right format', '.')];
+                return [$text, null];
         }
     }
 
