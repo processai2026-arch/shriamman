@@ -4,6 +4,7 @@ declare(strict_types=1);
 /** @var \App\Core\Router $router */
 
 use App\Ai\Agent;
+use App\Ai\CorrectionFlow;
 use App\Ai\DataSets;
 use App\Ai\DocumentPrivacy;
 use App\Ai\Documents;
@@ -44,7 +45,11 @@ const ORDER_ROLES = ['sales', 'store', 'manager', 'accountant'];
 const DISPATCH_ROLES = ['store', 'manager', 'accountant'];
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
-$router->get('/health', fn() => Response::json(['ok' => true, 'db' => (bool)DB::value('SELECT 1'), 'time' => date('c')]), []);
+$router->get('/health', function () {
+    $release = is_file(APP_ROOT . '/RELEASE') ? trim((string)file_get_contents(APP_ROOT . '/RELEASE')) : null;
+    Response::json(['ok' => true, 'db' => (bool)DB::value('SELECT 1'), 'time' => date('c'),
+        'release' => $release && preg_match('/^[a-f0-9]{7,40}$/D', $release) ? $release : null]);
+}, []);
 
 $router->post('/auth/login', function () {
     $in = Request::body();
@@ -526,6 +531,19 @@ $router->post('/agent/live/session', function () {
 $router->post('/agent/live/tool', fn() => Response::json(LiveVoice::tool(Request::body())));
 $router->post('/agent/live/end', fn() => Response::json(LiveVoice::end(Request::body())));
 $router->post('/agent/live/usage', fn() => Response::json(LiveVoice::usage(Request::body())));
+$router->get('/agent/corrections', fn() => Response::json(CorrectionFlow::list()), OWNER);
+$router->post('/agent/corrections', fn() => Response::json(CorrectionFlow::create(Request::body()), 201), OWNER);
+$router->post('/agent/corrections/{id}/answer', fn($p) => Response::json(CorrectionFlow::answer((int)$p['id'], Request::body())), OWNER);
+$router->post('/agent/corrections/{id}/retry', fn($p) => Response::json(CorrectionFlow::retry((int)$p['id'])), OWNER);
+$router->post('/agent/correction-worker/claim', fn() => Response::json(CorrectionFlow::claim()), []);
+$router->post('/agent/correction-worker/{id}/renew', function ($p) {
+    CorrectionFlow::renew((int)$p['id'], Request::body());
+    Response::json(['ok' => true]);
+}, []);
+$router->post('/agent/correction-worker/{id}/finish', function ($p) {
+    CorrectionFlow::finish((int)$p['id'], Request::body());
+    Response::json(['ok' => true]);
+}, []);
 $router->get('/agent/conversations', fn() => Response::json(DB::all('SELECT id, title, updated_at, approval_mode, tokens_in_context FROM ai_conversations WHERE user_id = ? AND NOT archived ORDER BY updated_at DESC LIMIT 100', [Auth::id()])));
 $router->get('/agent/conversations/{id}', function ($p) {
     $c = DB::one('SELECT * FROM ai_conversations WHERE id = ? AND user_id = ?', [(int)$p['id'], Auth::id()]) ?? throw new HttpError('Not found', 404);

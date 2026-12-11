@@ -14,7 +14,7 @@ type LiveMessage = {
   serverContent?: {
     interrupted?: boolean
     turnComplete?: boolean
-    inputTranscription?: { text?: string }
+    inputTranscription?: { text?: string; finished?: boolean }
     outputTranscription?: { text?: string }
     modelTurn?: { parts: { inlineData?: { mimeType: string; data: string } }[] }
   }
@@ -27,6 +27,7 @@ export type VoiceState = {
   user: string
   assistant: string
   cards: { id: string; card: Card }[]
+  conversationId?: number
   error?: string
 }
 
@@ -81,6 +82,7 @@ export class VoiceSession {
   constructor(private readonly events: {
     state: (state: VoiceState) => void
     done: (id?: number, error?: string) => void
+    userTurn?: (text: string, state: VoiceState, conversationId?: number) => void
   }) {}
 
   async start(conversationId: number | null, approvalMode: string) {
@@ -100,6 +102,7 @@ export class VoiceSession {
       const session = await this.opening
       this.conversationId = session.conversation_id
       if (this.stopping) return
+      this.update({ conversationId: this.conversationId })
       await context.audioWorklet.addModule(`${import.meta.env.BASE_URL}live-voice-audio.js`)
       if (this.stopping) return
       const mic = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } })
@@ -265,11 +268,22 @@ export class VoiceSession {
       }))
     }
     if (content?.turnComplete || content?.interrupted) {
+      this.completeUserTurn()
       this.lastLine = {}
+    } else if (content?.inputTranscription?.finished) {
+      this.completeUserTurn()
     }
   }
 
   private lastLine: Partial<Record<Line['role'], Line>> = {}
+  private lastUserTurn?: Line
+
+  private completeUserTurn() {
+    const line = this.lastLine.user
+    if (!line || line === this.lastUserTurn || this.stopping) return
+    this.lastUserTurn = line
+    this.events.userTurn?.(line.text, this.state, this.conversationId)
+  }
 
   private caption(role: Line['role'], text?: string) {
     if (!text) return
@@ -285,7 +299,7 @@ export class VoiceSession {
 
   private async tools(calls: ToolCall[]) {
     const replies = await Promise.all(calls.map(async ({ id, name, args }) => {
-      if (this.calls.has(id)) return null
+      if (this.calls.has(id) || this.cancelled.has(id)) return null
       this.calls.add(id)
       this.transcript.push({ role: 'tool', id, name, args })
       delete this.lastLine.assistant
@@ -293,7 +307,9 @@ export class VoiceSession {
       try {
         const { result, card } = await post<{ result: Record<string, unknown>; card?: Card }>('tool', this.body({ id, name, args: args ?? {} }))
         response = result
-        if (card && !this.cancelled.has(id)) this.update({ cards: [...this.state.cards, { id, card }] })
+        // An interrupted Gemini turn can cancel its reply after the ERP has prepared a card.
+        // Keep completed cards available for review, even when Gemini no longer wants the response.
+        if (card) this.update({ cards: [...this.state.cards, { id, card }] })
       } catch (e) {
         response = { error: e instanceof ApiError && e.status < 500 ? e.message : 'Could not finish that action. Try again in the ERP.' }
       }

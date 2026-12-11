@@ -16,6 +16,7 @@ import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/compon
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { UpdateBar } from './UpdateBar'
 import { AskBar } from './AskBar'
+import { CorrectionFlowProvider } from '@/components/agent/CorrectionFlow'
 import { PageLoader, SectionLoader } from '@/components/ui/loader'
 import { NavLink } from '@/components/shared/NavLink'
 import {
@@ -346,6 +347,10 @@ function TopNavbar({ notes, aiOpen, onToggleAi }: { notes: any[]; aiOpen: boolea
 }
 
 export function AppShell() {
+  return <CorrectionFlowProvider><ShellContents /></CorrectionFlowProvider>
+}
+
+function ShellContents() {
   const { me, seesMoney } = useAuth()
   const fieldSales = me?.role === 'sales'
   const nav = useNavigate()

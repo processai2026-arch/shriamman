@@ -17,6 +17,7 @@ import { Button } from '@/components/ui/button'
 import { ActivityLoader, activityPlan, type Activity } from './ActivityLoader'
 import { AgentCard, type Card, type CardActions } from './Cards'
 import { VoiceSession, type VoiceState } from './liveVoice'
+import { correctionText, useCorrectionFlow } from './CorrectionFlow'
 
 type Step = { kind: string; label: string }
 type Msg = { id?: number; at?: string; role: 'user' | 'assistant'; content: string; cards?: Card[]; steps?: Step[]; feedback?: number | null; files?: string[]; model?: string; charge?: number }
@@ -133,6 +134,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
   open: boolean; onClose: () => void; full: boolean; onToggleFull: () => void; question: { text: string } | null
 }) {
   const { me, isOwner } = useAuth()
+  const correction = useCorrectionFlow()
+  const reportCorrection = correction?.report
   const location = useLocation()
   const [view, setView] = useState<View>('chat')
   const [menu, setMenu] = useState(false)
@@ -208,6 +211,14 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
 
   const send = useCallback(async (raw?: string, recorded?: File) => {
     const body = (raw ?? text).trim()
+    const issue = recorded ? null : correctionText(body, false)
+    if (issue !== null) {
+      if (!reportCorrection) { toast.error('Ask the owner to submit a correction.'); return }
+      setText('')
+      reportCorrection({ source: 'chat', observed: issue, screen: location.pathname, conversation_id: cid,
+        diagnostics: { visible_cards: msgs.at(-1)?.cards?.length ?? 0, chat_messages: msgs.length } })
+      return
+    }
     const sending = recorded ? [...files, { file: recorded }] : files
     if ((!body && !sending.length) || pending || voiceRef.current) return
     setText(''); setFiles([]); setPicked([]); setPickMany(false); setView('chat')
@@ -241,7 +252,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
     } catch (e: any) {
       setMsgs((m) => [...m, { role: 'assistant', content: e.message, cards: [{ type: 'notice', tone: 'warn', text: e.status === 402 ? 'The AI wallet is empty. Top up to continue with paid models.' : 'That did not go through. Try again in a moment.' }] }])
     } finally { setPending(null) }
-  }, [text, files, pending, cid, location.pathname, loadConvs])
+  }, [text, files, pending, cid, location.pathname, loadConvs, msgs, reportCorrection])
 
   // The shell can receive a question before this panel has loaded or restored the saved chat.
   useEffect(() => {
@@ -299,7 +310,15 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
     setVoiceError('')
     setView('chat')
     setMenu(false)
-    const session = new VoiceSession({ state: setVoice, done: (id, error) => {
+    const session = new VoiceSession({ state: setVoice, userTurn: (spoken, state, conversationId) => {
+      const issue = correctionText(spoken, true)
+      if (!correction) return
+      if (issue !== null) {
+        correction.report({ source: 'live_talk', observed: issue, screen: location.pathname, conversation_id: conversationId ?? cid,
+          diagnostics: { visible_cards: state.cards.length, chat_messages: msgs.length, voice_state: state.phase }, waitForVoice: !issue })
+        if (issue) session.stop()
+      } else if (correction.fillVoiceReport(spoken)) session.stop()
+    }, done: (id, error) => {
       if (id) void openConv(id)
       voiceRef.current = null
       setVoice(null)
@@ -353,6 +372,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
             <div className="truncate text-[11px] text-muted-foreground">{view === 'chat' && current ? 'Kynetropo Agent' : 'Personal Secretary'}</div>
           </div>
           <button className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50" title="New chat" aria-label="New chat" onClick={newChat} disabled={!!voice}><SquarePen className="h-4 w-4" /></button>
+          {correction && <button className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+            title="Corrections" aria-label="Open corrections" onClick={correction.inbox}><Wrench className="h-4 w-4" /></button>}
           <button className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground max-md:hidden" title={full ? 'Exit full screen' : 'Full screen'} aria-label={full ? 'Exit full screen' : 'Full screen'} onClick={onToggleFull}>{full ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}</button>
           <button className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground" title="Close" aria-label="Close agent" onClick={onClose}><X className="h-4 w-4" /></button>
         </div>
@@ -446,6 +467,11 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
                 : <Button size="lg" variant="destructive" onClick={() => voiceRef.current?.stop()} disabled={voice.phase === 'saving'}><Square className="h-4 w-4" />Stop</Button>}
             </div>
             {voice.error && <p role="alert" className="text-sm text-destructive">{voice.error}</p>}
+            {correction && <Button size="sm" variant="outline" onClick={() => correction.report({
+              source: 'live_talk', observed: '', conversation_id: voice.conversationId ?? cid, screen: location.pathname,
+              diagnostics: { visible_cards: voice.cards.length, chat_messages: msgs.length, voice_state: voice.phase },
+              waitForVoice: voice.phase === 'live',
+            })}>Report a problem</Button>}
             {(voice.user || voice.assistant) && <div aria-label="Live captions" className="max-h-40 space-y-1 overflow-y-auto break-words text-sm">
               {voice.user && <p><span className="font-medium">You</span> · {voice.user}</p>}
               {voice.assistant && <p><span className="font-medium">Kynetropo Agent</span> · {voice.assistant}</p>}
