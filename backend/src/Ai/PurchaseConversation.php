@@ -35,6 +35,7 @@ final class PurchaseConversation
     private const PRIVATE_FIELDS = ['gstin', 'pan', 'phone', 'email', 'address', 'state_name'];
     private const OPTIONAL_VENDOR_FIELDS = ['pan', 'phone', 'email', 'address', 'state_name', 'opening_balance'];
     public const VENDOR_POSTAL_REPLY_MASK = '[Supplier postal details provided.]';
+    public const VENDOR_PHONE_REPLY_MASK = '[Supplier phone number provided.]';
     private const PAY = ['advance' => 'Advance', 'against_lr' => 'Against LR', 'cad' => 'Cash against documents', 'credit' => 'Credit'];
 
     public static function tools(): array
@@ -217,8 +218,26 @@ final class PurchaseConversation
             if ($name === 'draft_vendor') {
                 foreach (self::PRIVATE_FIELDS as $key) {
                     if (!isset($provided[$key])) continue;
+                    if ($key === 'phone' && ($heard = self::phoneNumber($words)) !== null && self::phoneNumber((string)$provided[$key]) === $heard) {
+                        continue;
+                    }
                     $normalize = fn(string $s) => preg_replace('/[\s-]+/u', '', mb_strtolower($s));
                     if (!str_contains($normalize($words), $normalize((string)$provided[$key]))) unset($provided[$key]);
+                }
+            }
+            $phoneDecision = null;
+            if ($name === 'draft_vendor' && ($state['active'] ?? null) === $name && ($draft['question'] ?? null) === 'phone') {
+                $pending = $draft['phone_review'] ?? null;
+                $phoneDecision = $pending ? self::phoneDecision($words) : null;
+                if ($phoneDecision !== null) {
+                    // Apply exactly the number on the card. Model arguments cannot supply a replacement on Yes.
+                    unset($draft['phone_review'], $provided['phone']);
+                    if ($phoneDecision === 'yes') $provided['phone'] = $pending;
+                } elseif (($a['spoken_phone'] ?? false) === true && ($phone = self::phoneNumber($words)) !== null) {
+                    $draft['phone_review'] = $phone;
+                    unset($provided['phone']);
+                } elseif (isset($provided['phone'])) {
+                    unset($draft['phone_review']);
                 }
             }
             if ($name === 'draft_purchase_order' && !empty($a['text'])) {
@@ -267,10 +286,12 @@ final class PurchaseConversation
             $fields = array_replace($fields, $provided);
             $skip = array_fill_keys($draft['skip'] ?? [], true);
             $optional = self::optionalFields($name);
-            foreach (self::explicitSkips((string)($a['skip'] ?? ''), $words, $previous['question'] ?? null, $optional) as $key) {
+            $explicitSkips = $phoneDecision === null ? self::explicitSkips((string)($a['skip'] ?? ''), $words, $previous['question'] ?? null, $optional) : [];
+            foreach ($explicitSkips as $key) {
                 if (in_array($key, $optional, true) && !isset($provided[$key])) {
                     unset($fields[$key]);
                     $skip[$key] = true;
+                    if ($key === 'phone') unset($draft['phone_review']);
                 }
             }
             $draft['skip'] = array_keys(array_diff_key($skip, $provided));
@@ -279,7 +300,7 @@ final class PurchaseConversation
             try {
                 $proposal = match ($name) {
                     'draft_purchase_order' => self::purchase($draft),
-                    'draft_vendor' => self::vendor($draft),
+                    'draft_vendor' => isset($draft['phone_review']) ? self::phoneQuestion($draft['phone_review']) : self::vendor($draft),
                     'draft_purchase_revision' => self::revision($draft),
                     'draft_lorry_arrival' => self::arrival($draft),
                 };
@@ -289,6 +310,7 @@ final class PurchaseConversation
             if ($name === 'draft_purchase_order' && isset($draft['supplier'])) {
                 $proposal['result']['supplier'] = $draft['supplier'];
             }
+            if ($phoneDecision === 'yes') $proposal['result']['draft_field_confirmed'] = 'Phone';
             $action = self::ACTIONS[$name];
             $payload = $proposal['payload'] ?? null;
             $card = $proposal['card'];
@@ -310,6 +332,7 @@ final class PurchaseConversation
             if ($card['type'] === 'purchase_question') {
                 $card['draft_lines'] = self::draftLines($name, $draft);
                 $card['skipped'] = array_map([self::class, 'replyLabel'], $draft['skip']);
+                if ($phoneDecision === 'yes') $card['draft_feedback'] = 'Phone confirmed in this draft.';
                 $prior = $previous['card'] ?? [];
                 $step = $prior['step_id'] ?? null;
                 unset($prior['step_id']);
@@ -433,7 +456,9 @@ final class PurchaseConversation
         $lines = [];
         foreach ($keys as $key) {
             if (!isset($fields[$key])) continue;
-            $lines[] = [$labels[$key] ?? self::replyLabel($key), in_array($key, self::PRIVATE_FIELDS, true) ? 'Entered' : (string)$fields[$key]];
+            $value = in_array($key, self::PRIVATE_FIELDS, true) ? 'Entered' : (string)$fields[$key];
+            if ($key === 'phone') $value = 'Entered · ending in ' . substr(preg_replace('/\D/', '', $fields[$key]), -4);
+            $lines[] = [$labels[$key] ?? self::replyLabel($key), $value];
         }
         return $lines;
     }
@@ -1010,6 +1035,7 @@ final class PurchaseConversation
         $state = self::state($cid);
         $tool = $state['active'] ?? null;
         $field = $state[$tool]['question'] ?? null;
+        if ($phone = self::phoneInput($cid, $words, false, $state)) return $phone;
         if ($skip = self::skipInput($cid, $words, $state)) return $skip;
         if (preg_match('/^(?:please\s+)?(?:add|create)\s+(?:a\s+)?(?:new\s+)?(?:supplier|vendor)(?:\s+(.+))?$/iu', $words, $m)) {
             return ['draft_vendor', array_filter(['name' => $m[1] ?? ($state['draft_purchase_order']['fields']['party'] ?? null)])];
@@ -1057,6 +1083,55 @@ final class PurchaseConversation
         return $answer ? [$tool, $answer] : null;
     }
 
+    /** Resolve a phone reply against this conversation's supplier draft. */
+    public static function phoneInput(int $cid, string $words, bool $spoken, ?array $state = null): ?array
+    {
+        $state ??= self::state($cid);
+        $draft = $state['draft_vendor'] ?? [];
+        if (($state['active'] ?? null) !== 'draft_vendor' || ($draft['question'] ?? null) !== 'phone') return null;
+        if (isset($draft['phone_review']) && self::phoneDecision($words) !== null) return ['draft_vendor', []];
+        $phone = self::phoneNumber($words);
+        if ($phone === null) return null;
+        return ['draft_vendor', $spoken ? ['spoken_phone' => true] : ['phone' => $phone]];
+    }
+
+    private static function phoneDecision(string $words): ?string
+    {
+        $words = Agent::approvalWords(str_replace(',', ' ', preg_replace('/^\s*(?:phone|mobile)(?: number)?\s*:\s*/i', '', $words)));
+        return match ($words) {
+            'yes', 'yes please', 'yes correct', 'correct', 'yes use it', 'use this number', 'yes put it', 'yes put it in' => 'yes',
+            'no', 'no wrong', 'incorrect', 'wrong number', 'enter a different number' => 'no',
+            default => null,
+        };
+    }
+
+    public static function phoneNumber(string $words): ?string
+    {
+        $words = trim(mb_strtolower($words), " \t\r\n.!?");
+        $words = preg_replace('/^(?:(?:the|their|supplier(?:[’\x27]s)?)\s+)*(?:(?:phone|mobile|contact)(?:\s+(?:number|no\.?))?\s*(?:is\s+|:\s*)?|(?:போன்|தொலைபேசி)\s*(?:எண்\s*)?)/u', '', $words);
+        $words = strtr($words, ['௦'=>'0','௧'=>'1','௨'=>'2','௩'=>'3','௪'=>'4','௫'=>'5','௬'=>'6','௭'=>'7','௮'=>'8','௯'=>'9']);
+        $plus = str_starts_with($words, '+') || str_starts_with($words, 'plus ');
+        $words = preg_replace('/^(?:\+\s*|plus\s+)/', '', $words);
+        $digits = ['zero'=>'0','oh'=>'0','one'=>'1','two'=>'2','three'=>'3','four'=>'4','five'=>'5','six'=>'6','seven'=>'7','eight'=>'8','nine'=>'9',
+            'பூஜ்யம்'=>'0','பூஜ்ஜியம்'=>'0','ஒன்று'=>'1','இரண்டு'=>'2','மூன்று'=>'3','நான்கு'=>'4','ஐந்து'=>'5','ஆறு'=>'6',
+            'ஏழு'=>'7','எட்டு'=>'8','ஒன்பது'=>'9'];
+        $number = '';
+        foreach (preg_split('/[\s,().\-]+/u', $words, flags: PREG_SPLIT_NO_EMPTY) as $part) {
+            if (ctype_digit($part)) $number .= $part;
+            elseif (isset($digits[$part])) $number .= $digits[$part];
+            else return null;
+        }
+        return strlen($number) >= 7 && strlen($number) <= 15 ? ($plus ? '+' : '') . $number : null;
+    }
+
+    private static function phoneQuestion(string $phone): array
+    {
+        $question = self::question('phone', 'Use this phone number for the supplier draft?', ['Use this number', 'Enter a different number'], true);
+        $question['card']['phone_review'] = $phone;
+        $question['result']['phone_confirmation_pending'] = true;
+        return $question;
+    }
+
     public static function newOrderInput(string $text): ?array
     {
         $text = trim($text);
@@ -1086,6 +1161,7 @@ final class PurchaseConversation
         $optional = self::optionalFields($tool);
         $field = $state[$tool]['question'] ?? null;
         if (!$field || !$optional) return null;
+        if ($field === 'phone' && isset($state[$tool]['phone_review']) && self::phoneDecision($words) !== null) return null;
         $named = self::namedSkip($words, $optional);
         if ($named !== null) return [$tool, ['skip' => $named]];
         if (preg_match('/^(?:please\s+)?(?:skip|omit)\s+(?:all\s+)?(?:the\s+)?optional(?:\s+(?:fields|details))?[.!]?$/iD', trim($words))) {
@@ -1107,6 +1183,9 @@ final class PurchaseConversation
 
     public static function maskVendorReply(int $cid, string $text): string
     {
+        if (self::phoneNumber($text) !== null && self::phoneInput($cid, $text, false) !== null) {
+            return self::VENDOR_PHONE_REPLY_MASK;
+        }
         if (!preg_match('/^\s*(?:postal address|address|state(?:[ _]name)?)\s*:/i', $text)) return $text;
         [$tool, $fields] = self::input($cid, $text) ?? [null, []];
         return $tool === 'draft_vendor' && (isset($fields['address']) || isset($fields['state_name']))

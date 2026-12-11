@@ -71,6 +71,18 @@ function isNewPurchase(text: string) {
   return /^(?:(?:please|can you|could you|i want (?:you )?to|i would like to)\s+)*(?:create|start|draft|make|raise|place)\s+(?:me\s+)?(?:(?:a|an|the)\s+)?(?:new\s+)?(?:purchase\s+ord(?:er?)?|p\.?\s*o\.?)(?:\s+(?:for|from|with|to)\s+.+?)?[.!?]?$/i.test(text.trim())
 }
 
+function isSupplierPhoneReply(text: string, card?: Card) {
+  if (card?.type !== 'purchase_question' || card.field !== 'phone') return false
+  const words = approvalWords(text.replace(/,/g, ' '))
+  if (['yes', 'yes please', 'yes correct', 'correct', 'yes use it', 'use this number', 'yes put it', 'yes put it in'].includes(words)) return true
+  if (card.phone_review && ['no', 'no wrong', 'incorrect', 'wrong number', 'enter a different number'].includes(words)) return true
+  const number = words.replace(/^(?:(?:the|their|supplier(?:[’']s)?)\s+)*(?:(?:phone|mobile|contact)(?:\s+(?:number|no\.?))?\s*(?:is\s+|:\s*)?|(?:போன்|தொலைபேசி)\s*(?:எண்\s*)?)/u, '')
+    .replace(/^(?:\+\s*|plus\s+)/, '')
+  const pieces = number.split(/[\s().-]+/u).filter(Boolean)
+  const digit = /^(?:[0-9௦-௯]+|zero|oh|one|two|three|four|five|six|seven|eight|nine|பூஜ்யம்|பூஜ்ஜியம்|ஒன்று|இரண்டு|மூன்று|நான்கு|ஐந்து|ஆறு|ஏழு|எட்டு|ஒன்பது)$/u
+  return pieces.length > 0 && pieces.every((piece) => digit.test(piece))
+}
+
 function encode(pcm: ArrayBuffer) {
   let raw = ''
   for (const byte of new Uint8Array(pcm)) raw += String.fromCharCode(byte)
@@ -361,7 +373,7 @@ export class VoiceSession {
     if (!this.state.answering) this.track(this.answerQuestion(text, 'purchase_answer', step))
   }
 
-  private async answerQuestion(text: string, name: 'purchase_answer' | 'purchase_skip' | 'purchase_intent', step?: string, spoken = false) {
+  private async answerQuestion(text: string, name: 'purchase_answer' | 'purchase_skip' | 'purchase_intent' | 'purchase_phone', step?: string, spoken = false) {
     const id = `answer-${crypto.randomUUID()}`
     if (!spoken) this.transcript.push({ role: 'user', text })
     this.transcript.push({ role: 'tool', id, name })
@@ -369,7 +381,9 @@ export class VoiceSession {
     try {
       const response = await post<ToolReply>('tool', this.body({ id, name, user_words: text, question_step: step }))
       this.showTool(id, response)
-      if (!this.stopping) this.send({ realtimeInput: { text: `ERP result for the user’s answer. Read the next question or review. A draft update does not save a record. ${JSON.stringify(response.result)}` } })
+      if (!this.stopping) this.send({ realtimeInput: { text: `ERP result for the user’s answer. ${response.result.phone_confirmation_pending
+        ? 'Ask the user to confirm the number displayed on the card. Wait for the ERP confirmation before asking for another field.'
+        : 'Read the next question or review. A draft update does not save a record.'} ${JSON.stringify(response.result)}` } })
     } catch (e) {
       const message = e instanceof ApiError && e.status < 500 ? e.message : 'Could not save that answer. Try again.'
       this.update({ workflowError: message })
@@ -461,10 +475,12 @@ export class VoiceSession {
     if (line === this.lastUserTurn) return
     this.lastUserTurn = line
     if (this.purpose === 'talk' && !this.state.answering && !this.confirming) {
+      const phone = isSupplierPhoneReply(line.text, line.question)
       const skip = isSpokenSkip(line.text, line.question)
-      if (skip || isNewPurchase(line.text)) {
+      if (phone || skip || isNewPurchase(line.text)) {
         line.handledInErp = true
-        this.track(this.answerQuestion(line.text, skip ? 'purchase_skip' : 'purchase_intent', skip ? line.question?.step_id : undefined, true))
+        this.track(this.answerQuestion(line.text, phone ? 'purchase_phone' : skip ? 'purchase_skip' : 'purchase_intent',
+          phone || skip ? line.question?.step_id : undefined, true))
         return
       }
     }
@@ -513,7 +529,8 @@ export class VoiceSession {
           await new Promise<void>((resolve) => window.setTimeout(resolve, 300))
         }
         const replyLine = userLine ?? this.lastLine.user ?? this.lastUserTurn
-        if (this.confirming || replyLine?.handledInErp || (replyLine && (isSpokenSkip(replyLine.text, replyLine.question) || isNewPurchase(replyLine.text)))) {
+        if (this.confirming || replyLine?.handledInErp || (replyLine &&
+          (isSupplierPhoneReply(replyLine.text, replyLine.question) || isSpokenSkip(replyLine.text, replyLine.question) || isNewPurchase(replyLine.text)))) {
           return { id, name, response: { status: 'The ERP is handling the answer. Wait for the updated draft and next question.' } }
         }
         const words = (userLine ?? this.lastLine.user ?? this.lastUserTurn)?.text ?? ''

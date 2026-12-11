@@ -323,6 +323,49 @@ try {
             && (int)DB::value('SELECT count(*) FROM ledgers') === $count, 'The next question was lost or the supplier was saved early.');
     });
 
+    $scenario('A dictated supplier phone is shown, verified and committed only to its current draft', function () use ($selectModel) {
+        $selectModel();
+        [$session] = startVoice();
+        $cid = $session['conversation_id'];
+        $name = 'Phone review fixture ' . bin2hex(random_bytes(4));
+        $start = LiveVoice::tool($session + ['id' => 'vendor-phone-start', 'name' => 'draft_vendor',
+            'args' => ['name' => $name, 'place' => 'Fixture Town', 'gst_status' => 'unregistered', 'skip' => 'pan'],
+            'user_words' => 'Skip PAN.']);
+        $ask = $start['card'];
+        verify($ask['field'] === 'phone' && !isset($ask['phone_review']), 'Expected an empty phone question.');
+        $send = fn($id, $words, $step) => LiveVoice::tool($session + ['id' => $id, 'name' => 'purchase_phone',
+            'user_words' => $words, 'question_step' => $step]);
+        refused(fn() => $send('phone-no-number', 'Yes', $ask['step_id']), 422, 'one complete phone number');
+        refused(fn() => $send('phone-ambiguous', '6000000000 or 6111111111', $ask['step_id']), 422, 'one complete phone number');
+        $number = 'The supplier phone number is +91 (60000) 00001.';
+        $staged = $send('phone-dictated', $number, $ask['step_id']);
+        $first = $staged['card'];
+        verify($first['phone_review'] === '+916000000001' && $staged['result']['phone_confirmation_pending']
+            && !str_contains(json_encode($staged['result']), '+916000000001')
+            && !isset(App\Ai\PurchaseConversation::state($cid)['draft_vendor']['fields']['phone']),
+            'The ERP did not stage a private phone candidate on the review card.');
+        refused(fn() => $send('phone-stale-yes', 'Yes', $ask['step_id']), 409, 'current question');
+        $retry = $send('phone-declined', 'No', $first['step_id'])['card'];
+        verify($retry['field'] === 'phone' && !isset($retry['phone_review']) && !in_array('Phone', $retry['skipped'], true),
+            'Rejecting the candidate skipped the next phone question.');
+        $spoken = 'six zero zero zero zero zero zero zero zero two';
+        $corrected = $send('phone-replacement', $spoken, $retry['step_id'])['card'];
+        verify($corrected['phone_review'] === '6000000002', 'The corrected spoken digits were not shown.');
+        $accepted = $send('phone-confirmed', 'Yes, correct.', $corrected['step_id']);
+        verify($accepted['result']['draft_field_confirmed'] === 'Phone' && $accepted['card']['field'] === 'email'
+            && App\Ai\PurchaseConversation::state($cid)['draft_vendor']['fields']['phone'] === '6000000002',
+            'Yes did not use the number actually shown or advance to Email.');
+        verify($accepted == $send('phone-confirmed', 'Yes, correct.', $corrected['step_id'])
+            && !DB::value('SELECT id FROM ledgers WHERE party_name = ?', [$name]), 'Retrying phone confirmation created a supplier.');
+        LiveVoice::end($session + ['transcript' => [
+            ['role' => 'user', 'text' => $number], ['role' => 'tool', 'id' => 'phone-dictated'],
+            ['role' => 'user', 'text' => $spoken], ['role' => 'tool', 'id' => 'phone-replacement'],
+        ]]);
+        $masked = DB::all("SELECT masked_content FROM ai_messages WHERE conversation_id = ? AND role = 'user' ORDER BY id", [$cid]);
+        verify(array_column($masked, 'masked_content') === array_fill(0, 2, App\Ai\PurchaseConversation::VENDOR_PHONE_REPLY_MASK),
+            'Dictated phone digits were sent back to the model in chat history.');
+    });
+
     $scenario('Live evidence stays in its own conversation, omits private text, and links only after review', function () use ($selectModel) {
         $selectModel();
         [$session] = startVoice(['approval_mode' => 'auto']);

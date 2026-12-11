@@ -63,6 +63,7 @@ TXT;
             . "\n\nLive voice: Speak briefly and say numbers clearly. Match the user's language and script in Tamil, English or Tanglish."
             . " Party and broker names may be provided in full and should be spoken as given. Never read privacy codes or private identifiers aloud."
             . " For a complete draft with a voice_confirmation, read back the ERP review and ask for Yes or No as a separate reply. The user may also say the displayed confirmation phrase. The app handles the reply. Never call a tool to confirm or decline. Wait for the ERP confirmation result."
+            . " For supplier phone, only ask the user to confirm when the ERP returns phone_confirmation_pending. Wait for the ERP to report draft_field_confirmed before moving past Phone. Do not read the number aloud."
             . " After a supplier is saved, use draft_purchase_order to resume an existing pending deal. After recording an arrival, ask for receipt documents, quality and the material plan."
             . " In $approvalMode approval mode, other actions still require screen confirmation."
             . " Today is " . date('Y-m-d') . ($pending ? ". $pending" : '.');
@@ -120,11 +121,12 @@ TXT;
         $steps = [];
         $cards = [];
         $skip = PurchaseConversation::skipInput($cid, $text);
+        $phone = PurchaseConversation::phoneInput($cid, $text, false);
         $newOrder = $attachmentIds ? null : PurchaseConversation::newOrderInput($text);
-        $input = $skip ?? $newOrder ?? PurchaseConversation::input($cid, $text);
+        $input = $phone ?? $skip ?? $newOrder ?? PurchaseConversation::input($cid, $text);
         $step = PurchaseRules::stageFor($input[0] ?? (PurchaseConversation::state($cid)['active'] ?? null));
         $rules = $step ? PurchaseRules::forStage($step) : [];
-        $direct = self::purchaseReply($cid, $text, $skip ?? $newOrder ?? ($rules ? null : $input));
+        $direct = self::purchaseReply($cid, $text, $phone ?? $skip ?? $newOrder ?? ($rules ? null : $input));
         if ($direct !== null) {
             [$reply, $card, $destination] = $direct + [2 => null];
             return self::reply($cid, $reply, $masker, $card ? [$card] : [], [], null, 0.0, (int)$conv['tokens_in_context']) + ($destination ? ['destination' => $destination] : []);

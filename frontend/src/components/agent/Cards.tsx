@@ -221,6 +221,9 @@ function PurchaseQuestion({ c, act }: { c: Card; act: CardActions }) {
   return (
     <div className={cn(shell, 'space-y-2 px-3 py-2 text-[13px]')}>
       <p>{c.text}</p>
+      {c.draft_feedback && <p className="text-xs font-medium text-success" role="status">{c.draft_feedback}</p>}
+      {c.phone_review && <p className="rounded-md bg-muted/40 px-2 py-1 text-base font-semibold tabular-nums"
+        aria-label="Phone number awaiting confirmation">{c.phone_review}</p>}
       {c.link && <OpenLink to={c.link} label="Open lorry" />}
       <div className="flex flex-wrap gap-1.5">
         {(c.choices ?? []).map((choice: string) => <Button key={choice} size="sm" variant="outline" onClick={() => submit(choice)} disabled={act.busy}>{choice}</Button>)}
@@ -229,7 +232,8 @@ function PurchaseQuestion({ c, act }: { c: Card; act: CardActions }) {
       {c.field && c.field !== 'evidence' && (
         <form className="flex gap-1.5" onSubmit={(e) => { e.preventDefault(); if (answer.trim()) submit(answer.trim()) }}>
           <input className="h-8 min-w-0 flex-1 rounded-md border bg-field px-2" value={answer} onChange={(e) => setAnswer(e.target.value)}
-            aria-label={c.reply_label ?? c.field} disabled={act.busy} />
+            aria-label={c.phone_review ? 'Corrected phone number' : c.reply_label ?? c.field}
+            inputMode={c.field === 'phone' ? 'tel' : undefined} disabled={act.busy} />
           <Button size="sm" variant="outline" type="submit" disabled={!answer.trim() || act.busy}>Send answer</Button>
         </form>
       )}
@@ -272,7 +276,8 @@ export function WorkflowCard({ card, act }: { card: Card; act: CardActions }) {
     <section aria-label="Current ERP step" className="max-h-[42vh] overflow-y-auto rounded-xl border bg-background p-2">
       <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1 px-1 text-xs">
         <span className="font-semibold">{card.workflow ?? 'Current ERP step'}</span>
-        <span className="text-muted-foreground" role="status">{act.busy ? 'Waiting for the ERP…' : question ? 'Draft · needs your answer' : 'Draft · review required'}</span>
+        <span className="text-muted-foreground" role="status">{act.busy ? 'Waiting for the ERP…'
+          : card.phone_review ? 'Draft · phone needs confirmation' : question ? 'Draft · needs your answer' : 'Draft · review required'}</span>
       </div>
       {question && (card.draft_lines?.length > 0 || card.skipped?.length > 0) && (
         <details className="mb-1.5 rounded-lg border bg-muted/30 p-2 text-xs">

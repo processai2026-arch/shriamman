@@ -762,3 +762,10 @@ The developer staging branch is `develop`. Production releases use `build/erp-v1
   and sales orders, lorries, vouchers, milling batches and linked purchase evidence. The lookup respects
   the signed-in role and uses sales order visibility rules.
 
+## AB. Supplier phone confirmation in Live Talk
+
+- Talk routes the completed phone answer to the ERP. The supplier draft holds the captured digits for
+  on-screen review. A Yes or **Use this number** confirms the field and advances to the next question.
+- A No returns to the phone question. The ERP checks the current question and retains separate approval
+  for creating the supplier. Dictated digits are masked in model history, including spelled-out digits.
+

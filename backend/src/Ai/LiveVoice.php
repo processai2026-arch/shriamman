@@ -222,7 +222,8 @@ final class LiveVoice
         $name = V::str($in, 'name', true, 60);
         $skip = $name === 'purchase_skip';
         $intent = $name === 'purchase_intent';
-        $typed = $name === 'purchase_answer' || $skip || $intent;
+        $phone = $name === 'purchase_phone';
+        $typed = $name === 'purchase_answer' || $skip || $intent || $phone;
         $schema = $typed ? ['type' => 'object', 'properties' => []]
             : (array_column(Agent::liveTools(), 'schema', 'name')[$name] ?? throw new HttpError('Ask for an available agent action.', 422));
         $args = $in['args'] ?? [];
@@ -231,7 +232,7 @@ final class LiveVoice
         }
         $words = V::str($in, 'user_words', false, 4000) ?? '';
         $stepId = V::str($in, 'question_step', false, 24);
-        return DB::tx(function () use ($in, $id, $name, $args, $words, $typed, $skip, $intent, $stepId) {
+        return DB::tx(function () use ($in, $id, $name, $args, $words, $typed, $skip, $intent, $phone, $stepId) {
             $s = self::activeTalk($in);
             $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
             if (isset($calls[$id])) {
@@ -247,10 +248,13 @@ final class LiveVoice
             $arrival = self::arrivalState($s);
             $explicitSkip = PurchaseConversation::skipInput($cid, $words);
             $newOrder = PurchaseConversation::newOrderInput($words);
+            $phoneInput = PurchaseConversation::phoneInput($cid, $words, $phone || !$typed);
             $spokenInput = match (true) {
                 $skip => $explicitSkip,
                 $intent => $newOrder,
-                $typed => self::arrivalAnswer($arrival, $words) ?? PurchaseConversation::input($cid, $words),
+                $phone => $phoneInput ?? throw new HttpError('I couldn’t read one complete phone number. Say the digits again or enter the number on the card.', 422),
+                $typed => $phoneInput ?? self::arrivalAnswer($arrival, $words) ?? PurchaseConversation::input($cid, $words),
+                $phoneInput !== null && in_array($name, ['draft_vendor', 'read_data', 'find_records'], true) => $phoneInput,
                 $newOrder !== null && in_array($name, ['draft_purchase_order', 'read_data', 'find_records'], true) => $newOrder,
                 $explicitSkip && $explicitSkip[0] === $name => $explicitSkip,
                 default => [$name, $masker->unmaskDeep($args)],
@@ -259,7 +263,7 @@ final class LiveVoice
             $actionName = PurchaseConversation::ACTIONS[$tool] ?? null;
             $step = $tool === 'purchase_step' ? (string)($fields['stage'] ?? '') : PurchaseRules::stageFor($tool);
             $lastRuleStep = array_values(array_filter(array_column(array_reverse($calls), 'rule_stage')))[0] ?? null;
-            $rules = !$typed && !$newOrder && $actionName && $step && $step !== $lastRuleStep ? PurchaseRules::forStage($step) : [];
+            $rules = !$typed && !$newOrder && !$phoneInput && $actionName && $step && $step !== $lastRuleStep ? PurchaseRules::forStage($step) : [];
             if ($rules) {
                 [$result, $card, $action] = [['rules' => $rules,
                     'question' => 'Apply these enabled rules for the current step, then retry the proposed action with the verified details.'], null, false];
@@ -282,8 +286,12 @@ final class LiveVoice
             if ($phrase !== null) $result['voice_confirmation'] = $phrase;
             $response = ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $card,
                 'voice_confirmation' => $phrase, 'sequence' => count($calls) + 1, 'workflow' => $actionName !== null && !$rules];
-            $calls[$id] = ['name' => $name, 'args' => $args, 'response' => $response, 'rule_stage' => $step, 'tool' => $tool] + ($typed ? ['answer' => $words,
-                'private_answer' => $tool === 'draft_vendor' && (isset($fields['address']) || isset($fields['state_name']))] : []);
+            $privateReply = $phoneInput && PurchaseConversation::phoneNumber($words) !== null ? PurchaseConversation::VENDOR_PHONE_REPLY_MASK : null;
+            if ($typed && $tool === 'draft_vendor' && (isset($fields['address']) || isset($fields['state_name']))) {
+                $privateReply = PurchaseConversation::VENDOR_POSTAL_REPLY_MASK;
+            }
+            $calls[$id] = ['name' => $name, 'args' => $args, 'response' => $response, 'rule_stage' => $step, 'tool' => $tool]
+                + ($typed || $privateReply ? ['answer' => $words, 'private_answer' => $privateReply] : []);
             DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
             return $response;
         });
@@ -433,7 +441,7 @@ final class LiveVoice
             $cid = (int)$s['conversation_id'];
             $masker = new Masker($cid);
             $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
-            $privateAnswers = array_fill_keys(array_column(array_filter($calls, fn($call) => $call['private_answer'] ?? false), 'answer'), true);
+            $privateAnswers = array_column(array_filter($calls, fn($call) => $call['private_answer'] ?? false), 'private_answer', 'answer');
             $title = null;
             $shown = [];
             foreach ($transcript as $entry) {
@@ -459,7 +467,8 @@ final class LiveVoice
                 }
                 $text = trim($entry['text']);
                 if ($text === '') continue;
-                $masked = $masker->mask(isset($privateAnswers[$text]) ? PurchaseConversation::VENDOR_POSTAL_REPLY_MASK : $text);
+                $private = $privateAnswers[$text] ?? null;
+                $masked = $masker->mask($private === true ? PurchaseConversation::VENDOR_POSTAL_REPLY_MASK : ($private ?? $text));
                 DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => $role, 'content' => $text, 'masked_content' => $masked]);
                 if ($role === 'user') $title ??= mb_substr($text, 0, 60);
             }
