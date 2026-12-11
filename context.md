@@ -752,3 +752,13 @@ The developer staging branch is `develop`. Production releases use `build/erp-v1
 - The Agent opens the actual record after the ERP confirms a save. The ERP status stays visible beside Live
   captions throughout the purchase workflow.
 
+## AA. Find new suppliers and ERP records
+
+- An explicit new purchase order in Chat or Talk starts with the active supplier master. Lookup uses the
+  full ledger name or party name even when the supplier has no orders, vouchers or balance.
+- Duplicate supplier names trigger a choice. A missing supplier gets a master lookup message before
+  any further purchase terms are collected. The order stays in draft until approval.
+- The Agent can search named ERP records and open their pages, including parties, stock, godowns, purchase
+  and sales orders, lorries, vouchers, milling batches and linked purchase evidence. The lookup respects
+  the signed-in role and uses sales order visibility rules.
+

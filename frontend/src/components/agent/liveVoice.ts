@@ -67,6 +67,10 @@ function isSpokenSkip(text: string, card?: Card) {
   return new RegExp(`^(?:(?:please )?(?:skip|omit|leave out) (?:the )?(?:${label})(?: please| for now)?|(?:${label}) (?:skip(?: pannunga)?|omit|none|vendam|vendaam|venam|illa|illai|வேண்டாம்|இல்லை))$`, 'u').test(words)
 }
 
+function isNewPurchase(text: string) {
+  return /^(?:(?:please|can you|could you|i want (?:you )?to|i would like to)\s+)*(?:create|start|draft|make|raise|place)\s+(?:me\s+)?(?:(?:a|an|the)\s+)?(?:new\s+)?(?:purchase\s+ord(?:er?)?|p\.?\s*o\.?)(?:\s+(?:for|from|with|to)\s+.+?)?[.!?]?$/i.test(text.trim())
+}
+
 function encode(pcm: ArrayBuffer) {
   let raw = ''
   for (const byte of new Uint8Array(pcm)) raw += String.fromCharCode(byte)
@@ -357,7 +361,7 @@ export class VoiceSession {
     if (!this.state.answering) this.track(this.answerQuestion(text, 'purchase_answer', step))
   }
 
-  private async answerQuestion(text: string, name: 'purchase_answer' | 'purchase_skip', step?: string, spoken = false) {
+  private async answerQuestion(text: string, name: 'purchase_answer' | 'purchase_skip' | 'purchase_intent', step?: string, spoken = false) {
     const id = `answer-${crypto.randomUUID()}`
     if (!spoken) this.transcript.push({ role: 'user', text })
     this.transcript.push({ role: 'tool', id, name })
@@ -438,7 +442,7 @@ export class VoiceSession {
     }
   }
 
-  private lastLine: Partial<Record<Line['role'], Line & { proposal?: VoiceProposal; question?: Card; handledSkip?: boolean }>> = {}
+  private lastLine: Partial<Record<Line['role'], Line & { proposal?: VoiceProposal; question?: Card; handledInErp?: boolean }>> = {}
   private lastUserTurn?: NonNullable<typeof this.lastLine.user>
 
   private completeUserTurn() {
@@ -456,10 +460,13 @@ export class VoiceSession {
     }
     if (line === this.lastUserTurn) return
     this.lastUserTurn = line
-    if (this.purpose === 'talk' && !this.state.answering && !this.confirming && isSpokenSkip(line.text, line.question)) {
-      line.handledSkip = true
-      this.track(this.answerQuestion(line.text, 'purchase_skip', line.question?.step_id, true))
-      return
+    if (this.purpose === 'talk' && !this.state.answering && !this.confirming) {
+      const skip = isSpokenSkip(line.text, line.question)
+      if (skip || isNewPurchase(line.text)) {
+        line.handledInErp = true
+        this.track(this.answerQuestion(line.text, skip ? 'purchase_skip' : 'purchase_intent', skip ? line.question?.step_id : undefined, true))
+        return
+      }
     }
     this.events.userTurn?.(line.text, this.state, this.conversationId)
   }
@@ -502,11 +509,11 @@ export class VoiceSession {
       let response: Record<string, unknown>
       try {
         // A tool call may arrive just before the last fragment of the supplier's dictated details.
-        if (['draft_vendor', 'draft_purchase_order'].includes(name) && (!userLine || userLine !== this.lastUserTurn)) {
+        if (['draft_vendor', 'draft_purchase_order', 'read_data', 'find_records'].includes(name) && (!userLine || userLine !== this.lastUserTurn)) {
           await new Promise<void>((resolve) => window.setTimeout(resolve, 300))
         }
         const replyLine = userLine ?? this.lastLine.user ?? this.lastUserTurn
-        if (this.confirming || replyLine?.handledSkip || (replyLine && isSpokenSkip(replyLine.text, replyLine.question))) {
+        if (this.confirming || replyLine?.handledInErp || (replyLine && (isSpokenSkip(replyLine.text, replyLine.question) || isNewPurchase(replyLine.text)))) {
           return { id, name, response: { status: 'The ERP is handling the answer. Wait for the updated draft and next question.' } }
         }
         const words = (userLine ?? this.lastLine.user ?? this.lastUserTurn)?.text ?? ''

@@ -71,6 +71,15 @@ final class SalesOrders
         return DB::all(self::ORDER_SELECT . " WHERE $where ORDER BY o.order_date DESC, o.id DESC", $params);
     }
 
+    public static function findForAgent(?string $query): array
+    {
+        [$where, $params] = self::visibility();
+        return DB::all("SELECT o.id, 'Order ' || o.order_no || ' · ' || l.name AS name, o.status AS detail
+            FROM sales_orders o JOIN ledgers l ON l.id = o.customer_ledger_id
+            WHERE $where AND strpos(lower(concat_ws(' ', 'Order', o.order_no, l.name)), lower(?)) > 0
+            ORDER BY o.order_date DESC, o.id DESC LIMIT 21", [...$params, $query ?? '']);
+    }
+
     private static function visibility(): array
     {
         return match (Auth::user()['role']) {

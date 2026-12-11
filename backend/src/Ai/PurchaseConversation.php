@@ -286,6 +286,9 @@ final class PurchaseConversation
             } catch (HttpError $e) {
                 $proposal = self::question($previous['question'] ?? '', $e->getMessage());
             }
+            if ($name === 'draft_purchase_order' && isset($draft['supplier'])) {
+                $proposal['result']['supplier'] = $draft['supplier'];
+            }
             $action = self::ACTIONS[$name];
             $payload = $proposal['payload'] ?? null;
             $card = $proposal['card'];
@@ -488,15 +491,7 @@ final class PurchaseConversation
 
     private static function parties(?string $name, bool $broker = false): array
     {
-        $clause = $broker ? 'l.is_broker' : "g.name = 'Sundry Creditors' AND NOT l.is_broker";
-        $rows = DB::all("SELECT l.id, l.name, l.party_name FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
-            WHERE l.is_active AND $clause ORDER BY l.name");
-        if ($name === null) return $rows;
-        $name = mb_strtolower(trim($name));
-        $exact = array_values(array_filter($rows, fn($r) => mb_strtolower($r['name']) === $name));
-        if ($exact) return $exact;
-        $alias = array_values(array_filter($rows, fn($r) => mb_strtolower($r['party_name'] ?? '') === $name));
-        return $alias ?: array_values(array_filter($rows, fn($r) => str_contains(mb_strtolower($r['name']), $name)));
+        return Ledgers::findParties($broker ? 'broker' : 'supplier', $name);
     }
 
     private static function items(?string $commodity, ?string $grade): array
@@ -530,17 +525,20 @@ final class PurchaseConversation
         return array_slice(array_column($rows, $key), 0, 20);
     }
 
-    private static function purchase(array $draft): array
+    private static function purchase(array &$draft): array
     {
         $f = $draft['fields'];
         $skip = array_flip($draft['skip']);
         $party = V::str($f, 'party', false, 120);
         $parties = self::parties($party);
+        unset($draft['supplier']);
         if ($party === null || count($parties) !== 1) {
             $prompt = $party === null ? 'Which supplier ledger is this purchase for?' : ($parties
-                ? 'Which of these supplier ledgers should I use?' : "I couldn’t find an active supplier ledger for $party. Choose an existing supplier or ask to add this supplier.");
+                ? 'Which of these supplier ledgers should I use?' : "I couldn’t find $party in the active supplier master. Check the ledger name and its Sundry Creditors group, or ask to add a supplier.");
             return self::question('party', $prompt, self::choices($parties), false, ['new_party' => $parties ? null : $party]);
         }
+        $draft['fields']['party'] = $parties[0]['name'];
+        $draft['supplier'] = ['id' => (int)$parties[0]['id'], 'name' => $parties[0]['name']];
         $items = self::items(V::str($f, 'commodity', false, 120), V::str($f, 'grade', false, 120));
         if (count($items) !== 1) return self::question('commodity', $items ? 'Which stock item and grade?' : 'Which raw stock item and grade are you buying?', self::choices($items));
         $item = $items[0];
@@ -1033,9 +1031,7 @@ final class PurchaseConversation
                 return ['draft_purchase_revision', $args + ($ref ? ['ref_no' => $ref] : [])];
             }
         }
-        if (preg_match('/^(?:create|start|draft) (?:a )?(?:new )?purchase order[.!]?$/iu', $words)) {
-            return ['draft_purchase_order', ['start_new' => 'yes']];
-        }
+        if ($purchase = self::newOrderInput($words)) return $purchase;
         $follow = $state['arrival_question'] ?? null;
         if (!$tool && ($follow['step'] ?? null) === 'quality'
             && (Agent::approvalWords($words) === 'no' || preg_match('/^(?:quality:\s*)?no (?:quality )?dispute[.!]?$/i', $words))) {
@@ -1059,6 +1055,27 @@ final class PurchaseConversation
         if (!$field) return null;
         $answer = self::answer($field, $words, (bool)$explicit, $tool);
         return $answer ? [$tool, $answer] : null;
+    }
+
+    public static function newOrderInput(string $text): ?array
+    {
+        $text = trim($text);
+        $pattern = '/^(?:(?:please|can you|could you|i want (?:you )?to|i would like to)\s+)*(?:create|start|draft|make|raise|place)\s+'
+            . '(?:me\s+)?(?:(?:a|an|the)\s+)?(?:new\s+)?(?:purchase\s+ord(?:er?)?|p\.?\s*o\.?)(?![\p{L}\p{N}])'
+            . '(?:\s+(?:for|from|with|to)\s+(.+?))?[.!?]?$/iuD';
+        if (!preg_match($pattern, $text, $match)) return null;
+        $fields = ['start_new' => 'yes'];
+        if (!isset($match[1])) return ['draft_purchase_order', $fields];
+
+        [$supplier, $terms] = array_pad(preg_split('/\s*(?:,\s*(?=(?:\d|rate\b|price\b|item\b|commodity\b))|\s+(?:with|for)\s+(?=\d))/iu', $match[1], 2), 2, '');
+        $supplier = trim($supplier, " \t\n\r.?!\"'“”‘’");
+        // A company name should not be inferred from a quantity-only request.
+        if (preg_match('/^' . self::QTY_PATTERN . '/iu', $supplier)) {
+            return ['draft_purchase_order', $fields + self::purchaseText($match[1])];
+        }
+        if ($supplier === '' || mb_strlen($supplier) > 120) return null;
+        $fields['party'] = $supplier;
+        return ['draft_purchase_order', $fields + self::purchaseText($terms)];
     }
 
     public static function skipInput(int $cid, string $words, ?array $state = null): ?array

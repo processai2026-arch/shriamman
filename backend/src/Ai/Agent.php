@@ -44,14 +44,14 @@ How the mill works:
 Rules:
 - Names, GSTIN, phone and bank numbers reach you as codes like PARTY_07; use the codes as given, never guess real names.
 - Never invent a figure. Every rupee or kg you state must come from a tool result.
-- To show data, call read_data. To create or change anything, call the matching action tool; it only prepares a
+- To find a named ERP record, call find_records. Use read_data for summaries and balances. To create or change anything, call the matching action tool; it only prepares a
   card that the owner confirms. A question, a filled field and a skipped field only update a draft. Only an ERP
   confirmation receipt can say a record was saved. If a tool returns an error, report the error and the next available step.
 - Ask only for what is missing. If a tool result already answers the question, reply in one or two sentences.
 TXT;
 
     private const PURCHASE_INSTRUCTION = <<<'TXT'
-For a new purchase, call draft_purchase_order on the first turn. For every follow-up call the same tool with only the newly supplied terms. Never infer the item, party, units, or missing terms. Dates must be YYYY-MM-DD; use the current date to interpret relative dates. Ask for each planned lorry's expected date or window and weight if the user knows them. Supply the complete delivery_plans list when setting or changing the schedule. Use eta=unknown or eta=multiple_lorries without dates only when stated. Capture credit days, advance details and cash cutting separately. Cash cutting applies to a confirmed immediate payment, and never to credit. When the user asks to add a supplier, use draft_vendor. Supply the user's own values only and send skip only for specifically skipped fields. The group is Sundry Creditors.
+For a new purchase, call draft_purchase_order with the supplier name the user gave on the first turn. It checks the supplier master, including suppliers with no deals or balances. If the request is to find a supplier, use find_records with kind=suppliers. Open deals and balances cannot establish whether a supplier exists. For every follow-up call the same draft tool with the newly supplied terms. Never infer the item, party, units, or missing terms. Dates must be YYYY-MM-DD; use the current date to interpret relative dates. Ask for each planned lorry's expected date or window and weight if the user knows them. Supply the complete delivery_plans list when setting or changing the schedule. Use eta=unknown or eta=multiple_lorries without dates only when stated. Capture credit days, advance details and cash cutting separately. Cash cutting applies to a confirmed immediate payment, and never to credit. When the user asks to add a supplier, use draft_vendor. Supply the user's own values only and send skip only for specifically skipped fields. The group is Sundry Creditors.
 For Alter quantity or price on the unsaved purchase, use draft_purchase_order. For an existing record use draft_purchase_revision; collect the Ref and reason. Start a new workflow with start_new=yes only when the user explicitly starts another deal, supplier, revision or lorry.
 For an arrival or receipt, use draft_lorry_arrival, never draft_purchase_order or post_lorry. Begin with the commodity/grade and actual net weight the user reports (convert tonnes to kg), even without supplier or Ref. Ask the question returned by the ERP and use its candidates. Reuse the details the ERP retained. Collect registration, proforma and actual net weight. Use evidence=await only at the user's explicit request. Never claim the arrival was posted.
 If the ERP returns a question, ask that question in the user's language. Review the ERP's returned details before approval. A proposal is never a save.
@@ -76,7 +76,7 @@ TXT;
     public static function tools(): array
     {
         // Deterministic order and wording: part of the cached prefix.
-        return [...PurchaseConversation::tools(), ...PurchaseAssistant::tools(),
+        return [...PurchaseConversation::tools(), ...PurchaseAssistant::tools(), RecordFinder::tool(),
             ['name' => 'decide_exception', 'description' => 'Prepare the owner\'s decision on a claim. Yes recovers the stated amount, No waives it, and Alter records the negotiated recovery amount.',
              'schema' => ['type' => 'object', 'properties' => [
                  'exception_id' => ['type' => 'integer'], 'decision' => ['type' => 'string', 'enum' => ['yes', 'no', 'alter']],
@@ -120,13 +120,20 @@ TXT;
         $steps = [];
         $cards = [];
         $skip = PurchaseConversation::skipInput($cid, $text);
-        $input = $skip ?? PurchaseConversation::input($cid, $text);
+        $newOrder = $attachmentIds ? null : PurchaseConversation::newOrderInput($text);
+        $input = $skip ?? $newOrder ?? PurchaseConversation::input($cid, $text);
         $step = PurchaseRules::stageFor($input[0] ?? (PurchaseConversation::state($cid)['active'] ?? null));
         $rules = $step ? PurchaseRules::forStage($step) : [];
-        $direct = self::purchaseReply($cid, $text, $skip ?? ($rules ? null : $input));
+        $direct = self::purchaseReply($cid, $text, $skip ?? $newOrder ?? ($rules ? null : $input));
         if ($direct !== null) {
             [$reply, $card, $destination] = $direct + [2 => null];
             return self::reply($cid, $reply, $masker, $card ? [$card] : [], [], null, 0.0, (int)$conv['tokens_in_context']) + ($destination ? ['destination' => $destination] : []);
+        }
+        if (!$attachmentIds && preg_match('/^(?:please\s+)?(?:find|look up|search for)\s+(?:the\s+)?(supplier|vendor|broker|customer)\s+(.+?)[.!?]?$/iuD', trim($text), $match)) {
+            $kind = match (mb_strtolower($match[1])) { 'supplier', 'vendor' => 'suppliers', 'broker' => 'brokers', 'customer' => 'customers' };
+            $data = RecordFinder::search(['kind' => $kind, 'query' => $match[2]]);
+            $steps[] = ['kind' => 'tool', 'label' => 'Searched ERP records'];
+            return self::reply($cid, '', $masker, [$data['card']], $steps, null, 0.0, (int)$conv['tokens_in_context']);
         }
         self::compactIfNeeded($conv, $steps);
         $history = self::history($cid, (int)($conv['compacted_upto'] ?? 0));
@@ -260,6 +267,10 @@ TXT;
             return PurchaseConversation::prepare($name, $a, $cid, $source, $words);
         }
         switch ($name) {
+            case 'find_records':
+                $data = RecordFinder::search($a);
+                return [$data['result'], $data['card'], false];
+
             case 'read_data':
                 $data = DataSets::read((string)($a['dataset'] ?? ''), (array)($a['filters'] ?? []));
                 return [$data['result'], $data['card'], false];
@@ -324,6 +335,7 @@ TXT;
     public static function stepLabel(string $tool, array $a): string
     {
         return match ($tool) {
+            'find_records' => 'Searched ERP records',
             'read_data' => 'Read ' . str_replace('_', ' ', (string)($a['dataset'] ?? 'data')),
             'draft_purchase_order' => 'Drafted a purchase deal',
             'draft_vendor' => 'Checked supplier master details',

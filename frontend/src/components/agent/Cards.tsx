@@ -143,7 +143,9 @@ function TableCard({ c }: { c: Card }) {
           {cols.some(Boolean) && <thead><tr className="text-left text-[11px] uppercase tracking-wide text-muted-foreground">{cols.map((h, i) => <th key={i} className="px-3 py-1.5 font-medium">{h}</th>)}</tr></thead>}
           <tbody className="divide-y">
             {rows.length === 0 && <tr><td className="px-3 py-3 text-muted-foreground" colSpan={cols.length || 1}>Nothing to show.</td></tr>}
-            {rows.map((r, i) => <tr key={i}>{r.map((v, j) => <td key={j} className={cn('px-3 py-1.5', j > 0 && 'tabular-nums')}>{v ?? '-'}</td>)}</tr>)}
+            {rows.map((r, i) => <tr key={i}>{r.map((v, j) => <td key={j} className={cn('px-3 py-1.5', j > 0 && 'tabular-nums')}>
+              {j === 0 && c.row_links?.[i] ? <Link to={c.row_links[i]} className="font-medium text-primary hover:underline">{v}</Link> : v ?? '-'}
+            </td>)}</tr>)}
           </tbody>
         </table>
       </div>

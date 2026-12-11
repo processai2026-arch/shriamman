@@ -13,6 +13,35 @@ final class Ledgers
     private const ADDRESS_MAX = 500;
     private const STATE_NAME_MAX = 120;
 
+    /** Find active parties independently of orders, vouchers and balances. */
+    public static function findParties(string $kind, ?string $name = null): array
+    {
+        $where = match ($kind) {
+            'supplier' => "g.name = 'Sundry Creditors' AND NOT l.is_broker",
+            'customer' => "g.name = 'Sundry Debtors'",
+            'broker' => 'l.is_broker',
+            default => throw new HttpError('Choose a supplier, customer or broker.', 422),
+        };
+        $rows = DB::all("SELECT l.id, l.name, l.party_name, l.place FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
+            WHERE l.is_active AND $where ORDER BY l.name");
+        if ($name === null) return $rows;
+        $key = self::nameKey($name);
+        if ($key === '') return [];
+
+        $exact = array_values(array_filter($rows, fn($row) => mb_strtolower($row['name']) === mb_strtolower(trim($name))));
+        if ($exact) return $exact;
+        $named = array_values(array_filter($rows, fn($row) => in_array($key,
+            [self::nameKey($row['name']), self::nameKey($row['party_name'] ?? '')], true)));
+        if ($named) return $named;
+        if (mb_strlen($key) < 3) return [];
+        return array_values(array_filter($rows, fn($row) => str_contains(' ' . self::nameKey($row['name']) . ' ', " $key ")));
+    }
+
+    private static function nameKey(string $name): string
+    {
+        return trim(preg_replace('/[^\p{L}\p{M}\p{N}]+/u', ' ', mb_strtolower($name)));
+    }
+
     public static function create(array $in, string $via = 'screen'): array
     {
         $name = V::str($in, 'name', true, 120);

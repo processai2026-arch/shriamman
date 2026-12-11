@@ -126,6 +126,49 @@ try {
         }
     };
 
+    $scenario('A new zero-balance supplier is found by name when opening a purchase', function () {
+        $alias = 'Company Z ' . bin2hex(random_bytes(3));
+        $before = books();
+        $supplier = Ledgers::create(['name' => "Fixture Town - $alias", 'group' => 'Sundry Creditors']);
+        check((float)DB::value('SELECT balance FROM ledger_balances WHERE ledger_id = ?', [$supplier['id']]) === 0.0, 'Expected a newly created supplier with zero balance.');
+        $cid = chat();
+        $command = "Please create a new purchase order for $alias";
+        $result = Agent::message($cid, $command);
+        $card = $result['workflow_card'];
+        check($card['field'] === 'commodity' && $result['model'] === null
+            && array_column($card['draft_lines'], 1, 0)['Supplier'] === $supplier['name'], 'Chat did not find the supplier master and advance to commodity.');
+        [$found] = Agent::runTool('find_records', ['kind' => 'suppliers', 'query' => strtolower($alias)], $cid);
+        check(array_column($found['records'], 'id') === [(int)$supplier['id']], 'Directory did not find the supplier independent of its transactions.');
+        $voice = live(chat());
+        $talk = liveTool($voice, 'new-order', 'purchase_intent', [], $command);
+        check($talk['card']['field'] === 'commodity' && $talk['result']['supplier']['id'] === (int)$supplier['id']
+            && $talk['result']['record_saved'] === false, 'The explicit Talk request did not resolve the supplier to a draft.');
+        $fallback = liveTool(live(chat()), 'read-by-mistake', 'read_data', ['dataset' => 'party_balances'], "Create new purchase orde for $alias");
+        check($fallback['workflow'] && $fallback['card']['field'] === 'commodity', 'Talk followed the balance tool on an explicit new-order request.');
+        check(books() === $before && !DB::value('SELECT id FROM purchase_orders WHERE party_ledger_id = ?', [$supplier['id']]), 'Starting a draft created a purchase or touched the books.');
+        Ledgers::create(['name' => "Other Place - $alias", 'group' => 'Sundry Creditors']);
+        $ambiguous = Agent::message(chat(), "Create a PO for $alias")['workflow_card'];
+        check($ambiguous['field'] === 'party' && count($ambiguous['choices']) === 2, 'Two supplier ledgers with the same name should require a choice.');
+        $missing = Agent::message(chat(), 'Create a PO for Definitely Unknown Fixture Party')['workflow_card'];
+        check($missing['field'] === 'party' && str_contains($missing['text'], 'supplier master'), 'Unknown supplier silently fell back to past transactions.');
+    });
+
+    $scenario('ERP directory searches only records visible to the current role', function () use ($mill) {
+        $cid = chat();
+        $stock = item('Fixture Directory Grain');
+        foreach (['suppliers', 'customers', 'brokers', 'stock_items', 'godowns', 'purchase_orders', 'lorries',
+            'sales_orders', 'vouchers', 'milling_batches', 'documents'] as $kind) {
+            [$results] = Agent::runTool('find_records', ['kind' => $kind], $cid);
+            check(count($results['records']) <= 20, "Unexpected search response for $kind.");
+        }
+        [$items, $card] = Agent::runTool('find_records', ['kind' => 'stock_items', 'query' => $stock['name']], $cid);
+        check($items['records'][0]['id'] === (int)$stock['id'] && $card['row_links'][0] === "/inventory/items/{$stock['id']}",
+            'Stock search did not link to the matching record.');
+        Auth::actAs($mill);
+        rejected(fn() => Agent::runTool('find_records', ['kind' => 'vouchers'], $cid), 403);
+        rejected(fn() => Agent::runTool('find_records', ['kind' => 'sales_orders'], $cid), 403);
+    });
+
     $scenario('1. Chat collects actual terms across turns and alters an unsaved proposal', function () {
         $party = supplier();
         $item = item('syntheticchat');
