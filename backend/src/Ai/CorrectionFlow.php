@@ -15,6 +15,28 @@ final class CorrectionFlow
         summary, staging_url, release_id, created_at, updated_at';
     private const LEASE = "interval '35 minutes'";
 
+    /** Read a short microphone clip without adding it to the mill's documents. */
+    public static function transcribe(array $file): array
+    {
+        [$mime, $bytes] = Documents::validateUpload($file);
+        if (!str_starts_with($mime, 'audio/') || $bytes > 8 * 1024 * 1024) {
+            throw new HttpError('Record a short audio description of the issue, then try again.', 422);
+        }
+        $result = ModelRouter::call('voice_transcribe', [
+            'system' => [['text' => 'Transcribe the spoken software problem in the language and script used by the speaker. Return only the words you heard. Keep field names, screen names and error messages. Do not answer the speaker, infer missing words, or add instructions. If there is no intelligible speech, return an empty transcript.']],
+            'messages' => [['role' => 'user', 'parts' => [
+                ['audio' => ['path' => $file['tmp_name'], 'bytes' => $bytes, 'mime' => $mime]],
+                ['text' => 'Transcribe this issue report.'],
+            ]]],
+            'max_tokens' => 2048,
+        ], ['audio' => true], null, Auth::id());
+        $text = trim((string)$result['text']);
+        if ($text === '' || ($result['model']['kind'] ?? '') === 'scripted') {
+            throw new HttpError('The recording could not be transcribed. Try recording again or type the issue below.', 422);
+        }
+        return ['text' => mb_substr($text, 0, 4000)];
+    }
+
     public static function list(): array
     {
         $owner = Auth::id();

@@ -4,7 +4,7 @@ Use `develop` for the developer staging site and `build/erp-v1` for production. 
 
 ## Report an issue
 
-Sign in as the owner or super admin. Type **/correction-flow** in Agent chat, optionally followed by what happened. In **Talk**, say **“correction flow”** followed by the problem, or use **Report a problem** and describe it aloud. Check the description and save it. Use sample values in place of private data.
+Sign in as the owner or super admin. Type **/correction-flow** in Agent chat, optionally followed by what happened. In **Talk**, say **“correction flow”** followed by the problem. If Talk misses it or disconnects, select **Report a problem → Record issue**, speak, and select **Stop and transcribe**. The recording is used to fill the report and is not added to Documents. Review the description and select **Save correction**. Use sample values in place of private data.
 
 The report stores what happened, what you expected, the screen and a small amount of UI context. It stays linked to your conversation when one exists. The local worker receives the redacted description, answers and UI counts. It does not receive the full conversation, audio, uploaded documents or session credentials.
 

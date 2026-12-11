@@ -315,7 +315,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
       if (!correction) return
       if (issue !== null) {
         correction.report({ source: 'live_talk', observed: issue, screen: location.pathname, conversation_id: conversationId ?? cid,
-          diagnostics: { visible_cards: state.cards.length, chat_messages: msgs.length, voice_state: state.phase }, waitForVoice: !issue })
+          diagnostics: { visible_cards: state.cards.length, chat_messages: msgs.length, voice_state: state.phase },
+          waitForVoice: !issue, stopVoice: () => session.stop() })
         if (issue) session.stop()
       } else if (correction.fillVoiceReport(spoken)) session.stop()
     }, done: (id, error) => {
@@ -328,6 +329,14 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
     } })
     voiceRef.current = session
     void session.start(cid, approval)
+  }
+  const reportLiveProblem = () => {
+    if (!correction) return
+    correction.report({
+      source: 'live_talk', observed: '', conversation_id: voice?.conversationId ?? cid, screen: location.pathname,
+      diagnostics: { visible_cards: voice?.cards.length ?? 0, chat_messages: msgs.length, voice_state: voice?.phase ?? 'ended' },
+    })
+    voiceRef.current?.stop()
   }
   /** Read a reply aloud in the browser (Tamil voice when the reply is in Tamil script). */
   const speak = (i: number) => {
@@ -453,7 +462,10 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
 
         {/* composer */}
         <div className={cn('shrink-0 p-3 pt-2', full && 'mx-auto w-full max-w-3xl')}>
-          {voiceError && !voice && <p role="alert" className="mb-2 rounded-lg border border-destructive/30 p-3 text-sm">{voiceError}</p>}
+          {voiceError && !voice && <div className="mb-2 space-y-2 rounded-lg border border-destructive/30 p-3 text-sm">
+            <p role="alert">{voiceError}</p>
+            {correction && <Button size="sm" variant="outline" onClick={reportLiveProblem}>Report a problem</Button>}
+          </div>}
           {voice && <div className="space-y-3 rounded-xl border bg-card p-3 shadow-sm">
             <div className="flex items-center justify-between gap-3">
               <div>
@@ -467,11 +479,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
                 : <Button size="lg" variant="destructive" onClick={() => voiceRef.current?.stop()} disabled={voice.phase === 'saving'}><Square className="h-4 w-4" />Stop</Button>}
             </div>
             {voice.error && <p role="alert" className="text-sm text-destructive">{voice.error}</p>}
-            {correction && <Button size="sm" variant="outline" onClick={() => correction.report({
-              source: 'live_talk', observed: '', conversation_id: voice.conversationId ?? cid, screen: location.pathname,
-              diagnostics: { visible_cards: voice.cards.length, chat_messages: msgs.length, voice_state: voice.phase },
-              waitForVoice: voice.phase === 'live',
-            })}>Report a problem</Button>}
+            {correction && <Button size="sm" variant="outline" onClick={reportLiveProblem}>Report a problem</Button>}
             {(voice.user || voice.assistant) && <div aria-label="Live captions" className="max-h-40 space-y-1 overflow-y-auto break-words text-sm">
               {voice.user && <p><span className="font-medium">You</span> · {voice.user}</p>}
               {voice.assistant && <p><span className="font-medium">Kynetropo Agent</span> · {voice.assistant}</p>}

@@ -533,6 +533,7 @@ $router->post('/agent/live/end', fn() => Response::json(LiveVoice::end(Request::
 $router->post('/agent/live/usage', fn() => Response::json(LiveVoice::usage(Request::body())));
 $router->get('/agent/corrections', fn() => Response::json(CorrectionFlow::list()), OWNER);
 $router->post('/agent/corrections', fn() => Response::json(CorrectionFlow::create(Request::body()), 201), OWNER);
+$router->post('/agent/corrections/transcribe', fn() => Response::json(CorrectionFlow::transcribe($_FILES['file'] ?? [])), OWNER);
 $router->post('/agent/corrections/{id}/answer', fn($p) => Response::json(CorrectionFlow::answer((int)$p['id'], Request::body())), OWNER);
 $router->post('/agent/corrections/{id}/retry', fn($p) => Response::json(CorrectionFlow::retry((int)$p['id'])), OWNER);
 $router->post('/agent/correction-worker/claim', fn() => Response::json(CorrectionFlow::claim()), []);

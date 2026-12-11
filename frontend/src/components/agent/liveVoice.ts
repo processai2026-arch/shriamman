@@ -67,6 +67,7 @@ export class VoiceSession {
   private timer?: number
   private connectTimeout?: number
   private drainTimeout?: number
+  private userTurnTimeout?: number
   private stopping = false
   private saving = false
   private stopped = false
@@ -161,6 +162,7 @@ export class VoiceSession {
     void this.context?.close().catch(() => {})
     window.clearInterval(this.timer)
     window.clearTimeout(this.connectTimeout)
+    window.clearTimeout(this.userTurnTimeout)
     document.removeEventListener('visibilitychange', this.visibility)
     const wasLive = this.state.phase === 'live'
     this.update({ phase: 'saving', level: 0 })
@@ -279,6 +281,7 @@ export class VoiceSession {
   private lastUserTurn?: Line
 
   private completeUserTurn() {
+    window.clearTimeout(this.userTurnTimeout)
     const line = this.lastLine.user
     if (!line || line === this.lastUserTurn || this.stopping) return
     this.lastUserTurn = line
@@ -295,6 +298,14 @@ export class VoiceSession {
     }
     line.text += text
     this.update({ [role]: line.text })
+    if (role === 'user' && this.events.userTurn && !this.stopping) {
+      // Some Live sessions send the words without marking the transcription as finished.
+      window.clearTimeout(this.userTurnTimeout)
+      this.userTurnTimeout = window.setTimeout(() => {
+        this.completeUserTurn()
+        if (this.lastLine.user === line) delete this.lastLine.user
+      }, 1600)
+    }
   }
 
   private async tools(calls: ToolCall[]) {

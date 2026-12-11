@@ -1,11 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
-import { ExternalLink } from 'lucide-react'
+import { ExternalLink, Mic, Square } from 'lucide-react'
 import { toast } from 'sonner'
 import { useAuth } from '@/contexts/Auth'
 import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Textarea } from '@/components/ui/textarea'
+import { useAudioRecorder } from '@/hooks/useAudioRecorder'
 
 type Report = {
   source: 'chat' | 'live_talk'
@@ -14,6 +15,7 @@ type Report = {
   conversation_id?: number | null
   diagnostics: { visible_cards: number; chat_messages: number; voice_state?: string }
   waitForVoice?: boolean
+  stopVoice?: () => void
 }
 type Note = { id: number; kind: 'question' | 'answer'; body: string }
 type Correction = {
@@ -37,10 +39,33 @@ export const useCorrectionFlow = () => useContext(Context)
 
 export function correctionText(text: string, spoken: boolean): string | null {
   const prefix = spoken
-    ? /^(?:(?:slash\s+|\/)\s*)?(?:correction[\s\-–—]+flow\b|கரெக்ஷன்\s+(?:ஃப்ளோ|ப்ளோ|ஃப்லோ))[\s.,:;!\-–—]*/i
+    ? /^(?:please[\s,]+)?(?:(?:(?:slash|open|start|begin)\s+|\/)\s*(?:the\s+)?)?(?:correction[\s\-–—]+flow\b|report\s+(?:a|this)\s+problem\b|கரெக்ஷன்\s+(?:ஃப்ளோ|ப்ளோ|ஃப்லோ))[\s.,:;!\-–—]*/i
     : /^\/(?:correction|corrretion)-flow(?=\s|:|$)[\s:]*/i
   const command = text.trim().match(prefix)
   return command ? text.trim().slice(command[0].length).trim() : null
+}
+
+function CorrectionRecorder({ disabled, transcribing, onFile, onActive }: {
+  disabled: boolean
+  transcribing: boolean
+  onFile: (file: File) => void
+  onActive: (active: boolean) => void
+}) {
+  const mic = useAudioRecorder(onFile, 120)
+  useEffect(() => {
+    onActive(mic.recording || mic.starting)
+    return () => onActive(false)
+  }, [mic.recording, mic.starting, onActive])
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <Button type="button" variant="outline" size="sm" disabled={disabled || mic.starting || transcribing} onClick={() => void mic.toggle()}>
+        {mic.recording ? <Square className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+        {mic.recording ? 'Stop and transcribe' : 'Record issue'}
+      </Button>
+      {mic.recording && <span className="text-xs text-muted-foreground" role="status">Recording · {mic.seconds}s</span>}
+      {transcribing && <span className="text-xs text-muted-foreground" role="status">Transcribing your issue…</span>}
+    </div>
+  )
 }
 
 export function CorrectionFlowProvider({ children }: { children: ReactNode }) {
@@ -54,6 +79,8 @@ export function CorrectionFlowProvider({ children }: { children: ReactNode }) {
   const [expandedQuestion, setExpandedQuestion] = useState<number | null>(null)
   const [dismissed, setDismissed] = useState<number[]>([])
   const [busy, setBusy] = useState(false)
+  const [recording, setRecording] = useState(false)
+  const [transcribing, setTranscribing] = useState(false)
   const [error, setError] = useState('')
   const requestId = useRef<string | null>(null)
   const pendingVoice = useRef(false)
@@ -121,7 +148,7 @@ export function CorrectionFlowProvider({ children }: { children: ReactNode }) {
       ?? (mode ? undefined : pending.find(({ note }) => !dismissed.includes(note.id)))
 
   const close = () => {
-    if (busy) return
+    if (busy || transcribing) return
     if (prompt) setDismissed((ids) => [...ids, prompt.note.id])
     setExpandedQuestion(null)
     setMode(null)
@@ -132,11 +159,11 @@ export function CorrectionFlowProvider({ children }: { children: ReactNode }) {
   }
 
   const submitReport = async () => {
-    if (!draft || !observed.trim()) return
+    if (!draft || !observed.trim() || recording || transcribing) return
     setBusy(true)
     setError('')
     try {
-      const { waitForVoice: _waiting, ...input } = draft
+      const { waitForVoice: _waiting, stopVoice: _stopLiveVoice, ...input } = draft
       const ticket = await api<Correction>('/agent/corrections', {
         body: { ...input, request_id: (requestId.current ??= crypto.randomUUID()), observed: observed.trim(), expected: expected.trim() },
       })
@@ -147,6 +174,18 @@ export function CorrectionFlowProvider({ children }: { children: ReactNode }) {
       toast.success('Correction saved. The local worker can pick it up.')
     } catch (e) { setError((e as Error).message) }
     finally { setBusy(false) }
+  }
+
+  const transcribeIssue = async (file: File) => {
+    setTranscribing(true)
+    setError('')
+    const form = new FormData()
+    form.append('file', file)
+    try {
+      const { text } = await api<{ text: string }>('/agent/corrections/transcribe', { form })
+      setObserved((previous) => [previous.trim(), text.trim()].filter(Boolean).join('\n').slice(0, 4000))
+    } catch (e) { setError((e as Error).message) }
+    finally { setTranscribing(false) }
   }
 
   const submitAnswer = async () => {
@@ -190,14 +229,22 @@ export function CorrectionFlowProvider({ children }: { children: ReactNode }) {
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           {mode === 'report' ? (
             <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); void submitReport() }}>
-              {draft?.waitForVoice && <p role="status" className="text-sm text-muted-foreground">Say what went wrong in Live Talk, or type it below.</p>}
+              {draft?.waitForVoice && <div className="flex flex-wrap items-center gap-2">
+                <p role="status" className="text-sm text-muted-foreground">Say what went wrong in Live Talk.</p>
+                <Button type="button" variant="outline" size="sm" onClick={() => {
+                  pendingVoice.current = false
+                  draft.stopVoice?.()
+                  setDraft({ ...draft, waitForVoice: false })
+                }}>Record separately</Button>
+              </div>}
+              {!draft?.waitForVoice && <CorrectionRecorder disabled={busy} transcribing={transcribing} onFile={transcribeIssue} onActive={setRecording} />}
               <label className="block space-y-1.5 text-sm"><span>What happened?</span>
                 <Textarea required maxLength={4000} value={observed} onChange={(e) => setObserved(e.target.value)} />
               </label>
               <label className="block space-y-1.5 text-sm"><span>What should have happened?</span>
                 <Textarea maxLength={3000} value={expected} onChange={(e) => setExpected(e.target.value)} />
               </label>
-              <DialogFooter><Button type="submit" disabled={busy || !observed.trim()}>{busy ? 'Saving…' : 'Save correction'}</Button></DialogFooter>
+              <DialogFooter><Button type="submit" disabled={busy || recording || transcribing || !observed.trim()}>{busy ? 'Saving…' : 'Save correction'}</Button></DialogFooter>
             </form>
           ) : prompt ? (
             <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); void submitAnswer() }}>
