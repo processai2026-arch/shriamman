@@ -21,7 +21,7 @@ type LiveMessage = {
   }
 }
 type Session = { token: string; model: string; conversation_id: number; ws_url: string }
-type VoiceProposal = { id: string; phrase: string }
+type VoiceProposal = { id: string; phrase: string; token: string }
 type ToolReply = { result: Record<string, unknown>; card?: Card; voice_confirmation: string | null; sequence: number; workflow: boolean }
 type ArrivalFollowUp = { load_id: number; stage: 'evidence' | 'planning'; card: Card }
 type ApprovalResult = { text: string; destination?: string | null; card?: Card | null; declined?: boolean; resume_purchase?: boolean; follow_up?: ArrivalFollowUp }
@@ -64,12 +64,19 @@ function decode(data: string) {
 }
 
 async function post<T>(endpoint: string, body: unknown, keepalive = false): Promise<T> {
-  const options = { body, keepalive }
+  const signal = endpoint === 'confirm' ? AbortSignal.timeout(15_000) : undefined
+  const options = { body, keepalive, signal }
   try {
     return await api<T>(`/agent/live/${endpoint}`, options)
   } catch (e) {
+    if (signal?.aborted) throw new Error('The server took too long to confirm. Retry the same card to check whether it saved.')
     if (e instanceof ApiError && e.status < 500) throw e
-    return api<T>(`/agent/live/${endpoint}`, options)
+    try {
+      return await api<T>(`/agent/live/${endpoint}`, options)
+    } catch (retryError) {
+      if (signal?.aborted) throw new Error('The server took too long to confirm. Retry the same card to check whether it saved.')
+      throw retryError
+    }
   }
 }
 
@@ -421,11 +428,12 @@ export class VoiceSession {
     const line = this.lastLine.user
     if (!line || this.stopping) return
     const spoken = approvalWords(line.text)
-    if (!this.confirming && line.proposal?.phrase && line.proposal === this.proposal
-      && (spoken === line.proposal.phrase || spoken === 'yes' || spoken === 'no')) {
+    const proposal = this.proposal
+    if (!this.confirming && proposal && line.proposal?.token === proposal.token
+      && (spoken === proposal.phrase || spoken === 'yes' || spoken === 'no')) {
       this.lastUserTurn = line
       delete this.lastLine.user
-      this.track(this.confirm(line.proposal, line.text))
+      this.track(this.confirm(proposal, line.text))
       return
     }
     if (line === this.lastUserTurn) return
@@ -459,7 +467,7 @@ export class VoiceSession {
     const userLine = this.lastLine.user ?? this.lastUserTurn
     const currentLine = this.lastLine.user
     const utterance = currentLine && approvalWords(currentLine.text)
-    const saving = this.confirming || (!!this.proposal?.phrase && currentLine?.proposal === this.proposal
+    const saving = this.confirming || (!!this.proposal?.phrase && currentLine?.proposal?.token === this.proposal.token
       && (utterance === this.proposal.phrase || utterance === 'yes' || utterance === 'no'))
     const replies = await Promise.all(calls.map(async ({ id, name, args }) => {
       if (this.calls.has(id) || this.cancelled.has(id)) return null
@@ -470,10 +478,12 @@ export class VoiceSession {
       let response: Record<string, unknown>
       try {
         // A tool call may arrive just before the last fragment of the supplier's dictated details.
-        if (name === 'draft_vendor' && userLine && userLine !== this.lastUserTurn) {
+        if (['draft_vendor', 'draft_purchase_order'].includes(name) && (!userLine || userLine !== this.lastUserTurn)) {
           await new Promise<void>((resolve) => window.setTimeout(resolve, 300))
         }
-        const reply = await post<ToolReply>('tool', this.body({ id, name, args: args ?? {}, user_words: (userLine?.text ?? '').slice(0, 4000) }))
+        if (this.confirming) return { id, name, response: { status: 'The app is handling the user’s reply.' } }
+        const words = (userLine ?? this.lastLine.user ?? this.lastUserTurn)?.text ?? ''
+        const reply = await post<ToolReply>('tool', this.body({ id, name, args: args ?? {}, user_words: words.slice(0, 4000) }))
         this.showTool(id, reply)
         response = reply.result
       } catch (e) {
@@ -494,7 +504,7 @@ export class VoiceSession {
       // Gemini can cancel its reply after the ERP has already prepared the card.
       // The ERP still checks that this card is current before saving.
       const phrase = voice_confirmation
-      this.proposal = card?.token && phrase ? { id, phrase } : undefined
+      this.proposal = card?.token && phrase ? { id, phrase, token: card.token } : undefined
       this.update({ cards, confirmation: phrase ?? undefined, confirmationMessage: undefined })
     } else if (!workflow && card) {
       this.update({ cards: [...this.state.cards, { id, card }] })
@@ -508,7 +518,7 @@ export class VoiceSession {
       const result = await post<ApprovalResult>('confirm', this.body({ id: proposal.id, spoken }))
       this.showApproval(proposal.id, result)
     } catch (e) {
-      const message = e instanceof ApiError && e.status < 500 ? e.message : 'Could not save the confirmation. Try again.'
+      const message = e instanceof Error ? e.message : 'Could not save the confirmation. Try again.'
       this.update({ confirmation: this.proposal?.phrase ?? undefined, confirmationMessage: message })
     } finally {
       this.confirming = false

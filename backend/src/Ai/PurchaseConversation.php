@@ -199,6 +199,9 @@ final class PurchaseConversation
             if ($name === 'draft_purchase_order' && !empty($a['text'])) {
                 $provided += self::purchaseText($words ?: (string)$a['text']);
             }
+            if ($name === 'draft_purchase_order' && $source === 'voice') {
+                $provided = self::spokenPurchaseTerms($provided, $words, $draft['question'] ?? null);
+            }
             if (isset($provided['qty_input'])) unset($fields['qty_kg']);
             if (isset($provided['qty_kg'])) unset($fields['qty_input'], $fields['qty_unit']);
             if ($name === 'draft_lorry_arrival') {
@@ -281,11 +284,65 @@ final class PurchaseConversation
         });
     }
 
+    private static function spokenPurchaseTerms(array $provided, string $words, ?string $question): array
+    {
+        $delivery = self::statedArrivalDelivery($words);
+        $payment = self::statedPayment($words);
+        if ($delivery !== ($provided['delivery_place'] ?? null)) unset($provided['delivery_place']);
+        if ($payment !== ($provided['payment_terms'] ?? null)) unset($provided['payment_terms']);
+        if ($question === 'delivery_place' && $delivery !== null) $provided['delivery_place'] = $delivery;
+        if ($question === 'payment_terms' && $payment !== null) $provided['payment_terms'] = $payment;
+        if (isset($provided['rate_unit'])) {
+            $rateUnit = self::purchaseText($words, 'rate')['rate_unit'] ?? null;
+            if ($rateUnit === null && $question === 'rate_unit') {
+                $rateUnit = self::answer('rate_unit', $words, false, 'draft_purchase_order')['rate_unit'] ?? null;
+            }
+            if ($rateUnit !== $provided['rate_unit']) unset($provided['rate_unit']);
+        }
+
+        $spoken = mb_strtolower(trim($words));
+        foreach (['spot_location', 'advance_terms', 'broker', 'note'] as $field) {
+            $value = mb_strtolower(trim((string)($provided[$field] ?? ''), " \t\r\n.!?"));
+            if (in_array($value, ['', 'skip', 'none', 'no', 'n/a'], true) || !str_contains($spoken, $value)) {
+                unset($provided[$field]);
+            }
+        }
+        foreach (['credit_days' => 'days?', 'cd_percent' => '%|percent|சதவீதம்'] as $field => $unit) {
+            if (!isset($provided[$field])) continue;
+            $value = preg_quote((string)$provided[$field], '/');
+            if (!preg_match('/(?<![\d.,])' . $value . '\s*(?:' . $unit . ')(?!\w)/iu', $spoken)
+                && !($question === $field && (self::answer($field, $words, false, 'draft_purchase_order')[$field] ?? null) == $provided[$field])) {
+                unset($provided[$field]);
+            }
+        }
+        if (($provided['eta'] ?? null) === 'unknown' && !preg_match('/\b(?:unknown|not sure|undecided|no date|don.t know)\b|தெரியவில்லை/iu', $words)) {
+            unset($provided['eta']);
+        }
+        return $provided;
+    }
+
+    private static function statedPayment(string $words): ?string
+    {
+        $words = mb_strtolower(trim($words, " \t\r\n.!?"));
+        if (preg_match('/\b(?:not|no|without)\s+(?:on\s+)?(?:advance|credit|cad|against\s+lr)\b/u', $words)) return null;
+        $matches = [];
+        foreach (['credit' => '/\bcredit\b|கிரெடிட்|கடன்/u', 'advance' => '/\badvance\b|அட்வான்ஸ்/u',
+            'against_lr' => '/\bagainst\s+(?:the\s+)?l\.?\s*r\.?\b/u',
+            'cad' => '/\b(?:cad|cash\s+against\s+documents)\b/u'] as $term => $pattern) {
+            if (preg_match($pattern, $words)) $matches[] = $term;
+        }
+        return count($matches) === 1 ? $matches[0] : null;
+    }
+
     private static function explicitSkips(string $requested, string $words, ?string $question, array $optional): array
     {
-        if ($requested === '') return [];
         $words = mb_strtolower($words);
         if (preg_match('/(?:skip|omit)\s+(?:all\s+)?(?:the\s+)?optional/u', $words)) return $optional;
+        if ($question !== null && in_array($question, $optional, true)
+            && (in_array(trim($words, " \t.!?"), ['skip', 'omit', 'none', 'leave blank'], true) || Agent::approvalWords($words) === 'no')) {
+            return [$question];
+        }
+        if ($requested === '') return [];
         if (!preg_match('/\b(skip|omit|none|no|unavailable|unknown|not available|vendam|venam|illa|illai|leave blank)\b|வேண்டாம்|இல்லை/u', $words)) return [];
         $keys = array_map('trim', explode(',', $requested));
         $labels = ['opening_balance' => 'opening balance', 'state_name' => 'state', 'advance_terms' => 'advance', 'cd_percent' => 'discount|cd',
@@ -468,6 +525,7 @@ final class PurchaseConversation
         return self::approval('Save purchase order?', [['Supplier', $parties[0]['name']], ['Commodity', $item['name']],
             ['Deal date', $date], ['Order quantity', self::weight($qty)], ['Rate', self::rateLabel($rate, $unit)],
             ['Delivery', $delivery === 'theni' ? 'Theni' : 'Spot' . ($spot ? " · $spot" : '')],
+            ['Lorry freight', $delivery === 'theni' ? 'Supplier pays' : 'Mill pays'],
             ...($mode ? [['Delivery mode', ucfirst(str_replace('_', ' ', $mode))]] : []), ['ETA', $etaLabel], ...$planLines,
             ['Payment', self::PAY[$payment] . ($days !== null ? " · $days days" : '')], ['Advance terms', $advance ?? '—'],
             ['Cash cutting', $cd ? "$cd% on confirmed immediate payments" : 'None (0%)'], ['Broker', $brokers[0]['name'] ?? '—'],
@@ -963,7 +1021,7 @@ final class PurchaseConversation
             && in_array($field, [...self::OPTIONAL_VENDOR_FIELDS, 'broker', 'note', 'spot_location', 'credit_days', 'advance_terms', 'cd_percent'], true)) {
             return ['skip' => $field];
         }
-        if ($tool === 'draft_lorry_arrival' && $field === 'delivery_place') {
+        if (in_array($tool, ['draft_lorry_arrival', 'draft_purchase_order'], true) && $field === 'delivery_place') {
             $delivery = self::statedArrivalDelivery($words);
             return $delivery ? [$field => $delivery] : [];
         }
@@ -988,8 +1046,8 @@ final class PurchaseConversation
             }
         }
         if ($field === 'payment_terms') {
-            $label = array_search($lower, array_map('strtolower', self::PAY), true);
-            if (is_string($label)) return [$field => $label];
+            $payment = self::statedPayment($words);
+            if ($payment !== null) return [$field => $payment];
         }
         if ($field === 'cd_percent' && in_array($lower, ['yes','yes please'], true)) {
             return [$field => Rules::num('default_cd_percent', 3)];

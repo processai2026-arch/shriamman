@@ -192,7 +192,8 @@ try {
         $args = ['party' => $party, 'commodity' => $itemName, 'qty_kg' => 1000, 'rate_input' => 50, 'rate_unit' => 'kg',
             'payment_terms' => 'credit', 'credit_days' => 15, 'delivery_place' => 'theni', 'eta' => 'unknown',
             'cd_percent' => 0, 'skip' => 'advance_terms,broker,note'];
-        $draft = ['id' => 'draft-1', 'name' => 'draft_purchase_order', 'args' => $args, 'user_words' => 'Skip all optional fields.'];
+        $draft = ['id' => 'draft-1', 'name' => 'draft_purchase_order', 'args' => $args,
+            'user_words' => '50 per kg, Theni delivery, 15 days credit, ETA unknown. Skip all optional fields.'];
         $proposal = LiveVoice::tool($owner + $draft);
         verify($proposal['card']['type'] === 'confirm' && $proposal['result']['confirmation_required'] === true, 'Draft did not require confirmation');
         $token = $proposal['card']['token'];
@@ -248,7 +249,7 @@ try {
         $itemName = "Invented Talk Urad $party";
         DB::insert('stock_items', ['name' => $itemName, 'kind' => 'raw', 'commodity' => 'urad',
             'unit_id' => DB::value("SELECT id FROM units WHERE symbol = 'Bag'")]);
-        $order = ['name' => 'draft_purchase_order', 'user_words' => 'Skip all optional fields.',
+        $order = ['name' => 'draft_purchase_order', 'user_words' => 'Theni delivery, 10 days credit, ETA unknown. Skip all optional fields.',
             'args' => ['party' => $ledgerName, 'commodity' => $itemName,
             'qty_kg' => 1000, 'rate_input' => 1500, 'payment_terms' => 'credit', 'delivery_place' => 'theni',
             'credit_days' => 10, 'eta' => 'unknown', 'cd_percent' => 0, 'skip' => 'advance_terms,broker,note']];
@@ -256,6 +257,7 @@ try {
         verify($incomplete['voice_confirmation'] === null, 'Draft could be approved without an explicit rate unit');
         refused(fn() => $confirm('incomplete', 'confirm purchase order'), 422, 'confirmation phrase');
         $order['args']['rate_unit'] = 'kg';
+        $order['user_words'] = '1500 per kg, Theni delivery, 10 days credit, ETA unknown. Skip all optional fields.';
         $complete = LiveVoice::tool($session + ['id' => 'complete'] + $order);
         verify($complete['voice_confirmation'] === 'confirm purchase order', 'Complete order has no spoken approval');
         $declined = $confirm('complete', 'Illai.');
@@ -266,6 +268,38 @@ try {
         verify($approved['card']['type'] === 'checklist' && $approved == $confirm('complete-again', 'confirm purchase order'), 'Order approval did not return its checklist');
         $rows = DB::all('SELECT rate_unit, rate_per_kg FROM purchase_orders WHERE party_ledger_id = ?', [$ledger['id']]);
         verify(count($rows) === 1 && $rows[0]['rate_unit'] === 'kg' && (float)$rows[0]['rate_per_kg'] === 1500.0, 'Purchase was duplicated or the agreed rate unit changed');
+    });
+
+    $scenario('Live purchase asks for unspoken terms and saves the completed order once', function () use ($selectModel) {
+        $selectModel();
+        [$session] = startVoice();
+        [$fixture] = syntheticLorry();
+        $terms = DB::one('SELECT i.name AS item, l.name AS supplier FROM purchase_orders p
+            JOIN stock_items i ON i.id = p.item_id JOIN ledgers l ON l.id = p.party_ledger_id WHERE p.id = ?', [$fixture]);
+        $draft = fn($id, $args, $words) => LiveVoice::tool($session + [
+            'id' => $id, 'name' => 'draft_purchase_order', 'args' => $args, 'user_words' => $words,
+        ]);
+        $first = $draft('partial', ['party' => $terms['supplier'], 'commodity' => $terms['item'], 'qty_kg' => 500,
+            'rate_input' => 50, 'rate_unit' => 'kg', 'delivery_place' => 'spot', 'payment_terms' => 'advance',
+            'eta' => 'unknown', 'advance_terms' => 'None', 'note' => 'None', 'cd_percent' => 0],
+            'I am buying 500 kg from the supplier at 50.');
+        verify($first['card']['field'] === 'rate_unit' && !$first['voice_confirmation'], 'The model filled in an unspoken rate unit.');
+        $first = $draft('rate-unit', ['rate_unit' => 'kg'], 'Per kg.');
+        verify($first['card']['field'] === 'delivery_place', 'The model filled in unspoken freight terms.');
+        $next = $draft('delivery', ['delivery_place' => 'theni', 'payment_terms' => 'cad'], 'Theni delivery.');
+        verify($next['card']['field'] === 'eta', 'The order skipped the delivery timing.');
+        $next = $draft('timing', ['eta' => 'unknown'], 'The date is unknown.');
+        verify($next['card']['field'] === 'payment_terms', 'The order accepted unspoken payment terms.');
+        $next = $draft('credit', ['payment_terms' => 'credit', 'credit_days' => 30], 'Credit.');
+        verify($next['card']['field'] === 'credit_days', 'The model supplied credit days that were not spoken.');
+        $next = $draft('days', ['credit_days' => 15], '15 days.');
+        verify($next['card']['field'] === 'advance_terms', 'The order skipped the advance question.');
+        $ready = $draft('ready', [], 'Skip all optional fields.');
+        verify($ready['voice_confirmation'] === 'confirm purchase order'
+            && array_column($ready['card']['lines'], 1, 0)['Lorry freight'] === 'Supplier pays', 'The review did not show freight and approval.');
+        $approve = fn() => LiveVoice::confirm($session + ['id' => 'ready', 'spoken' => 'Yes']);
+        $saved = $approve();
+        verify($saved['card']['type'] === 'checklist' && $saved === $approve(), 'Spoken approval did not save once and return the checklist.');
     });
 
     $scenario('Live evidence stays in its own conversation, omits private text, and links only after review', function () use ($selectModel) {

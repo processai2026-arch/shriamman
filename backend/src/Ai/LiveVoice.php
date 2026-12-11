@@ -259,7 +259,7 @@ final class LiveVoice
             $phrase = $action && $actionName ? PurchaseConversation::PHRASES[$actionName] : null;
             if ($phrase !== null) $result['voice_confirmation'] = $phrase;
             $response = ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $card,
-                'voice_confirmation' => $phrase, 'sequence' => count($calls) + 1, 'workflow' => $actionName !== null];
+                'voice_confirmation' => $phrase, 'sequence' => count($calls) + 1, 'workflow' => $actionName !== null && !$rules];
             $calls[$id] = ['name' => $name, 'args' => $args, 'response' => $response, 'rule_stage' => $step] + ($typed ? ['answer' => $words, 'tool' => $tool,
                 'private_answer' => $tool === 'draft_vendor' && (isset($fields['address']) || isset($fields['state_name']))] : []);
             DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);

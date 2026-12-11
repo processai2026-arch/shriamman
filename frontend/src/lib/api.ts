@@ -32,7 +32,7 @@ async function refresh(): Promise<boolean> {
   return refreshing
 }
 
-export async function api<T = any>(path: string, opts: { method?: string; body?: unknown; form?: FormData; retry?: boolean; keepalive?: boolean } = {}): Promise<T> {
+export async function api<T = any>(path: string, opts: { method?: string; body?: unknown; form?: FormData; retry?: boolean; keepalive?: boolean; signal?: AbortSignal } = {}): Promise<T> {
   const headers: Record<string, string> = {}
   const t = tokens.get()
   if (t) headers.Authorization = `Bearer ${t}`
@@ -42,6 +42,7 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
     headers,
     body: opts.form ?? (opts.body !== undefined ? JSON.stringify(opts.body) : undefined),
     keepalive: opts.keepalive,
+    signal: opts.signal,
   })
   if (res.status === 401 && opts.retry !== false && path !== '/auth/login') {
     if (await refresh()) return api<T>(path, { ...opts, retry: false })
