@@ -393,6 +393,13 @@ export class VoiceSession {
         this.playback?.port.postMessage(pcm, [pcm])
       }
     }
+    // Interruption stops assistant playback. The user's approval transcript can
+    // still be arriving, including in the same frame as the interruption.
+    if (content?.inputTranscription?.finished || content?.turnComplete) {
+      this.completeUserTurn()
+      delete this.lastLine.user
+    }
+    if (content?.turnComplete || content?.interrupted) delete this.lastLine.assistant
     for (const id of message.toolCallCancellation?.ids ?? []) this.cancelled.add(id)
     if (message.toolCall && !this.stopping && this.purpose === 'talk') this.track(this.tools(message.toolCall.functionCalls))
     if (message.usageMetadata) {
@@ -403,23 +410,17 @@ export class VoiceSession {
         if (!this.stopping) this.stop('Could not report Live voice usage. Check the connection and try again.')
       }))
     }
-    if (content?.turnComplete || content?.interrupted) {
-      this.completeUserTurn(!!content.turnComplete && !content.interrupted)
-      this.lastLine = {}
-    } else if (content?.inputTranscription?.finished) {
-      this.completeUserTurn(true)
-    }
   }
 
   private lastLine: Partial<Record<Line['role'], Line & { proposal?: VoiceProposal }>> = {}
   private lastUserTurn?: Line
 
-  private completeUserTurn(finished = false) {
+  private completeUserTurn() {
     window.clearTimeout(this.userTurnTimeout)
     const line = this.lastLine.user
     if (!line || this.stopping) return
     const spoken = approvalWords(line.text)
-    if (finished && !this.confirming && line.proposal?.phrase && line.proposal === this.proposal
+    if (!this.confirming && line.proposal?.phrase && line.proposal === this.proposal
       && (spoken === line.proposal.phrase || spoken === 'yes' || spoken === 'no')) {
       this.lastUserTurn = line
       delete this.lastLine.user
@@ -448,7 +449,7 @@ export class VoiceSession {
       window.clearTimeout(this.userTurnTimeout)
       this.userTurnTimeout = window.setTimeout(() => {
         this.completeUserTurn()
-        if (!line.proposal?.phrase && this.lastLine.user === line) delete this.lastLine.user
+        if (this.lastLine.user === line) delete this.lastLine.user
       }, 1600)
     }
   }
@@ -489,7 +490,9 @@ export class VoiceSession {
       const cards = this.state.cards.filter((entry) => entry.id !== this.workflowCardId)
       this.workflowCardId = card ? id : undefined
       if (card) cards.push({ id, card })
-      const phrase = this.cancelled.has(id) ? null : voice_confirmation
+      // Gemini can cancel its reply after the ERP has already prepared the card.
+      // The ERP still checks that this card is current before saving.
+      const phrase = voice_confirmation
       this.proposal = card?.token && phrase ? { id, phrase } : undefined
       this.update({ cards, confirmation: phrase ?? undefined, confirmationMessage: undefined })
     } else if (!workflow && card) {
