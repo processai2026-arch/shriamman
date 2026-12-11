@@ -707,4 +707,9 @@ The developer staging branch is `develop`. Production releases use `build/erp-v1
   `docs/CORRECTION-FLOW.md` for configuration and the staging adapter contract.
 - A completed Talk tool card stays visible even if Gemini interrupts the turn after the ERP returned the card.
 - The report recorder uses the configured Gemini Live model in a separate session without ERP tools (migration 023).
+- Database tests are compulsory for every correction (11 Dec 2026). The worker runs all `backend/tests/*_scenarios.php`
+  on a fresh throwaway PostgreSQL cluster (`scripts/db_scenarios.py`): first on the untouched staging release as a
+  baseline, then on Codex's fix. Nothing reaches staging unless every scenario passes and no scenario is removed.
+  A failing fix gets one repair round, then the correction is marked failed and not deployed. Corrections 1 to 5
+  went to staging without database tests because the Codex sandbox cannot reach a database.
 

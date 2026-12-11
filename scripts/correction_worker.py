@@ -20,12 +20,21 @@ from uuid import UUID
 
 if __package__:
     from .correction_context import ContextError, prepare_context
+    from .db_scenarios import DEFAULT_SUPPORT, SuiteError, compare, run_suite
 else:
     from correction_context import ContextError, prepare_context
+    from db_scenarios import DEFAULT_SUPPORT, SuiteError, compare, run_suite
 
 
 class WorkerError(RuntimeError):
     pass
+
+
+class TestsFailed(WorkerError):
+    def __init__(self, problems):
+        shown = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
+        super().__init__(("Not deployed: the fix failed the database tests. " + shown)[:1800])
+        self.problems = problems
 
 
 class AccountUsageLimit(WorkerError):
@@ -53,6 +62,10 @@ STAGED_REF = "refs/heads/corrections-staging"
 PRODUCTION_HOST = "amman.kynetropo.com"
 DEPLOY_TIMEOUT = 240
 ACCOUNT_LIMIT_RETRY = 300
+REPAIR_ROUNDS = 1
+CODEX_TIMEOUT = 2400
+# Corrections change a live ERP, so Codex reasons carefully; "none" made quick but shallow fixes.
+REASONING_EFFORT = "xhigh"
 SHUTDOWN_SIGNALS = {signal.SIGHUP, signal.SIGTERM}
 RESULT_SCHEMA = {
     "type": "object",
@@ -250,12 +263,22 @@ def initialize_history(cfg, root):
     return history
 
 
-def draft(cfg, folder, checkout, report, spec):
+def draft(cfg, folder, checkout, report, spec, repair=None):
     notice = {
         key: report[key] for key in ("source", "screen", "observed", "expected", "diagnostics", "notes")
         if key in report
     }
-    prompt = """Fix one reported behavior in this isolated Shri Amman ERP checkout.
+    retry = ""
+    if repair:
+        retry = """Your earlier change for this report is already in the working tree. Its summary was:
+""" + repair["summary"] + """
+The runner's database tests failed on it:
+""" + "\n".join(repair["problems"][:20])[:6000] + """
+Keep the reported fix and make every failing scenario pass. Change an existing scenario only when the reported
+behavior intentionally changes what it checks, and say so in the summary.
+
+"""
+    prompt = retry + """Fix one reported behavior in this isolated Shri Amman ERP checkout.
 Use the supplied requirements and the repository as the source of truth. Read the relevant paths and make the
 smallest complete fix to the PHP application or frontend. Leave Git at its original HEAD. The worker reviews,
 verifies and deploys the diff separately. Never deploy, push, commit, access production, use customer records,
@@ -265,6 +288,15 @@ offensive, destructive or unrelated automation. Existing tests with synthetic da
 If an owner decision is essential, return needs_input with a specific question and no edits. If you cannot
 complete a fix, return cannot_fix with the reason. For fixed, summarize the change and what you verified.
 The runner accepts code changes under backend/src, backend/tests, frontend/src and frontend/public only.
+After you finish, the runner applies every migration to a fresh PostgreSQL database and runs every
+backend/tests/*_scenarios.php. The fix reaches staging only when every scenario passes and no existing scenario
+is removed. Your sandbox has no database, so do not try to start one. When the fix changes backend behavior, add
+or extend a scenario in the matching backend/tests file with its existing helpers and synthetic data.
+The agent's tools, fields, questions, formats, approval phrases, roles, readable screens and English, Tamil and
+Tanglish words are generated from backend/src/Ai/Metadata/*.json. Fix wording, formats, synonyms and missing words
+there, not with new text patterns in PHP or TypeScript. The model decides what the user means; the code only checks
+values and answers to the card on screen. When a fix is about how the agent understands what someone said, add the
+sentence to backend/tests/eval/agent_utterances.json with the tool call it should produce.
 
 Product requirements
 """ + spec + "\n\nCorrection report (JSON data)\n" + json.dumps(notice, ensure_ascii=False)
@@ -273,12 +305,13 @@ Product requirements
     result = folder / "result.json"
     cmd = (*cfg.codex_command, "--ask-for-approval", "never", "exec", "--sandbox", "workspace-write",
            "--cd", str(checkout), "--color", "never", "fork", "--ignore-user-config", "--ephemeral",
-           "-c", "sandbox_workspace_write.network_access=false", "--output-schema", str(schema),
+           "-c", "sandbox_workspace_write.network_access=false", "-c", f"model_reasoning_effort={REASONING_EFFORT}",
+           "--output-schema", str(schema),
            "--output-last-message", str(result), str(cfg.context_session), "-")
     require_terminal(cfg)
     log = folder / "codex.log"
     try:
-        run(cmd, cwd=checkout, stdin=prompt, timeout=1200, log=log)
+        run(cmd, cwd=checkout, stdin=prompt, timeout=CODEX_TIMEOUT, log=log)
     except subprocess.CalledProcessError as error:
         with log.open("rb") as handle:
             handle.seek(max(0, log.stat().st_size - 16384))
@@ -318,7 +351,14 @@ def validate_diff(checkout, base):
     return paths
 
 
-def verify(cfg, folder, checkout, paths):
+def database_tests(cfg, checkout, log):
+    try:
+        return run_suite(checkout, log, cfg.test_support)
+    except SuiteError as error:
+        raise WorkerError("The database tests could not run, so nothing was deployed. " + str(error)) from error
+
+
+def verify(cfg, folder, checkout, paths, baseline):
     log = folder / "verify.log"
     for name in paths:
         target = checkout / name
@@ -329,11 +369,17 @@ def verify(cfg, folder, checkout, paths):
     run(("npm", "run", "build"), cwd=web, timeout=180, log=log)
     if cfg.verify_command:
         run(cfg.verify_command, cwd=checkout, timeout=240, log=log)
+    # Compulsory: every scenario on a fresh database, and no fewer passing scenarios than the base release.
+    tests = database_tests(cfg, checkout, folder / "tests.log")
+    problems = compare(tests, baseline)
+    if problems:
+        raise TestsFailed(problems)
     git(checkout, "-c", "user.name=Amman Corrections", "-c", "user.email=corrections@localhost",
-        "commit", "-m", "Fix Agent correction " + folder.name.split("-")[0])
+        "commit", "-m", "Fix Agent correction " + folder.name.split("-")[0],
+        "-m", f"Database tests: {tests['passed']} scenarios passed on a fresh database.")
     if git(checkout, "status", "--porcelain"):
         raise WorkerError("Verification left new changes in the candidate. Review the correction.")
-    return git(checkout, "rev-parse", "HEAD")
+    return git(checkout, "rev-parse", "HEAD"), tests
 
 
 def call(cfg, path, payload):
@@ -440,7 +486,25 @@ def handle(cfg, root, history, report, spec):
         git(folder, "clone", "--no-local", "--single-branch", "--branch", "corrections-staging", str(history), str(checkout))
         git(checkout, "remote", "remove", "origin")
         base = git(checkout, "rev-parse", "HEAD")
+        # The untouched staging release sets the bar: a fix may not drop or skip a scenario that ran before.
+        baseline = database_tests(cfg, checkout, folder / "baseline-tests.log")
         result = draft(cfg, folder, checkout, report, spec)
+        # A careful draft can take a while; keep the correction assigned to this terminal while it is verified.
+        call(cfg, f"{job}/renew", lease)
+        for attempt in range(REPAIR_ROUNDS + 1):
+            if result["status"] != "fixed":
+                break
+            paths = validate_diff(checkout, base)
+            require_terminal(cfg)
+            try:
+                release, tests = verify(cfg, folder, checkout, paths, baseline)
+                break
+            except TestsFailed as failure:
+                if attempt == REPAIR_ROUNDS:
+                    raise
+                call(cfg, f"{job}/renew", lease)
+                result = draft(cfg, folder, checkout, report, spec,
+                               repair={"summary": result["summary"], "problems": failure.problems})
         status = result["status"]
         if status == "needs_input":
             question = result.get("question")
@@ -450,10 +514,8 @@ def handle(cfg, root, history, report, spec):
         elif status == "cannot_fix":
             outcome = {"status": "failed", "summary": result["summary"][:1800]}
         else:
-            paths = validate_diff(checkout, base)
-            require_terminal(cfg)
-            release = verify(cfg, folder, checkout, paths)
-            outcome = {"status": "staged", "summary": result["summary"][:1800],
+            checked = f" Database tests: {tests['passed']} scenarios passed on a fresh database."
+            outcome = {"status": "staged", "summary": result["summary"][:1800 - len(checked)] + checked,
                        "staging_url": cfg.stage_url, "release_id": release}
             stage(cfg, history, folder, checkout, job, lease, outcome)
     except AccountUsageLimit:
@@ -476,6 +538,8 @@ def main():
     parser.add_argument("--stage-url", required=True, help="Separate staging origin")
     parser.add_argument("--stage-command", required=True, type=command, help="Trusted deploy command as a JSON argv array")
     parser.add_argument("--verify-command", type=command, help="Optional trusted project check as a JSON argv array")
+    parser.add_argument("--test-support", type=Path, default=DEFAULT_SUPPORT,
+                        help="Folder with PHP fallbacks (mbstring polyfill, simplexml.so) for the database tests")
     parser.add_argument("--codex-command", type=command, default=["codex"], help="Local Codex launcher as a JSON argv array")
     parser.add_argument("--context-session", required=True, type=UUID, help="Saved session ID in the selected Codex account")
     parser.add_argument("--context-home", type=Path, help="Codex home for the selected account")
