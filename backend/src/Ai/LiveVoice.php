@@ -12,6 +12,10 @@ use App\Core\V;
 
 final class LiveVoice
 {
+    private const VOICE_CONFIRMATIONS = [
+        'draft_vendor' => 'confirm vendor',
+        'draft_purchase_order' => 'confirm purchase order',
+    ];
     private const PRICES = ['in_usd', 'out_usd', 'audio_in_usd', 'audio_out_usd'];
     private const CORRECTION_INSTRUCTION = 'The owner is dictating a software issue for a correction report. Let them speak. '
         . 'Do not answer their question, suggest changes, or take actions. If an acknowledgement is needed, keep it to one word.';
@@ -121,7 +125,7 @@ final class LiveVoice
         foreach ($keys as $key) {
             try {
                 $token = GeminiLive::mint($key, $m['model_id'], $correction ? self::CORRECTION_INSTRUCTION : Agent::liveInstruction($mode),
-                    $correction ? [] : Agent::tools(), $now, $seconds);
+                    $correction ? [] : Agent::liveTools(), $now, $seconds);
                 break;
             } catch (HttpError $e) {
                 $error = $e;
@@ -150,33 +154,73 @@ final class LiveVoice
     {
         $id = self::eventId($in, 'id');
         $name = V::str($in, 'name', true, 60);
-        $schema = array_column(Agent::tools(), 'schema', 'name')[$name] ?? throw new HttpError('Ask for an available agent action.', 422);
+        $schema = array_column(Agent::liveTools(), 'schema', 'name')[$name] ?? throw new HttpError('Ask for an available agent action.', 422);
         $args = $in['args'] ?? [];
         if (strlen(json_encode($args, JSON_THROW_ON_ERROR)) > 32000 || !self::matches($args, $schema)) {
             throw new HttpError('Ask again with the details needed for this action.', 422);
         }
         return DB::tx(function () use ($in, $id, $name, $args) {
-            $s = self::lock($in);
-            if ($s['purpose'] === 'correction') throw new HttpError('A correction recording only captures speech.', 403);
-            if ($s['ended_at'] || strtotime($s['expires_at']) <= time() || !self::enabled()) {
-                throw new HttpError('Live voice has ended. Start a new session or use chat.', 410);
-            }
-            if ($s['user_role'] !== Auth::user()['role']) throw new HttpError('Your access changed. Start a new Live voice session.', 403);
+            $s = self::activeTalk($in);
             $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
             if (isset($calls[$id])) {
                 if ($calls[$id]['name'] !== $name || $calls[$id]['args'] != $args) throw new HttpError('Ask again to start a new action.', 409);
                 return $calls[$id]['response'];
             }
             $cid = (int)$s['conversation_id'];
-            // Both conversation approval modes use the chat proposal path. Voice never calls Agent::execute.
             if ($name === 'draft_purchase_order') $args['source'] = 'voice';
             [$result, $card, $action] = Agent::runTool($name, $args, $cid);
             if ($action) $result['confirmation_required'] = true;
-            $response = ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $card];
+            $phrase = self::VOICE_CONFIRMATIONS[$name] ?? null;
+            if ($name === 'draft_purchase_order' && (!empty($result['missing']) || empty($args['rate_unit']))) {
+                if (empty($args['rate_unit'])) $result['missing'][] = 'Rate unit';
+                $phrase = null;
+            }
+            if ($phrase !== null) $result['voice_confirmation'] = $phrase;
+            $response = ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $card,
+                'voice_confirmation' => $phrase, 'sequence' => count($calls) + 1];
             $calls[$id] = ['name' => $name, 'args' => $in['args'] ?? [], 'response' => $response];
             DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
             return $response;
         });
+    }
+
+    public static function confirm(array $in): array
+    {
+        $id = self::eventId($in, 'id');
+        $words = strtolower(trim(preg_replace('/[.!?,]+$/', '', V::str($in, 'spoken', true, 120))));
+        $words = preg_replace('/\s+/', ' ', $words);
+        if (!self::sessionId($in)) throw new HttpError('Start a Live voice session first.', 422);
+        return DB::tx(function () use ($in, $id, $words) {
+            $s = self::activeTalk($in);
+            $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
+            $proposal = $calls[$id]['response'] ?? [];
+            if (($proposal['voice_confirmation'] ?? null) !== $words) {
+                throw new HttpError('Say the confirmation phrase shown for the complete draft.', 422);
+            }
+            if (isset($calls[$id]['confirmed'])) return $calls[$id]['confirmed'];
+            foreach ($calls as $call) {
+                $response = $call['response'];
+                if (isset($response['card']['token']) && ($response['sequence'] ?? 0) > $proposal['sequence']) {
+                    throw new HttpError('Review the latest draft before confirming.', 409);
+                }
+            }
+            $saved = Agent::execute($proposal['card']['token']);
+            $response = ['text' => $saved['text'], 'card' => $saved['card'] ?? null];
+            $calls[$id]['confirmed'] = $response;
+            DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
+            return $response;
+        });
+    }
+
+    private static function activeTalk(array $in): array
+    {
+        $s = self::lock($in);
+        if ($s['purpose'] === 'correction') throw new HttpError('A correction recording only captures speech.', 403);
+        if ($s['ended_at'] || strtotime($s['expires_at']) <= time() || !self::enabled()) {
+            throw new HttpError('Live voice has ended. Start a new session or use chat.', 410);
+        }
+        if ($s['user_role'] !== Auth::user()['role']) throw new HttpError('Your access changed. Start a new Live voice session.', 403);
+        return $s;
     }
 
     public static function end(array $in): array
@@ -206,7 +250,7 @@ final class LiveVoice
                     if (isset($calls[$id])) {
                         self::saveTool($cid, $id, $calls[$id], $masker);
                         unset($calls[$id]);
-                    } elseif (is_string($entry['name'] ?? null) && in_array($entry['name'], array_column(Agent::tools(), 'name'), true)) {
+                    } elseif (is_string($entry['name'] ?? null) && in_array($entry['name'], array_column(Agent::liveTools(), 'name'), true)) {
                         $args = is_array($entry['args'] ?? null) ? $entry['args'] : [];
                         DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'tool',
                             'content' => json_encode(['id' => $id, 'name' => $entry['name'], 'args' => $args, 'completed' => false], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)]);
@@ -300,7 +344,8 @@ final class LiveVoice
             'content' => json_encode(['id' => $id, 'name' => $call['name'], 'args' => $call['args'], 'result' => $call['response']['result']], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)]);
         $step = Agent::stepLabel($call['name'], $call['args']);
         DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'assistant', 'steps' => [['kind' => 'tool', 'label' => $step]],
-            'cards' => $call['response']['card'] ? [$call['response']['card']] : null, 'masked_content' => $masker->mask($step)]);
+            'cards' => $call['response']['card'] && !isset($call['confirmed']) ? [$call['response']['card']] : null,
+            'masked_content' => $masker->mask($step)]);
     }
 
     private static function tokenUsage(array $u): array

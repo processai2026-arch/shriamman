@@ -18,7 +18,7 @@ final class Drafts
     {
         $fields = array_filter($a, fn($v) => $v !== null && $v !== '' && $v !== []);
         $text = (string)($a['text'] ?? '');
-        $source = 'agent';
+        $source = ($a['source'] ?? '') === 'voice' ? 'voice' : 'agent';
 
         // Fill what the calling model did not give by a cheap extraction call (masked).
         $need = ['party', 'qty_kg', 'rate_input', 'payment_terms', 'delivery_place', 'commodity'];
@@ -55,7 +55,21 @@ final class Drafts
         $out = []; $labels = [];
         // party
         if (!empty($fields['party'])) {
-            $p = self::match('ledgers l JOIN ledger_groups g ON g.id = l.group_id', "g.name = 'Sundry Creditors'", (string)$fields['party']);
+            $party = (string)$fields['party'];
+            if ($source === 'voice') {
+                $matches = DB::all("SELECT l.id, l.name FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
+                    WHERE g.name = 'Sundry Creditors' AND l.is_active
+                        AND (lower(l.name) = lower(?) OR lower(l.party_name) = lower(?))
+                    ORDER BY (lower(l.name) = lower(?)) DESC, l.id LIMIT 2", [$party, $party, $party]);
+                $p = count($matches) === 1 || (isset($matches[0]) && strcasecmp($matches[0]['name'], $party) === 0)
+                    ? $matches[0] : null;
+                if (!$p && $matches) {
+                    $choices = implode(' or ', array_column($matches, 'name'));
+                    throw new HttpError("More than one supplier has that name. Ask which ledger to use: $choices.", 422);
+                }
+            } else {
+                $p = self::match('ledgers l JOIN ledger_groups g ON g.id = l.group_id', "g.name = 'Sundry Creditors'", $party);
+            }
             if ($p) { $out['party_ledger_id'] = (int)$p['id']; $labels['Party'] = $p['name']; }
             else $labels['Party'] = $fields['party'] . ' (new - not in ledgers)';
         }
@@ -72,7 +86,7 @@ final class Drafts
         if (isset($fields['qty_kg'])) { $out['qty_kg'] = (float)$fields['qty_kg']; $labels['Quantity'] = number_format((float)$fields['qty_kg']) . ' kg'; }
         if (is_numeric($fields['rate_input'] ?? null)) {
             $unit = in_array($fields['rate_unit'] ?? 'kg', ['kg', 'qtl', 'mt'], true) ? ($fields['rate_unit'] ?? 'kg') : 'kg';
-            if (!$capture && $unit === 'kg' && (float)$fields['rate_input'] > 1000) $unit = 'qtl';
+            if (!$capture && $source !== 'voice' && $unit === 'kg' && (float)$fields['rate_input'] > 1000) $unit = 'qtl';
             $out['rate_input'] = (float)$fields['rate_input'];
             if (!$capture || in_array($fields['rate_unit'] ?? null, ['kg', 'qtl', 'mt'], true)) $out['rate_unit'] = $unit;
             $labels['Rate'] = '₹' . $fields['rate_input'] . ' / ' . $unit . ($unit !== 'kg' ? ' = ₹' . round(Fmt::ratePerKg((float)$fields['rate_input'], $unit), 2) . '/kg' : '');
@@ -98,7 +112,7 @@ final class Drafts
             $out['delivery_place'] = $fields['delivery_place']; $labels['Delivery terms'] = $fields['delivery_place'] === 'spot' ? 'Spot' : 'Theni delivery';
         }
         if (is_numeric($fields['cd_percent'] ?? null)) { $out['cd_percent'] = (float)$fields['cd_percent']; $labels['Cash discount'] = $fields['cd_percent'] . '%'; }
-        $out['source'] = 'voice' === ($a['source'] ?? '') ? 'voice' : 'agent';
+        $out['source'] = $source;
         if ($out['qty_kg'] ?? null) $labels['Value'] = isset($out['rate_input'], $out['rate_unit']) ? Fmt::inr($out['qty_kg'] * Fmt::ratePerKg($out['rate_input'], $out['rate_unit'])) : null;
 
         if ($capture) {

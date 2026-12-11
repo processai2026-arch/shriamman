@@ -132,10 +132,10 @@ try {
         $instruction = $setup['systemInstruction']['parts'][0]['text'];
         foreach (['Kynetropo Agent', 'Tanglish', 'auto approval mode', 'card', 'numbers clearly'] as $words) verify(str_contains($instruction, $words), "Instruction missing '$words'");
         $tools = $setup['tools'][0]['functionDeclarations'];
-        foreach (Agent::tools() as $i => $tool) {
-            verify($tools[$i]['name'] === $tool['name'] && $tools[$i]['parameters'] === $tool['schema'], 'A tool declaration differs from chat');
+        foreach (Agent::liveTools() as $i => $tool) {
+            verify($tools[$i]['name'] === $tool['name'] && $tools[$i]['parameters'] === $tool['schema'], 'A tool declaration differs from Live Talk');
         }
-        verify(count($tools) === count(Agent::tools()), 'Tool declarations were added or omitted');
+        verify(count($tools) === count(Agent::liveTools()), 'Tool declarations were added or omitted');
         $mask = explode(',', $body['fieldMask']);
         verify($mask === ['model', 'generationConfig.responseModalities', 'inputAudioTranscription', 'outputAudioTranscription', 'systemInstruction', 'tools'], 'Session constraints are not all locked');
         verify($response === ['token' => $token, 'model' => "models/$model", 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL], 'Unexpected token response fields');
@@ -179,6 +179,49 @@ try {
         [$mill] = startVoice();
         refused(fn() => LiveVoice::tool($mill + $draft), 403, 'Your role cannot do this');
         refused(fn() => $router->dispatch('GET', '/ai/live-voice/models'), 403, 'do not have access');
+    });
+
+    $scenario('Vendor and purchase drafts accept only the explicit spoken confirmation', function () use ($selectModel) {
+        $selectModel();
+        [$session] = startVoice();
+        $party = 'Invented Talk Vendor ' . bin2hex(random_bytes(5));
+        $ledgerName = "Fixture Town - $party";
+        $vendor = ['id' => 'vendor-01', 'name' => 'draft_vendor', 'args' => [
+            'name' => $party, 'place' => 'Fixture Town', 'gst_status' => 'unregistered',
+            'pan' => 'ZZZZZ9000Z', 'email' => 'supplier@example.test', 'phone' => '6000000000',
+        ]];
+        $registered = $vendor;
+        $registered['args']['gst_status'] = 'registered';
+        refused(fn() => LiveVoice::tool($session + $registered), 422, 'gstin');
+        $draft = LiveVoice::tool($session + $vendor);
+        verify($draft['voice_confirmation'] === 'confirm vendor', 'Vendor has no spoken approval');
+        verify(!str_contains(json_encode($draft['result']), $draft['card']['token']), 'Token reached Gemini');
+        verify(!DB::value('SELECT id FROM ledgers WHERE name = ?', [$ledgerName]), 'Draft saved a ledger');
+        $confirm = fn(string $id, string $words) => LiveVoice::confirm($session + ['id' => $id, 'spoken' => $words]);
+        refused(fn() => $confirm('vendor-01', 'do not confirm vendor'), 422, 'confirmation phrase');
+        $newer = LiveVoice::tool($session + ['id' => 'v2'] + $vendor);
+        verify($newer['voice_confirmation'] === 'confirm vendor', 'Replacement draft has no approval');
+        refused(fn() => $confirm('vendor-01', 'confirm vendor'), 409, 'latest draft');
+        $saved = $confirm('v2', 'Confirm vendor.');
+        verify($saved === $confirm('v2', 'confirm vendor'), 'Repeated confirmation returned a different result');
+        $ledger = DB::one('SELECT id, pan, email, phone FROM ledgers WHERE name = ?', [$ledgerName]);
+        verify($ledger && $ledger['pan'] === 'ZZZZZ9000Z' && $ledger['phone'] === '6000000000'
+            && $ledger['email'] === 'supplier@example.test', 'Vendor details did not persist');
+        refused(fn() => LiveVoice::tool($session + ['id' => 'v3'] + $vendor), 409, 'already exists');
+        DB::insert('stock_items', ['name' => "Invented Talk Urad $party", 'kind' => 'raw', 'commodity' => 'urad',
+            'unit_id' => DB::value("SELECT id FROM units WHERE symbol = 'Bag'")]);
+        $order = ['name' => 'draft_purchase_order', 'args' => ['text' => 'Fixture deal', 'party' => $ledgerName, 'commodity' => 'urad',
+            'qty_kg' => 1000, 'rate_input' => 1500, 'payment_terms' => 'credit', 'delivery_place' => 'theni', 'cd_percent' => 0]];
+        $incomplete = LiveVoice::tool($session + ['id' => 'incomplete'] + $order);
+        verify($incomplete['voice_confirmation'] === null, 'Draft could be approved without an explicit rate unit');
+        refused(fn() => $confirm('incomplete', 'confirm purchase order'), 422, 'confirmation phrase');
+        $order['args']['rate_unit'] = 'kg';
+        $complete = LiveVoice::tool($session + ['id' => 'complete'] + $order);
+        verify($complete['voice_confirmation'] === 'confirm purchase order', 'Complete order has no spoken approval');
+        $approved = $confirm('complete', 'confirm purchase order');
+        verify($approved['card']['type'] === 'checklist' && $approved === $confirm('complete', 'confirm purchase order'), 'Order approval did not return its checklist');
+        $rows = DB::all('SELECT rate_unit, rate_per_kg FROM purchase_orders WHERE party_ledger_id = ?', [$ledger['id']]);
+        verify(count($rows) === 1 && $rows[0]['rate_unit'] === 'kg' && (float)$rows[0]['rate_per_kg'] === 1500.0, 'Purchase was duplicated or the agreed rate unit changed');
     });
 
     $scenario('4. Both transcript sides and tool calls are saved and each usage report is charged once', function () use ($selectModel) {

@@ -479,6 +479,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
                 : <Button size="lg" variant="destructive" onClick={() => voiceRef.current?.stop()} disabled={voice.phase === 'saving'}><Square className="h-4 w-4" />Stop</Button>}
             </div>
             {voice.error && <p role="alert" className="text-sm text-destructive">{voice.error}</p>}
+            {voice.confirmation && <p className="text-sm">To save the spoken draft, say <strong>“{voice.confirmation}”</strong>.</p>}
+            {voice.confirmationMessage && <p role="status" className="text-sm">{voice.confirmationMessage}</p>}
             {correction && <Button size="sm" variant="outline" onClick={reportLiveProblem}>Report a problem</Button>}
             {(voice.user || voice.assistant) && <div aria-label="Live captions" className="max-h-40 space-y-1 overflow-y-auto break-words text-sm">
               {voice.user && <p><span className="font-medium">You</span> · {voice.user}</p>}

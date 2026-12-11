@@ -28,6 +28,7 @@ use App\Domain\Books;
 use App\Domain\Bank;
 use App\Domain\Claims;
 use App\Domain\Loads;
+use App\Domain\Ledgers;
 use App\Domain\OwnerReports;
 use App\Domain\Purchase;
 use App\Domain\SalesOrders;
@@ -173,17 +174,7 @@ $router->get('/masters/ledgers', function () {
                              WHERE l.is_active AND (?::text IS NULL OR g.name = ?::text) AND (?::text = '' OR l.name ILIKE '%' || ? || '%')
                              ORDER BY l.name LIMIT 500", [$group, $group, $q, $q]), Auth::seesMoney()));
 });
-$router->post('/masters/ledgers', function () {
-    $in = Request::body();
-    $name = V::str($in, 'name', true, 120);
-    $group = DB::value('SELECT id FROM ledger_groups WHERE name = ?', [V::str($in, 'group', true)]) ?? throw new HttpError('Unknown group', 422);
-    [$place, $party] = str_contains($name, ' - ') ? array_map('trim', explode(' - ', $name, 2)) : [null, $name];
-    $id = DB::insert('ledgers', ['name' => $name, 'group_id' => $group, 'place' => $place, 'party_name' => $party, 'gstin' => V::str($in, 'gstin', false, 15),
-        'pan' => V::str($in, 'pan', false, 10), 'phone' => V::str($in, 'phone', false, 20), 'email' => V::str($in, 'email', false),
-        'is_broker' => !empty($in['is_broker']), 'opening_balance' => V::num($in, 'opening_balance', false) ?? 0]);
-    Audit::log('create', 'ledger', $id, null, $in);
-    Response::json(DB::one('SELECT * FROM ledgers WHERE id = ?', [$id]), 201);
-}, MONEY);
+$router->post('/masters/ledgers', fn() => Response::json(Ledgers::create(Request::body()), 201), MONEY);
 $router->get('/masters/ledger-groups', fn() => Response::json(DB::all('SELECT id, name, nature FROM ledger_groups ORDER BY name')));
 $router->get('/masters/items', fn() => Response::json(DB::all('SELECT i.*, u.symbol AS unit FROM stock_items i JOIN units u ON u.id = i.unit_id WHERE i.is_active ORDER BY i.kind, i.name')));
 $router->post('/masters/items', function () {
@@ -529,6 +520,7 @@ $router->post('/agent/live/session', function () {
     Response::json(LiveVoice::start(Request::body()));
 });
 $router->post('/agent/live/tool', fn() => Response::json(LiveVoice::tool(Request::body())));
+$router->post('/agent/live/confirm', fn() => Response::json(LiveVoice::confirm(Request::body())));
 $router->post('/agent/live/end', fn() => Response::json(LiveVoice::end(Request::body())));
 $router->post('/agent/live/usage', fn() => Response::json(LiveVoice::usage(Request::body())));
 $router->get('/agent/corrections', fn() => Response::json(CorrectionFlow::list()), OWNER);

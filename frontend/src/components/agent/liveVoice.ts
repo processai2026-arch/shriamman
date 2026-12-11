@@ -20,6 +20,7 @@ type LiveMessage = {
   }
 }
 type Session = { token: string; model: string; conversation_id: number; ws_url: string }
+type VoiceProposal = { id: string; phrase: string | null; sequence: number }
 export type VoiceState = {
   phase: 'connecting' | 'live' | 'saving' | 'retry'
   seconds: number
@@ -29,6 +30,8 @@ export type VoiceState = {
   cards: { id: string; card: Card }[]
   conversationId?: number
   error?: string
+  confirmation?: string
+  confirmationMessage?: string
 }
 
 function encode(pcm: ArrayBuffer) {
@@ -78,6 +81,8 @@ export class VoiceSession {
   private requests = new Set<Promise<unknown>>()
   private calls = new Set<string>()
   private cancelled = new Set<string>()
+  private proposal?: VoiceProposal
+  private confirming = false
   private meter = 0
 
   constructor(private readonly events: {
@@ -276,20 +281,28 @@ export class VoiceSession {
       }))
     }
     if (content?.turnComplete || content?.interrupted) {
-      this.completeUserTurn()
+      this.completeUserTurn(!!content.turnComplete && !content.interrupted)
       this.lastLine = {}
     } else if (content?.inputTranscription?.finished) {
-      this.completeUserTurn()
+      this.completeUserTurn(true)
     }
   }
 
-  private lastLine: Partial<Record<Line['role'], Line>> = {}
+  private lastLine: Partial<Record<Line['role'], Line & { proposal?: VoiceProposal }>> = {}
   private lastUserTurn?: Line
 
-  private completeUserTurn() {
+  private completeUserTurn(finished = false) {
     window.clearTimeout(this.userTurnTimeout)
     const line = this.lastLine.user
-    if (!line || line === this.lastUserTurn || this.stopping) return
+    if (!line || this.stopping) return
+    const spoken = line.text.trim().replace(/[.!?,]+$/, '').trim().toLowerCase().replace(/\s+/g, ' ')
+    if (finished && !this.confirming && line.proposal && line.proposal === this.proposal && spoken === line.proposal.phrase) {
+      this.lastUserTurn = line
+      delete this.lastLine.user
+      this.track(this.confirm(line.proposal, spoken))
+      return
+    }
+    if (line === this.lastUserTurn) return
     this.lastUserTurn = line
     this.events.userTurn?.(line.text, this.state, this.conversationId)
   }
@@ -298,7 +311,7 @@ export class VoiceSession {
     if (!text) return
     let line = this.lastLine[role]
     if (!line) {
-      line = { role, text: '' }
+      line = { role, text: '', proposal: role === 'user' ? this.proposal : undefined }
       this.transcript.push(line)
       this.lastLine[role] = line
     }
@@ -311,7 +324,7 @@ export class VoiceSession {
       window.clearTimeout(this.userTurnTimeout)
       this.userTurnTimeout = window.setTimeout(() => {
         this.completeUserTurn()
-        if (this.lastLine.user === line) delete this.lastLine.user
+        if (!line.proposal?.phrase && this.lastLine.user === line) delete this.lastLine.user
       }, 1600)
     }
   }
@@ -324,11 +337,18 @@ export class VoiceSession {
       delete this.lastLine.assistant
       let response: Record<string, unknown>
       try {
-        const { result, card } = await post<{ result: Record<string, unknown>; card?: Card }>('tool', this.body({ id, name, args: args ?? {} }))
+        const { result, card, voice_confirmation, sequence } = await post<{
+          result: Record<string, unknown>; card?: Card; voice_confirmation: string | null; sequence: number
+        }>('tool', this.body({ id, name, args: args ?? {} }))
         response = result
         // An interrupted Gemini turn can cancel its reply after the ERP has prepared a card.
         // Keep completed cards available for review, even when Gemini no longer wants the response.
         if (card) this.update({ cards: [...this.state.cards, { id, card }] })
+        if (card?.token && sequence > (this.proposal?.sequence ?? 0)) {
+          const phrase = this.cancelled.has(id) ? null : voice_confirmation
+          this.proposal = { id, phrase, sequence }
+          this.update({ confirmation: phrase ?? undefined, confirmationMessage: undefined })
+        }
       } catch (e) {
         response = { error: e instanceof ApiError && e.status < 500 ? e.message : 'Could not finish that action. Try again in the ERP.' }
       }
@@ -336,6 +356,29 @@ export class VoiceSession {
     }))
     const functionResponses = replies.filter(Boolean)
     if (!this.stopping && functionResponses.length) this.send({ toolResponse: { functionResponses } })
+  }
+
+  private async confirm(proposal: VoiceProposal, spoken: string) {
+    this.confirming = true
+    this.update({ confirmation: undefined, confirmationMessage: 'Saving your confirmation…' })
+    try {
+      const { text, card } = await post<{ text: string; card: Card | null }>('confirm', this.body({ id: proposal.id, spoken }))
+      const cards = this.state.cards.filter(({ id }) => id !== proposal.id)
+      if (card) cards.push({ id: proposal.id, card })
+      if (this.proposal === proposal) this.proposal = { ...proposal, phrase: null }
+      this.update({ cards, confirmationMessage: text })
+      if (!this.stopping) {
+        const notice = proposal.phrase === 'confirm vendor'
+          ? 'ERP confirmation result: the approved vendor was saved. Continue the pending purchase draft using this vendor.'
+          : 'ERP confirmation result: the approved purchase order was saved and its checklist is available. Tell the user it was saved.'
+        this.send({ realtimeInput: { text: notice } })
+      }
+    } catch (e) {
+      const message = e instanceof ApiError && e.status < 500 ? e.message : 'Could not save the confirmation. Try again.'
+      this.update({ confirmation: this.proposal?.phrase ?? undefined, confirmationMessage: message })
+    } finally {
+      this.confirming = false
+    }
   }
 
   private async bill(id: string, usageMetadata: Record<string, unknown>) {
