@@ -12,6 +12,7 @@ use App\Ai\Drafts;
 use App\Ai\LiveVoice;
 use App\Ai\Masker;
 use App\Ai\ModelRouter;
+use App\Ai\PurchaseRules;
 use App\Ai\RazorpaySettings;
 use App\Ai\Wallet;
 use App\Ai\WalletTopups;
@@ -27,10 +28,16 @@ use App\Core\WhatsApp;
 use App\Domain\Books;
 use App\Domain\Bank;
 use App\Domain\Claims;
+use App\Domain\LoadEvidence;
 use App\Domain\Loads;
 use App\Domain\Ledgers;
 use App\Domain\OwnerReports;
 use App\Domain\Purchase;
+use App\Domain\PurchaseChecklist;
+use App\Domain\PurchaseDeliverySchedule;
+use App\Domain\PurchaseInsights;
+use App\Domain\PurchasePlanning;
+use App\Domain\PurchaseTax;
 use App\Domain\SalesOrders;
 use App\Domain\Settlement;
 use App\Domain\Stock;
@@ -228,6 +235,16 @@ $router->put('/purchase/deals/{id}/checklist/{key}', fn($p) => Response::json(Pu
     V::oneOf(Request::body(), 'status', ['ok', 'issue', 'na']))), MONEY);
 $router->post('/purchase/deals/{id}/checklist/confirm', fn($p) => Response::json(Purchase::setChecklist((int)$p['id'], null, null)), MONEY);
 $router->get('/purchase/deals/open-for/{ledger_id}', fn($p) => Response::json(Settlement::openFor((int)$p['ledger_id'])), MONEY);
+$router->post('/purchase/deals/{id}/payment-review', fn($p) => Response::json(Settlement::paymentReview((int)$p['id'], Request::body())), MONEY);
+$router->get('/purchase/deals/{id}/delivery-schedule', fn($p) => Response::json(PurchaseDeliverySchedule::options((int)$p['id'])), MONEY);
+$router->post('/purchase/deals/{id}/delivery-schedule', fn($p) => Response::json(
+    PurchaseDeliverySchedule::addPlans((int)$p['id'], Request::body()['delivery_plans'] ?? null), 201), MONEY);
+$router->put('/purchase/deals/{id}/delivery-schedule/{plan}', fn($p) => Response::json(
+    PurchaseDeliverySchedule::edit((int)$p['id'], (int)$p['plan'], Request::body())), MONEY);
+$router->post('/purchase/deals/{id}/delivery-schedule/{plan}/link', fn($p) => Response::json(
+    PurchaseDeliverySchedule::link((int)$p['id'], (int)$p['plan'], Request::body())), MONEY);
+$router->post('/purchase/deals/{id}/delivery-schedule/{plan}/dismiss', fn($p) => Response::json(
+    PurchaseDeliverySchedule::dismiss((int)$p['id'], (int)$p['plan'], Request::body())), OWNER);
 $router->get('/purchase/deals/{id}/settlement', fn($p) => Response::json(['chart' => Settlement::get((int)$p['id'])]), MONEY);
 $router->post('/purchase/deals/{id}/settlement/build', fn($p) => Response::json(['chart' => Settlement::build((int)$p['id'])]), OWNER);
 $router->put('/purchase/deals/{id}/settlement/lines/{line_id}', fn($p) => Response::json(['chart' => Settlement::editLine((int)$p['id'], (int)$p['line_id'], Request::body())]), OWNER);
@@ -260,6 +277,21 @@ $router->post('/exceptions/{id}/note', fn($p) => Response::json(Claims::reply((i
 $router->post('/exceptions/{id}/letter/draft', fn($p) => Response::json(Claims::draftLetter((int)$p['id'])), MONEY);
 $router->put('/exceptions/{id}/letter/draft', fn($p) => Response::json(Claims::draftLetter((int)$p['id'], V::str(Request::body(), 'text', true, 12000))), OWNER);
 $router->post('/exceptions/{id}/letter/send', fn($p) => Response::json(Claims::sendLetter((int)$p['id'], V::int(Request::body(), 'draft_id'))), OWNER);
+$router->get('/purchase/checklist', fn() => Response::json(PurchaseChecklist::read()), MONEY);
+$router->get('/purchase/insights', fn() => Response::json(PurchaseInsights::summary(
+    Request::query('month') ?? (new \DateTimeImmutable('first day of next month'))->format('Y-m'))), MONEY);
+$router->get('/purchase/stock-exceptions/{id}/trail', fn($p) => Response::json(PurchaseInsights::stockTrail((int)$p['id'], [
+    'item_id' => Request::query('item_id'), 'godown_id' => Request::query('godown_id'), 'state' => Request::query('state'),
+])), MONEY);
+$router->post('/purchase/stock-exceptions/{id}/resolve', fn($p) => Response::json(PurchaseInsights::resolveStock((int)$p['id'], Request::body())), OWNER);
+$router->post('/purchase/lorries/{id}/quality-review', fn($p) => Response::json(Claims::reviewArrival((int)$p['id'], Request::body())), MONEY);
+$router->get('/purchase/lorries/{id}/plan', fn($p) => Response::json(PurchaseChecklist::plan((int)$p['id'])), PURCHASE_ROLES);
+$router->post('/purchase/lorries/{id}/evidence', fn($p) => Response::json(LoadEvidence::change((int)$p['id'], Request::body())), PURCHASE_ROLES);
+$router->put('/purchase/lorries/{id}/plan', fn($p) => Response::json(PurchasePlanning::save((int)$p['id'], Request::body())), PURCHASE_ROLES);
+$router->post('/purchase/lorries/{id}/plan/complete', fn($p) => Response::json(PurchasePlanning::complete((int)$p['id'])), PURCHASE_ROLES);
+$router->get('/agent/purchase-rules', fn() => Response::json(PurchaseRules::all()), OWNER);
+$router->post('/agent/purchase-rules', fn() => Response::json(PurchaseRules::save(Request::body()), 201), OWNER);
+$router->put('/agent/purchase-rules/{id}', fn($p) => Response::json(PurchaseRules::save(Request::body(), (int)$p['id'])), OWNER);
 $router->get('/purchase/lorries/{id}/material-report', fn($p) => Response::json(['report' => Claims::materialReport((int)$p['id'])]), MONEY);
 $router->post('/purchase/lorries/{id}/quality-claim', fn($p) => Response::json(Claims::raiseQuality((int)$p['id'], Request::body()), 201), MONEY);
 $router->get('/claim-debit-notes/{id}', function ($p) {
@@ -299,7 +331,8 @@ $router->get('/documents', fn() => Response::json(DB::all("SELECT d.id, d.doc_ty
         FROM documents d LEFT JOIN loads ld ON ld.id = d.load_id LEFT JOIN purchase_orders p ON p.id = COALESCE(d.po_id, ld.po_id)
         WHERE CASE WHEN ? = 'purchase_register' THEN (d.doc_type = 'purchase_register' OR d.upload_category = 'purchase_register')
                    ELSE d.parent_id IS NULL AND d.doc_type IS DISTINCT FROM 'bank_statement' END
-        ORDER BY d.id DESC LIMIT 100", [Request::query('kind') ?? ''])), PURCHASE_ROLES);
+            AND (?::boolean OR d.doc_type <> 'supplier_payment_voucher')
+        ORDER BY d.id DESC LIMIT 100", [Request::query('kind') ?? '', Auth::seesMoney() ? 'true' : 'false'])), PURCHASE_ROLES);
 $router->get('/documents/unmatched', fn() => Response::json(Documents::unmatched()), PURCHASE_ROLES);
 $router->get('/documents/{id}', fn($p) => Response::json(Documents::get((int)$p['id'])), PURCHASE_ROLES);
 $router->post('/documents/{id}/assign', function ($p) {
@@ -706,6 +739,8 @@ $router->get('/reports/tds-194q', function () {
     if (!preg_match('/^\d{4}-\d{2}$/', $fy)) throw new HttpError('Financial year looks like 2026-27', 422);
     Response::json(\App\Domain\Reports::tds194q($fy));
 }, MONEY);
+$router->get('/reports/tds-194q/opening', fn() => Response::json(PurchaseTax::opening(Request::query('fy') ?? Books::fy(date('Y-m-d')))), OWNER);
+$router->put('/reports/tds-194q/opening', fn() => Response::json(PurchaseTax::saveOpening(Request::body())), OWNER);
 $router->get('/reports/outstandings/{kind}', fn($p) => Response::json(\App\Domain\Reports::outstandings($p['kind'] === 'payables' ? 'payables' : 'receivables')), MONEY);
 $router->get('/reports/gstr1', fn() => Response::json(\App\Domain\Gst::gstr1(V::date(['d' => Request::query('from') ?: date('Y-m-01')], 'd'), V::date(['d' => Request::query('to') ?: date('Y-m-t')], 'd'))), MONEY);
 $router->get('/reports/gstr3b', fn() => Response::json(\App\Domain\Gst::gstr3b(V::date(['d' => Request::query('from') ?: date('Y-m-01')], 'd'), V::date(['d' => Request::query('to') ?: date('Y-m-t')], 'd'))), MONEY);
@@ -722,16 +757,19 @@ $router->post('/bank/import', function () {
     $in = Request::body();
     $rows = (array)($in['rows'] ?? []);
     if (count($rows) > 10000 || array_filter($rows, fn($row) => !is_array($row))) throw new HttpError('Choose a statement with up to 10,000 lines.', 422);
-    Response::json(Bank::import(V::int($in, 'bank_ledger_id'), $rows, V::int($in, 'document_id', false)), 201);
+    Response::json(Bank::import(V::int($in, 'bank_ledger_id'), $rows, V::int($in, 'document_id', false), true,
+        V::str($in, 'source_name', false, 200)), 201);
 }, MONEY);
 $router->post('/bank/scan', function () {
     if (empty($_FILES['file'])) throw new HttpError('Choose a PDF or photo of the bank statement.', 422);
     Response::json(Documents::upload($_FILES['file'], null, null, 'upload', 'bank_statement', ($_POST['send_once'] ?? '') === '1'), 201);
 }, MONEY);
 $router->post('/bank/check-rows', function () {
-    $rows = (array)(Request::body()['rows'] ?? []);
+    $in = Request::body();
+    $rows = (array)($in['rows'] ?? []);
     if (count($rows) > 10000 || array_filter($rows, fn($row) => !is_array($row))) throw new HttpError('Check up to 10,000 statement lines at a time.', 422);
-    Response::json(Bank::checkRows($rows));
+    if (($in['preview'] ?? false) === true) Response::json(Bank::spreadsheetPreview($rows));
+    Response::json(Bank::checkRows($rows, ($in['spreadsheet'] ?? false) !== true));
 }, MONEY);
 $router->post('/bank/rematch', function () {
     $bank = V::int(Request::body(), 'bank_ledger_id');
@@ -739,14 +777,16 @@ $router->post('/bank/rematch', function () {
     DB::tx(function () use ($bank, &$t) {
         DB::value("SELECT pg_advisory_xact_lock(hashtext('bank_import'), hashtext(?))", [(string)$bank]);
         foreach (DB::all('SELECT id FROM bank_statements WHERE bank_ledger_id = ?', [$bank]) as $st) {
-            $m = \App\Domain\Bank::autoMatch((int)$st['id']);
+            $m = Bank::autoMatch((int)$st['id'], true);
             $t['matched'] += $m['matched']; $t['suggested'] += $m['suggested'];
         }
     });
     Response::json($t);
 }, MONEY);
 $router->get('/bank/lines', fn() => Response::json(\App\Domain\Bank::lines(Request::query('bank_ledger_id') ? (int)Request::query('bank_ledger_id') : null)), MONEY);
-$router->post('/bank/lines/{id}/post', fn($p) => Response::json(\App\Domain\Bank::post((int)$p['id'], Request::body()), 201), MONEY);
+$router->get('/bank/lines/{id}/review', fn($p) => Response::json(Bank::review((int)$p['id'])), MONEY);
+$router->post('/bank/lines/{id}/review', fn($p) => Response::json(Bank::resolveReview((int)$p['id'], Request::body())), MONEY);
+$router->post('/bank/lines/{id}/post', fn($p) => Response::json(Bank::post((int)$p['id'], Request::body(), true), 201), MONEY);
 $router->post('/bank/lines/{id}/ignore', function ($p) {
     DB::exec("UPDATE bank_lines SET status = 'ignored' WHERE id = ? AND status <> 'matched'", [(int)$p['id']]);
     Response::json(['ok' => true]);

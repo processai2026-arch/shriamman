@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { CalendarDays, ClipboardCheck, FileText, History, Plus, User, Warehouse } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -96,8 +96,10 @@ export default function StockCount() {
   const q = useApi<Count[]>('/stock/counts')
   const godowns = useApi<{ id: number; name: string }[]>('/masters/godowns')
   const nav = useNavigate()
-  const [open, setOpen] = useState(false)
-  const [godown, setGodown] = useState('')
+  const [params] = useSearchParams()
+  const initialGodown = params.get('godown') ?? ''
+  const [open, setOpen] = useState(/^\d+$/.test(initialGodown))
+  const [godown, setGodown] = useState(/^\d+$/.test(initialGodown) ? initialGodown : '')
   const list = useClientList(q.data ?? [], {
     loading: q.loading, search: (r) => [r.godown, r.counted_by_name, r.status],
     sort: { date: (r) => r.count_date, godown: (r) => r.godown },

@@ -12,6 +12,7 @@ use App\Core\HttpError;
 use App\Core\Rules;
 use App\Core\V;
 use App\Domain\Bank;
+use App\Domain\LoadEvidence;
 use App\Domain\Loads;
 use App\Domain\Purchase;
 
@@ -65,6 +66,13 @@ final class Documents
         });
         if ($duplicate) {
             $existing = self::get($id);
+            if ($loadId !== null && $existing['load_id'] !== null && (int)$existing['load_id'] !== $loadId) {
+                throw new HttpError('This file is already attached to another lorry. Check the lorry and choose the correct file.', 409);
+            }
+            if ($loadId !== null && $existing['load_id'] === null && $existing['match_status'] === 'unmatched') {
+                $po = (int)DB::value('SELECT po_id FROM loads WHERE id = ?', [$loadId]);
+                $existing = self::assign($id, $po, $loadId);
+            }
             if ($category === 'bank_statement') {
                 if ($existing['doc_type'] !== 'bank_statement') {
                     throw new HttpError('This file is already stored with the purchase documents. Choose the bank statement file.', 409);
@@ -186,6 +194,9 @@ TXT;
         if (!Auth::seesMoney() && (in_array($d['doc_type'], ['voice_note', 'purchase_register'], true) || $d['upload_category'] === 'purchase_register')) {
             throw new HttpError('Ask the accounts team to open this file.', 403);
         }
+        if (!Auth::seesMoney() && DB::value("SELECT 1 FROM documents WHERE file_path = ? AND doc_type = 'supplier_payment_voucher' LIMIT 1", [$d['file_path']])) {
+            throw new HttpError('Ask the accounts team to open this file.', 403);
+        }
         self::bankAccess($d['doc_type']);
         return [storage_path($d['file_path']), $d['mime'], $d['original_name']];
     }
@@ -197,7 +208,8 @@ TXT;
         self::bankAccess($doc['doc_type']);
         if ($doc['doc_type'] === 'bank_statement') return self::readBankStatement($doc, $sendOnce);
         if (str_starts_with((string)$doc['mime'], 'audio/')) return self::transcribe($id);
-        if (!self::startReading($id, $doc['status'])) return self::get($id);
+        $started = self::changeReadState($doc, fn() => self::startReading($id, $doc['status']));
+        if (!$started) return self::get($id);
         $abs = storage_path($doc['file_path']);
         try {
             $declared = self::uploadCategory($category);
@@ -231,7 +243,7 @@ TXT;
                 'meta' => ['file_name' => (string)$doc['original_name'], 'sha256' => $doc['sha256']],
             ] + $policy, ['vision' => true], null, Auth::id());
         } catch (HttpError $e) {
-            DB::exec("UPDATE documents SET status = 'failed', error = ? WHERE id = ?", [$e->getMessage(), $id]);
+            self::failRead($doc, $e->getMessage());
             return self::get($id);
         }
         $json = json_decode(preg_match('/\{.*\}/s', $res['text'], $m) ? $m[0] : $res['text'], true);
@@ -240,12 +252,11 @@ TXT;
             $docs = array_values(array_filter($docs, fn($d) => ($d['doc_type'] ?? '') === 'purchase_register'));
         }
         if (!$docs) {
-            DB::exec("UPDATE documents SET status = 'failed', error = ? WHERE id = ?", ['Try a clearer file or enter the figures by hand.', $id]);
+            self::failRead($doc, 'Try a clearer file or enter the figures by hand.');
             return self::get($id);
         }
         if (($res['model']['kind'] ?? '') === 'scripted' && ($docs[0]['doc_type'] ?? '') === 'unknown') {
-            DB::exec("UPDATE documents SET status = 'failed', error = ? WHERE id = ?",
-                ['Ask the owner to connect AI for document reading, or enter the figures by hand.', $id]);
+            self::failRead($doc, 'Ask the owner to connect AI for document reading, or enter the figures by hand.');
             return self::get($id);
         }
         return DB::tx(fn() => self::saveRead($doc, $docs, $res['model']['label'] ?? null));
@@ -259,6 +270,29 @@ TXT;
             [$id, $status]) > 0;
     }
 
+    private static function failRead(array $doc, string $reason): void
+    {
+        self::changeReadState($doc, fn() => DB::exec("UPDATE documents SET status = 'failed', error = ? WHERE id = ?", [$reason, $doc['id']]));
+    }
+
+    private static function changeReadState(array $doc, callable $change): mixed
+    {
+        return DB::tx(function () use ($doc, $change) {
+            $loadId = (int)$doc['load_id'];
+            $tracked = $loadId && DB::value('SELECT evidence_started_at FROM loads WHERE id = ?', [$loadId]);
+            if ($tracked) {
+                Loads::lockDeal($loadId);
+                $used = DB::value("SELECT 1 FROM loads l JOIN load_evidence e ON e.load_id = l.id
+                    JOIN documents d ON d.id = e.document_id WHERE l.id = ? AND l.status = 'posted'
+                    AND (d.id = ? OR d.parent_id = ?) LIMIT 1", [$loadId, $doc['id'], $doc['id']]);
+                if ($used) throw new HttpError('Cancel the posting before changing evidence used by this lorry.', 409);
+            }
+            $changed = $change();
+            if ($tracked && $changed) Loads::crossCheck($loadId, false);
+            return $changed;
+        });
+    }
+
     private static function uploadCategory(?string $category): ?string
     {
         if ($category !== null && !in_array($category, self::UPLOAD_CATEGORIES, true)) {
@@ -269,7 +303,9 @@ TXT;
 
     private static function bankAccess(?string $type): void
     {
-        if ($type === 'bank_statement' && !Auth::seesMoney()) throw new HttpError('Document not found', 404);
+        if (in_array($type, ['bank_statement','supplier_payment_voucher'], true) && !Auth::seesMoney()) {
+            throw new HttpError('Document not found', 404);
+        }
     }
 
     private static function readBankStatement(array $doc, bool $sendOnce = false): array
@@ -326,22 +362,29 @@ TXT;
     private static function saveRead(array $doc, array $docs, ?string $model): array
     {
         $id = (int)$doc['id'];
+        if ($doc['load_id']) Loads::lockDeal((int)$doc['load_id']);
         $first = true;
         $pages = [];
+        $hasChildren = (bool)DB::value('SELECT 1 FROM documents WHERE parent_id = ? LIMIT 1', [$id]);
         foreach ($docs as $i => $d) {
             $type = in_array($d['doc_type'] ?? '', self::DOC_TYPES, true) ? $d['doc_type'] : 'other';
             $fields = self::redact($type === 'purchase_register'
                 ? ['rows' => Drafts::registerRows((array)($d['fields']['rows'] ?? []))]
                 : self::normalise((array)($d['fields'] ?? [])));
-            if ($first && count($docs) === 1) {
+            if ($type !== 'purchase_register' && is_array($d['field_confidence'] ?? null)) {
+                $fields['_field_confidence'] = array_filter(array_intersect_key($d['field_confidence'], $fields), 'is_numeric');
+            }
+            $confidence = is_numeric($d['confidence'] ?? null) && (float)$d['confidence'] >= 0 && (float)$d['confidence'] <= 1
+                ? (float)$d['confidence'] : null;
+            if ($first && count($docs) === 1 && !$hasChildren) {
                 DB::exec("UPDATE documents SET doc_type = ?, fields = ?, confidence = ?, status = 'read', error = NULL WHERE id = ?",
-                    [$type, json_encode($fields, JSON_UNESCAPED_UNICODE), (float)($d['confidence'] ?? 0.8), $id]);
+                    [$type, json_encode($fields, JSON_UNESCAPED_UNICODE), $confidence, $id]);
                 $targetId = $id;
             } else {
                     if ($first) DB::exec("UPDATE documents SET status = 'read', doc_type = 'other', fields = NULL, error = NULL, match_status = NULL, match_reason = NULL WHERE id = ?", [$id]);
                 $page = (int)($d['page'] ?? $i + 1);
                 $targetId = DB::value('SELECT id FROM documents WHERE parent_id = ? AND page_no = ?', [$id, $page]);
-                $row = ['doc_type' => $type, 'status' => 'read', 'fields' => $fields, 'confidence' => (float)($d['confidence'] ?? 0.8)];
+                $row = ['doc_type' => $type, 'status' => 'read', 'fields' => $fields, 'confidence' => $confidence, 'error' => null, 'evidence_superseded_at' => null];
                 if ($targetId) {
                     DB::update('documents', (int)$targetId, $row);
                 } else {
@@ -353,6 +396,11 @@ TXT;
             $first = false;
             $pages[] = ['id' => (int)$targetId, 'type' => $type, 'fields' => $fields];
         }
+        if ($hasChildren) {
+            DB::exec('UPDATE documents SET evidence_superseded_at = now()
+                WHERE parent_id = ? AND evidence_superseded_at IS NULL AND NOT (id = ANY(?::bigint[]))',
+                [$id, DB::arr(array_column($pages, 'id'))]);
+        }
         // A bill can establish the lorry for other pages in the same upload.
         $priority = ['bill_of_supply' => 0, 'tax_invoice' => 0, 'proforma' => 1];
         usort($pages, fn($a, $b) => ($priority[$a['type']] ?? 2) <=> ($priority[$b['type']] ?? 2));
@@ -360,12 +408,12 @@ TXT;
         foreach ($pages as $page) {
             if ($page['type'] === 'purchase_register') continue;
             $loadId = self::matchRead($page['id']);
-            if ($loadId) {
-                $touched[$loadId] = true;
-            }
+            if ($loadId) $touched[$loadId] = true;
             if ($page['type'] === 'material_report') self::saveQuality($page['fields'], $loadId, $page['id']);
         }
-        foreach (array_keys($touched) as $lid) Loads::crossCheck($lid);
+        foreach (array_keys($touched) as $lid) {
+            Loads::crossCheck($lid);
+        }
         return self::get($id) + ['children' => DB::all('SELECT id, doc_type, page_no, load_id FROM documents WHERE parent_id = ? ORDER BY page_no', [$id]),
                                  'loads' => array_keys($touched), 'model' => $model];
     }
@@ -376,21 +424,31 @@ TXT;
         return DB::tx(function () use ($id) {
             $doc = DB::one('SELECT id, load_id, po_id, doc_type, fields, status FROM documents WHERE id = ? FOR UPDATE', [$id])
                 ?? throw new HttpError('Document not found', 404);
-            if ($doc['status'] !== 'read' || $doc['fields'] === null || $doc['doc_type'] === 'purchase_register') return null;
+            if ($doc['status'] !== 'read' || $doc['fields'] === null
+                || in_array($doc['doc_type'], ['purchase_register','supplier_payment_voucher'], true)) return null;
             if ($doc['load_id']) {
+                Loads::lockDeal((int)$doc['load_id']);
                 $load = DB::one('SELECT id, po_id FROM loads WHERE id = ? FOR UPDATE', [$doc['load_id']]);
                 self::link($id, (int)$load['po_id'], (int)$load['id'], 'auto');
+                if (in_array($doc['doc_type'], ['proforma','tax_invoice'], true)) LoadEvidence::startFromRead((int)$load['id']);
                 return (int)$load['id'];
             }
             $f = json_decode($doc['fields'], true) ?: [];
             [$loadId, $reason] = self::matchLoad($f, $doc['doc_type'], $doc['po_id'] === null ? null : (int)$doc['po_id']);
             if ($loadId) {
-                self::link($id, (int)DB::value('SELECT po_id FROM loads WHERE id = ?', [$loadId]), $loadId, 'auto');
-            } else {
-                DB::update('documents', $id, ['match_status' => 'unmatched', 'match_reason' => $reason]);
-                Audit::log('unmatched', 'document', $id, null, ['reason' => $reason], 'auto');
+                Loads::lockDeal($loadId);
+                $arrival = DB::one("SELECT po_id FROM loads WHERE id = ? AND status = ANY(?::text[]) FOR UPDATE",
+                    [$loadId, DB::arr(Loads::CHECKABLE)]);
+                if ($arrival) {
+                    self::link($id, (int)$arrival['po_id'], $loadId, 'auto');
+                    if (in_array($doc['doc_type'], ['proforma','tax_invoice'], true)) LoadEvidence::startFromRead($loadId);
+                    return $loadId;
+                }
+                $reason = 'This lorry closed while the document was being read. Review the purchase evidence.';
             }
-            return $loadId;
+            DB::update('documents', $id, ['match_status' => 'unmatched', 'match_reason' => $reason]);
+            Audit::log('unmatched', 'document', $id, null, ['reason' => $reason], 'auto');
+            return null;
         });
     }
 
@@ -399,7 +457,7 @@ TXT;
         $v = self::vehicle($f);
         if ($v === null) return [null, 'Lorry number was not read. Choose the existing lorry for this document.'];
         DB::value('SELECT pg_advisory_xact_lock(hashtext(?))', ["document-lorry:$v"]);
-        $loads = DB::all('SELECT id, po_id FROM loads WHERE vehicle_no = ? AND status = ANY(?::text[]) ORDER BY id DESC FOR UPDATE',
+        $loads = DB::all('SELECT id, po_id FROM loads WHERE vehicle_no = ? AND status = ANY(?::text[]) ORDER BY id DESC',
             [$v, DB::arr(Loads::CHECKABLE)]);
         if (count(array_unique(array_column($loads, 'po_id'))) > 1) return [null, 'This lorry number appears on more than one deal. Choose the correct deal and lorry.'];
         if ($loads && ($dealHint === null || (int)$loads[0]['po_id'] === $dealHint)) return [(int)$loads[0]['id'], null];
@@ -472,10 +530,10 @@ TXT;
         Audit::log('assign', 'document', $id, null, ['po_id' => $poId, 'load_id' => $loadId], $via);
     }
 
-    public static function assign(int $id, int $poId, ?int $loadId): array
+    public static function assign(int $id, int $poId, ?int $loadId, bool $check = true): array
     {
-        return DB::tx(function () use ($id, $poId, $loadId) {
-            $d = DB::one('SELECT load_id, fields, match_status FROM documents WHERE id = ? FOR UPDATE', [$id])
+        return DB::tx(function () use ($id, $poId, $loadId, $check) {
+            $d = DB::one('SELECT load_id, doc_type, fields, match_status FROM documents WHERE id = ? FOR UPDATE', [$id])
                 ?? throw new HttpError('Document not found', 404);
             if ($d['load_id'] || $d['match_status'] !== 'unmatched') throw new HttpError('Refresh the list and choose a document still waiting for a lorry', 409);
             if ($loadId === null) {
@@ -484,13 +542,15 @@ TXT;
                 $load = Loads::create($poId, ['vehicle_no' => $vehicle]);
                 $loadId = (int)$load['id'];
             } else {
+                Loads::lockDeal($loadId);
                 $load = DB::one('SELECT po_id, status FROM loads WHERE id = ? FOR UPDATE', [$loadId]);
                 if (!$load || (int)$load['po_id'] !== $poId || !in_array($load['status'], Loads::CHECKABLE, true)) {
                     throw new HttpError('Choose a lorry that is still waiting on this deal', 409);
                 }
             }
             self::link($id, $poId, $loadId, 'screen');
-            Loads::crossCheck($loadId);
+            if (in_array($d['doc_type'], ['proforma','tax_invoice'], true)) LoadEvidence::startFromRead($loadId);
+            if ($check) Loads::crossCheck($loadId);
             return self::get($id);
         });
     }
@@ -509,6 +569,11 @@ TXT;
     private static function saveQuality(array $f, ?int $loadId, int $docId): void
     {
         $party = $loadId ? DB::value('SELECT p.party_ledger_id FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id WHERE ld.id = ?', [$loadId]) : null;
+        if ($loadId && !empty($f['quality_notes']) && !DB::value(
+            'SELECT 1 FROM quality_checks WHERE document_id = ? AND load_id = ? AND quality_notes = ?', [$docId, $loadId, $f['quality_notes']])) {
+            DB::exec("UPDATE loads SET quality_checked_by = NULL, quality_checked_at = NULL WHERE id = ?
+                AND evidence_started_at IS NOT NULL AND status IN ('arriving','reading','needs_you','accepted')", [$loadId]);
+        }
         DB::insert('quality_checks', ['load_id' => $loadId, 'check_date' => $f['date'] ?? date('Y-m-d'), 'bill_no' => $f['bill_no'] ?? null,
             'party_ledger_id' => $party,
             'material_from' => $f['material_from'] ?? null, 'vehicle_no' => $f['vehicle_no'] ?? null, 'origin_kg' => $f['origin_kg'] ?? null,
@@ -520,8 +585,11 @@ TXT;
     private static function normalise(array $f): array
     {
         foreach (['vehicle_no', 'plate'] as $k) if (!empty($f[$k])) $f[$k] = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string)$f[$k]));
-        foreach (['bags', 'kg', 'net', 'gross', 'tare', 'amount', 'rate_per_kg', 'freight', 'qty', 'rate', 'handwritten_kg'] as $k) {
-            if (isset($f[$k]) && is_string($f[$k])) $f[$k] = (float)str_replace([',', '₹', ' '], '', $f[$k]);
+        foreach (['bags', 'kg', 'net', 'gross', 'tare', 'amount', 'rate_per_kg', 'freight', 'qty', 'rate', 'handwritten_kg', 'handwritten_amount', 'weight_ton', 'advance', 'taxable_amount', 'tax_amount', 'round_off', 'lat', 'lng'] as $k) {
+            if (isset($f[$k]) && is_string($f[$k])) {
+                $n = str_replace([',', '₹', ' '], '', $f[$k]);
+                $f[$k] = is_numeric($n) ? (float)$n : null;
+            }
         }
         if (!empty($f['vehicles']) && is_array($f['vehicles'])) $f['vehicles'] = array_map(fn($v) => strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string)$v)), $f['vehicles']);
         return $f;
@@ -546,23 +614,27 @@ TXT;
     }
 
     private const DOC_TYPES = ['bill_of_supply', 'tax_invoice', 'proforma', 'origin_weighbridge', 'theni_weighbridge', 'lorry_receipt', 'declaration_194c',
-        'rc', 'gps_photo', 'mill_voucher', 'bank_page', 'material_report', 'purchase_register', 'settlement_sheet', 'other'];
+        'rc', 'gps_photo', 'mill_voucher', 'bank_page', 'material_report', 'purchase_register', 'settlement_sheet', 'supplier_payment_voucher', 'other'];
 
     private const PROMPT = <<<TXT
 You read purchase documents of Shri Amman Dhall Mill (Theni) for urad (black matpe) lorries. Photos may be rotated, faint, or show
 several slips; a PDF may hold one document per page. Handwriting may be English or Tamil.
-Return only JSON: {"documents":[{"page":1,"doc_type":"...","confidence":0.0-1.0,"fields":{...}}]}
+Return only JSON: {"documents":[{"page":1,"doc_type":"...","confidence":0.0-1.0,"fields":{...},"field_confidence":{...}}]}.
+Use field_confidence to flag individual values when their reading is uncertain (map field name to confidence between 0 and 1).
 doc_type and fields:
-For bills and proformas, also include seller, seller_gstin, broker and grade when printed or handwritten.
-- bill_of_supply / tax_invoice: bill_no, bill_date (YYYY-MM-DD), seller, seller_gstin, vehicle_no, item, hsn, bags, kg, rate_per_kg, amount
+For bills and proformas, include seller, seller_gstin, broker, grade, and buyer's purchase Ref as po_ref only if shown.
+- bill_of_supply / tax_invoice: bill_no, bill_date (YYYY-MM-DD), seller, seller_gstin, vehicle_no, item, hsn, bags, kg, rate_per_kg, amount, proforma_no, taxable_amount, tax_amount, round_off.
+  For a tax invoice include is_original=true only if it explicitly says Original or Original for Recipient, false for copies, and omit if uncertain.
+  Keep Bill of Supply and Tax Invoice as separate document types.
 - proforma: proforma_no, date, vehicle_no (often in "Marks"), item, bags, qty, qty_unit (qtl|kg|mt), rate, rate_unit, amount, handwritten_kg, handwritten_amount
 - origin_weighbridge (outside Theni, e.g. Chennai): vehicle_no, material, gross, tare, net, at (YYYY-MM-DD HH:MM), bags, bridge
-- theni_weighbridge (Theni, e.g. Fores Bridges): vehicle_no, gross, tare, net, at, bridge
+- theni_weighbridge (Theni, e.g. Fores Bridges): vehicle_no, material, gross, tare, net, at, bags, bridge
 - lorry_receipt: lr_no, date, vehicle_no, transporter, from, to, weight_ton, freight, advance
-- declaration_194c: declarant, pan, fy, vehicles (array)
+- declaration_194c: declarant, transporter, signed_on (date the declaration was signed, YYYY-MM-DD), fy (YYYY-YY), vehicles (array)
 - rc: vehicle_no, owner_name, regn_date
 - gps_photo: plate, place, lat, lng, at
-- mill_voucher: date, payee, vehicle_no, purpose, amount
+- mill_voucher: voucher_no, date, payee, vehicle_no, purpose, amount, lr_no. Read whether the purpose is freight, unloading labour or another charge.
+- supplier_payment_voucher: vendor, paid_on (YYYY-MM-DD), amount, reference (a voucher number or transfer ID, never an account number), purchase_ref, payment_kind (advance or final if explicit). Use only for a supplier payment; lorry freight and petty cash stay mill_voucher. Do not output any bank account number.
 - bank_page: holder, bank, ifsc, account_no
 - material_report: date, bill_no, party, material_from, vehicle_no, origin_kg, theni_kg, mesh6_g, mesh4_g, mesh_size_alt, moisture_pct, quality_notes, outturn_min, outturn_max
   Keep both sample weights. When the printed 4-mesh size is struck out or changed, put the size actually used (e.g. 5) in mesh_size_alt and keep that row's weight in mesh4_g.

@@ -18,8 +18,17 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import UUID
 
+if __package__:
+    from .correction_context import ContextError, prepare_context
+else:
+    from correction_context import ContextError, prepare_context
+
 
 class WorkerError(RuntimeError):
+    pass
+
+
+class AccountUsageLimit(WorkerError):
     pass
 
 
@@ -43,6 +52,7 @@ GIT_OPTIONS = ("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false")
 STAGED_REF = "refs/heads/corrections-staging"
 PRODUCTION_HOST = "amman.kynetropo.com"
 DEPLOY_TIMEOUT = 240
+ACCOUNT_LIMIT_RETRY = 300
 SHUTDOWN_SIGNALS = {signal.SIGHUP, signal.SIGTERM}
 RESULT_SCHEMA = {
     "type": "object",
@@ -171,6 +181,20 @@ def watch_terminal(fd):
 def launch_terminal(cfg, root):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise WorkerError("Open an interactive terminal to run corrections with a Codex session.")
+    with (root / "terminal.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise WorkerError("Close the current correction terminal before switching accounts.") from error
+        if cfg.context_home is not None:
+            try:
+                prepare_context(root, str(cfg.context_session), cfg.context_home, cfg.initial_context_home)
+            except (OSError, ValueError) as error:
+                raise WorkerError("Could not load or save the shared project conversation.") from error
+        return run_terminal(cfg, root)
+
+
+def run_terminal(cfg, root):
     cwd = session_directory(cfg)
     read_fd, write_fd = os.pipe()
     worker = None
@@ -188,6 +212,11 @@ def launch_terminal(cfg, root):
         os.close(read_fd)
         if session is not None and session.poll() is None:
             session.terminate()
+            try:
+                session.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                session.kill()
+                session.wait()
         if worker is not None:
             try:
                 worker.wait(timeout=16)
@@ -247,7 +276,16 @@ Product requirements
            "-c", "sandbox_workspace_write.network_access=false", "--output-schema", str(schema),
            "--output-last-message", str(result), str(cfg.context_session), "-")
     require_terminal(cfg)
-    run(cmd, cwd=checkout, stdin=prompt, timeout=1200, log=folder / "codex.log")
+    log = folder / "codex.log"
+    try:
+        run(cmd, cwd=checkout, stdin=prompt, timeout=1200, log=log)
+    except subprocess.CalledProcessError as error:
+        with log.open("rb") as handle:
+            handle.seek(max(0, log.stat().st_size - 16384))
+            output = handle.read().decode(errors="replace").lower().replace("’", "'")
+        if "you've hit your usage limit" in output or "usage_limit_reached" in output:
+            raise AccountUsageLimit("The selected CX account reached its Codex usage limit.") from error
+        raise
     outcome = json.loads(result.read_text(encoding="utf-8"))
     if not isinstance(outcome, dict) or outcome.get("status") not in {"fixed", "needs_input", "cannot_fix"}:
         raise WorkerError("Codex did not return a usable result.")
@@ -418,6 +456,8 @@ def handle(cfg, root, history, report, spec):
             outcome = {"status": "staged", "summary": result["summary"][:1800],
                        "staging_url": cfg.stage_url, "release_id": release}
             stage(cfg, history, folder, checkout, job, lease, outcome)
+    except AccountUsageLimit:
+        raise
     except (OSError, WorkerError, ValueError, subprocess.SubprocessError) as error:
         require_terminal(cfg)
         with (folder / "worker.log").open("a", encoding="utf-8") as handle:
@@ -438,10 +478,17 @@ def main():
     parser.add_argument("--verify-command", type=command, help="Optional trusted project check as a JSON argv array")
     parser.add_argument("--codex-command", type=command, default=["codex"], help="Local Codex launcher as a JSON argv array")
     parser.add_argument("--context-session", required=True, type=UUID, help="Saved session ID in the selected Codex account")
+    parser.add_argument("--context-home", type=Path, help="Codex home for the selected account")
+    parser.add_argument("--initial-context-home", type=Path, help="Codex home holding the initial shared conversation")
     parser.add_argument("--terminal-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--requirements", type=Path, help="Approved PDF or text requirements for Codex")
     parser.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/shriamman-corrections")
     cfg = parser.parse_args()
+    if (cfg.context_home is None) != (cfg.initial_context_home is None):
+        parser.error("Use --context-home and --initial-context-home together.")
+    if cfg.context_home is not None:
+        cfg.context_home = cfg.context_home.resolve(strict=True)
+        cfg.initial_context_home = cfg.initial_context_home.resolve(strict=True)
     cfg.repo = cfg.repo.resolve(strict=True)
     cfg.api_url = origin(cfg.api_url)
     cfg.stage_url = origin(cfg.stage_url, staging=True)
@@ -494,6 +541,12 @@ def main():
                         handle(cfg, root, history, report, spec)
                     else:
                         require_terminal(cfg, timeout=5)
+                except AccountUsageLimit as error:
+                    if report:
+                        pause_report(cfg, root, report)
+                        report = None
+                    print(str(error), flush=True)
+                    require_terminal(cfg, timeout=ACCOUNT_LIMIT_RETRY)
                 except WorkerError as error:
                     print(str(error), flush=True)
                     require_terminal(cfg, timeout=15)
@@ -507,5 +560,5 @@ if __name__ == "__main__":
     with contextlib.suppress(KeyboardInterrupt, TerminalClosed):
         try:
             raise SystemExit(main())
-        except WorkerError as error:
+        except (WorkerError, ContextError) as error:
             raise SystemExit(str(error)) from error

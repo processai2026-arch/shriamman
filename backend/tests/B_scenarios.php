@@ -45,7 +45,7 @@ function dealFixture(): array
     $item = DB::insert('stock_items', ['name' => "B test pulse $tag", 'kind' => 'raw', 'commodity' => "B test pulse $tag",
         'unit_id' => DB::value("SELECT id FROM units WHERE symbol = 'kgs'")]);
     $po = (int)Purchase::create(['party_ledger_id' => $party, 'item_id' => $item, 'qty_kg' => 30750, 'rate_input' => 100,
-        'rate_unit' => 'kg', 'delivery_place' => 'theni', 'payment_terms' => 'cad', 'cd_percent' => 3])['id'];
+        'rate_unit' => 'kg', 'delivery_place' => 'theni', 'payment_terms' => 'cad', 'cd_percent' => 3, 'cash_discount_mode' => 'deal'])['id'];
     $lorry = 'ZZ00ZZ0001';
     $bill = "TEST-$tag";
     $date = date('Y-m-d');

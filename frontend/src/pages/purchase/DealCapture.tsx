@@ -76,7 +76,7 @@ function CaptureReview({ kind, doc, review, masters, onSaved }: {
     { key: 'delivery_to', label: 'Deliver by', type: 'date' },
     { key: 'payment_terms', label: 'Payment terms', options: paymentTerms },
     { key: 'credit_days', label: 'Credit days', ...numeric },
-    { key: 'cd_percent', label: 'Cash discount (%)', ...numeric },
+    { key: 'cd_percent', label: 'Cash cutting (%)', ...numeric },
   ]
   const registerCells: Cell[] = [
     { key: 'order_date', label: 'Date', type: 'date' },

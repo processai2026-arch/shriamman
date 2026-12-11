@@ -44,15 +44,18 @@ final class Loads
             $po = DB::one('SELECT status FROM purchase_orders WHERE id = ? FOR UPDATE', [$poId]) ?? throw new HttpError('Deal not found', 404);
             if (!in_array($po['status'], ['open', 'draft'], true)) throw new HttpError('Choose an open deal to add a lorry', 409);
             $no = (int)DB::value('SELECT COALESCE(MAX(load_no),0)+1 FROM loads WHERE po_id = ?', [$poId]);
+            $tracked = $via === 'agent';
             $id = DB::insert('loads', ['po_id' => $poId, 'load_no' => $no, 'vehicle_no' => $vehicle,
                 'proforma_no' => V::str($in, 'proforma_no', false, 120),
                 'bags' => V::int($in, 'bags', false), 'origin_net_kg' => V::num($in, 'origin_net_kg', false, 0),
                 'theni_net_kg' => V::num($in, 'theni_net_kg', false, 0), 'bill_no' => V::str($in, 'bill_no', false),
-                'bill_rate_per_kg' => V::num($in, 'bill_rate_per_kg', false, 0), 'bill_amount' => V::num($in, 'bill_amount', false, 0)]);
+                'bill_rate_per_kg' => V::num($in, 'bill_rate_per_kg', false, 0), 'bill_amount' => V::num($in, 'bill_amount', false, 0),
+                'evidence_started_at' => $tracked ? date('c') : null,
+                'evidence_derived' => $via === 'auto' && isset($in['origin_net_kg']) ? ['origin_net_kg' => true] : '{}']);
             DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$poId]);
             DB::exec('INSERT INTO vehicles (regn_no) VALUES (?) ON CONFLICT DO NOTHING', [$vehicle]);
             Audit::log('create', 'load', $id, null, ['po_id' => $poId, 'vehicle_no' => $vehicle], $via);
-            return self::get($id);
+            return $tracked ? self::crossCheck($id, false) : self::get($id);
         });
     }
 
@@ -63,52 +66,67 @@ final class Loads
             $status = DB::value('SELECT status FROM purchase_orders WHERE id = ? FOR UPDATE', [$poId]);
             if ($status !== 'open') throw new HttpError('Choose an open purchase Ref for this arrival.', 409);
 
-            $rows = DB::all("SELECT id, vehicle_no, proforma_no, theni_net_kg, status FROM loads
+            $rows = DB::all("SELECT id, vehicle_no, proforma_no, theni_net_kg, status, evidence_started_at FROM loads
                 WHERE po_id = ? AND (lower(proforma_no) = lower(?) OR
                     (vehicle_no = ? AND proforma_no IS NULL AND status IN ('arriving','reading','needs_you','accepted')))
                 ORDER BY id FOR UPDATE", [$poId, $in['proforma_no'], $in['vehicle_no']]);
-            if (!$rows) return self::create($poId, $in, 'voice');
+            if (!$rows) return self::create($poId, $in, 'agent');
             $load = $rows[0];
             if (count($rows) > 1 || $load['vehicle_no'] !== $in['vehicle_no']
                 || ($load['theni_net_kg'] !== null && abs((float)$load['theni_net_kg'] - $in['theni_net_kg']) >= 0.0005)) {
                 throw new HttpError('This arrival conflicts with an existing lorry. Review the lorry on the purchase screen.', 409);
             }
-            if ($load['proforma_no'] !== null && $load['theni_net_kg'] !== null) return self::get((int)$load['id']);
-            if (!in_array($load['status'], self::CHECKABLE, true)) {
+            $checkable = in_array($load['status'], self::CHECKABLE, true);
+            if ($load['proforma_no'] !== null && $load['theni_net_kg'] !== null && ($load['evidence_started_at'] || !$checkable)) {
+                return self::get((int)$load['id']);
+            }
+            if (!$checkable) {
                 throw new HttpError('This lorry can no longer be edited.', 409);
             }
             $fields = ['proforma_no' => $load['proforma_no'] ?? $in['proforma_no'], 'theni_net_kg' => $in['theni_net_kg']];
+            if (!$load['evidence_started_at']) $fields['evidence_started_at'] = date('c');
             DB::update('loads', (int)$load['id'], $fields);
+            DB::exec("UPDATE loads SET evidence_derived = evidence_derived - 'theni_net_kg' - 'proforma_no' WHERE id = ?", [$load['id']]);
             DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$poId]);
-            Audit::log('update', 'load', (int)$load['id'], array_intersect_key($load, $fields), $fields, 'voice');
-            return self::get((int)$load['id']);
+            Audit::log('update', 'load', (int)$load['id'], array_intersect_key($load, $fields), $fields, 'agent');
+            return self::crossCheck((int)$load['id'], false);
         });
     }
 
     public static function get(int $id): array
     {
         $l = self::row($id);
-        $l['documents'] = DB::all('SELECT id, doc_type, original_name, mime, status, error, fields, confidence, page_no, created_at FROM documents WHERE load_id = ? ORDER BY id', [$id]);
+        $l['documents'] = DB::all('SELECT id, doc_type, original_name, mime, status, error, fields, confidence, page_no, created_at, upload_category FROM documents WHERE load_id = ? AND evidence_superseded_at IS NULL ORDER BY id', [$id]);
         foreach ($l['documents'] as &$d) $d['fields'] = $d['fields'] ? json_decode($d['fields'], true) : null;
         $l['checks'] = DB::all('SELECT check_key, found, result, detail FROM cross_checks WHERE load_id = ? ORDER BY id', [$id]);
         foreach ($l['checks'] as &$c) $c['detail'] = $c['detail'] ? json_decode($c['detail'], true) : null;
         $l['exceptions'] = DB::all('SELECT id, kind, amount, status, detail, decision_note FROM exceptions WHERE load_id = ? ORDER BY id', [$id]);
         foreach ($l['exceptions'] as &$e) $e['detail'] = $e['detail'] ? json_decode($e['detail'], true) : null;
+        $l['evidence'] = LoadEvidence::summary($l);
+        $eligible = in_array($l['status'], self::CHECKABLE, true);
         if (!Auth::seesMoney()) {
+            unset($l['evidence_derived']);
             $l['checks'] = array_values(array_filter($l['checks'], fn($c) => $c['check_key'] !== 'rate'));
             $l['exceptions'] = [];
             return Purchase::withoutMoney($l);
         }
-        $eligible = in_array($l['status'], self::CHECKABLE, true);
         $l['posting_blocks'] = $eligible ? self::postingProblems($l) : [];
         $l['can_post'] = $l['status'] === 'accepted' && !$l['posting_blocks'];
         $l['can_approve'] = Auth::is() && $l['status'] === 'needs_you' && !$l['posting_blocks'];
         $l['check_failures'] = $eligible && $l['status'] !== 'accepted' ? self::checkReasons($l['checks']) : [];
+        unset($l['evidence_derived']);
         return $l;
+    }
+
+    /** Serialize evidence, posting and claim updates on the purchase order before locking its lorry. */
+    public static function lockDeal(int $id): void
+    {
+        DB::value('SELECT p.id FROM purchase_orders p JOIN loads ld ON ld.po_id = p.id WHERE ld.id = ? FOR UPDATE OF p', [$id]);
     }
 
     private static function row(int $id, bool $lock = false): array
     {
+        if ($lock) self::lockDeal($id);
         return DB::one('SELECT ld.*, p.ref_no, p.rate_per_kg AS po_rate, p.delivery_place, p.party_ledger_id, l.name AS party
             FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id JOIN ledgers l ON l.id = p.party_ledger_id WHERE ld.id = ?'
             . ($lock ? ' FOR UPDATE OF ld' : ''), [$id]) ?? throw new HttpError('Lorry not found', 404);
@@ -127,12 +145,23 @@ final class Loads
         $row = array_filter(['bags' => V::int($in, 'bags', false), 'origin_net_kg' => V::num($in, 'origin_net_kg', false, 0),
             'theni_net_kg' => V::num($in, 'theni_net_kg', false, 0), 'bill_no' => V::str($in, 'bill_no', false),
             'bill_rate_per_kg' => V::num($in, 'bill_rate_per_kg', false, 0), 'bill_amount' => V::num($in, 'bill_amount', false, 0),
-            'freight_amount' => V::num($in, 'freight_amount', false, 0), 'lr_no' => V::str($in, 'lr_no', false)], fn($v) => $v !== null);
+            'freight_amount' => V::num($in, 'freight_amount', false, 0), 'lr_no' => V::str($in, 'lr_no', false),
+            'proforma_no' => V::str($in, 'proforma_no', false), 'bill_date' => V::date($in, 'bill_date', false)], fn($v) => $v !== null);
+        foreach (['origin_at', 'theni_at'] as $field) {
+            if (empty($in[$field])) continue;
+            if (self::timestamp($in[$field]) === null) throw new HttpError('Enter a weighment date and time (YYYY-MM-DD HH:MM).', 422);
+            $row[$field] = $in[$field];
+        }
         return DB::tx(function () use ($id, $row) {
             $before = self::row($id, true);
             if (!in_array($before['status'], self::CHECKABLE, true)) throw new HttpError('Cancel the posting before changing a posted lorry. Rejected lorries cannot be changed.', 409);
             if ($row) {
-                DB::update('loads', $id, $row);
+                $update = $row;
+                if ($before['evidence_started_at']) {
+                    $derived = array_diff_key(json_decode($before['evidence_derived'], true), $row);
+                    $update['evidence_derived'] = json_encode($derived, JSON_THROW_ON_ERROR);
+                }
+                DB::update('loads', $id, $update);
                 Audit::log('update', 'load', $id, array_intersect_key($before, $row), $row);
             }
             return self::crossCheck($id);
@@ -145,8 +174,6 @@ final class Loads
         return DB::tx(function () use ($loadId, $allowAuto) {
             $load = self::row($loadId, true);
             if (!in_array($load['status'], self::CHECKABLE, true)) return self::get($loadId);
-            // Serialize with checklist edits and with matching a new lorry against the deal's available weight.
-            $load['po_rate'] = DB::value('SELECT rate_per_kg FROM purchase_orders WHERE id = ? FOR UPDATE', [$load['po_id']]);
             return self::runChecks($load, $allowAuto);
         });
     }
@@ -159,7 +186,7 @@ final class Loads
         return $factor === null ? null : (float)$f['qty'] * $factor;
     }
 
-    private static function timestamp(mixed $value): ?int
+    public static function timestamp(mixed $value): ?int
     {
         if (!is_string($value) || !preg_match('/\d{1,2}:\d{2}/', $value)) return null;
         $parts = date_parse($value);
@@ -170,10 +197,17 @@ final class Loads
 
     private static function runChecks(array $load, bool $allowAuto, bool $forceReview = false): array
     {
+        if ($load['evidence_started_at']) {
+            $po = DB::one('SELECT p.*, l.name AS party, l.party_name, l.gstin, i.name AS item, i.commodity, i.grade, i.hsn,
+                b.name AS broker, b.party_name AS broker_party FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id
+                JOIN stock_items i ON i.id = p.item_id LEFT JOIN ledgers b ON b.id = p.broker_ledger_id WHERE p.id = ?', [$load['po_id']]);
+            [$load, $checks, $conditions, $incomplete] = LoadEvidence::evaluate($load, $po);
+            return self::saveChecks($load, $checks, $conditions, $allowAuto, $forceReview, $incomplete);
+        }
         $loadId = (int)$load['id'];
         $docs = $confidence = [];
         foreach (DB::all("SELECT doc_type, fields, confidence, status FROM documents WHERE load_id = ?
-            AND ((status = 'read' AND fields IS NOT NULL) OR doc_type = 'gps_photo') ORDER BY id", [$loadId]) as $d) {
+            AND evidence_superseded_at IS NULL AND ((status = 'read' AND fields IS NOT NULL) OR doc_type = 'gps_photo') ORDER BY id", [$loadId]) as $d) {
             $read = $d['status'] === 'read';
             $docs[$d['doc_type']] = $read ? (json_decode((string)$d['fields'], true) ?: []) : [];
             $confidence[$d['doc_type']] = $read ? $d['confidence'] : null;
@@ -300,15 +334,6 @@ final class Loads
         }
         if ($low) $checks['reading_confidence'] = ['warn', 'Low reading confidence for ' . implode(', ', $low) . '. Please check the figures'];
 
-        $prior = self::checkReasons(DB::all('SELECT check_key, result, found FROM cross_checks WHERE load_id = ? ORDER BY id', [$loadId]));
-        if ($load['posting_error']) $prior[] = $load['posting_error'];
-        DB::exec('DELETE FROM cross_checks WHERE load_id = ?', [$loadId]);
-        $results = [];
-        foreach ($checks as $key => [$result, $found]) {
-            $row = ['load_id' => $loadId, 'check_key' => $key, 'result' => $result, 'found' => $found, 'detail' => $checks[$key][2] ?? null];
-            DB::insert('cross_checks', $row);
-            $results[] = $row;
-        }
         $conditions = [];
         if ($short > 0) {
             $rate = (float)($load['bill_rate_per_kg'] ?: $load['po_rate']);
@@ -322,10 +347,29 @@ final class Loads
         if ($checks['gps_photo'][0] !== 'match') {
             $conditions['gps_missing'] = ['amount' => null, 'detail' => ['why' => $checks['gps_photo'][1]]];
         }
-        self::syncExceptions($load, $conditions);
+        return self::saveChecks($load, $checks, $conditions, $allowAuto, $forceReview);
+    }
+
+    private static function saveChecks(array $load, array $checks, array $conditions, bool $allowAuto, bool $forceReview, bool $incomplete = false): array
+    {
+        $loadId = (int)$load['id'];
+        $v = $load['vehicle_no'];
+        $prior = self::checkReasons(DB::all('SELECT check_key, result, found FROM cross_checks WHERE load_id = ? ORDER BY id', [$loadId]));
+        if ($load['posting_error']) $prior[] = $load['posting_error'];
+        DB::exec('DELETE FROM cross_checks WHERE load_id = ?', [$loadId]);
+        $results = [];
+        foreach ($checks as $key => [$result, $found]) {
+            $row = ['load_id' => $loadId, 'check_key' => $key, 'result' => $result, 'found' => $found, 'detail' => $checks[$key][2] ?? null];
+            DB::insert('cross_checks', $row);
+            $results[] = $row;
+        }
+        if ($load['evidence_started_at']) self::syncEvidenceExceptions($load, $conditions);
+        else self::syncExceptions($load, $conditions);
 
         $reasons = self::checkReasons($results);
-        $status = $reasons || $forceReview ? 'needs_you' : 'accepted';
+        $openClaim = $load['evidence_started_at'] && DB::value(
+            "SELECT 1 FROM exceptions WHERE load_id = ? AND status IN ('open','deferred') LIMIT 1", [$loadId]);
+        $status = $incomplete ? 'arriving' : ($reasons || $forceReview || $openClaim ? 'needs_you' : 'accepted');
         DB::update('loads', $loadId, ['status' => $status, 'accepted_by' => $status === 'accepted' ? 'auto' : null, 'posting_error' => null]);
         DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$load['po_id']]);
         Audit::log('check', 'load', $loadId, ['status' => $load['status']], ['status' => $status, 'checks' => array_column($results, 'result', 'check_key')]);
@@ -344,13 +388,14 @@ final class Loads
                 $reasons = [$why];
             }
         }
-        if ($reasons && !$forceReview && ($load['status'] !== 'needs_you' || $reasons !== $prior)) {
-            Notify::send('needs_you', "Lorry $v needs you", implode("\n", $reasons) . "\nOpen the lorry to review the checks.", 'warn', "/purchase/lorries/$loadId");
+        if ($status === 'needs_you' && ($reasons || $openClaim) && !$forceReview && ($load['status'] !== 'needs_you' || $reasons !== $prior)) {
+            $message = $reasons ? implode("\n", $reasons) : 'Review the open lorry claims with the supplier.';
+            Notify::send('needs_you', "Lorry $v needs you", $message . "\nOpen the lorry to review the checks.", 'warn', "/purchase/lorries/$loadId");
         }
         return self::get($loadId);
     }
 
-    private static function gpsCheck(?array $gps, array $load, callable $norm): array
+    public static function gpsCheck(?array $gps, array $load, callable $norm): array
     {
         if ($gps === null) return ['missing', 'GPS unloading photo not uploaded'];
         $plate = $norm($gps['plate'] ?? $gps['vehicle_no'] ?? null);
@@ -396,19 +441,52 @@ final class Loads
         }
     }
 
+    private static function syncEvidenceExceptions(array $load, array $conditions): void
+    {
+        $existing = DB::all("SELECT id, kind, status, detail FROM exceptions WHERE load_id = ? AND status <> 'cleared'
+            AND (kind IN ('weight_shortage','rate_difference','gps_missing') OR (kind = 'other' AND detail->>'evidence_financial' = 'true'))
+            ORDER BY id FOR UPDATE", [$load['id']]);
+        $latest = array_column($existing, null, 'kind');
+        foreach ($conditions as $kind => $row) {
+            $prior = $latest[$kind] ?? null;
+            $before = json_decode($prior['detail'] ?? 'null', true);
+            $fingerprint = hash('sha256', json_encode($row['detail'], JSON_THROW_ON_ERROR));
+            $row['detail']['evidence_fingerprint'] = $fingerprint;
+            if ($prior && in_array($prior['status'], ['open','deferred'], true)) {
+                if (($before['evidence_fingerprint'] ?? null) !== $fingerprint) DB::update('exceptions', (int)$prior['id'], $row);
+            } elseif (!$prior) {
+                $id = DB::insert('exceptions', ['po_id' => $load['po_id'], 'load_id' => $load['id'], 'kind' => $kind] + $row);
+                Claims::event($id, 'raised', null, null, $row + ['kind' => $kind]);
+            } elseif (($before['evidence_fingerprint'] ?? null) !== $fingerprint) {
+                $change = $row + ['status' => 'open', 'decided_by' => null, 'decided_at' => null, 'decision_note' => null,
+                    'alter_values' => null, 'follow_up_on' => null, 'follow_up_note' => null];
+                DB::update('exceptions', (int)$prior['id'], $change);
+                Claims::event((int)$prior['id'], 'reopen', 'The evidence changed after the decision.', $prior, $change);
+            }
+        }
+        // A corrected GPS document resolves the evidence exception. Financial claims stay with the owner.
+        $gps = $latest['gps_missing'] ?? null;
+        if (($gps['status'] ?? null) === 'open' && !isset($conditions['gps_missing']) && DB::value(
+            "SELECT 1 FROM load_evidence WHERE load_id = ? AND kind = 'gps_photo' AND status IN ('verified', 'waived')", [$load['id']])) {
+            DB::exec("UPDATE exceptions SET status = 'cleared', decided_at = now(), decision_note = 'GPS evidence resolved' WHERE id = ?", [$gps['id']]);
+            Claims::event((int)$gps['id'], 'clear', 'GPS evidence resolved', $gps, ['status' => 'cleared']);
+        }
+    }
+
     private static function checkReasons(array $checks): array
     {
         $reasons = [];
         foreach ($checks as $c) {
             if ($c['result'] === 'match' || ($c['check_key'] === 'theni_weight' && $c['result'] === 'warn')) continue;
-            $reasons[] = (self::CHECK_LABELS[$c['check_key']] ?? 'Lorry check') . ' — ' . $c['found'];
+            $label = self::CHECK_LABELS[$c['check_key']] ?? null;
+            $reasons[] = $label ? "$label — {$c['found']}" : $c['found'];
         }
         return $reasons;
     }
 
     private static function postingProblems(array $load): array
     {
-        $problems = [];
+        $problems = LoadEvidence::postingProblems($load);
         foreach (['bill_amount' => 'Bill amount', 'origin_net_kg' => 'Origin weight', 'theni_net_kg' => 'Theni weight', 'bill_rate_per_kg' => 'Bill rate'] as $key => $label) {
             if ((float)$load[$key] <= 0) $problems[] = "$label was not read. Enter it before posting.";
         }
@@ -426,7 +504,14 @@ final class Loads
     public static function post(int $loadId, string $via = 'screen'): array
     {
         if ($via !== 'auto' && !Auth::seesMoney()) throw new HttpError('Only the owner, manager or accountant can post lorries', 403);
-        return DB::tx(fn() => self::postLocked(self::row($loadId, true), $via));
+        return DB::tx(function () use ($loadId, $via) {
+            $load = self::row($loadId, true);
+            if ($via !== 'auto' && $load['evidence_started_at'] && $load['status'] === 'accepted') {
+                self::runChecks($load, false);
+                $load = self::row($loadId);
+            }
+            return self::postLocked($load, $via);
+        });
     }
 
     public static function approve(int $loadId, string $reason, string $via = 'screen'): array
@@ -436,7 +521,6 @@ final class Loads
         return DB::tx(function () use ($loadId, $reason, $via) {
             $l = self::row($loadId, true);
             if ($l['status'] !== 'needs_you') throw new HttpError('Only a lorry waiting for review can be approved. Check the lorry status.', 409);
-            $l['po_rate'] = DB::value('SELECT rate_per_kg FROM purchase_orders WHERE id = ? FOR UPDATE', [$l['po_id']]);
             self::runChecks($l, false, true);
             return self::postLocked(self::row($loadId), $via, $reason);
         });
@@ -572,30 +656,7 @@ final class Loads
     /** 194Q: 0.1 % on purchase value above ₹50 L per PAN per financial year. */
     public static function tds194q(int $party, int $voucherId, float $amount, string $date, ?string $billNo): ?array
     {
-        $pan = DB::value('SELECT pan FROM ledgers WHERE id = ?', [$party]);
-        $fy = Books::fy($date);
-        $threshold = Rules::num('tds_194q_threshold', 5000000);
-        $ids = $pan ? array_column(DB::all('SELECT id FROM ledgers WHERE pan = ?', [$pan]), 'id') : [$party];
-        $in = implode(',', array_map('intval', $ids));
-        [$fyStart, $fyEnd] = [substr($fy, 0, 4) . '-04-01', ((int)substr($fy, 0, 4) + 1) . '-03-31'];
-        $cum = (float)DB::value("SELECT COALESCE(SUM(-e.amount),0) FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
-                                   JOIN voucher_entries e ON e.voucher_id = v.id AND e.ledger_id = v.party_ledger_id
-                                  WHERE t.base_type = 'Purchase' AND v.status = 'active' AND v.party_ledger_id IN ($in)
-                                    AND v.voucher_date BETWEEN ? AND ?", [$fyStart, $fyEnd]);
-        $before = $cum - $amount;
-        if ($cum <= $threshold) return null;
-        $base = $before >= $threshold ? $amount : $cum - $threshold;
-        $rate = Rules::num('tds_194q_rate', 0.1);
-        $tds = round($base * $rate / 100, 0);
-        if ($tds <= 0) return null;
-        $tdsLedger = Books::ledgerId('TDS Payable (194Q)', 'Duties & Taxes');
-        $source = DB::one('SELECT po_id, load_id FROM vouchers WHERE id = ?', [$voucherId]);
-        $jid = Books::post(['type' => 'Journal', 'date' => $date, 'party_ledger_id' => $party, 'po_id' => $source['po_id'], 'load_id' => $source['load_id'],
-                            'narration' => "TDS 194Q {$rate}% For Bill Number $billNo"],
-            [[$party, $tds, 'agst', $billNo], [$tdsLedger, -$tds]], [], 'auto');
-        DB::insert('tds_entries', ['section' => '194Q', 'fy' => $fy, 'party_ledger_id' => $party, 'pan' => $pan, 'voucher_id' => $jid, 'source_voucher_id' => $voucherId,
-            'base_amount' => $base, 'rate_pct' => $rate, 'tds_amount' => $tds]);
-        return ['journal_id' => $jid, 'base' => $base, 'tds' => $tds];
+        return PurchaseTax::postBill($party, $voucherId, $amount, $date, $billNo);
     }
 
     /** Freight is booked once per lorry per deal (database-enforced). Spot delivery = our cost; Theni delivery = recover from supplier. */

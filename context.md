@@ -701,10 +701,31 @@ The developer staging branch is `develop`. Production releases use `build/erp-v1
 - Owners can type `/correction-flow` in chat or say “correction flow” in Talk, then review and save a report.
 - Migration 022 stores the correction queue, statuses, and follow-up questions and answers. A question appears
   in the app even when the Agent panel is closed. The worker gets a redacted report and UI counts.
-- `amman-corrections <cx-account> <codex-session-id>` opens the selected session in a local terminal.
-  While the terminal is open, `scripts/correction_worker.py` uses that session's saved context in an isolated
+- `amman-corrections <cx-account>` continues one project conversation across CX accounts in a local terminal.
+  While the terminal is open, `scripts/correction_worker.py` uses the conversation's saved context in an isolated
   checkout, verifies the candidate, and publishes only to a separately configured staging site. See
   `docs/CORRECTION-FLOW.md` for configuration and the staging adapter contract.
 - A completed Talk tool card stays visible even if Gemini interrupts the turn after the ERP returned the card.
 - The report recorder uses the configured Gemini Live model in a separate session without ERP tools (migration 023).
+
+## X. Purchase workflow walkthrough
+
+- The candidate starts at staging correction release `47ff31f` in the `develop-purchase-workflow` worktree.
+  [Purchase workflow acceptance guide](docs/PURCHASE-WORKFLOW.md) records the walkthrough.
+- Typed chat and Live Talk share purchase questions and approval state. An arrival can match a single vendor
+  by raw item and remaining weight, select its oldest eligible order, and wait for the lorry details.
+- Migration 024 adds the per-lorry evidence checklist and quality review. Migration 025 adds material plans,
+  stage-specific Agent rules and a link from each uploaded supplier payment voucher to the posted voucher.
+- The purchase checklist uses booked values and open tasks. Rules use the owner's stage-specific instructions.
+  Supplier reports can be downloaded and enter the mail outbox after approval.
+- Migration 026 tracks individual expected lorries and links the selected plan to its actual arrival. Migration 027
+  requires operator review before a bank statement creates or matches a voucher.
+- Migration 028 applies cash cutting to an explicitly confirmed immediate payment and posts TDS at eligible
+  delivery bill posting, using the requested 0.1% rate and ₹50 lakh supplier threshold. The owner can enter
+  outside-ERP opening figures. Migration 029 adds a negative-stock movement trail and approved resolution voucher.
+- Local verification passed all 98 backend scenarios on a disposable PostgreSQL database, the frontend production build
+  and browser checks. Phone microphone, provider OCR on customer evidence and delivery through the staging SMTP
+  account are acceptance checks.
+- The verified purchase candidate is packaged from `develop-purchase-workflow` for `dallmill-test.kynetropo.com`.
+  The correction worker’s staging history follows the verified deployed commit.
 

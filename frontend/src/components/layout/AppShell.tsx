@@ -46,6 +46,7 @@ const TOP: Item[] = [
 const MODULES: Module[] = [
   { label: 'Purchase', icon: ShoppingCart, items: [
     { to: '/purchase/deals', label: 'Deals', icon: ShoppingCart },
+    { to: '/purchase/checklist', label: 'Purchase checklist', icon: ClipboardCheck, money: true },
     { to: '/purchase/lorries', label: 'Lorries & documents', icon: Truck },
     { to: '/purchase/bills', label: 'Purchase bills', icon: FileText, money: true },
     { to: '/purchase/payments', label: 'Supplier payments', icon: HandCoins, money: true },
@@ -88,6 +89,7 @@ const MODULES: Module[] = [
     { to: '/settings', label: 'All settings', icon: Settings, money: true },
     { to: '/settings/ai', label: 'AI assistant', icon: Bot, owner: true },
     { to: '/settings/rules', label: 'Checks & limits', icon: SlidersHorizontal, money: true },
+    { to: '/settings/purchase-rules', label: 'Agent purchase rules', icon: SlidersHorizontal, owner: true },
     { to: '/settings/automations', label: 'Automations', icon: AlarmClock, owner: true },
     { to: '/settings/email', label: 'Email', icon: Mail, owner: true },
     { to: '/settings/whatsapp', label: 'WhatsApp', icon: MessageCircle, owner: true },

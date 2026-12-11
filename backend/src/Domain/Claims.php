@@ -13,7 +13,7 @@ use App\Core\V;
 
 final class Claims
 {
-    private const QUALITY = [
+    public const QUALITY = [
         'moisture' => 'Moisture', 'mesh_size' => 'Mesh / size', 'damaged' => 'Damaged or rain-hit',
         'foreign_matter' => 'Foreign matter', 'outturn' => 'Outturn below promise', 'other' => 'Other quality issue',
     ];
@@ -145,22 +145,33 @@ final class Claims
                               flour_note, outturn_min, outturn_max FROM quality_checks WHERE load_id = ? ORDER BY check_date DESC, id DESC LIMIT 1', [$loadId]);
     }
 
-    public static function raiseQuality(int $loadId, array $in): array
+    public static function qualityFields(array $in, bool $allowUnpriced = false): array
     {
         $reason = V::oneOf($in, 'reason', array_keys(self::QUALITY));
         if (!$reason) throw new HttpError('Pick a reason for the quality claim.', 422);
         $note = V::str($in, 'note', true, 3000);
         $mode = V::oneOf($in, 'basis', ['amount', 'weight'], 'amount');
+        $kg = $rate = null;
         if ($mode === 'weight') {
             $kg = V::num($in, 'kg', true, 0.001);
             $rate = V::num($in, 'rate', true, 0.0001);
             $amount = Settlement::money(['amount' => $kg * $rate], 'amount');
-            $basis = "$kg kg × " . Fmt::inr($rate, 4) . ' / kg';
         } else {
-            $amount = Settlement::money($in, 'amount');
-            $basis = 'Fixed claim amount: ' . Fmt::inr($amount, 2);
+            $amount = Settlement::money($in, 'amount', !$allowUnpriced);
         }
-        if ($amount <= 0) throw new HttpError('Enter a claim amount of at least one paisa.', 422);
+        if ($amount !== null && $amount <= 0) throw new HttpError('Enter a claim amount of at least one paisa.', 422);
+        return ['reason' => $reason, 'note' => $note, 'basis' => $mode, 'amount' => $amount, 'kg' => $kg, 'rate' => $rate];
+    }
+
+    public static function raiseQuality(int $loadId, array $in, bool $allowUnpriced = false): array
+    {
+        ['reason' => $reason, 'note' => $note, 'basis' => $mode, 'amount' => $amount,
+            'kg' => $kg, 'rate' => $rate] = self::qualityFields($in, $allowUnpriced);
+        $basis = match (true) {
+            $mode === 'weight' => "$kg kg × " . Fmt::inr($rate, 4) . ' / kg',
+            $amount !== null => 'Fixed claim amount: ' . Fmt::inr($amount, 2),
+            default => 'Amount to be agreed with supplier',
+        };
         return DB::tx(function () use ($loadId, $reason, $note, $amount, $basis) {
             $load = DB::one('SELECT po_id, status FROM loads WHERE id = ?', [$loadId]) ?? throw new HttpError('Lorry not found.', 404);
             DB::value('SELECT id FROM purchase_orders WHERE id = ? FOR UPDATE', [$load['po_id']]);
@@ -172,6 +183,45 @@ final class Claims
             self::event($id, 'raised', $note, null, $after);
             return $after;
         });
+    }
+
+    /** Record the owner's arrival assessment separately from lab measurements. */
+    public static function reviewArrival(int $loadId, array $in): array
+    {
+        if (!Auth::seesMoney()) throw new HttpError('Ask the owner or accounts staff to review this claim.', 403);
+        $outcome = V::oneOf($in, 'outcome', ['no_dispute', 'claim']);
+        if (!$outcome) throw new HttpError('Confirm whether there is a quality dispute.', 422);
+        $send = ($in['send_supplier_email'] ?? false) === true;
+        if ($send && (!Auth::is('owner') || $outcome !== 'claim')) {
+            throw new HttpError('Ask the owner to approve the supplier claim email.', 403);
+        }
+        return DB::tx(function () use ($loadId, $in, $outcome, $send) {
+            $load = DB::one("SELECT l.* FROM loads l JOIN purchase_orders p ON p.id = l.po_id
+                WHERE l.id = ? AND p.status NOT IN ('cancelled','settled') FOR UPDATE OF p", [$loadId]);
+            if (!$load || $load['status'] === 'rejected') throw new HttpError('Choose an active arrival.', 409);
+            if (DB::value("SELECT 1 FROM exceptions WHERE load_id = ? AND kind = 'quality' AND status IN ('open', 'deferred') LIMIT 1", [$loadId])) {
+                throw new HttpError('Review or resolve the existing quality claim before opening another.', 409);
+            }
+            $claim = $outcome === 'claim' ? self::raiseQuality($loadId, $in, true) : null;
+            $mail = null;
+            if ($claim) {
+                $draft = self::draftLetter((int)$claim['id']);
+                if ($send) $mail = self::sendLetter((int)$claim['id'], (int)$draft['id']);
+            }
+            DB::update('loads', $loadId, ['quality_checked_by' => Auth::id(), 'quality_checked_at' => date('c')]);
+            $after = ['load_id' => $loadId, 'outcome' => $outcome, 'claim_id' => $claim['id'] ?? null, 'outbox_id' => $mail['id'] ?? null];
+            Audit::log('arrival quality review', 'load', $loadId, null, $after);
+            if ($load['evidence_started_at'] && in_array($load['status'], Loads::CHECKABLE, true)) Loads::crossCheck($loadId, false);
+            return $after;
+        });
+    }
+
+    public static function letterForApproval(int $id): array
+    {
+        if (!Auth::is('owner')) throw new HttpError('Ask the owner to approve this supplier email.', 403);
+        $claim = self::context($id);
+        if (empty($claim['email'])) throw new HttpError('Add a supplier email to send the letter, or download it from the claim.', 422);
+        return ['claim' => $claim, 'draft' => self::latestLetter($id)];
     }
 
     public static function draftLetter(int $exceptionId, ?string $editedText = null): array
@@ -298,6 +348,7 @@ final class Claims
         return date('d M Y') . "\nTo: {$c['party']}\n\nSubject: Claim on Ref {$c['ref_no']}\nLorry: {$c['vehicle_no']}\nSupplier bill: $bill\n\n"
             . "Dear Supplier,\n\nWe found the following issue on this delivery: $issue.\n"
             . (isset($d['note']) ? $d['note'] . "\n" : '') . ($figures ? implode("\n", $figures) . "\n" : '')
-            . 'Amount claimed: ' . Fmt::inr((float)$c['amount'], 2) . "\n\nPlease confirm the claim and let us know how you propose to settle it.\n\nRegards,\nShri Amman Dhall Mill";
+            . 'Amount claimed: ' . ($c['amount'] === null ? 'To be agreed' : Fmt::inr((float)$c['amount'], 2))
+            . "\n\nPlease confirm the claim and let us know how you propose to settle it.\n\nRegards,\nShri Amman Dhall Mill";
     }
 }

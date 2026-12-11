@@ -3,11 +3,12 @@ declare(strict_types=1);
 
 namespace App\Jobs;
 
-use App\Ai\DataSets;
 use App\Core\DB;
 use App\Core\Fmt;
 use App\Core\Rules;
 use App\Domain\OwnerReports;
+use App\Domain\PurchaseChecklist;
+use App\Domain\PurchaseInsights;
 
 /**
  * The automations Kynetropo Agent runs by itself. Each one is idempotent for its period (hour or day), so the worker can
@@ -71,7 +72,12 @@ final class Automations
                     'warn', "/ledgers/{$r['id']}");
             }
             if (!$rows) self::notify('month_end_ledger_check', 'Month-end ledger check', "No balances to review for $month.", 'info', '/reports/trial-balance');
-            return ['through' => $through->format('Y-m-d'), 'ledgers' => count($rows)];
+            $stock = array_filter(PurchaseInsights::negativeStock($through->format('Y-m-01'), $through->format('Y-m-d')),
+                fn($exception) => !$exception['resolved_by_voucher']);
+            if ($stock) self::notify('month_end_ledger_check', "Stock exceptions for $month",
+                count($stock) . ' stock movements need review. Open purchase insights to see the affected vouchers and quantities.',
+                'warn', '/purchase/checklist?month=' . $through->modify('first day of next month')->format('Y-m'));
+            return ['through' => $through->format('Y-m-d'), 'ledgers' => count($rows), 'stock_exceptions' => count($stock)];
         });
     }
 
@@ -175,20 +181,17 @@ final class Automations
     /** 7:30 AM: what needs the owner today, in one message. */
     public static function morning(\DateTimeImmutable $now): array
     {
-        $ny = DataSets::needsYou()['result']['items'];
-        $deals = DB::all("SELECT p.ref_no, l.name AS party, pg.received_kg, p.qty_kg FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id
-                           JOIN po_progress pg ON pg.po_id = p.id WHERE p.status = 'open' ORDER BY p.ref_no");
+        $checklist = PurchaseChecklist::read($now->format('Y-m-d'));
+        $due = array_values(array_filter($checklist['tasks'], fn($task) => $task['due']));
+        $deals = $checklist['deals'];
         $lines = [];
-        $lines[] = count($ny) ? count($ny) . ' item' . (count($ny) > 1 ? 's' : '') . ' need your decision' : 'Nothing waiting for your decision';
-        $sum = array_sum(array_map(fn($i) => (float)($i['amount'] ?? 0), $ny));
-        if ($sum > 0) $lines[0] .= ' (' . Fmt::inr($sum) . ' in shortages and differences)';
-        foreach ($deals as $d) {
-            $lines[] = "Ref {$d['ref_no']} {$d['party']}: " . number_format((float)$d['received_kg'] / 1000, 1) . ' of ' . number_format((float)$d['qty_kg'] / 1000, 1) . ' t received';
-        }
+        $lines[] = $due ? count($due) . ' purchase tasks due.' : 'No purchase tasks due.';
+        foreach (array_slice($due, 0, 12) as $item) $lines[] = "Ref {$item['ref_no']} · {$item['detail']}";
+        if (count($due) > 12) $lines[] = 'Open Purchase checklist to see the full list.';
         $raw = (float)DB::value("SELECT COALESCE(SUM(kg),0) FROM stock_balances WHERE state = 'raw'");
         $lines[] = 'Raw urad in stock: ' . number_format($raw / 1000, 1) . ' t';
-        self::notify('morning_checklist', 'Good morning - today\'s checklist', implode("\n", $lines), count($ny) ? 'warn' : 'info', '/needs-you');
-        return ['needs_you' => count($ny), 'open_deals' => count($deals)];
+        self::notify('morning_checklist', 'Good morning - today\'s checklist', implode("\n", $lines), $due ? 'warn' : 'info', '/purchase/checklist');
+        return ['needs_you' => count($due), 'open_deals' => count($deals)];
     }
 
     /** Evening: what happened today. */

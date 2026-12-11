@@ -9,9 +9,7 @@ use App\Core\DB;
 use App\Core\Fmt;
 use App\Core\HttpError;
 use App\Core\V;
-use App\Domain\Ledgers;
 use App\Domain\Loads;
-use App\Domain\Purchase;
 use App\Domain\Stock;
 
 /**
@@ -51,57 +49,45 @@ Rules:
 - Ask only for what is missing. If a tool result already answers the question, reply in one or two sentences.
 TXT;
 
-    public static function liveInstruction(string $approvalMode): string
+    private const PURCHASE_INSTRUCTION = <<<'TXT'
+For a new purchase, call draft_purchase_order on the first turn. For every follow-up call the same tool with only the newly supplied terms. Never infer the item, party, units, or missing terms. Dates must be YYYY-MM-DD; use the current date to interpret relative dates. Ask for each planned lorry's expected date or window and weight if the user knows them. Supply the complete delivery_plans list when setting or changing the schedule. Use eta=unknown or eta=multiple_lorries without dates only when stated. Capture credit days, advance details and cash cutting separately. Cash cutting applies to a confirmed immediate payment, and never to credit. When the user asks to add a supplier, use draft_vendor. Supply the user's own values only and send skip only for specifically skipped fields. The group is Sundry Creditors.
+For Alter quantity or price on the unsaved purchase, use draft_purchase_order. For an existing record use draft_purchase_revision; collect the Ref and reason. Start a new workflow with start_new=yes only when the user explicitly starts another deal, supplier, revision or lorry.
+For an arrival or receipt, use draft_lorry_arrival, never draft_purchase_order or post_lorry. Begin with the commodity/grade and actual net weight the user reports (convert tonnes to kg), even without supplier or Ref. Ask the question returned by the ERP and use its candidates. Reuse the details the ERP retained. Collect registration, proforma and actual net weight. Use evidence=await only at the user's explicit request. Never claim the arrival was posted.
+If the ERP returns a question, ask that question in the user's language. Review the ERP's returned details before approval. A proposal is never a save.
+TXT;
+
+    public static function liveInstruction(string $approvalMode, string $pending = ''): string
     {
-        return self::SYSTEM . "\n\nLive voice: Speak briefly and say numbers clearly. Match the user's language and script in Tamil, English or Tanglish."
+        return self::SYSTEM . "\n\n" . self::PURCHASE_INSTRUCTION . "\n\n" . PurchaseAssistant::INSTRUCTIONS
+            . "\n\nLive voice: Speak briefly and say numbers clearly. Match the user's language and script in Tamil, English or Tanglish."
             . " Party and broker names may be provided in full and should be spoken as given. Never read privacy codes or private identifiers aloud."
-            . " When a purchase draft reports a new party and the user asks to add it, use draft_vendor. Collect the business name and town, ask whether it is GST registered and collect GSTIN if registered. Ask for PAN, phone and email if available; accept an explicit skip for optional details. Never guess a missing value."
-            . " A lorry arriving or goods being received is an arrival against an existing purchase, never a new purchase or a request to post. Ask for the purchase Ref or vendor if missing. If given a vendor, use draft_lorry_arrival to look up matching open Refs and ask which Ref if ambiguous. Ask for the proforma invoice number, vehicle registration and actual received weight if missing. Preserve details already given and convert tonnes to kg. Prepare the arrival and read back the Ref, proforma, lorry and received weight before asking for confirmation. After saving, ask for receipt documents for cross-checking."
-            . " For a complete draft with a voice_confirmation, summarize the proposed record, then ask the user to say that exact phrase as a separate reply. The app handles this reply; never issue a tool call in response to the confirmation phrase itself. Wait for the ERP confirmation result before saying anything was saved. After the ERP confirms the vendor was saved, announce it and prepare the intended purchase again using the new ledger name and the already collected deal details."
-            . " In $approvalMode approval mode, all other actions still require screen confirmation. Ask for missing details before requesting approval, including the price unit.";
+            . " For a complete draft with a voice_confirmation, read back the ERP review and ask for Yes or No as a separate reply. The user may also say the displayed confirmation phrase. The app handles the reply. Never call a tool to confirm or decline. Wait for the ERP confirmation result."
+            . " After a supplier is saved, use draft_purchase_order to resume an existing pending deal. After recording an arrival, ask for receipt documents, quality and the material plan."
+            . " In $approvalMode approval mode, other actions still require screen confirmation."
+            . " Today is " . date('Y-m-d') . ($pending ? ". $pending" : '.');
     }
 
     public static function liveTools(): array
     {
-        return [...self::tools(), ['name' => 'draft_lorry_arrival',
-            'description' => 'Find open purchase references by vendor or prepare an actual lorry arrival against a selected Ref for approval.',
-            'schema' => ['type' => 'object', 'properties' => [
-                'vendor' => ['type' => 'string'], 'ref_no' => ['type' => 'integer'],
-                'vehicle_no' => ['type' => 'string'], 'proforma_no' => ['type' => 'string'],
-                'theni_net_kg' => ['type' => 'number']]]],
-            ['name' => 'draft_vendor',
-            'description' => 'Prepare a new supplier ledger for explicit approval. Collect business name, town, GST registration and GSTIN when registered. Ask for optional PAN, phone and email.',
-            'schema' => ['type' => 'object', 'properties' => [
-                'name' => ['type' => 'string'], 'place' => ['type' => 'string'],
-                'gst_status' => ['type' => 'string', 'enum' => ['registered', 'unregistered']],
-                'gstin' => ['type' => 'string'], 'pan' => ['type' => 'string'],
-                'phone' => ['type' => 'string'], 'email' => ['type' => 'string']],
-                'required' => ['name', 'place', 'gst_status']]]];
+        return self::tools();
     }
 
     public static function tools(): array
     {
         // Deterministic order and wording: part of the cached prefix.
-        return [
-            ['name' => 'decide_exception', 'description' => 'Prepare the owner\'s decision on a mismatch (shortage, rate difference, GPS photo, quality): yes = accept as billed, no = reject, alter = new amount.',
+        return [...PurchaseConversation::tools(), ...PurchaseAssistant::tools(),
+            ['name' => 'decide_exception', 'description' => 'Prepare the owner\'s decision on a claim. Yes recovers the stated amount, No waives it, and Alter records the negotiated recovery amount.',
              'schema' => ['type' => 'object', 'properties' => [
                  'exception_id' => ['type' => 'integer'], 'decision' => ['type' => 'string', 'enum' => ['yes', 'no', 'alter']],
                  'amount' => ['type' => 'number', 'description' => 'New amount for alter, in rupees'], 'note' => ['type' => 'string']],
                  'required' => ['exception_id', 'decision']]],
-            ['name' => 'draft_purchase_order', 'description' => 'Turn a broker call, voice note or message into a draft purchase deal for the owner to check. Pass the user\'s words in text; add any fields you are sure of.',
-             'schema' => ['type' => 'object', 'properties' => [
-                 'text' => ['type' => 'string'], 'party' => ['type' => 'string'], 'commodity' => ['type' => 'string'], 'grade' => ['type' => 'string'],
-                 'qty_kg' => ['type' => 'number'], 'rate_input' => ['type' => 'number'], 'rate_unit' => ['type' => 'string', 'enum' => ['kg', 'qtl', 'mt']],
-                 'payment_terms' => ['type' => 'string', 'enum' => ['advance', 'against_lr', 'cad', 'credit']],
-                 'delivery_place' => ['type' => 'string', 'enum' => ['theni', 'spot']], 'cd_percent' => ['type' => 'number'], 'broker' => ['type' => 'string']],
-                 'required' => ['text']]],
             ['name' => 'find_lorry', 'description' => 'Open a lorry by its number: documents read, cross-check results and what needs the owner.',
              'schema' => ['type' => 'object', 'properties' => ['vehicle_no' => ['type' => 'string']], 'required' => ['vehicle_no']]],
             ['name' => 'post_lorry', 'description' => 'Prepare posting an accepted lorry into the books (purchase voucher, stock in, TDS, freight once).',
              'schema' => ['type' => 'object', 'properties' => ['load_id' => ['type' => 'integer']], 'required' => ['load_id']]],
-            ['name' => 'read_data', 'description' => 'Read business data. Datasets: needs_you (everything waiting for the owner), open_deals, deal (filters.ref_no), stock, party_balances (filters.name), lorries_recent, unit_cost, buyer_dues (filters.name), sales_recent, bank_open (bank statement lines not yet in the books), books_summary (this year purchases, sales, profit with closing stock, TDS 194Q), monthly_review (buying, selling, rates and margins for filters.month in YYYY-MM format).',
+            ['name' => 'read_data', 'description' => 'Read business data. Use purchase_checklist for progress, clearance and tasks, optionally with filters.ref_no. Use purchase_insights for seasonal planning and historical stock exceptions, optionally with filters.month (YYYY-MM). Other datasets include needs_you, open_deals, deal (filters.ref_no), stock, party_balances, lorries_recent, unit_cost, buyer_dues, sales_recent, bank_open, books_summary and monthly_review.',
              'schema' => ['type' => 'object', 'properties' => [
-                 'dataset' => ['type' => 'string', 'enum' => ['bank_open', 'books_summary', 'buyer_dues', 'deal', 'lorries_recent', 'monthly_review', 'needs_you', 'open_deals', 'party_balances', 'sales_recent', 'stock', 'unit_cost']],
+                 'dataset' => ['type' => 'string', 'enum' => ['bank_open', 'books_summary', 'buyer_dues', 'deal', 'lorries_recent', 'monthly_review', 'needs_you', 'open_deals', 'party_balances', 'purchase_checklist', 'purchase_insights', 'sales_recent', 'stock', 'unit_cost']],
                  'filters' => ['type' => 'object', 'properties' => ['ref_no' => ['type' => 'integer'], 'name' => ['type' => 'string'], 'month' => ['type' => 'string']]]],
                  'required' => ['dataset']]],
             ['name' => 'start_milling', 'description' => 'Prepare starting a milling batch from raw stock.',
@@ -125,11 +111,19 @@ TXT;
 
         $steps = [];
         $cards = [];
+        $direct = self::purchaseReply($cid, $text);
+        if ($direct !== null) {
+            [$reply, $card] = $direct;
+            return self::reply($cid, $reply, $masker, $card ? [$card] : [], [], null, 0.0, (int)$conv['tokens_in_context']);
+        }
         self::compactIfNeeded($conv, $steps);
         $history = self::history($cid, (int)($conv['compacted_upto'] ?? 0));
+        $documents = PurchaseAssistant::attachments($cid);
         $system = [
-            ['text' => self::SYSTEM, 'cache' => true],
+            ['text' => self::SYSTEM . "\n\n" . self::PURCHASE_INSTRUCTION . "\n\n" . PurchaseAssistant::INSTRUCTIONS, 'cache' => true],
             ['text' => 'Today: ' . date('l, j M Y, g:i A') . '. User role: ' . Auth::user()['role'] . ($screen ? ". Screen open: $screen" : '') . '.'
+                . "\n" . PurchaseConversation::hint($cid)
+                . ($documents ? "\nDocument status for files in this conversation: " . json_encode($masker->maskDeep($documents), JSON_UNESCAPED_UNICODE) : '')
                 . ($conv['pinned_memory'] ? "\n\nEarlier in this chat (summary):\n" . $conv['pinned_memory'] : ''), 'cache' => false],
         ];
         $messages = $history;
@@ -148,20 +142,29 @@ TXT;
                 array_map(fn($c) => ['tool_call' => $c], $res['tool_calls']))];
             $results = [];
             $stop = false;
+            $purchaseReply = false;
             foreach ($res['tool_calls'] as $call) {
                 $args = $masker->unmaskDeep($call['args'] ?? []);
                 try {
-                    [$result, $card, $isAction] = self::runTool($call['name'], $args, $cid);
+                    [$result, $card, $isAction] = self::runTool($call['name'], $args, $cid, 'agent', $text);
                 } catch (HttpError $e) {
                     [$result, $card, $isAction] = [['error' => $e->getMessage()], ['type' => 'notice', 'tone' => 'warn', 'text' => $e->getMessage()], false];
                 }
                 $steps[] = ['kind' => 'tool', 'label' => self::stepLabel($call['name'], $args)];
                 if ($card) $cards[] = $card;
                 if ($isAction) $stop = true;
+                if (isset(PurchaseConversation::ACTIONS[$call['name']]) && $card) {
+                    $purchaseReply = true;
+                    break;
+                }
                 $results[] = ['tool_result' => ['id' => $call['id'], 'name' => $call['name'],
                     'content' => json_encode($masker->maskDeep($result), JSON_UNESCAPED_UNICODE)]];
             }
             $messages[] = ['role' => 'user', 'parts' => $results];
+            if ($purchaseReply) {
+                $reply = '';
+                break;
+            }
             if ($stop || $hop === self::MAX_HOPS - 1) {
                 // An action card waits for the owner; or we ran out of hops: one short closing line.
                 $reply = $res['text'] ?: ($stop ? 'Check the details and confirm.' : '');
@@ -169,11 +172,49 @@ TXT;
             }
         }
 
+        return self::reply($cid, $reply, $masker, $cards, $steps, $model, $charge, (int)(strlen(json_encode($messages)) / 4));
+    }
+
+    private static function purchaseReply(int $cid, string $text): ?array
+    {
+        $words = self::approvalWords($text);
+        if (in_array($words, ['yes', 'no', ...PurchaseConversation::PHRASES], true)) {
+            $state = PurchaseConversation::state($cid);
+            $tool = $state['active'] ?? null;
+            $token = $state[$tool]['token'] ?? null;
+            $last = DB::value("SELECT cards FROM ai_messages WHERE conversation_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1", [$cid]);
+            $latest = $last ? array_column(json_decode($last, true), 'token') : [];
+            if ($token && in_array($token, $latest, true) && (in_array($words, ['yes', 'no'], true)
+                || $words === PurchaseConversation::PHRASES[PurchaseConversation::ACTIONS[$tool]])) {
+                try {
+                    $result = self::execute($token, ['decline' => $words === 'no']);
+                    return [$result['text'], $result['card'] ?? null];
+                } catch (HttpError $e) {
+                    return [$e->getMessage(), null];
+                }
+            }
+        }
+        $input = PurchaseConversation::input($cid, $text);
+        if (!$input) return null;
+        try {
+            [, $card] = self::runTool($input[0], $input[1], $cid, 'agent', $text);
+            return ['', $card];
+        } catch (HttpError $e) {
+            return [$e->getMessage(), null];
+        }
+    }
+
+    public static function approvalWords(string $words): string
+    {
+        return strtolower(preg_replace('/\s+/', ' ', trim(rtrim(trim($words), '.!?,'))));
+    }
+
+    private static function reply(int $cid, string $reply, Masker $masker, array $cards, array $steps, ?array $model, float $charge, int $tokens): array
+    {
         $shown = $masker->unmask($reply);
         if ($shown === '' && !$cards) $shown = 'Done.';
-        $mid = DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'assistant', 'content' => $shown, 'masked_content' => $reply,
+        $mid = DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'assistant', 'content' => $shown, 'masked_content' => $masker->mask($shown),
             'cards' => $cards ?: null, 'steps' => $steps ?: null]);
-        $tokens = (int)(strlen(json_encode($messages)) / 4);
         DB::exec('UPDATE ai_conversations SET updated_at = now(), tokens_in_context = ? WHERE id = ?', [$tokens, $cid]);
         return ['conversation_id' => $cid, 'message' => ['id' => $mid, 'role' => 'assistant', 'content' => $shown, 'cards' => $cards, 'steps' => $steps],
                 'model' => $model, 'charge_inr' => round($charge, 4), 'context' => ['tokens' => $tokens, 'window' => $model['context_tokens'] ?? 0],
@@ -181,88 +222,41 @@ TXT;
     }
 
     /** @return array{0: array, 1: ?array, 2: bool} result for the model, card for the user, is-action */
-    public static function runTool(string $name, array $a, int $cid): array
+    public static function runTool(string $name, array $a, int $cid, string $source = 'agent', string $words = ''): array
     {
-        $action = match ($name) {
-            'draft_purchase_order' => 'create_purchase_order',
-            'draft_vendor' => 'create_vendor',
-            'draft_lorry_arrival' => 'record_lorry_arrival',
-            default => $name,
-        };
+        $action = PurchaseConversation::ACTIONS[$name] ?? $name;
         if (isset(self::ACTION_ROLES[$action]) && !self::allowed($action)) {
             throw new HttpError('Your role cannot do this. Ask the owner or the accountant.', 403);
+        }
+        if ($name === 'purchase_step') return [['rules' => PurchaseRules::forStage((string)($a['stage'] ?? ''))], null, false];
+        if (isset(PurchaseAssistant::TO_ACTION[$name])) {
+            return DB::tx(function () use ($name, $a, $cid) {
+                PurchaseConversation::lock($cid);
+                $proposal = self::preparePurchaseAction($name, $a, $cid);
+                PurchaseConversation::activate($cid, $name, $proposal[1]['token'] ?? null);
+                return $proposal;
+            });
+        }
+        if (isset(PurchaseConversation::ACTIONS[$name])) {
+            return PurchaseConversation::prepare($name, $a, $cid, $source, $words);
         }
         switch ($name) {
             case 'read_data':
                 $data = DataSets::read((string)($a['dataset'] ?? ''), (array)($a['filters'] ?? []));
                 return [$data['result'], $data['card'], false];
 
-            case 'draft_purchase_order':
-                $draft = Drafts::purchase($a, $cid);
-                $token = self::mint('create_purchase_order', $draft['fields'], $cid);
-                $card = ['type' => 'po_form', 'token' => $token, 'fields' => $draft['fields'], 'labels' => $draft['labels'], 'missing' => $draft['missing'],
-                         'source' => $draft['source'], 'options' => $draft['options']];
-                return [['draft' => $draft['labels'], 'missing' => $draft['missing'],
-                    'new_party' => $draft['fields']['new_party'] ?? null], $card, true];
-
-            case 'draft_lorry_arrival':
-                $ref = V::int($a, 'ref_no', false);
-                if ($ref === null) {
-                    $vendor = V::str($a, 'vendor', true, 120);
-                    $deals = DB::all("SELECT p.ref_no, l.name AS party, i.name AS item
-                        FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id
-                        JOIN stock_items i ON i.id = p.item_id
-                        WHERE p.status = 'open' AND strpos(lower(l.name), lower(?)) > 0
-                        ORDER BY p.order_date, p.ref_no LIMIT 20", [$vendor]);
-                    return [['matching_deals' => $deals, 'missing' => ['Purchase Ref']], null, false];
-                }
-                $deal = DB::one("SELECT p.id, l.name AS party FROM purchase_orders p
-                    JOIN ledgers l ON l.id = p.party_ledger_id WHERE p.ref_no = ? AND p.status = 'open'", [$ref])
-                    ?? throw new HttpError('Choose an open purchase Ref for this arrival.', 404);
-                $vehicle = V::vehicle(V::str($a, 'vehicle_no', true));
-                $proforma = V::str($a, 'proforma_no', true, 120);
-                $weight = round(V::num($a, 'theni_net_kg', true, 0.001), 3);
-                $token = self::mint('record_lorry_arrival', ['po_id' => (int)$deal['id'], 'vehicle_no' => $vehicle,
-                    'proforma_no' => $proforma, 'theni_net_kg' => $weight], $cid);
-                $lines = [['Purchase Ref', (string)$ref], ['Vendor', $deal['party']], ['Proforma', $proforma],
-                    ['Lorry', $vehicle], ['Received', "$weight kg"]];
-                return [['prepared' => true, 'arrival' => $lines], ['type' => 'confirm', 'token' => $token,
-                    'title' => 'Record lorry arrival', 'lines' => $lines, 'button' => 'Record arrival'], true];
-
-            case 'draft_vendor':
-                $vendor = self::vendorFields($a);
-                self::checkVendorDuplicate($vendor);
-                $token = self::mint('create_vendor', $vendor, $cid);
-                $lines = [['Ledger', $vendor['name']], ['Group', $vendor['group']],
-                    ['GST registration', $a['gst_status'] === 'registered' ? 'Registered' : 'Unregistered']];
-                foreach (['gstin' => 'GSTIN', 'pan' => 'PAN', 'phone' => 'Phone', 'email' => 'Email'] as $key => $label) {
-                    if ($vendor[$key] !== null) $lines[] = [$label, $vendor[$key]];
-                }
-                return [['prepared' => true, 'vendor' => $vendor['name']], ['type' => 'confirm', 'token' => $token,
-                    'title' => 'Create vendor', 'lines' => $lines, 'button' => 'Create vendor'], true];
-
             case 'find_lorry':
                 $v = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string)($a['vehicle_no'] ?? '')));
                 $id = DB::value('SELECT id FROM loads WHERE vehicle_no = ? ORDER BY id DESC LIMIT 1', [$v]);
                 if (!$id) return [['found' => false, 'vehicle_no' => $v], ['type' => 'notice', 'text' => "No lorry $v on any open deal yet. Forward its documents and I'll match it to the right order."], false];
                 $l = Loads::get((int)$id);
-                return [['load_id' => $l['id'], 'ref_no' => $l['ref_no'], 'party' => $l['party'], 'status' => $l['status'], 'checks' => array_map(fn($c) => [$c['check_key'], $c['result'], $c['found']], $l['checks']),
-                         'open_exceptions' => array_values(array_filter($l['exceptions'], fn($e) => $e['status'] === 'open'))],
+                $evidence = $l['evidence'] ?? null;
+                return [['load_id' => $l['id'], 'ref_no' => $l['ref_no'], 'party' => $l['party'], 'status' => $l['status'],
+                    'checks' => array_map(fn($c) => [$c['check_key'], $c['result'], $c['found']], $l['checks']),
+                    'evidence' => $evidence ? ['stage' => $evidence['stage'], 'counts' => $evidence['counts'], 'quality_recorded' => $evidence['quality_recorded'],
+                        'items' => array_map(fn($item) => array_intersect_key($item, array_flip(['kind','label','status','issues','can_waive'])), $evidence['items'])] : null,
+                    'open_exceptions' => array_values(array_filter($l['exceptions'], fn($e) => in_array($e['status'], ['open','deferred'], true)))],
                         ['type' => 'lorry', 'load' => self::lorryCard($l)], false];
-
-            case 'post_lorry':
-                $l = Loads::get((int)($a['load_id'] ?? 0));
-                $token = self::mint('post_lorry', ['load_id' => (int)$l['id']], $cid);
-                return [['prepared' => true], ['type' => 'confirm', 'token' => $token, 'title' => "Post lorry {$l['vehicle_no']} - Ref {$l['ref_no']}",
-                    'lines' => [['Bill', $l['bill_no']], ['Amount', Fmt::inr((float)$l['bill_amount'], 2)], ['Received at Theni', number_format((float)$l['theni_net_kg']) . ' kg']],
-                    'button' => 'Post to books'], true];
-
-            case 'decide_exception':
-                $ex = DB::one('SELECT * FROM exceptions WHERE id = ?', [(int)($a['exception_id'] ?? 0)]) ?? throw new HttpError('That item is not open any more', 404);
-                $token = self::mint('decide_exception', ['exception_id' => (int)$ex['id'], 'decision' => $a['decision'], 'amount' => $a['amount'] ?? null, 'note' => $a['note'] ?? null], $cid);
-                return [['prepared' => true], ['type' => 'confirm', 'token' => $token, 'title' => ucfirst((string)$a['decision']) . ' - ' . str_replace('_', ' ', $ex['kind']),
-                    'lines' => array_filter([['Amount', isset($a['amount']) ? Fmt::inr((float)$a['amount'], 2) : ($ex['amount'] ? Fmt::inr((float)$ex['amount'], 2) : null)]], fn($l) => $l[1]),
-                    'button' => 'Confirm'], true];
 
             case 'start_milling':
                 $item = DB::one("SELECT id, name FROM stock_items WHERE kind = 'raw' AND (? = '' OR name ILIKE '%' || ? || '%') ORDER BY id LIMIT 1", [(string)($a['item'] ?? ''), (string)($a['item'] ?? '')]);
@@ -276,12 +270,35 @@ TXT;
         throw new HttpError("Unknown tool $name");
     }
 
+    private static function preparePurchaseAction(string $name, array $a, int $cid): array
+    {
+        if ($name === 'post_lorry') {
+            $load = Loads::get(V::int($a, 'load_id'));
+            if (!$load['can_post']) return [['missing' => $load['posting_blocks'] ?: ['Complete the lorry checks']], ['type' => 'lorry', 'load' => self::lorryCard($load)], false];
+            return PurchaseAssistant::card($name, ['load_id' => (int)$load['id']], $cid, "Post lorry {$load['vehicle_no']} · Ref {$load['ref_no']}",
+                [['Bill', $load['bill_no']], ['Amount', Fmt::inr((float)$load['bill_amount'], 2)],
+                    ['Received at Theni', number_format((float)$load['theni_net_kg']) . ' kg']], 'Post to books');
+        }
+        if ($name !== 'decide_exception') return PurchaseAssistant::propose($name, $a, $cid);
+        $ex = DB::one("SELECT id, kind, amount FROM exceptions WHERE id = ? AND status IN ('open','deferred')",
+            [V::int($a, 'exception_id')]) ?? throw new HttpError('That claim is no longer open.', 404);
+        $decision = V::oneOf($a, 'decision', ['yes','no','alter']) ?? throw new HttpError('Choose recover, waive or change the amount.', 422);
+        $amount = $decision === 'alter' ? V::num($a, 'amount', true, 0) : $ex['amount'];
+        if ($decision === 'yes' && $amount === null) return [['missing' => ['Agreed recovery amount']], null, false];
+        $label = match ($decision) { 'yes' => 'Recover', 'no' => 'Waive', 'alter' => 'Change recovery for' };
+        $lines = [['Claim', str_replace('_', ' ', $ex['kind'])]];
+        if ($amount !== null && $decision !== 'no') $lines[] = ['Recovery', Fmt::inr((float)$amount, 2)];
+        return PurchaseAssistant::card($name, ['exception_id' => (int)$ex['id'], 'decision' => $decision,
+            'amount' => $amount, 'note' => V::str($a, 'note', false)], $cid, "$label claim", $lines);
+    }
+
     public static function lorryCard(array $l): array
     {
         return ['id' => $l['id'], 'ref_no' => $l['ref_no'], 'load_no' => $l['load_no'], 'vehicle_no' => $l['vehicle_no'], 'party' => $l['party'], 'status' => $l['status'],
             'documents' => array_map(fn($d) => ['id' => $d['id'], 'type' => $d['doc_type'], 'status' => $d['status']], $l['documents']),
             'checks' => $l['checks'], 'exceptions' => array_values(array_filter($l['exceptions'], fn($e) => $e['status'] === 'open')),
-            'origin_kg' => $l['origin_net_kg'], 'theni_kg' => $l['theni_net_kg'], 'short_kg' => $l['shortage_kg']]
+            'origin_kg' => $l['origin_net_kg'], 'theni_kg' => $l['theni_net_kg'], 'short_kg' => $l['shortage_kg'],
+            'can_post' => $l['can_post'] ?? false]
             + array_intersect_key($l, ['bill_amount' => true]);
     }
 
@@ -290,8 +307,17 @@ TXT;
         return match ($tool) {
             'read_data' => 'Read ' . str_replace('_', ' ', (string)($a['dataset'] ?? 'data')),
             'draft_purchase_order' => 'Drafted a purchase deal',
-            'draft_vendor' => 'Prepared a vendor ledger',
+            'draft_vendor' => 'Checked supplier master details',
+            'draft_purchase_revision' => 'Reviewed a purchase change',
             'draft_lorry_arrival' => 'Checked lorry arrival details',
+            'purchase_step' => 'Checked rules for this purchase step',
+            'draft_purchase_payment' => 'Reviewed supplier payment details',
+            'draft_purchase_plan' => 'Prepared material plan',
+            'draft_arrival_quality' => 'Prepared arrival quality review',
+            'draft_supplier_claim_email' => 'Prepared supplier claim email',
+            'draft_purchase_rule' => 'Prepared purchase rule',
+            'draft_evidence_waiver' => 'Reviewed missing evidence',
+            'draft_attach_lorry_documents' => 'Prepared to link lorry documents',
             'find_lorry' => 'Opened lorry ' . ($a['vehicle_no'] ?? ''),
             'post_lorry' => 'Prepared posting',
             'decide_exception' => 'Prepared your decision',
@@ -305,8 +331,8 @@ TXT;
         'create_vendor' => ['manager', 'accountant'],
         'record_lorry_arrival' => ['manager', 'accountant', 'mill', 'store'],
         'create_purchase_order' => ['manager', 'accountant'],
-        'post_lorry' => ['manager', 'accountant'],
-        'decide_exception' => ['manager', 'accountant'],
+        'revise_purchase_order' => ['manager', 'accountant'],
+        ...PurchaseAssistant::ACTIONS,
         'start_milling' => ['manager', 'mill'],
     ];
     /** Fields a card's edit may never change: they say which record the card is about. */
@@ -315,36 +341,6 @@ TXT;
     private static function allowed(string $action): bool
     {
         return isset(self::ACTION_ROLES[$action]) && Auth::is(...self::ACTION_ROLES[$action]);
-    }
-
-    private static function vendorFields(array $a): array
-    {
-        $place = V::str($a, 'place', true, 120);
-        $party = V::str($a, 'name', true, 120);
-        if (str_contains($place, ' - ') || mb_strlen("$place - $party") > 120) {
-            throw new HttpError('Enter a town and business name that fit the supplier ledger.', 422);
-        }
-        $status = V::oneOf($a, 'gst_status', ['registered', 'unregistered']);
-        if (!$status) throw new HttpError('Ask if the vendor is registered for GST.', 422);
-        $gstin = V::str($a, 'gstin', $status === 'registered', 15);
-        $pan = V::str($a, 'pan', false, 10);
-        $email = V::str($a, 'email', false, 254);
-        if ($gstin && ($status !== 'registered' || !preg_match('/^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/iD', $gstin))) {
-            throw new HttpError('Check the vendor’s GST registration and 15-character GSTIN.', 422);
-        }
-        if ($pan && !preg_match('/^[A-Z]{5}\d{4}[A-Z]$/iD', $pan)) throw new HttpError('Check the vendor’s PAN.', 422);
-        if ($email && !filter_var($email, FILTER_VALIDATE_EMAIL)) throw new HttpError('Check the vendor’s email address.', 422);
-        return ['name' => "$place - $party", 'group' => 'Sundry Creditors',
-            'gstin' => $gstin ? strtoupper($gstin) : null, 'pan' => $pan ? strtoupper($pan) : null,
-            'phone' => V::str($a, 'phone', false, 20), 'email' => $email];
-    }
-
-    private static function checkVendorDuplicate(array $vendor): void
-    {
-        if (DB::value('SELECT id FROM ledgers WHERE lower(name) = lower(?) OR upper(gstin) = ? LIMIT 1',
-            [$vendor['name'], $vendor['gstin']])) {
-            throw new HttpError('A ledger with this name or GSTIN already exists. Use the existing ledger.', 409);
-        }
     }
 
     public static function mint(string $action, array $payload, ?int $cid, string $risk = 'normal'): string
@@ -360,43 +356,19 @@ TXT;
     public static function execute(string $token, array $edits = []): array
     {
         $t = DB::one('SELECT * FROM ai_confirm_tokens WHERE token = ?', [$token]) ?? throw new HttpError('This card has expired. Ask again.', 410);
+        if (isset(PurchaseConversation::PHRASES[$t['action']])) {
+            return self::executePurchase($token, $t, ($edits['decline'] ?? false) === true);
+        }
         if ((int)$t['user_id'] !== Auth::id()) throw new HttpError('This card belongs to another user', 403);
         if ($t['used_at']) throw new HttpError('Already done', 409);
         if (strtotime($t['expires_at']) < time()) throw new HttpError('This card has expired. Ask again.', 410);
         if (!self::allowed((string)$t['action'])) throw new HttpError('Your role cannot do this. Ask the owner or the accountant.', 403);
         $payload = json_decode($t['payload'], true);
-        if (!in_array($t['action'], ['create_vendor', 'record_lorry_arrival'], true)) $payload = array_merge($payload, array_diff_key($edits, array_flip(self::LOCKED)));
+        $payload = array_merge($payload, array_diff_key($edits, array_flip(self::LOCKED)));
         $claimed = DB::exec('UPDATE ai_confirm_tokens SET used_at = now() WHERE token = ? AND used_at IS NULL', [$token]);
         if (!$claimed) throw new HttpError('Already done', 409);
         try {
             $result = match ($t['action']) {
-                'create_vendor' => DB::tx(function () use ($payload) {
-                    DB::value("SELECT pg_advisory_xact_lock(hashtext('agent_create_vendor'))");
-                    self::checkVendorDuplicate($payload);
-                    $vendor = Ledgers::create($payload, 'agent');
-                    return ['text' => "Vendor saved: {$vendor['name']}.", 'vendor_id' => (int)$vendor['id']];
-                }),
-                'create_purchase_order' => (function () use ($payload) {
-                    $missing = Purchase::missing($payload);
-                    if ($missing) throw new HttpError('Still missing: ' . implode(', ', $missing), 422);
-                    $po = Purchase::create($payload, $payload['source'] ?? 'agent', 'agent');
-                    return ['text' => "Saved - Ref {$po['ref_no']}. Your permanent checklist is now attached to this deal.", 'po' => $po,
-                            'card' => ['type' => 'checklist', 'title' => "Checklist - Ref {$po['ref_no']} - {$po['party']}", 'items' => $po['checklist'], 'link' => "/purchase/deals/{$po['id']}"]];
-                })(),
-                'record_lorry_arrival' => (function () use ($payload) {
-                    $load = Loads::recordArrival($payload);
-                    return ['text' => "Arrival recorded for {$load['vehicle_no']} on Ref {$load['ref_no']}. Upload the lorry documents for cross-checking.",
-                        'card' => ['type' => 'lorry', 'load' => self::lorryCard($load)]];
-                })(),
-                'post_lorry' => (function () use ($payload) {
-                    $r = Loads::post((int)$payload['load_id'], 'agent');
-                    return ['text' => "Posted. Purchase voucher saved" . ($r['tds'] ? ', TDS ' . Fmt::inr($r['tds']['tds'], 0) . ' journal added' : '') . '.', 'load' => self::lorryCard($r)];
-                })(),
-                'decide_exception' => (function () use ($payload) {
-                    $alter = $payload['decision'] === 'alter' ? ['amount' => $payload['amount']] : null;
-                    $e = Loads::decide((int)$payload['exception_id'], (string)$payload['decision'], $alter, $payload['note'] ?? null);
-                    return ['text' => 'Saved: ' . $e['status'] . ($e['amount'] ? ' - ' . Fmt::inr((float)$e['amount'], 2) : '') . '.'];
-                })(),
                 'start_milling' => (function () use ($payload) {
                     $b = Stock::startMilling($payload, 'agent');
                     return ['text' => "Batch {$b['batch_no']} started - " . number_format((float)$b['input_kg']) . ' kg issued. Expected output in 2-3 days.'];
@@ -417,6 +389,50 @@ TXT;
         }
         Audit::log('agent_execute', $t['action'], null, null, $payload, 'agent');
         return $result;
+    }
+
+    private static function executePurchase(string $token, array $first, bool $decline): array
+    {
+        if ((int)$first['user_id'] !== Auth::id()) throw new HttpError('This card belongs to another user', 403);
+        if (!self::allowed($first['action'])) throw new HttpError('Your role cannot do this. Ask the owner or the accountant.', 403);
+        try {
+            return DB::tx(function () use ($token, $first, $decline) {
+                $cid = (int)$first['conversation_id'];
+                PurchaseConversation::lock($cid);
+                $t = DB::one('SELECT *, expires_at <= clock_timestamp() AS expired FROM ai_confirm_tokens WHERE token = ? FOR UPDATE', [$token]);
+                if (!$t || $t['expired']) throw new HttpError('This card has expired. Ask again.', 410);
+                if ($t['used_at']) {
+                    $result = json_decode($t['result'] ?? 'null', true);
+                    if ($result && (bool)($result['declined'] ?? false) === $decline) return $result;
+                    throw new HttpError('This card has already been decided.', 409);
+                }
+                $state = PurchaseConversation::state($cid);
+                $tool = array_search($t['action'], PurchaseConversation::ACTIONS, true);
+                if (($state['active'] ?? null) !== $tool || ($state[$tool]['token'] ?? null) !== $token) {
+                    throw new HttpError('Review the latest draft before confirming.', 409);
+                }
+                $payload = json_decode($t['payload'], true, flags: JSON_THROW_ON_ERROR);
+                if ($decline) $result = ['text' => 'Declined. You can ask to change the draft.', 'declined' => true];
+                elseif (isset(PurchaseAssistant::ACTIONS[$t['action']])) $result = PurchaseAssistant::execute($t['action'], $payload);
+                else $result = PurchaseConversation::apply($t['action'], $payload);
+                PurchaseConversation::resolved($cid, $state, $tool, $result, $decline);
+                if (!$decline && $tool === 'draft_vendor' && (PurchaseConversation::state($cid)['active'] ?? null) === 'draft_purchase_order') {
+                    [, $next] = self::runTool('draft_purchase_order', [], $cid);
+                    $result['card'] = $next;
+                    $result['resume_purchase'] = true;
+                }
+                DB::exec('UPDATE ai_confirm_tokens SET used_at = now(), result = ? WHERE token = ?',
+                    [json_encode($result, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE), $token]);
+                $masker = new Masker($cid);
+                DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'assistant', 'content' => $result['text'],
+                    'masked_content' => $masker->mask($result['text']), 'cards' => isset($result['card']) ? [$result['card']] : null]);
+                Audit::log($decline ? 'agent_decline' : 'agent_execute', $t['action'], null, null, null, 'agent');
+                return $result;
+            });
+        } catch (\PDOException $e) {
+            if ($message = DB::friendly($e)) throw new HttpError($message, 422);
+            throw $e;
+        }
     }
 
     private static function history(int $cid, int $after): array

@@ -13,8 +13,8 @@ use App\Core\V;
 /** A deal's settlement proposal and its connection to the posted books. */
 final class Settlement
 {
-    private const FACTS = ['bill', 'tds', 'advance_adjust', 'payment', 'receipt'];
-    private const TRANSFERS = ['advance_adjust', 'payment', 'receipt'];
+    private const FACTS = ['bill', 'tds', 'advance_adjust', 'payment', 'receipt', 'payment_discount'];
+    private const TRANSFERS = ['advance_adjust', 'payment', 'receipt', 'payment_discount'];
 
     public static function get(int $poId): ?array
     {
@@ -135,6 +135,9 @@ final class Settlement
             $chart = self::current((int)$po['id']);
             return ['id' => $po['id'], 'ref_no' => $po['ref_no'], 'date' => $po['order_date'], 'item' => $po['item'],
                 'qty_kg' => $po['qty_kg'], 'balance' => $values['balance_payable'],
+                'cash_discount_mode' => $po['cash_discount_mode'],
+                'cash_cutting_rate' => $po['payment_terms'] === 'credit' ? 0.0 : (float)$po['cd_percent'],
+                'advance_available' => self::advanceAvailable($po, $values),
                 'settlement_approved' => $chart && $chart['status'] === 'approved' && self::isCurrent($chart, $sources)];
         }, $deals);
     }
@@ -156,6 +159,7 @@ final class Settlement
             $net = [];
             foreach ($entries as [$ledger, $amount]) $net[$ledger] = ($net[$ledger] ?? 0) + round($amount, 2);
             $override = null;
+            $discount = null;
             if ($poId) {
                 $po = self::deal($poId, true);
                 self::assertOpen($po);
@@ -169,17 +173,35 @@ final class Settlement
                     if ((int)$supplier !== $party) throw new HttpError('Enter a separate voucher for each supplier when linking a deal.', 422);
                 }
                 $voucher['party_ledger_id'] = $party;
+                $values = self::bookValues($po);
+                if ($payment) {
+                    $discount = PurchaseDiscounts::preview($po, $values, $amount, $in);
+                    if ($discount['ask']) throw new HttpError('Confirm whether this immediate payment gets cash cutting.', 422);
+                    $expected = self::money($in, 'expected_cash_cutting', false);
+                    if ($expected !== null && $expected !== $discount['amount']) {
+                        throw new HttpError('The cash cutting changed after review. Confirm the payment again.', 409);
+                    }
+                    if ($discount['amount'] > 0 && round($discount['basis'] - $amount - $discount['amount'], 2) > 0) {
+                        throw new HttpError('The cash cutting basis exceeds the agreed amount being paid immediately.', 422);
+                    }
+                }
                 if ($kind === 'final') {
                     $chart = self::current($poId);
                     if (!$chart || $chart['status'] !== 'approved') throw new HttpError('Ask the owner to approve the settlement before posting a final payment.', 409);
                     $live = self::sources($po);
                     if (!self::isCurrent($chart, $live)) throw new HttpError('The books changed after approval. Ask the owner to cancel the approval and approve a fresh settlement.', 409);
-                    $balance = self::bookValues($po, $live)['balance_payable'];
-                    if ($amount > max(0, $balance)) {
-                        $reason = V::str($in, 'override_reason', false);
-                        if (!Auth::is('owner') || !$reason) throw new HttpError('This payment exceeds the balance to pay. Reduce the amount or ask the owner to enter an override reason.', 422);
-                        $override = ['reason' => $reason, 'amount' => $amount, 'balance_to_pay' => $balance];
+                    $balance = max(0, $values['balance_payable']);
+                } elseif ($payment && $kind === 'advance') {
+                    $balance = self::advanceAvailable($po, $values);
+                }
+                $applied = round($amount + ($discount['amount'] ?? 0), 2);
+                if (isset($balance) && $applied > $balance) {
+                    $reason = V::str($in, 'override_reason', false);
+                    if (!Auth::is('owner') || !$reason) {
+                        $limit = $kind === 'final' ? 'balance to pay' : 'remaining value of the order';
+                        throw new HttpError("This payment exceeds the $limit. Reduce the amount or ask the owner to enter an override reason.", 422);
                     }
+                    $override = ['reason' => $reason, 'amount' => $applied, 'balance_to_pay' => $balance, 'kind' => $kind];
                 }
             } elseif ($payment && $kind !== 'on_account') {
                 foreach (self::supplierLedgers($net, true) as $supplier) {
@@ -191,11 +213,38 @@ final class Settlement
             $final = array_replace($voucher, ['po_id' => $poId, 'payment_kind' => $kind ?? 'on_account']);
             // Freight ledgers on a payment go through the same once-per-lorry guard as lorry posting.
             $vid = $moves ? Books::post($final, $entries, $moves) : Books::postManual($final, $entries, (array)($in['freight'] ?? []));
+            if ($discount !== null) {
+                $bill = null;
+                foreach ($entries as $entry) if ((int)$entry[0] === $party && ($entry[2] ?? null) === 'agst') $bill = $entry[3] ?? null;
+                PurchaseDiscounts::record($vid, $po, $voucher['date'], $discount, $bill);
+            }
             if ($poId) DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$poId]);
-            if ($override) Audit::log('final_payment_override', 'voucher', $vid, ['po_id' => $poId, 'balance_to_pay' => $override['balance_to_pay']],
+            if ($override) Audit::log($override['kind'] . '_payment_override', 'voucher', $vid, ['po_id' => $poId, 'balance_to_pay' => $override['balance_to_pay']],
                 ['amount' => $override['amount']], 'screen', $override['reason']);
             return $vid;
         });
+    }
+
+    public static function paymentReview(int $poId, array $in): array
+    {
+        $po = self::deal($poId);
+        self::assertOpen($po);
+        $paid = self::money($in, 'amount');
+        $day = V::date($in, 'date', false) ?? date('Y-m-d');
+        $kind = V::oneOf($in, 'payment_kind', ['advance','final']);
+        $values = self::bookValues($po);
+        $cd = PurchaseDiscounts::preview($po, $values, $paid, $in);
+        $tax = PurchaseTax::position((int)$po['party_ledger_id'], $day);
+        unset($tax['pan'], $tax['supplier_key']);
+        return ['cash_discount' => $cd, 'purchase_tds' => $tax, 'cash_discount_mode' => $po['cash_discount_mode'],
+            'balance' => $values['balance_payable'], 'available' => $kind === 'final'
+                ? max(0, $values['balance_payable']) : self::advanceAvailable($po, $values)];
+    }
+
+    private static function advanceAvailable(array $po, array $values): float
+    {
+        $value = (float)$po['qty_kg'] * (float)$po['rate_per_kg'];
+        return max(0.0, round(max($value, $values['billed']) - $values['paid'] - $values['cash_discount'] - $values['tds'], 2));
     }
 
     public static function bookValues(array $po, ?array $sources = null): array
@@ -204,6 +253,7 @@ final class Settlement
         $totals = self::totals($sources);
         $recovered = 0.0;
         $freight = 0.0;
+        $freightPending = 0.0;
         $discount = 0.0;
         $discountStatus = 'pending';
         $bookedClaims = [];
@@ -212,20 +262,32 @@ final class Settlement
                 $recovered += $line['booked'];
                 if ($line['voucher_id']) $bookedClaims[$line['voucher_id']] = true;
             }
-            if ($line['kind'] === 'lorry_freight') $freight += $line['booked'];
+            if ($line['kind'] === 'lorry_freight') {
+                $freight += $line['booked'];
+                $freightPending += max(0, $line['source_amount'] - $line['booked']);
+            }
+            if ($line['kind'] === 'payment_discount') {
+                $discount += $line['booked'];
+                $discountStatus = 'booked';
+            }
         }
         $chart = self::current((int)$po['id']);
         if ($chart && $chart['status'] === 'approved') {
-            if (self::isCurrent($chart, $sources)) $discountStatus = 'waived';
+            $current = self::isCurrent($chart, $sources);
+            if ($current && !$discount && $po['cash_discount_mode'] === 'deal') $discountStatus = 'waived';
             foreach (self::lines((int)$chart['id']) as $line) {
+                if ($current && $line['kind'] === 'lorry_freight' && !$line['applied']) {
+                    $freightPending -= max(0, (float)$line['source_amount'] - (float)($line['booked'] ?? 0));
+                }
                 if (!$line['approval_voucher_id']) continue;
                 $amount = self::voucherAmount((int)$line['approval_voucher_id'], (int)$po['party_ledger_id']);
                 if ($amount === null) continue;
                 if ($line['kind'] === 'cash_discount') {
-                    $discount = $amount;
+                    $discount += $amount;
                     $discountStatus = 'booked';
                 } elseif ($line['kind'] === 'lorry_freight') {
                     $freight += $amount;
+                    $freightPending -= $amount;
                 } elseif (!isset($bookedClaims[$line['approval_voucher_id']])) {
                     $recovered += $amount;
                 }
@@ -233,7 +295,9 @@ final class Settlement
         }
         return ['billed' => $totals['billed'], 'tds' => $totals['tds'], 'paid' => $totals['paid'],
             'freight_recovered' => round($freight, 2), 'debit_notes' => round($recovered, 2), 'cash_discount' => $discount,
-            'cash_discount_expected' => round($totals['billed'] * (float)$po['cd_percent'] / 100, 2),
+            'freight_pending' => round(max(0, $freightPending), 2),
+            'cash_discount_expected' => $po['cash_discount_mode'] !== 'off' && $po['payment_terms'] !== 'credit'
+                ? round($totals['billed'] * (float)$po['cd_percent'] / 100, 2) : 0.0,
             'cash_discount_status' => $discountStatus,
             'balance_payable' => round($totals['billed'] - $totals['tds'] - $totals['paid'] - $freight - $recovered - $discount, 2)];
     }
@@ -263,8 +327,14 @@ final class Settlement
             $out[] = self::source($kind, $label, ($v['supplier_inv_no'] ?: $v['voucher_no']) . ' · ' . $v['voucher_date'], $amount, ['voucher_id' => $vid], $vid);
         }
         $percent = (float)$po['cd_percent'];
-        if ($percent > 0 && $billed > 0) $out[] = self::source('cash_discount', 'Cash discount',
+        if ($po['cash_discount_mode'] === 'deal' && $po['payment_terms'] !== 'credit' && $percent > 0 && $billed > 0) $out[] = self::source('cash_discount', 'Cash cutting',
             "$percent % of " . Fmt::inr($billed, $billed === floor($billed) ? 0 : 2), round($billed * $percent / 100, 2), ['po_id' => $id]);
+        foreach (DB::all("SELECT d.amount, d.discount_voucher_id, p.voucher_no FROM purchase_payment_discounts d
+            JOIN vouchers p ON p.id = d.payment_voucher_id AND p.status = 'active'
+            JOIN vouchers j ON j.id = d.discount_voucher_id AND j.status = 'active' WHERE p.po_id = ? ORDER BY p.id", [$id]) as $d) {
+            $out[] = self::source('payment_discount', 'Cash cutting on immediate payment', 'Payment ' . $d['voucher_no'],
+                (float)$d['amount'], ['voucher_id' => (int)$d['discount_voucher_id']], (int)$d['discount_voucher_id'], (float)$d['amount']);
+        }
         foreach (DB::all("SELECT e.*, ld.vehicle_no, ld.bill_no, ld.shortage_kg,
                 (SELECT SUM(ve.amount) FROM vouchers v JOIN voucher_entries ve ON ve.voucher_id = v.id AND ve.ledger_id = ?
                   WHERE v.id = e.voucher_id AND v.status = 'active') AS booked

@@ -1,16 +1,14 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Check, X, AlertTriangle, FileText, ArrowUpRight, CircleDashed, Pencil, Info } from 'lucide-react'
+import { Check, X, AlertTriangle, FileText, ArrowUpRight, CircleDashed, Info } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { BusyLabel } from '@/components/ui/loader'
 import { cn } from '@/lib/utils'
-import { NativeSelect as Choice } from '@/components/shared/Field'
 import { inr, issue, kg, num, words } from '@/lib/format'
-import { api } from '@/lib/api'
 
 export type Card = { type: string; [k: string]: any }
 export type CardActions = {
-  /** Run a confirm token (po_form / confirm cards). */
+  /** Decide a confirmation card. */
   execute: (token: string, edits?: Record<string, unknown>) => Promise<void>
   /** Decide an exception straight from a needs-you or lorry card. */
   decide: (exceptionId: number, decision: 'yes' | 'no' | 'alter', amount?: number) => Promise<void>
@@ -103,7 +101,7 @@ function LorryCard({ c, act }: { c: Card; act: CardActions }) {
             ))}
           </div>
         )}
-        {l.status !== 'posted' && (
+        {l.can_post && (
           <div className="flex justify-end pt-1">
             <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => act.ask(`Post lorry ${l.vehicle_no} (load id ${l.id}) to books`)}>Post to books…</Button>
           </div>
@@ -209,81 +207,26 @@ function ChecklistCard({ c }: { c: Card }) {
   )
 }
 
-const PAY: Record<string, string> = { advance: 'Advance', against_lr: 'Against LR', cad: 'Cash against documents', credit: 'Credit' }
-
-/** "Madurai Sri Murugan Traders" -> "Madurai - Sri Murugan Traders" (Tally's Place - Party). */
-function tallyName(s: string) {
-  const t = s.trim()
-  if (t.includes(' - ')) return t
-  const [first, ...rest] = t.split(/\s+/)
-  return rest.length ? `${first} - ${rest.join(' ')}` : t
-}
-
-function NewParty({ name, onCreated }: { name: string; onCreated: (p: { id: number; name: string }) => void }) {
-  const [v, setV] = useState(tallyName(name))
-  const [busy, setBusy] = useState(false)
-  const [err, setErr] = useState<string | null>(null)
-  const create = async () => {
-    setBusy(true); setErr(null)
-    try {
-      const l = await api<any>('/masters/ledgers', { body: { name: v.trim(), group: 'Sundry Creditors' } })
-      onCreated({ id: l.id, name: l.name })
-    } catch (e: any) { setErr(e.message) } finally { setBusy(false) }
+function PurchaseQuestion({ c, act }: { c: Card; act: CardActions }) {
+  const [answer, setAnswer] = useState('')
+  const submit = (value: string) => {
+    act.ask(`${c.reply_label ?? c.field}: ${value}`)
+    setAnswer('')
   }
   return (
-    <div className="col-span-2 space-y-1 rounded-lg border border-dashed border-primary/40 bg-secondary/40 p-2">
-      <div className="text-[11px] text-muted-foreground">New party heard. Create its ledger under Sundry Creditors:</div>
-      <div className="flex gap-1">
-        <input className="h-8 w-full rounded-md border bg-field px-2 text-[13px]" value={v} onChange={(e) => setV(e.target.value)} />
-        <Button size="sm" className="h-8 shrink-0 text-xs" onClick={create} disabled={busy || !v.trim()}><BusyLabel busy={busy}>Create</BusyLabel></Button>
+    <div className={cn(shell, 'space-y-2 px-3 py-2 text-[13px]')}>
+      <p>{c.text}</p>
+      {c.link && <OpenLink to={c.link} label="Open lorry" />}
+      <div className="flex flex-wrap gap-1.5">
+        {(c.choices ?? []).map((choice: string) => <Button key={choice} size="sm" variant="outline" onClick={() => submit(choice)}>{choice}</Button>)}
+        {c.skip && <Button size="sm" variant="ghost" onClick={() => submit('skip')}>Skip</Button>}
       </div>
-      {err && <div className="text-[11px] text-destructive">{err}</div>}
-    </div>
-  )
-}
-
-function PoFormCard({ c, act }: { c: Card; act: CardActions }) {
-  const [opts, setOpts] = useState<any>(c.options ?? {})
-  const [f, setF] = useState<Record<string, any>>({ rate_unit: 'kg', ...c.fields })
-  const [busy, setBusy] = useState(false)
-  const [done, setDone] = useState(false)
-  const [err, setErr] = useState<string | null>(null)
-  const set = (k: string, v: any) => setF((p) => ({ ...p, [k]: v }))
-  const missing = ['party_ledger_id', 'item_id', 'qty_kg', 'rate_input', 'payment_terms', 'delivery_place'].filter((k) => f[k] === undefined || f[k] === null || f[k] === '')
-  const save = async () => {
-    setBusy(true); setErr(null)
-    try { await act.execute(c.token, f); setDone(true) } catch (e: any) { setErr(e.message) } finally { setBusy(false) }
-  }
-  const field = 'h-8 w-full rounded-md border bg-field px-2 text-[13px] focus:outline-none focus:ring-2 focus:ring-ring'
-  const lab = 'text-[11px] font-medium text-muted-foreground'
-  return (
-    <div className={shell}>
-      <div className={head}><span className="inline-flex items-center gap-1.5"><Pencil className="h-3.5 w-3.5" />Purchase deal · draft{c.source ? ` from ${c.source}` : ''}</span></div>
-      <div className="grid grid-cols-2 gap-2 px-3 py-2">
-        <label className="col-span-2 space-y-0.5"><span className={lab}>Party</span>
-          <Choice className="h-9 text-[13px]" value={f.party_ledger_id ?? ''} onChange={(v) => set('party_ledger_id', v ? Number(v) : null)} disabled={done} placeholder="Choose party…" options={(opts.parties ?? []).map((p: any) => ({ value: p.id, label: p.name }))} /></label>
-        {c.fields?.new_party && !f.party_ledger_id && !done && (
-          <NewParty name={c.fields.new_party} onCreated={(p) => { setOpts((o: any) => ({ ...o, parties: [...(o.parties ?? []), p] })); set('party_ledger_id', p.id) }} />
-        )}
-        <label className="col-span-2 space-y-0.5"><span className={lab}>Commodity</span>
-          <Choice className="h-9 text-[13px]" value={f.item_id ?? ''} onChange={(v) => set('item_id', v ? Number(v) : null)} disabled={done} placeholder="Choose item…" options={(opts.items ?? []).map((p: any) => ({ value: p.id, label: p.name }))} /></label>
-        <label className="space-y-0.5"><span className={lab}>Quantity (kg)</span><input className={field} inputMode="decimal" value={f.qty_kg ?? ''} onChange={(e) => set('qty_kg', e.target.value)} disabled={done} /></label>
-        <label className="space-y-0.5"><span className={lab}>Rate</span>
-          <span className="flex gap-1"><input className={field} inputMode="decimal" value={f.rate_input ?? ''} onChange={(e) => set('rate_input', e.target.value)} disabled={done} />
-            <Choice className="h-9 w-24 text-[13px]" value={f.rate_unit} onChange={(v) => set('rate_unit', v)} disabled={done} options={[{ value: 'kg', label: '/kg' }, { value: 'qtl', label: '/Qtl' }, { value: 'mt', label: '/MT' }]} /></span></label>
-        <label className="space-y-0.5"><span className={lab}>Payment</span>
-          <Choice className="h-9 text-[13px]" value={f.payment_terms ?? ''} onChange={(v) => set('payment_terms', v)} disabled={done} placeholder="Choose…" options={(opts.payment_terms ?? Object.keys(PAY)).map((p: string) => ({ value: p, label: PAY[p] ?? p }))} /></label>
-        <label className="space-y-0.5"><span className={lab}>Delivery</span>
-          <Choice className="h-9 text-[13px]" value={f.delivery_place ?? ''} onChange={(v) => set('delivery_place', v)} disabled={done} placeholder="Choose…" options={[{ value: 'theni', label: 'Theni delivery' }, { value: 'spot', label: 'Spot (we pay freight)' }]} /></label>
-        <label className="space-y-0.5"><span className={lab}>Cash discount %</span><input className={field} inputMode="decimal" value={f.cd_percent ?? ''} onChange={(e) => set('cd_percent', e.target.value)} disabled={done} /></label>
-        <label className="space-y-0.5"><span className={lab}>Broker</span>
-          <Choice className="h-9 text-[13px]" value={f.broker_ledger_id ?? ''} onChange={(v) => set('broker_ledger_id', v ? Number(v) : null)} disabled={done} placeholder="No broker" options={(opts.brokers ?? []).map((p: any) => ({ value: p.id, label: p.name }))} /></label>
-      </div>
-      {err && <div className="mx-3 mb-2 rounded-md bg-destructive/10 px-2 py-1.5 text-xs text-destructive">{err}</div>}
-      <div className="flex items-center justify-between gap-2 border-t px-3 py-2">
-        <span className="text-[11px] text-muted-foreground">{done ? 'Saved.' : missing.length ? `Still needed: ${missing.length}` : 'Ready to save'}</span>
-        {!done && <Button size="sm" className="h-8" disabled={busy || missing.length > 0} onClick={save}><BusyLabel busy={busy}>Save deal</BusyLabel></Button>}
-      </div>
+      {c.field && c.field !== 'evidence' && (
+        <form className="flex gap-1.5" onSubmit={(e) => { e.preventDefault(); if (answer.trim()) submit(answer.trim()) }}>
+          <input className="h-8 min-w-0 flex-1 rounded-md border bg-field px-2" value={answer} onChange={(e) => setAnswer(e.target.value)} aria-label={c.text} />
+          <Button size="sm" variant="outline" type="submit" disabled={!answer.trim()}>Send</Button>
+        </form>
+      )}
     </div>
   )
 }
@@ -292,9 +235,9 @@ function ConfirmCard({ c, act }: { c: Card; act: CardActions }) {
   const [busy, setBusy] = useState(false)
   const [state, setState] = useState<'open' | 'done' | 'cancelled'>('open')
   const [err, setErr] = useState<string | null>(null)
-  const go = async () => {
+  const go = async (decline = false) => {
     setBusy(true); setErr(null)
-    try { await act.execute(c.token); setState('done') } catch (e: any) { setErr(e.message) } finally { setBusy(false) }
+    try { await act.execute(c.token, decline ? { decline: true } : undefined); setState(decline ? 'cancelled' : 'done') } catch (e: any) { setErr(e.message) } finally { setBusy(false) }
   }
   return (
     <div className={cn(shell, 'border-primary/40')}>
@@ -305,8 +248,8 @@ function ConfirmCard({ c, act }: { c: Card; act: CardActions }) {
       {err && <div className="mx-3 mb-2 rounded-md bg-destructive/10 px-2 py-1.5 text-xs text-destructive">{err}</div>}
       <div className="flex justify-end gap-2 border-t px-3 py-2">
         {state === 'open' && <>
-          <Button size="sm" variant="ghost" className="h-8" onClick={() => setState('cancelled')} disabled={busy}>Cancel</Button>
-          <Button size="sm" className="h-8" onClick={go} disabled={busy}><BusyLabel busy={busy}>{c.button ?? 'Confirm'}</BusyLabel></Button>
+          <Button size="sm" variant="ghost" className="h-8" onClick={() => c.decline ? void go(true) : setState('cancelled')} disabled={busy}>{c.decline ? 'No' : 'Cancel'}</Button>
+          <Button size="sm" className="h-8" onClick={() => void go()} disabled={busy}><BusyLabel busy={busy}>{c.button ?? 'Confirm'}</BusyLabel></Button>
         </>}
         {state === 'done' && <span className="text-xs font-medium text-success">Done</span>}
         {state === 'cancelled' && <span className="text-xs text-muted-foreground">Cancelled</span>}
@@ -332,7 +275,8 @@ export function AgentCard({ card, act }: { card: Card; act: CardActions }) {
     case 'stock': return <StockCard c={card} />
     case 'deal': return <DealCard c={card} />
     case 'checklist': return <ChecklistCard c={card} />
-    case 'po_form': return <PoFormCard c={card} act={act} />
+    case 'po_form': return <NoticeCard c={{ type: 'notice', text: 'Ask to review this purchase again before saving it.' }} />
+    case 'purchase_question': return <PurchaseQuestion c={card} act={act} />
     case 'confirm': return <ConfirmCard c={card} act={act} />
     case 'notice': return <NoticeCard c={card} />
     default: return null

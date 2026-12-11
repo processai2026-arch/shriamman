@@ -119,20 +119,35 @@ final class Reports
         $end = ((int)substr($fy, 0, 4) + 1) . '-03-31';
         $threshold = Rules::num('tds_194q_threshold', 5000000);
         $rate = Rules::num('tds_194q_rate', 0.1);
-        $rows = DB::all("SELECT COALESCE(pl.pan, 'NO-PAN:' || pl.id) AS pan_key, pl.pan, string_agg(DISTINCT pl.name, ', ') AS parties,
-                                SUM(-e.amount) AS purchases
-                           FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
-                           JOIN voucher_entries e ON e.voucher_id = v.id AND e.ledger_id = v.party_ledger_id
-                           JOIN ledgers pl ON pl.id = v.party_ledger_id
-                          WHERE t.base_type = 'Purchase' AND v.status = 'active' AND v.voucher_date BETWEEN ?::date AND ?::date
-                          GROUP BY 1, 2 ORDER BY 4 DESC", [$start, $end]);
+        $rows = DB::all("WITH purchases AS (
+            SELECT COALESCE(NULLIF(upper(trim(pl.pan)), ''), 'NO-PAN:' || pl.id) AS pan_key,
+                pl.id AS party_id, SUM(-e.amount) AS basis
+            FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
+            JOIN voucher_entries e ON e.voucher_id = v.id AND e.ledger_id = v.party_ledger_id
+            JOIN ledgers pl ON pl.id = v.party_ledger_id
+            WHERE t.base_type = 'Purchase' AND v.status = 'active' AND v.voucher_date BETWEEN ?::date AND ?::date
+              AND NOT EXISTS (SELECT 1 FROM purchase_tds_events x WHERE x.source_voucher_id = v.id)
+            GROUP BY pl.id
+            UNION ALL
+            SELECT x.supplier_key, v.party_ledger_id, x.purchase_basis FROM purchase_tds_events x
+            JOIN vouchers v ON v.id = x.source_voucher_id AND v.status = 'active'
+            WHERE x.fiscal_year = ?
+            UNION ALL
+            SELECT supplier_key, party_ledger_id, purchase_basis FROM purchase_tds_openings WHERE fiscal_year = ?
+        )
+        SELECT p.pan_key, CASE WHEN p.pan_key NOT LIKE 'NO-PAN:%' THEN p.pan_key END AS pan,
+            string_agg(DISTINCT l.name, ', ' ORDER BY l.name) AS parties, SUM(p.basis) AS purchases
+        FROM purchases p JOIN ledgers l ON l.id = p.party_id GROUP BY p.pan_key ORDER BY purchases DESC", [$start, $end, $fy, $fy]);
         $out = [];
         foreach ($rows as $r) {
             $p = (float)$r['purchases'];
-            $deducted = (float)DB::value("SELECT COALESCE(SUM(t.tds_amount), 0) FROM tds_entries t JOIN ledgers l ON l.id = t.party_ledger_id JOIN vouchers v ON v.id = t.voucher_id
-                                           WHERE t.section = '194Q' AND t.fy = ? AND v.status = 'active' AND COALESCE(l.pan, 'NO-PAN:' || l.id) = ?", [$fy, $r['pan_key']]);
+            $deducted = (float)DB::value("SELECT COALESCE(SUM(t.tds_amount), 0) FROM tds_entries t JOIN ledgers l ON l.id = t.party_ledger_id
+                JOIN vouchers v ON v.id = t.voucher_id AND v.status = 'active'
+                WHERE t.section = '194Q' AND t.fy = ? AND COALESCE(NULLIF(upper(trim(t.pan)), ''),
+                    NULLIF(upper(trim(l.pan)), ''), 'NO-PAN:' || l.id) = ?", [$fy, $r['pan_key']]);
+            $deducted += (float)DB::value('SELECT deducted FROM purchase_tds_openings WHERE fiscal_year = ? AND supplier_key = ?', [$fy, $r['pan_key']]);
             $above = max(0, $p - $threshold);
-            $due = round($above * $rate / 100, 0);
+            $due = Rules::get('purchase_tds_applicable', true) === true ? round($above * $rate / 100, 0) : 0;
             $out[] = ['pan' => $r['pan'], 'parties' => $r['parties'], 'purchases' => round($p, 2), 'above_threshold' => round($above, 2),
                       'tds_due' => $due, 'tds_deducted' => $deducted, 'short' => round($due - $deducted, 2)];
         }

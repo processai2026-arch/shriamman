@@ -266,8 +266,10 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
       setPending(['waiting', 'writing'])
       try {
         const r = await api<any>('/agent/execute', { body: { token, edits: edits ?? {} } })
+        if (voiceRef.current?.approvalResult(token, r)) return
         setMsgs((m) => [...m, { role: 'assistant', content: r.text, cards: r.card ? [r.card] : r.load ? [{ type: 'lorry', load: r.load }] : [] }])
-        toast.success('Done')
+        if (r.declined) toast('Declined')
+        else toast.success('Done')
       } finally { setPending(null) }
     },
     decide: async (id, decision, amount) => {
@@ -276,7 +278,10 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
         setApprovalCount((c) => (c ? c - 1 : c))
       } catch (e: any) { toast.error(e.message); throw e }
     },
-    ask: (t) => void send(t),
+    ask: (t) => {
+      if (voiceRef.current) voiceRef.current.answer(t)
+      else void send(t)
+    },
   }), [send])
 
   const setMode = async (mode: 'manual' | 'auto') => {
@@ -479,7 +484,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
                 : <Button size="lg" variant="destructive" onClick={() => voiceRef.current?.stop()} disabled={voice.phase === 'saving'}><Square className="h-4 w-4" />Stop</Button>}
             </div>
             {voice.error && <p role="alert" className="text-sm text-destructive">{voice.error}</p>}
-            {voice.confirmation && <p className="text-sm">To save the spoken draft, say <strong>“{voice.confirmation}”</strong>.</p>}
+            {voice.confirmation && <p className="text-sm">Say <strong>“Yes”</strong> or <strong>“{voice.confirmation}”</strong> to confirm, or <strong>“No”</strong> to decline.</p>}
             {voice.confirmationMessage && <p role="status" className="text-sm">{voice.confirmationMessage}</p>}
             {correction && <Button size="sm" variant="outline" onClick={reportLiveProblem}>Report a problem</Button>}
             {(voice.user || voice.assistant) && <div aria-label="Live captions" className="max-h-40 space-y-1 overflow-y-auto break-words text-sm">

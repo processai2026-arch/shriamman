@@ -1,5 +1,6 @@
 import { Gavel, History } from 'lucide-react'
 import { RecordTabs, ActivityTab, useTab } from '@/components/record'
+import { MaterialPlan } from '@/components/purchase/MaterialPlan'
 import { useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -23,6 +24,7 @@ import { CheckRow } from '@/components/agent/Cards'
 import { ActivityLoader } from '@/components/agent/ActivityLoader'
 import { ClaimActions } from '@/components/ClaimActions'
 import { Textarea } from '@/components/ui/textarea'
+import { LorryEvidencePanel } from './LorryEvidencePanel'
 import { DOCUMENT_FILES, DocumentUploadDialog, uploadDocument } from '@/components/DocumentUploadDialog'
 
 const QUALITY_REASONS = [
@@ -32,6 +34,7 @@ const QUALITY_REASONS = [
 ]
 
 function QualityClaimDialog({ id, onClose, onSaved }: { id: number; onClose: () => void; onSaved: () => void }) {
+  const { isOwner } = useAuth()
   const q = useApi<{ report: Record<string, string> | null }>(`/purchase/lorries/${id}/material-report`)
   const r = q.data?.report
   const [reason, setReason] = useState('')
@@ -41,12 +44,15 @@ function QualityClaimDialog({ id, onClose, onSaved }: { id: number; onClose: () 
   const [weight, setWeight] = useState('')
   const [rate, setRate] = useState('')
   const [busy, setBusy] = useState(false)
+  const [emailReport, setEmailReport] = useState(false)
   const claim = basis === 'weight' ? Number(weight) * Number(rate) : Number(amount)
+  const priced = basis === 'weight' || amount !== ''
   const save = async () => {
     setBusy(true)
     try {
-      await api(`/purchase/lorries/${id}/quality-claim`, { body: { reason, note, basis, amount, kg: weight, rate } })
-      toast.success('Quality claim raised'); onSaved(); onClose()
+      await api(`/purchase/lorries/${id}/quality-review`, { body: { outcome: 'claim', reason, note, basis, amount, kg: weight, rate, send_supplier_email: emailReport } })
+      toast.success(emailReport ? 'Quality claim raised and report queued for email' : 'Quality claim raised')
+      onSaved(); onClose()
     } catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
   }
   return (
@@ -70,7 +76,7 @@ function QualityClaimDialog({ id, onClose, onSaved }: { id: number; onClose: () 
           <label className="block space-y-1.5 text-sm"><span>What did you find?</span><Textarea value={note} onChange={(e) => setNote(e.target.value)} maxLength={3000} /></label>
           <div className="space-y-1.5"><Label>Claim basis</Label><Choice value={basis} onChange={setBasis}
             options={[{ value: 'amount', label: 'Fixed amount (₹)' }, { value: 'weight', label: 'Weight × rate' }]} /></div>
-          {basis === 'amount' ? <label className="block space-y-1.5 text-sm"><span>Claim amount (₹)</span>
+          {basis === 'amount' ? <label className="block space-y-1.5 text-sm"><span>Estimated claim amount (₹, optional)</span>
             <Input type="number" min="0.01" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} /></label> : <>
             <div className="grid grid-cols-2 gap-3">
               <label className="space-y-1.5 text-sm"><span>Weight (kg)</span><Input type="number" min="0.001" step="0.001" value={weight} onChange={(e) => setWeight(e.target.value)} /></label>
@@ -78,11 +84,13 @@ function QualityClaimDialog({ id, onClose, onSaved }: { id: number; onClose: () 
             </div>
             <p className="text-sm">Claim amount {inr(claim, 2)}</p>
           </>}
+          {isOwner && <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={emailReport}
+            onChange={(e) => setEmailReport(e.target.checked)} />Approve emailing the generated report to the supplier</label>}
         </div>
         <DialogFooter>
           <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
-          <Button onClick={save} disabled={busy || !reason || !note.trim() || claim < 0.01 || !Number.isFinite(claim) || (basis === 'weight' && (Number(weight) <= 0 || Number(rate) <= 0))}>
-            <BusyLabel busy={busy}>Raise claim</BusyLabel>
+          <Button onClick={save} disabled={busy || !reason || !note.trim() || (priced && (claim < 0.01 || !Number.isFinite(claim))) || (basis === 'weight' && (Number(weight) <= 0 || Number(rate) <= 0))}>
+            <BusyLabel busy={busy}>{emailReport ? 'Raise claim and send report' : 'Raise claim'}</BusyLabel>
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -101,7 +109,8 @@ function LorryFigures({ lorry, seesMoney, onClose, onSaved }: {
   lorry: any; seesMoney: boolean; onClose: () => void; onSaved: () => void
 }) {
   const fields = [
-    { key: 'bill_no', label: 'Bill number' }, { key: 'lr_no', label: 'LR number' },
+    { key: 'bill_no', label: 'Bill number' }, { key: 'bill_date', label: 'Bill date (YYYY-MM-DD)' },
+    { key: 'lr_no', label: 'LR number' }, { key: 'proforma_no', label: 'Proforma number' },
     { key: 'bags', label: 'Bags', step: '1' }, { key: 'origin_net_kg', label: 'Origin net weight (kg)', step: '0.001' },
     { key: 'theni_net_kg', label: 'Theni net weight (kg)', step: '0.001' },
     ...(seesMoney ? [
@@ -110,6 +119,10 @@ function LorryFigures({ lorry, seesMoney, onClose, onSaved }: {
       { key: 'freight_amount', label: 'Freight', step: '0.01' },
     ] : []),
   ]
+  if (lorry.evidence) fields.push(
+    { key: 'origin_at', label: 'Origin time (YYYY-MM-DD HH:MM)' },
+    { key: 'theni_at', label: 'Theni time (YYYY-MM-DD HH:MM)' },
+  )
   const [values, setValues] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -146,7 +159,7 @@ export default function LorryDetail() {
   const { id } = useParams()
   const { seesMoney, isOwner } = useAuth()
   const q = useApi<any>(`/purchase/lorries/${id}`)
-  const [tab, setTab] = useTab('documents', ['documents', 'checks', 'decisions', 'details', 'activity'] as const)
+  const [tab, setTab] = useTab('documents', ['documents', 'checks', 'decisions', 'plan', 'details', 'activity'] as const)
   const [busy, setBusy] = useState<string | null>(null)
   const [doc, setDoc] = useState<any | null>(null)
   const [postingAction, setPostingAction] = useState<'approve' | 'cancel-posting' | null>(null)
@@ -162,7 +175,7 @@ export default function LorryDetail() {
   return (
     <Loadable loading={q.loading && !q.data} error={q.error}>{() => {
       const l = q.data
-      const open = l.exceptions.filter((e: any) => e.status === 'open')
+      const editable = !['posted', 'rejected'].includes(l.status)
       const passed = l.checks.filter((c: any) => c.result === 'match' || (c.check_key === 'theni_weight' && c.result === 'warn')).length
       const blockers: string[] = [...new Set<string>([...(l.posting_blocks ?? []), ...(l.check_failures ?? []), ...(l.posting_error ? [l.posting_error] : [])])]
       const review = () => { setReason(''); setPostingAction('approve') }
@@ -192,7 +205,7 @@ export default function LorryDetail() {
             <Section title={l.can_approve ? 'For owner review' : 'Before posting'}>
               <ul className="list-disc space-y-1 pl-5 text-sm">
                 {blockers.map((why) => <li key={why}>{why}</li>)}
-                {['arriving', 'reading'].includes(l.status) && <li>Run the lorry checks.</li>}
+                {!l.evidence && ['arriving', 'reading'].includes(l.status) && <li>Run the lorry checks.</li>}
                 {l.can_approve && blockers.length === 0 && <li>This lorry is waiting for your approval.</li>}
                 {l.status === 'needs_you' && !isOwner && <li>Ask the owner to review this lorry.</li>}
               </ul>
@@ -209,12 +222,16 @@ export default function LorryDetail() {
             { value: 'documents', label: 'Documents', icon: FileText, count: l.documents.length },
             { value: 'checks', label: 'Cross-checks', icon: ShieldCheck, count: l.checks.length },
             { value: 'decisions', label: 'Decisions', icon: Gavel, count: l.exceptions.length, hidden: !seesMoney },
+            { value: 'plan', label: 'Material plan', icon: Package },
             { value: 'details', label: 'Details', icon: ReceiptText },
             { value: 'activity', label: 'Activity', icon: History, hidden: !seesMoney },
           ]}>
+            {tab === 'plan' && <MaterialPlan id={l.id} rejected={l.status === 'rejected'} />}
             {tab === 'documents' && <>
+              <LorryEvidencePanel key={l.id} id={l.id} evidence={l.evidence} documents={l.documents} editable={editable}
+                openDocument={setDoc} qualityClaimAvailable={seesMoney} raiseQuality={() => setQuality(true)} reload={async () => { await q.reload() }} />
               <Section title={`Documents · ${l.documents.length}`}>
-                {l.documents.length === 0 ? <p className="text-sm text-muted-foreground">No documents yet. Add the bill, both weighbridge slips, LR, RC, 194C declaration and the GPS unloading photo.</p> : (
+                {l.documents.length === 0 ? <p className="text-sm text-muted-foreground">No files attached yet.</p> : (
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                     {l.documents.map((d: any) => (
                       <button key={d.id} onClick={() => setDoc(d)} className="group overflow-hidden rounded-lg border bg-muted/30 text-left hover:border-primary/50">
@@ -312,7 +329,7 @@ export default function LorryDetail() {
                     {seesMoney && doc.doc_type === 'purchase_register' && <Link to={`/purchase/deals/capture/register?document=${doc.id}`} className="text-primary hover:underline">Review register</Link>}
                     {doc.error && <ErrorBox>{doc.error}</ErrorBox>}
                     <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">What Kynetropo Agent read</div>
-                    {Object.entries(doc.fields ?? {}).map(([k, v]) => (
+                    {Object.entries(doc.fields ?? {}).filter(([key]) => !key.startsWith('_')).map(([k, v]) => (
                       <div key={k} className="flex justify-between gap-3 border-b pb-1"><dt className="capitalize text-muted-foreground">{words(k)}</dt><dd className="text-right font-medium">{Array.isArray(v) ? v.join(', ') : typeof v === 'object' && v ? JSON.stringify(v) : typeof v === 'number' ? num(v, v % 1 ? 2 : 0) : String(v)}</dd></div>
                     ))}
                     {!doc.fields && <p className="text-muted-foreground">Not read yet.</p>}

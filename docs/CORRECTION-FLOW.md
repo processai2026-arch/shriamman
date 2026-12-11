@@ -34,9 +34,9 @@ The adapter installs or reuses the backend Composer dependencies on staging and 
 
 ## Open a correction terminal
 
-On the configured development computer, run `amman-corrections <cx-account> <codex-session-id>` in a terminal. Get the session ID from `/status` in the Codex session you want to resume, or use the ID in its `codex resume` command. Reports can be submitted anytime. They are processed while the selected session is open through this launcher.
+On the configured development computer, run `amman-corrections <cx-account>` in a terminal. The launcher resumes the same project conversation with the account you select. Close the session and run the launcher with another CX account to continue from the last saved turn. Reports can be submitted anytime. They are processed while the conversation is open through this launcher. If the selected account reaches its Codex usage limit during a correction, the report goes back into the queue.
 
-Each correction starts from the saved context of that session and runs in an isolated checkout. Your interactive conversation stays available for normal use. Close the terminal and run the launcher with the other CX account and one of that account's sessions to switch. The selected session must belong to this project.
+Use the launcher for this conversation so it can carry the latest saved history across account switches. It transfers only this conversation. Each account keeps its own sign-in. If the launcher detects edits to a previously synchronized copy, it preserves both histories and asks you to resolve the divergence. Each correction starts from the saved conversation context and runs in an isolated checkout.
 
 To configure another development computer, install Python 3.10+, Git, PHP CLI, Node/npm, the Codex CLI with a signed-in account, and `pdftotext` if using the requirements PDF. Load the private worker token into the environment and run the terminal launcher with your site's configuration.
 
@@ -53,6 +53,7 @@ python3 scripts/correction_worker.py \
 ~~~
 
 - Use `--codex-command` to select a local account launcher that accepts Codex CLI arguments. The default is `["codex"]`.
+- For sequential account switching, use the same `--context-session` and `--state-dir` each time. Set `--context-home` to the selected launcher's Codex home and `--initial-context-home` to the Codex home with the original conversation. Both flags are optional for a single account.
 - Optionally pass `--verify-command` as a JSON argument array for the staging regression suite. Built-in checks restrict the diff, lint changed PHP, type-check and build the frontend before the adapter can run.
 - The initial `--base` is copied into private state. Successful corrections advance the staging history for later fixes. The app branch and other developers' worktrees stay separate. If the team resets staging onto a different app base, stop the worker and start it with a fresh private state directory and the intended `--base`.
 - The private state folder defaults to `~/.local/state/shriamman-corrections`. It contains candidate checkouts and logs, including `terminal-worker.log`. Keep it private.

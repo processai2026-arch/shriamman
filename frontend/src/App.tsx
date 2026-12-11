@@ -9,6 +9,8 @@ const AppShell = lazy(() => import('@/components/layout/AppShell').then((m) => (
 const Dashboard = lazy(() => import('@/pages/Dashboard'))
 const NeedsYou = lazy(() => import('@/pages/NeedsYou'))
 const Deals = lazy(() => import('@/pages/purchase/Deals'))
+const PurchaseChecklist = lazy(() => import('@/pages/purchase/Checklist'))
+const PurchaseRules = lazy(() => import('@/pages/settings/PurchaseRules'))
 const DealForm = lazy(() => import('@/pages/purchase/DealForm'))
 const DealCapture = lazy(() => import('@/pages/purchase/DealCapture'))
 const DealDetail = lazy(() => import('@/pages/purchase/DealDetail'))
@@ -88,6 +90,7 @@ function Gate() {
           <Route index element={<Dashboard />} />
           <Route path="needs-you" element={<NeedsYou />} />
           <Route path="purchase/deals" element={<Deals />} />
+          <Route path="purchase/checklist" element={<PurchaseChecklist />} />
           <Route path="purchase/deals/new" element={<DealForm />} />
           <Route path="purchase/deals/capture/:kind" element={<DealCapture />} />
           <Route path="purchase/deals/:id/edit" element={<DealForm />} />
@@ -122,6 +125,7 @@ function Gate() {
           <Route path="settings/ai" element={<AiSettings />} />
           <Route path="settings/wallet" element={<WalletPage />} />
           <Route path="settings/rules" element={<Rules />} />
+          <Route path="settings/purchase-rules" element={<PurchaseRules />} />
           <Route path="settings/automations" element={<Automations />} />
           <Route path="settings/email" element={<EmailSettings />} />
           {isOwner && <Route path="settings/whatsapp" element={<WhatsAppSettings />} />}

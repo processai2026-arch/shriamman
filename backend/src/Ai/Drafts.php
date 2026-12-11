@@ -278,7 +278,7 @@ final class Drafts
         }
     }
 
-    private static function quantityKg(array $fields, ?array $item = null): ?float
+    public static function quantityKg(array $fields, ?array $item = null): ?float
     {
         if (!is_numeric($fields['qty_input'] ?? null)) return null;
         $unit = $fields['qty_unit'] ?? null;
@@ -292,7 +292,7 @@ final class Drafts
         return $qty !== null && is_finite($qty) && $qty > 0 ? round($qty, 3) : null;
     }
 
-    private static function unit(string $value, bool $rate = false): ?string
+    public static function unit(string $value, bool $rate = false): ?string
     {
         return match (strtolower(trim($value))) {
             'kg', 'kgs' => 'kg', 'qtl', 'quintal', 'quintals' => 'qtl',

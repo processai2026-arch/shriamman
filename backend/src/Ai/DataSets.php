@@ -9,6 +9,8 @@ use App\Core\Fmt;
 use App\Core\HttpError;
 use App\Core\Rules;
 use App\Domain\Purchase;
+use App\Domain\PurchaseChecklist;
+use App\Domain\PurchaseInsights;
 use App\Domain\Stock;
 use App\Domain\Reports;
 use App\Domain\OwnerReports;
@@ -32,8 +34,35 @@ final class DataSets
             'bank_open' => $money ? self::bankOpen() : throw new HttpError('Bank lines are visible to owner, manager and accountant only', 403),
             'books_summary' => $money ? self::booksSummary() : throw new HttpError('Accounts are visible to owner, manager and accountant only', 403),
             'monthly_review' => $money ? self::monthlyReview((string)($f['month'] ?? '')) : throw new HttpError('Accounts are visible to owner, manager and accountant only', 403),
+            'purchase_checklist' => $money ? self::purchaseChecklist($f) : throw new HttpError('Ask the owner or accounts staff for the purchase checklist.', 403),
+            'purchase_insights' => $money ? self::purchaseInsights((string)($f['month'] ?? '')) : throw new HttpError('Ask the owner or accounts staff for purchase insights.', 403),
             default => throw new HttpError("Unknown dataset $set", 422),
         };
+    }
+
+    private static function purchaseChecklist(array $f): array
+    {
+        $list = PurchaseChecklist::read();
+        $ref = (int)($f['ref_no'] ?? 0);
+        $tasks = array_values(array_filter($list['tasks'], fn($task) => !$ref || $task['ref_no'] === $ref));
+        $deals = array_values(array_filter($list['deals'], fn($deal) => !$ref || $deal['ref_no'] === $ref));
+        $due = array_filter($tasks, fn($task) => $task['due']);
+        $rows = array_slice($tasks, 0, 20);
+        return ['result' => ['date' => $list['date'], 'due_count' => count($due), 'tasks' => $rows, 'deals' => array_slice($deals, 0, 10)],
+            'card' => ['type' => 'table', 'title' => 'Purchase checklist', 'link' => '/purchase/checklist',
+                'columns' => ['Ref', 'Task', 'When'], 'rows' => array_map(fn($task) => [$task['ref_no'], $task['detail'],
+                    $task['due'] ? 'Due' : 'Upcoming'], $rows)]];
+    }
+
+    private static function purchaseInsights(string $month): array
+    {
+        $month = $month ?: (new \DateTimeImmutable('first day of next month'))->format('Y-m');
+        $insights = PurchaseInsights::summary($month);
+        $season = array_slice($insights['season'], 0, 12);
+        return ['result' => ['month' => $month, 'season' => $season, 'negative_stock' => array_slice($insights['negative_stock'], 0, 15)],
+            'card' => ['type' => 'table', 'title' => 'Seasonal purchase planning', 'link' => '/purchase/checklist?month=' . $month,
+                'columns' => ['Item', 'Sales history (kg)', 'Finished on hand (kg)', 'Estimated raw purchase (kg)'],
+                'rows' => array_map(fn($row) => [$row['item'], $row['demand_kg'], $row['finished_kg'], $row['raw_purchase_kg'] ?? 'Insufficient basis'], $season)]];
     }
 
     private static function monthlyReview(string $month): array

@@ -5,6 +5,7 @@ import { Page, PageHeader, DateRange, Choice } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { SegmentedTabs } from '@/components/shared/SegmentedTabs'
 import { useAuth } from '@/contexts/Auth'
+import { TdsOpening } from './TdsOpening'
 import { date } from '@/lib/format'
 import { categoryOf, reportByKey, type PeriodValue } from './catalog'
 import { fyOf, fyStart, iso, monthKey } from './views'
@@ -32,7 +33,8 @@ export default function ReportView() {
   const [params, setParams] = useSearchParams()
   const review = key === 'monthly-review'
   const def = reportByKey(key)
-  const { seesMoney } = useAuth()
+  const { seesMoney, isOwner } = useAuth()
+  const [reportRevision, setReportRevision] = useState(0)
   const [preset, setPreset] = useState<Preset>('fy')
   const [[from, to], setRange] = useState(presetDates('fy'))
   const [asOn, setAsOn] = useState(iso(new Date()))
@@ -64,7 +66,8 @@ export default function ReportView() {
           {def.period === 'fy' && <div className="w-44"><Choice ariaLabel="Financial year" value={fy} onChange={setFy} options={FYS} /></div>}
         </div>
       )}
-      {def.render(p)}
+      <div key={reportRevision}>{def.render(p)}</div>
+      {key === 'tds-194q' && isOwner && <TdsOpening key={fy} fy={fy} onSave={() => setReportRevision((value) => value + 1)} />}
     </Page>
   )
 }

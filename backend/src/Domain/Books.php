@@ -121,6 +121,11 @@ final class Books
     public static function cancelStandalone(int $voucherId, string $reason): void
     {
         DB::tx(function () use ($voucherId, $reason) {
+            if (DB::value('SELECT 1 FROM purchase_payment_discounts WHERE discount_voucher_id = ?', [$voucherId])) {
+                throw new HttpError('Cancel the original supplier payment to reverse its cash cutting.', 409);
+            }
+            $purchase = DB::value('SELECT po_id FROM vouchers WHERE id = ?', [$voucherId]);
+            if ($purchase) DB::value('SELECT id FROM purchase_orders WHERE id = ? FOR UPDATE', [$purchase]);
             $invoiceDispatch = DB::value('SELECT dispatch_id FROM vouchers WHERE id = ?', [$voucherId]);
             if ($invoiceDispatch !== null) {
                 SalesOrders::cancelInvoice((int)$invoiceDispatch, $voucherId, $reason);
@@ -142,6 +147,9 @@ final class Books
                 throw new HttpError("This voucher belongs to lorry {$l['vehicle_no']}: cancel the lorry posting instead", 409,
                     ['extra' => ['link' => "/purchase/lorries/{$l['id']}"]]);
             }
+            $paymentCut = DB::value("SELECT d.discount_voucher_id FROM purchase_payment_discounts d
+                JOIN vouchers j ON j.id = d.discount_voucher_id AND j.status = 'active' WHERE d.payment_voucher_id = ?", [$voucherId]);
+            if ($paymentCut) self::reverse((int)$paymentCut, $reason);
             self::cancel($voucherId, $reason);
         });
     }

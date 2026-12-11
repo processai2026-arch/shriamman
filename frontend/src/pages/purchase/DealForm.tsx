@@ -12,6 +12,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { BusyLabel, SectionLoader } from '@/components/ui/loader'
+import { DeliveryScheduleBuilder, type DeliveryPlanInput } from '@/components/purchase/DeliverySchedule'
 
 const PER = { kg: 1, qtl: 100, mt: 1000 } as Record<string, number>
 
@@ -36,6 +37,7 @@ function DealEditor({ draft }: { draft?: Record<string, any> }) {
       'credit_days', 'delivery_place', 'spot_location', 'delivery_from', 'delivery_to', 'cd_percent', 'note'].map((key) => [key, draft[key] ?? '']))
     : { rate_unit: 'kg', delivery_place: 'theni', payment_terms: 'advance', cd_percent: '0', order_date: new Date().toISOString().slice(0, 10) })
   const [busy, setBusy] = useState(false)
+  const [deliveryPlans, setDeliveryPlans] = useState<DeliveryPlanInput[]>([])
   const [err, setErr] = useState<string | null>(null)
   const set = (k: string) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => setF((p) => ({ ...p, [k]: e.target.value }))
   const perKg = f.rate_input ? Number(f.rate_input) / PER[f.rate_unit] : 0
@@ -46,7 +48,10 @@ function DealEditor({ draft }: { draft?: Record<string, any> }) {
     e.preventDefault(); setBusy(true); setErr(null)
     try {
       const body = { ...f, party_ledger_id: Number(f.party_ledger_id), item_id: Number(f.item_id), broker_ledger_id: f.broker_ledger_id ? Number(f.broker_ledger_id) : null,
-        qty_kg: Number(f.qty_kg), rate_input: Number(f.rate_input), cd_percent: draft && f.cd_percent === '' ? null : Number(f.cd_percent || 0), source: 'form' }
+        qty_kg: Number(f.qty_kg), rate_input: Number(f.rate_input),
+        cd_percent: f.payment_terms === 'credit' ? 0 : draft && f.cd_percent === '' ? null : Number(f.cd_percent || 0),
+        cash_discount_mode: f.payment_terms === 'credit' || !Number(f.cd_percent) ? 'off' : 'payment',
+        delivery_plans: deliveryPlans, source: 'form' }
       const po = await api<any>(draft ? `/purchase/deals/${draft.id}` : '/purchase/deals', { method: draft ? 'PUT' : 'POST', body })
       toast.success(`Saved - Ref ${po.ref_no}`)
       nav(`/purchase/deals/${po.id}${draft ? '?tab=checklist' : ''}`)
@@ -76,7 +81,7 @@ function DealEditor({ draft }: { draft?: Record<string, any> }) {
             </Field>
           </div>
         </FormSectionCard>
-        <FormSectionCard icon={HandCoins} tone="green" title="Terms" description="Payment, delivery, discount and broker.">
+        <FormSectionCard icon={HandCoins} tone="green" title="Terms" description="Payment, delivery, cash cutting and broker.">
           <div className="grid gap-4 md:grid-cols-3">
             <Field label="Payment">
               <Choice value={f.payment_terms} onChange={setV('payment_terms')} options={[{ value: 'advance', label: 'Advance' }, { value: 'against_lr', label: 'Against LR' }, { value: 'cad', label: 'Cash against documents' }, { value: 'credit', label: 'Credit' }]} />
@@ -86,16 +91,19 @@ function DealEditor({ draft }: { draft?: Record<string, any> }) {
               <Choice value={f.delivery_place} onChange={setV('delivery_place')} options={[{ value: 'theni', label: 'Theni delivery (supplier pays freight)' }, { value: 'spot', label: 'Spot (we pay freight)' }]} />
             </Field>
             {f.delivery_place === 'spot' && <Field label="Spot location"><Input value={f.spot_location ?? ''} onChange={set('spot_location')} placeholder="Chennai camp" /></Field>}
-            {draft && <>
-              <Field label="Deliver from"><Input type="date" value={f.delivery_from ?? ''} onChange={set('delivery_from')} /></Field>
-              <Field label="Deliver by"><Input type="date" value={f.delivery_to ?? ''} onChange={set('delivery_to')} /></Field>
-            </>}
-            <Field label="Cash discount %"><Input inputMode="decimal" value={f.cd_percent} onChange={set('cd_percent')} /></Field>
+            <Field label="Deliver from"><Input type="date" value={f.delivery_from ?? ''} onChange={set('delivery_from')} /></Field>
+            <Field label="Deliver by"><Input type="date" value={f.delivery_to ?? ''} onChange={set('delivery_to')} /></Field>
+            {f.payment_terms !== 'credit' && <Field label="Cash cutting %" hint="For confirmed immediate payments only">
+              <Input inputMode="decimal" value={f.cd_percent} onChange={set('cd_percent')} placeholder="3" />
+            </Field>}
             <Field label="Broker">
               <Choice value={f.broker_ledger_id ?? ''} onChange={setV('broker_ledger_id')} placeholder="No broker" options={brokers.map((p) => ({ value: p.id, label: p.name }))} />
             </Field>
             <Field label="Note" className="md:col-span-3"><Textarea rows={2} value={f.note ?? ''} onChange={set('note')} /></Field>
           </div>
+        </FormSectionCard>
+        <FormSectionCard icon={ShoppingCart} title="Expected lorries">
+          <DeliveryScheduleBuilder value={deliveryPlans} onChange={setDeliveryPlans} disabled={busy} />
         </FormSectionCard>
         {err && <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{err}</p>}
         <div data-form-actions="" className="flex justify-end gap-2"><Button type="button" variant="outline" onClick={() => nav(-1)}>Cancel</Button><Button type="submit" disabled={busy || !f.party_ledger_id || !f.item_id}><BusyLabel busy={busy}>{draft ? 'Save draft' : 'Save deal'}</BusyLabel></Button></div>

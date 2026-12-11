@@ -12,11 +12,6 @@ use App\Core\V;
 
 final class LiveVoice
 {
-    private const VOICE_CONFIRMATIONS = [
-        'draft_lorry_arrival' => 'confirm arrival',
-        'draft_vendor' => 'confirm vendor',
-        'draft_purchase_order' => 'confirm purchase order',
-    ];
     private const PRICES = ['in_usd', 'out_usd', 'audio_in_usd', 'audio_out_usd'];
     private const CORRECTION_INSTRUCTION = 'The owner is dictating a software issue for a correction report. Let them speak. '
         . 'Do not answer their question, suggest changes, or take actions. If an acknowledgement is needed, keep it to one word.';
@@ -125,7 +120,7 @@ final class LiveVoice
         $error = null;
         foreach ($keys as $key) {
             try {
-                $token = GeminiLive::mint($key, $m['model_id'], $correction ? self::CORRECTION_INSTRUCTION : Agent::liveInstruction($mode),
+                $token = GeminiLive::mint($key, $m['model_id'], $correction ? self::CORRECTION_INSTRUCTION : Agent::liveInstruction($mode, $cid ? PurchaseConversation::hint($cid) : ''),
                     $correction ? [] : Agent::liveTools(), $now, $seconds);
                 break;
             } catch (HttpError $e) {
@@ -155,31 +150,36 @@ final class LiveVoice
     {
         $id = self::eventId($in, 'id');
         $name = V::str($in, 'name', true, 60);
-        $schema = array_column(Agent::liveTools(), 'schema', 'name')[$name] ?? throw new HttpError('Ask for an available agent action.', 422);
+        $typed = $name === 'purchase_answer';
+        $schema = $typed ? ['type' => 'object', 'properties' => []]
+            : (array_column(Agent::liveTools(), 'schema', 'name')[$name] ?? throw new HttpError('Ask for an available agent action.', 422));
         $args = $in['args'] ?? [];
         if (strlen(json_encode($args, JSON_THROW_ON_ERROR)) > 32000 || !self::matches($args, $schema)) {
             throw new HttpError('Ask again with the details needed for this action.', 422);
         }
-        return DB::tx(function () use ($in, $id, $name, $args) {
+        $words = V::str($in, 'user_words', false, 4000) ?? '';
+        return DB::tx(function () use ($in, $id, $name, $args, $words, $typed) {
             $s = self::activeTalk($in);
             $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
             if (isset($calls[$id])) {
-                if ($calls[$id]['name'] !== $name || $calls[$id]['args'] != $args) throw new HttpError('Ask again to start a new action.', 409);
+                if ($calls[$id]['name'] !== $name || $calls[$id]['args'] != $args || ($typed && $calls[$id]['answer'] !== $words)) {
+                    throw new HttpError('Ask again to start a new action.', 409);
+                }
                 return $calls[$id]['response'];
             }
             $cid = (int)$s['conversation_id'];
-            if ($name === 'draft_purchase_order') $args['source'] = 'voice';
-            [$result, $card, $action] = Agent::runTool($name, $args, $cid);
+            $masker = new Masker($cid);
+            [$tool, $fields] = $typed
+                ? (PurchaseConversation::input($cid, $words) ?? throw new HttpError('Answer the current question or say the details aloud.', 422))
+                : [$name, $masker->unmaskDeep($args)];
+            $actionName = PurchaseConversation::ACTIONS[$tool] ?? null;
+            [$result, $card, $action] = Agent::runTool($tool, $fields, $cid, 'voice', $words);
             if ($action) $result['confirmation_required'] = true;
-            $phrase = $action ? (self::VOICE_CONFIRMATIONS[$name] ?? null) : null;
-            if ($name === 'draft_purchase_order' && (!empty($result['missing']) || empty($args['rate_unit']))) {
-                if (empty($args['rate_unit'])) $result['missing'][] = 'Rate unit';
-                $phrase = null;
-            }
+            $phrase = $action && $actionName ? PurchaseConversation::PHRASES[$actionName] : null;
             if ($phrase !== null) $result['voice_confirmation'] = $phrase;
             $response = ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $card,
-                'voice_confirmation' => $phrase, 'sequence' => count($calls) + 1];
-            $calls[$id] = ['name' => $name, 'args' => $in['args'] ?? [], 'response' => $response];
+                'voice_confirmation' => $phrase, 'sequence' => count($calls) + 1, 'workflow' => $actionName !== null];
+            $calls[$id] = ['name' => $name, 'args' => $args, 'response' => $response] + ($typed ? ['answer' => $words, 'tool' => $tool] : []);
             DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
             return $response;
         });
@@ -188,27 +188,25 @@ final class LiveVoice
     public static function confirm(array $in): array
     {
         $id = self::eventId($in, 'id');
-        $words = strtolower(trim(preg_replace('/[.!?,]+$/', '', V::str($in, 'spoken', true, 120))));
-        $words = preg_replace('/\s+/', ' ', $words);
+        $words = Agent::approvalWords(V::str($in, 'spoken', true, 120));
         if (!self::sessionId($in)) throw new HttpError('Start a Live voice session first.', 422);
         return DB::tx(function () use ($in, $id, $words) {
             $s = self::activeTalk($in);
             $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
             $proposal = $calls[$id]['response'] ?? [];
-            if (($proposal['voice_confirmation'] ?? null) !== $words) {
-                throw new HttpError('Say the confirmation phrase shown for the complete draft.', 422);
+            $phrase = $proposal['voice_confirmation'] ?? null;
+            if (!$phrase || !in_array($words, [$phrase, 'yes', 'no'], true)) {
+                throw new HttpError('Say Yes, No, or the confirmation phrase shown for the complete draft.', 422);
             }
-            if (isset($calls[$id]['confirmed'])) return $calls[$id]['confirmed'];
             foreach ($calls as $call) {
                 $response = $call['response'];
-                if (isset($response['card']['token']) && ($response['sequence'] ?? 0) > $proposal['sequence']) {
+                if (($response['workflow'] ?? false) && ($response['sequence'] ?? 0) > $proposal['sequence']) {
                     throw new HttpError('Review the latest draft before confirming.', 409);
                 }
             }
-            $saved = Agent::execute($proposal['card']['token']);
-            $response = ['text' => $saved['text'], 'card' => $saved['card'] ?? null];
-            $calls[$id]['confirmed'] = $response;
-            DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
+            $saved = Agent::execute($proposal['card']['token'], ['decline' => $words === 'no']);
+            $response = ['text' => $saved['text'], 'card' => $saved['card'] ?? null,
+                'declined' => $saved['declined'] ?? false, 'resume_purchase' => $saved['resume_purchase'] ?? false];
             return $response;
         });
     }
@@ -331,6 +329,11 @@ final class LiveVoice
             foreach ($value as $key => $item) if (!isset($schema['properties'][$key]) || !self::matches($item, $schema['properties'][$key])) return false;
             return true;
         }
+        if ($schema['type'] === 'array') {
+            if (!is_array($value) || !array_is_list($value)) return false;
+            foreach ($value as $item) if (!self::matches($item, $schema['items'])) return false;
+            return true;
+        }
         return match ($schema['type']) {
             'string' => is_string($value),
             'integer' => is_int($value),
@@ -343,7 +346,7 @@ final class LiveVoice
     {
         DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'tool',
             'content' => json_encode(['id' => $id, 'name' => $call['name'], 'args' => $call['args'], 'result' => $call['response']['result']], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)]);
-        $step = Agent::stepLabel($call['name'], $call['args']);
+        $step = Agent::stepLabel($call['tool'] ?? $call['name'], $call['args']);
         DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'assistant', 'steps' => [['kind' => 'tool', 'label' => $step]],
             'cards' => $call['response']['card'] && !isset($call['confirmed']) ? [$call['response']['card']] : null,
             'masked_content' => $masker->mask($step)]);

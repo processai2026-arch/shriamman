@@ -1,0 +1,137 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Domain;
+
+use App\Core\DB;
+use App\Core\Audit;
+use App\Core\Auth;
+use App\Core\HttpError;
+use App\Core\Rules;
+use App\Core\V;
+
+final class PurchaseTax
+{
+    public static function position(int $supplier, string $date, bool $lock = false, ?int $excludeVoucher = null): array
+    {
+        $pan = DB::value("SELECT NULLIF(upper(trim(pan)), '') FROM ledgers WHERE id = ?", [$supplier]);
+        $key = $pan ?: "NO-PAN:$supplier";
+        $fy = Books::fy($date);
+        $start = substr($fy, 0, 4) . '-04-01';
+        $end = ((int)substr($fy, 0, 4) + 1) . '-03-31';
+        if ($lock) {
+            DB::value("SELECT pg_advisory_xact_lock(hashtext('purchase_tds'), hashtext(?))", [$key]);
+        }
+        $purchases = (float)DB::value("SELECT COALESCE(SUM(-e.amount), 0) FROM vouchers v
+            JOIN voucher_types t ON t.id = v.voucher_type_id
+            JOIN voucher_entries e ON e.voucher_id = v.id AND e.ledger_id = v.party_ledger_id
+            JOIN ledgers l ON l.id = v.party_ledger_id
+            WHERE t.base_type = 'Purchase' AND v.status = 'active' AND v.voucher_date BETWEEN ? AND ?
+            AND NOT EXISTS (SELECT 1 FROM purchase_tds_events x WHERE x.source_voucher_id = v.id)
+            AND v.id IS DISTINCT FROM ?::bigint
+            AND (v.party_ledger_id = ? OR NULLIF(upper(trim(l.pan)), '') = ?)", [$start, $end, $excludeVoucher, $supplier, $pan ?: null]);
+        $events = (float)DB::value("SELECT COALESCE(SUM(t.purchase_basis),0) FROM purchase_tds_events t
+            JOIN vouchers v ON v.id = t.source_voucher_id AND v.status = 'active'
+            WHERE t.supplier_key = ? AND t.fiscal_year = ?", [$key, $fy]);
+        $opening = DB::one('SELECT purchase_basis, deducted FROM purchase_tds_openings WHERE supplier_key = ? AND fiscal_year = ?', [$key, $fy]);
+        return ['financial_year' => $fy, 'pan' => $pan, 'supplier_key' => $key,
+            'purchase_total' => round($purchases + $events + (float)($opening['purchase_basis'] ?? 0), 2),
+            'threshold' => Rules::num('tds_194q_threshold', 5000000), 'rate' => Rules::num('tds_194q_rate', 0.1),
+            'applicable' => Rules::get('purchase_tds_applicable', true) === true];
+    }
+
+    /** The invoice is already in the books when applying the incremental taxable amount. */
+    public static function forPostedBill(int $supplier, float $amount, string $date): ?array
+    {
+        $position = self::position($supplier, $date, true);
+        if (!$position['applicable']) return null;
+        $total = $position['purchase_total'];
+        $threshold = $position['threshold'];
+        $base = max(0, $total - $threshold) - max(0, $total - $amount - $threshold);
+        $tds = round($base * $position['rate'] / 100, 0);
+        return $tds > 0 ? $position + ['base' => $base, 'tds' => $tds] : null;
+    }
+
+    private static function calculate(array $position, float $basis): array
+    {
+        $total = $position['purchase_total'];
+        $threshold = $position['threshold'];
+        $above = round(max(0, $total + $basis - $threshold) - max(0, $total - $threshold), 2);
+        $tax = $position['applicable'] ? round($above * $position['rate'] / 100, 0) : 0.0;
+        return $position + ['purchase_basis' => $basis, 'base' => $above, 'tds' => $tax];
+    }
+
+    public static function postBill(int $party, int $voucher, float $gross, string $date, ?string $billNo): ?array
+    {
+        $source = DB::one('SELECT po_id, load_id FROM vouchers WHERE id = ?', [$voucher]);
+        if (!$source || !$source['po_id']) return null;
+        $po = (int)$source['po_id'];
+        $position = self::position($party, $date, true, $voucher);
+        $saved = DB::one('SELECT x.journal_id, e.base_amount, x.tax_due FROM purchase_tds_events x
+            LEFT JOIN tds_entries e ON e.voucher_id = x.journal_id WHERE x.source_voucher_id = ?', [$voucher]);
+        if ($saved) {
+            return $saved['journal_id'] ? ['journal_id' => (int)$saved['journal_id'],
+                'base' => (float)$saved['base_amount'], 'tds' => (float)$saved['tax_due']] : null;
+        }
+        $fields = $source['load_id'] ? DB::value("SELECT COALESCE(le.reviewed_fields, d.fields) FROM load_evidence le
+            JOIN documents d ON d.id = le.document_id WHERE le.load_id = ? AND le.kind = 'tax_invoice'
+            AND le.status = 'verified'", [$source['load_id']]) : null;
+        $invoice = $fields ? json_decode((string)$fields, true) : [];
+        $separateTax = isset($invoice['tax_amount']) && is_numeric($invoice['tax_amount'])
+            ? max(0, min($gross, (float)$invoice['tax_amount'])) : 0;
+        $basis = round($gross - $separateTax, 2);
+        $tax = self::calculate($position, $basis) + ['gross' => $gross];
+        $journal = $tax['tds'] > 0
+            ? self::journal($voucher, $po, $party, $date, $tax, $billNo, $source['load_id'] ? (int)$source['load_id'] : null)
+            : null;
+        DB::insert('purchase_tds_events', ['source_voucher_id' => $voucher, 'po_id' => $po, 'supplier_key' => $tax['supplier_key'],
+            'fiscal_year' => $tax['financial_year'], 'event_date' => $date, 'gross' => $tax['gross'],
+            'purchase_basis' => $tax['purchase_basis'], 'tax_due' => $tax['tds'], 'journal_id' => $journal], false);
+        return $journal ? ['journal_id' => $journal, 'base' => $tax['base'], 'tds' => $tax['tds']] : null;
+    }
+
+    private static function journal(int $voucher, int $po, int $supplier, string $date, array $tax, ?string $bill, ?int $load): int
+    {
+        $tdsLedger = Books::ledgerId('TDS Payable (194Q)', 'Duties & Taxes');
+        $narration = $bill ? "TDS 194Q {$tax['rate']}% For Bill Number $bill" : "TDS on purchase delivery bill · voucher $voucher";
+        $amount = $tax['tds'];
+        $id = Books::post(['type' => 'Journal', 'date' => $date, 'party_ledger_id' => $supplier, 'po_id' => $po,
+            'load_id' => $load, 'narration' => $narration], [[$supplier, $amount, $bill ? 'agst' : null, $bill], [$tdsLedger, -$amount]], [], 'auto');
+        DB::insert('tds_entries', ['section' => '194Q', 'fy' => $tax['financial_year'], 'party_ledger_id' => $supplier, 'pan' => $tax['pan'],
+            'voucher_id' => $id, 'source_voucher_id' => $voucher, 'base_amount' => $tax['base'], 'rate_pct' => $tax['rate'], 'tds_amount' => $amount]);
+        return $id;
+    }
+
+    public static function saveOpening(array $in): array
+    {
+        if (!Auth::is('owner')) throw new HttpError('Only the owner can confirm opening TDS history.', 403);
+        $party = V::int($in, 'party_ledger_id');
+        $fy = V::str($in, 'fiscal_year', true, 7);
+        if (!preg_match('/^(20\d{2})-(\d{2})$/D', $fy, $years) || (((int)$years[1] + 1) % 100) !== (int)$years[2]) {
+            throw new HttpError('Enter a financial year such as 2026-27.', 422);
+        }
+        $ledger = DB::value("SELECT 1 FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id WHERE l.id = ? AND g.name = 'Sundry Creditors'", [$party]);
+        if (!$ledger) throw new HttpError('Choose a supplier ledger.', 422);
+        $purchases = Settlement::money($in, 'purchase_basis');
+        $deducted = Settlement::money($in, 'deducted');
+        $note = V::str($in, 'note', true, 500);
+        return DB::tx(function () use ($party, $fy, $years, $purchases, $deducted, $note) {
+            $position = self::position($party, $years[1] . '-04-01', true);
+            $keys = [$position['supplier_key'], $fy];
+            $before = DB::one('SELECT * FROM purchase_tds_openings WHERE supplier_key = ? AND fiscal_year = ?', $keys);
+            $after = DB::one('INSERT INTO purchase_tds_openings (supplier_key, fiscal_year, party_ledger_id,
+                purchase_basis, deducted, note, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (supplier_key, fiscal_year) DO UPDATE SET purchase_basis = EXCLUDED.purchase_basis, deducted = EXCLUDED.deducted,
+                note = EXCLUDED.note, updated_by = EXCLUDED.updated_by, updated_at = now() RETURNING *',
+                [...$keys, $party, $purchases, $deducted, $note, Auth::id()]);
+            Audit::log('opening purchase TDS', 'ledger', $party, $before, $after);
+            return $after;
+        });
+    }
+
+    public static function opening(string $year): array
+    {
+        return DB::all('SELECT o.party_ledger_id, l.name AS party, o.purchase_basis, o.deducted, o.note
+            FROM purchase_tds_openings o JOIN ledgers l ON l.id = o.party_ledger_id WHERE o.fiscal_year = ? ORDER BY l.name', [$year]);
+    }
+}

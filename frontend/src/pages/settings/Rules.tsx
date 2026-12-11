@@ -33,7 +33,8 @@ const GROUPS: { title: string; sub: string; icon: any; fields: Field[] }[] = [
     { key: 'auto_accept_when_all_match', label: 'Post automatically when every check passes', help: 'Turn off to post accepted lorries from their detail pages.', kind: 'switch' },
   ] },
   { title: 'Purchase and TDS', sub: 'Used when a deal is entered and when a purchase bill is posted.', icon: Receipt, fields: [
-    { key: 'default_cd_percent', label: 'Cash discount on a new deal', help: 'Can still be changed on each deal.', kind: 'number', unit: '%' },
+    { key: 'default_cd_percent', label: 'Cash cutting on immediate payment', help: 'Can still be changed on each deal.', kind: 'number', unit: '%' },
+    { key: 'purchase_tds_applicable', label: 'Calculate purchase TDS when posting bills', help: 'Set this according to the mill’s eligibility for purchase TDS.', kind: 'switch' },
     { key: 'tds_194q_threshold', label: 'TDS (194Q) starts after purchases of', help: 'Per supplier PAN, per financial year.', kind: 'money', unit: '₹' },
     { key: 'tds_194q_rate', label: 'TDS (194Q) rate', help: 'Deducted on the amount above the limit.', kind: 'number', unit: '%' },
   ] },

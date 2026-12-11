@@ -163,11 +163,13 @@ try {
         verify($find['result']['party'] === $party, 'Party name was hidden from the voice model');
         foreach ($ids as $secret) verify(!str_contains(json_encode($find['result']), (string)$secret), 'An identifier escaped masking');
 
-        $args = ['text' => "Buy 1000 kg of urad from $party", 'party' => $party, 'commodity' => 'urad',
-            'qty_kg' => 1000, 'rate_input' => 50, 'payment_terms' => 'credit', 'delivery_place' => 'theni'];
-        $draft = ['id' => 'draft-1', 'name' => 'draft_purchase_order', 'args' => $args];
+        $itemName = DB::value('SELECT name FROM stock_items WHERE id = ?', [$item]);
+        $args = ['party' => $party, 'commodity' => $itemName, 'qty_kg' => 1000, 'rate_input' => 50, 'rate_unit' => 'kg',
+            'payment_terms' => 'credit', 'credit_days' => 15, 'delivery_place' => 'theni', 'eta' => 'unknown',
+            'cd_percent' => 0, 'skip' => 'advance_terms,broker,note'];
+        $draft = ['id' => 'draft-1', 'name' => 'draft_purchase_order', 'args' => $args, 'user_words' => 'Skip all optional fields.'];
         $proposal = LiveVoice::tool($owner + $draft);
-        verify($proposal['card']['type'] === 'po_form' && $proposal['result']['confirmation_required'] === true, 'Draft did not require confirmation');
+        verify($proposal['card']['type'] === 'confirm' && $proposal['result']['confirmation_required'] === true, 'Draft did not require confirmation');
         $token = $proposal['card']['token'];
         verify(!str_contains(json_encode($proposal['result']), $token), 'Confirmation token was exposed to the voice model');
         verify($token === LiveVoice::tool($owner + $draft)['card']['token'], 'A repeated tool call minted a second confirmation token');
@@ -181,18 +183,21 @@ try {
         refused(fn() => $router->dispatch('GET', '/ai/live-voice/models'), 403, 'do not have access');
     });
 
-    $scenario('Vendor and purchase drafts accept only the explicit spoken confirmation', function () use ($selectModel) {
+    $scenario('Vendor and purchase drafts accept Yes or the displayed spoken phrase on the latest card', function () use ($selectModel) {
         $selectModel();
         [$session] = startVoice();
         $party = 'Invented Talk Vendor ' . bin2hex(random_bytes(5));
         $ledgerName = "Fixture Town - $party";
-        $vendor = ['id' => 'vendor-01', 'name' => 'draft_vendor', 'args' => [
+        $vendor = ['id' => 'vendor-01', 'name' => 'draft_vendor',
+            'user_words' => 'PAN ZZZZZ9000Z, email supplier@example.test, phone 6000000000, skip opening balance.', 'args' => [
             'name' => $party, 'place' => 'Fixture Town', 'gst_status' => 'unregistered',
-            'pan' => 'ZZZZZ9000Z', 'email' => 'supplier@example.test', 'phone' => '6000000000',
+            'pan' => 'ZZZZZ9000Z', 'email' => 'supplier@example.test', 'phone' => '6000000000', 'skip' => 'opening_balance',
         ]];
         $registered = $vendor;
+        $registered['id'] = 'vendor-registered';
         $registered['args']['gst_status'] = 'registered';
-        refused(fn() => LiveVoice::tool($session + $registered), 422, 'gstin');
+        $gstQuestion = LiveVoice::tool($session + $registered);
+        verify(($gstQuestion['card']['field'] ?? null) === 'gstin' && $gstQuestion['voice_confirmation'] === null, 'Missing GSTIN should be a question.');
         $draft = LiveVoice::tool($session + $vendor);
         verify($draft['voice_confirmation'] === 'confirm vendor', 'Vendor has no spoken approval');
         verify(!str_contains(json_encode($draft['result']), $draft['card']['token']), 'Token reached Gemini');
@@ -207,19 +212,23 @@ try {
         $ledger = DB::one('SELECT id, pan, email, phone FROM ledgers WHERE name = ?', [$ledgerName]);
         verify($ledger && $ledger['pan'] === 'ZZZZZ9000Z' && $ledger['phone'] === '6000000000'
             && $ledger['email'] === 'supplier@example.test', 'Vendor details did not persist');
-        refused(fn() => LiveVoice::tool($session + ['id' => 'v3'] + $vendor), 409, 'already exists');
-        DB::insert('stock_items', ['name' => "Invented Talk Urad $party", 'kind' => 'raw', 'commodity' => 'urad',
+        $duplicate = LiveVoice::tool($session + ['id' => 'v3'] + $vendor);
+        verify($duplicate['voice_confirmation'] === null && str_contains($duplicate['card']['text'], 'existing supplier ledger'), 'Duplicate supplier could be approved.');
+        $itemName = "Invented Talk Urad $party";
+        DB::insert('stock_items', ['name' => $itemName, 'kind' => 'raw', 'commodity' => 'urad',
             'unit_id' => DB::value("SELECT id FROM units WHERE symbol = 'Bag'")]);
-        $order = ['name' => 'draft_purchase_order', 'args' => ['text' => 'Fixture deal', 'party' => $ledgerName, 'commodity' => 'urad',
-            'qty_kg' => 1000, 'rate_input' => 1500, 'payment_terms' => 'credit', 'delivery_place' => 'theni', 'cd_percent' => 0]];
+        $order = ['name' => 'draft_purchase_order', 'user_words' => 'Skip all optional fields.',
+            'args' => ['party' => $ledgerName, 'commodity' => $itemName,
+            'qty_kg' => 1000, 'rate_input' => 1500, 'payment_terms' => 'credit', 'delivery_place' => 'theni',
+            'credit_days' => 10, 'eta' => 'unknown', 'cd_percent' => 0, 'skip' => 'advance_terms,broker,note']];
         $incomplete = LiveVoice::tool($session + ['id' => 'incomplete'] + $order);
         verify($incomplete['voice_confirmation'] === null, 'Draft could be approved without an explicit rate unit');
         refused(fn() => $confirm('incomplete', 'confirm purchase order'), 422, 'confirmation phrase');
         $order['args']['rate_unit'] = 'kg';
         $complete = LiveVoice::tool($session + ['id' => 'complete'] + $order);
         verify($complete['voice_confirmation'] === 'confirm purchase order', 'Complete order has no spoken approval');
-        $approved = $confirm('complete', 'confirm purchase order');
-        verify($approved['card']['type'] === 'checklist' && $approved === $confirm('complete', 'confirm purchase order'), 'Order approval did not return its checklist');
+        $approved = $confirm('complete', 'Yes.');
+        verify($approved['card']['type'] === 'checklist' && $approved == $confirm('complete', 'confirm purchase order'), 'Order approval did not return its checklist');
         $rows = DB::all('SELECT rate_unit, rate_per_kg FROM purchase_orders WHERE party_ledger_id = ?', [$ledger['id']]);
         verify(count($rows) === 1 && $rows[0]['rate_unit'] === 'kg' && (float)$rows[0]['rate_per_kg'] === 1500.0, 'Purchase was duplicated or the agreed rate unit changed');
     });

@@ -10,9 +10,7 @@ use App\Core\HttpError;
 use App\Core\V;
 
 /**
- * Bank statement import and matching. Lines are matched to vouchers already in the books (same amount on the
- * bank ledger within three days; a UTR found in the narration wins). What is left gets a suggested party from the
- * description, and the accountant posts it as a Payment or Receipt in one click.
+ * Bank statement import, review and confirmation. Direct callers can still import with automatic matching.
  */
 final class Bank
 {
@@ -79,27 +77,40 @@ final class Bank
         return $rows;
     }
 
-    public static function checkRows(array $rows): array
+    public static function checkRows(array $rows, bool $requireBalance = true): array
     {
+        $rows = array_map(self::normalize(...), $rows);
         $lastDate = null;
         foreach ($rows as $row) {
             $date = self::date($row['date'] ?? null);
             if ($date !== null && $lastDate !== null && $date !== $lastDate) {
-                return self::checkBalances($date > $lastDate ? $rows : array_reverse($rows, true));
+                return self::checkBalances($date > $lastDate ? $rows : array_reverse($rows, true), $requireBalance);
             }
             $lastDate = $date ?? $lastDate;
         }
         // Some statements have only one date. Use the order with fewer balance discrepancies.
-        $forward = self::checkBalances($rows);
-        $reverse = self::checkBalances(array_reverse($rows, true));
+        $forward = self::checkBalances($rows, $requireBalance);
+        $reverse = self::checkBalances(array_reverse($rows, true), $requireBalance);
         return count($reverse['issues']) < count($forward['issues']) ? $reverse : $forward;
     }
 
-    private static function checkBalances(array $rows): array
+    public static function spreadsheetPreview(array $rows): array
+    {
+        $preview = [];
+        foreach ($rows as $raw) {
+            $row = self::normalize($raw);
+            foreach (array_keys(self::COLS) as $column) $row[$column] = (string)($row[$column] ?? '');
+            if ($row['date'] || $row['debit'] || $row['credit']) $preview[] = $row + ['page' => 1];
+        }
+        return ['rows' => $preview];
+    }
+
+    private static function checkBalances(array $rows, bool $requireBalance): array
     {
         $issues = [];
         $previous = null;
         $transactions = 0;
+        $categories = [];
         foreach ($rows as $i => $row) {
             $amounts = [];
             foreach (['debit', 'credit', 'balance'] as $key) {
@@ -116,114 +127,202 @@ final class Bank
                 $transactions++;
                 if ($debit && $credit || $debit < 0 || $credit < 0) $issues[$i][] = 'Enter a positive debit or credit for this line.';
                 if (!self::date($row['date'] ?? null)) $issues[$i][] = 'Enter the transaction date.';
-                if ($actual === null) $issues[$i][] = 'Enter the printed balance so it can be checked.';
+                if ($requireBalance && $actual === null) $issues[$i][] = 'Enter the printed balance so it can be checked.';
+                $category = self::classify((string)($row['description'] ?? ''));
+                if ($category !== null) $categories[$i] = $category;
             }
             if ($previous !== null && $actual !== null && round($previous + $credit - $debit - $actual, 2) != 0) {
                 $issues[$i][] = 'Expected balance ' . number_format($previous + $credit - $debit, 2) . '.';
             }
             $previous = $actual ?? ($previous === null ? null : $previous + $credit - $debit);
         }
-        return ['issues' => $issues, 'transactions' => $transactions];
+        return ['issues' => $issues, 'transactions' => $transactions] + ($categories ? ['categories' => $categories] : []);
     }
 
-    public static function import(int $bankLedgerId, array $rows, ?int $documentId = null): array
+    private static function normalize(array $raw): array
     {
-        if (!DB::value("SELECT 1 FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id WHERE l.id = ? AND g.name IN ('Bank Accounts','Bank OD A/c')", [$bankLedgerId])) {
+        $norm = [];
+        foreach ($raw as $k => $v) $norm[strtolower(trim((string)$k))] = is_string($v) ? trim($v) : $v;
+        $row = [];
+        foreach (self::COLS as $key => $names) {
+            foreach ($names as $name) {
+                if (!isset($norm[$name]) || $norm[$name] === '') continue;
+                $row[$key] = $norm[$name];
+                break;
+            }
+        }
+        return $row;
+    }
+
+    /** Narration can support a category for review, but cannot prove the allocation. */
+    public static function classify(string $description): ?string
+    {
+        $matches = self::categories($description);
+        return count($matches) === 1 ? $matches[0] : null;
+    }
+
+    public static function categories(string $description): array
+    {
+        $patterns = [
+            'Freight' => '/\b(?:freight|lorry hire|truck hire|transport charges|transport costs?)\b/i',
+            'TDS' => '/\b(?:tds|194q|194c|tax deducted|tax deduction)\b/i',
+            'Cash discount' => '/\b(?:cash disc(?:ount)?|cash cut(?:ting)?|early payment discount)\b/i',
+            'Advance' => '/\b(?:advances?|prepayment)\b/i',
+            'Petty expense' => '/\b(?:petty cash|petty expenses?|petty costs?|unloading(?: charges)?|hamali)\b/i',
+        ];
+        return array_keys(array_filter($patterns, fn($pattern) => preg_match($pattern, $description)));
+    }
+
+    public static function import(int $bankLedgerId, array $rows, ?int $documentId = null, bool $reviewOnly = false, ?string $sourceName = null): array
+    {
+        if (!DB::value("SELECT 1 FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id WHERE l.id = ? AND l.is_active AND g.name IN ('Bank Accounts','Bank OD A/c')", [$bankLedgerId])) {
             throw new HttpError('Choose a bank ledger', 422);
         }
-        if ($documentId !== null) {
-            if (!DB::value("SELECT 1 FROM documents WHERE id = ? AND doc_type = 'bank_statement' AND status = 'read'", [$documentId])) {
-                throw new HttpError('Read the scanned statement again before importing its lines.', 422);
-            }
-            $check = self::checkRows($rows);
-            if ($check['issues']) throw new HttpError('Fix the highlighted statement rows before importing.', 422, ['extra' => $check]);
-        }
+        $check = self::checkRows($rows, $documentId !== null);
+        if ($check['issues']) throw new HttpError('Fix the highlighted statement rows before importing.', 422, ['extra' => $check]);
         $lines = [];
         foreach ($rows as $raw) {
-            $norm = [];
-            foreach ((array)$raw as $k => $v) $norm[strtolower(trim((string)$k))] = is_string($v) ? trim($v) : $v;
-            $r = [];
-            foreach (self::COLS as $key => $names) foreach ($names as $n) if (isset($norm[$n]) && $norm[$n] !== '') { $r[$key] = $norm[$n]; break; }
+            $r = self::normalize((array)$raw);
             $d = self::date($r['date'] ?? null);
             $debit = self::money($r['debit'] ?? 0); $credit = self::money($r['credit'] ?? 0);
             if (!$d || ($debit == 0 && $credit == 0)) continue; // headers, opening balance rows, blank lines
-            $lines[] = ['line_date' => $d, 'description' => mb_substr((string)($r['description'] ?? ''), 0, 500) ?: '-', 'ref_no' => isset($r['ref']) ? mb_substr((string)$r['ref'], 0, 60) : null,
+            $page = filter_var($raw['page'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 32767]]);
+            $lines[] = ['source_page' => $documentId && $page ? $page : null, 'line_date' => $d, 'description' => mb_substr((string)($r['description'] ?? ''), 0, 500) ?: '-', 'ref_no' => isset($r['ref']) ? mb_substr((string)$r['ref'], 0, 60) : null,
                         'debit' => $debit, 'credit' => $credit, 'balance' => self::balance($r['balance'] ?? null)];
         }
         if (!$lines) throw new HttpError('No transactions found. The sheet needs Date, Description and Debit/Credit (or Withdrawal/Deposit) columns.', 422);
-        return DB::tx(function () use ($bankLedgerId, $lines, $documentId) {
-            DB::value("SELECT pg_advisory_xact_lock(hashtext('bank_import'), hashtext(?))", [(string)$bankLedgerId]);
+        return DB::tx(function () use ($bankLedgerId, $lines, $documentId, $reviewOnly, $sourceName) {
+            self::lockBank($bankLedgerId);
+            $scan = $documentId === null ? null : BankPurchaseReview::scan($documentId, true);
+            if ($documentId !== null && !$scan) throw new HttpError('Read the scanned statement again before importing its lines.', 422);
+            $pages = $scan ? array_column(json_decode($scan['fields'] ?? 'null', true)['rows'] ?? [], 'page') : [];
+            if ($pages && array_diff(array_filter(array_column($lines, 'source_page')), $pages)) {
+                throw new HttpError('A statement row refers to a page outside the scanned evidence. Review the scan again.', 422);
+            }
             $dates = array_column($lines, 'line_date');
             $sid = DB::insert('bank_statements', ['bank_ledger_id' => $bankLedgerId, 'period_from' => min($dates), 'period_to' => max($dates),
-                'document_id' => $documentId]);
+                'document_id' => $documentId, 'review_required' => $reviewOnly, 'source_fingerprint' => $scan['fingerprint'] ?? null,
+                'source_name' => mb_substr($scan['original_name'] ?? (string)$sourceName, 0, 200) ?: null]);
             $added = 0;
-            foreach ($lines as $l) {
-                // the same transaction already imported from an earlier, overlapping statement of this bank is skipped
-                $dup = DB::value('SELECT 1 FROM bank_lines b JOIN bank_statements s ON s.id = b.statement_id WHERE s.bank_ledger_id = ? AND b.line_date = ? AND b.debit = ? AND b.credit = ?
-                                   AND COALESCE(b.ref_no, \'\') = COALESCE(?, \'\') AND b.description = ?', [$bankLedgerId, $l['line_date'], $l['debit'], $l['credit'], $l['ref_no'], $l['description']]);
+            foreach ($lines as $line) {
+                $references = BankPurchaseReview::references($line);
+                if (!$line['ref_no'] && count($references) === 1) $line['ref_no'] = $references[0];
+                $ref = strtoupper(trim((string)$line['ref_no']));
+                $dup = DB::value("SELECT 1 FROM bank_lines b JOIN bank_statements s ON s.id = b.statement_id
+                    WHERE s.bank_ledger_id = ? AND b.debit = ? AND b.credit = ?
+                      AND ((b.line_date = ? AND ((? <> '' AND upper(trim(b.ref_no)) = ?) OR
+                          (b.description = ? AND (coalesce(b.ref_no, '') = '' OR ? = ''))))
+                        OR (? AND b.line_date BETWEEN ?::date - 3 AND ?::date + 3 AND upper(trim(b.ref_no)) = ?))
+                    LIMIT 1", [$bankLedgerId, $line['debit'], $line['credit'], $line['line_date'], $ref, $ref,
+                    $line['description'], $ref, preg_match('/^[A-Z]{4}[A-Z0-9]*\d{6,}$/', $ref) ? 'true' : 'false',
+                    $line['line_date'], $line['line_date'], $ref]);
                 if ($dup) continue;
-                DB::insert('bank_lines', $l + ['statement_id' => $sid]);
+                DB::insert('bank_lines', $line + ['statement_id' => $sid]);
                 $added++;
             }
-            $m = self::autoMatch($sid);
-            Audit::log('import', 'bank_statement', $sid, null, ['lines' => $added, 'document_id' => $documentId]);
+            $m = self::autoMatch($sid, $reviewOnly);
+            Audit::log('import', 'bank_statement', $sid, null, ['lines' => $added, 'document_id' => $documentId, 'review_required' => $reviewOnly]);
             return ['statement_id' => $sid, 'lines' => $added, 'skipped_duplicates' => count($lines) - $added] + $m;
         });
     }
 
-    /** Match each open line to one voucher on this bank ledger; suggest a party for the rest. */
-    public static function autoMatch(int $statementId): array
+    public static function autoMatch(int $statementId, bool $reviewOnly = false): array
     {
-        $bank = (int)DB::value('SELECT bank_ledger_id FROM bank_statements WHERE id = ?', [$statementId]);
-        $matched = 0; $suggested = 0;
-        $parties = DB::all("SELECT l.id, l.name, l.party_name, g.name AS grp FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
-                             WHERE l.is_active AND g.name IN ('Sundry Creditors','Sundry Debtors')");
-        $deals = [];
-        foreach (DB::all("SELECT * FROM bank_lines WHERE statement_id = ? AND status IN ('unmatched','suggested') ORDER BY line_date, id FOR UPDATE", [$statementId]) as $l) {
-            $amount = round((float)$l['credit'] - (float)$l['debit'], 2); // deposit = bank Dr (+)
-            $cands = DB::all("SELECT v.id, v.narration, v.voucher_date FROM voucher_entries e JOIN vouchers v ON v.id = e.voucher_id AND v.status = 'active'
-                               WHERE e.ledger_id = ? AND e.amount = ? AND v.voucher_date BETWEEN ?::date - 3 AND ?::date + 3
-                                 AND NOT EXISTS (SELECT 1 FROM bank_lines b WHERE b.voucher_id = v.id)
-                               ORDER BY abs(v.voucher_date - ?::date), v.id", [$bank, $amount, $l['line_date'], $l['line_date'], $l['line_date']]);
-            if ($cands) {
-                $pick = $cands[0];
-                preg_match_all('/\d{6,}/', $l['description'] . ' ' . $l['ref_no'], $utr);
-                foreach ($cands as $c) foreach ($utr[0] as $u) if (str_contains((string)$c['narration'], $u)) { $pick = $c; break 2; }
-                DB::exec("UPDATE bank_lines SET status = 'matched', voucher_id = ?, suggestion = NULL WHERE id = ?", [$pick['id'], $l['id']]);
-                $matched++;
-                continue;
-            }
-            // Suggest the party whose name appears in the description (longest name first).
-            $desc = self::words($l['description']);
-            $best = null;
-            $scores = [];
-            foreach ($parties as $p) {
-                if ($amount < 0 && $p['grp'] !== 'Sundry Creditors') continue;
-                foreach ([$p['name'], (string)$p['party_name']] as $name) {
-                    $parts = explode(' - ', $name, 2);
-                    $core = self::words(preg_replace('/\b(traders|trading|impex|mills?|dhall|dal|and|co|pvt|ltd|private|limited)\b/i', '', end($parts)));
-                    $score = max(self::nameScore($desc, self::words($name)), self::nameScore($desc, $core));
-                    if (!$score) continue;
-                    $scores[$p['id']] = max($score, $scores[$p['id']] ?? 0);
-                    if (!$best || $score > $best[1]) $best = [$p, $score];
+        return DB::tx(function () use ($statementId, $reviewOnly) {
+            $statement = DB::one('SELECT * FROM bank_statements WHERE id = ?', [$statementId]);
+            if (!$statement) throw new HttpError('Bank statement not found.', 404);
+            $bank = (int)$statement['bank_ledger_id'];
+            self::lockBank($bank);
+            $reviewOnly = $reviewOnly || (bool)DB::value('SELECT review_required FROM bank_statements WHERE id = ?', [$statementId]);
+            if ($reviewOnly && !$statement['review_required']) DB::update('bank_statements', $statementId, ['review_required' => true]);
+            $matched = 0;
+            $suggested = 0;
+            $parties = self::parties();
+            $deals = [];
+            foreach (DB::all("SELECT * FROM bank_lines WHERE statement_id = ? AND status IN ('unmatched','suggested')
+                ORDER BY line_date, id FOR UPDATE", [$statementId]) as $line) {
+                $scores = self::partyScores($line, $parties);
+                $matches = BankPurchaseReview::vouchers($line, $bank, $scores, !$reviewOnly);
+                $suggestion = self::suggestion($line, $parties, $scores, $matches, $deals, $reviewOnly);
+                $pick = $matches['recommended'];
+                if (!$reviewOnly && $pick) {
+                    BankPurchaseReview::lockVoucher($pick);
+                    $current = BankPurchaseReview::vouchers($line, $bank, $scores, true)['recommended'];
+                    if ($current && $current['fingerprint'] === $pick['fingerprint']) {
+                        DB::update('bank_lines', (int)$line['id'], ['status' => 'matched', 'voucher_id' => $pick['id'], 'suggestion' => null]);
+                        $matched++;
+                        continue;
+                    }
                 }
+                $hasSuggestion = isset($suggestion['ledger_id']) || isset($suggestion['voucher']);
+                DB::update('bank_lines', (int)$line['id'], ['status' => $hasSuggestion ? 'suggested' : 'unmatched', 'suggestion' => $suggestion]);
+                if ($hasSuggestion) $suggested++;
             }
-            $kind = $amount > 0 ? 'receipt' : 'payment';
-            if ($best && count(array_keys($scores, $best[1], true)) > 1) $best = null;
-            $sug = $best ? ['ledger_id' => (int)$best[0]['id'], 'name' => $best[0]['name'], 'kind' => $kind] : ['kind' => $kind];
-            if ($amount < 0) {
-                $pick = self::suggestDeal($l, -$amount, $parties, $scores, $deals);
-                if ($pick) {
-                    [$party, $deal] = $pick;
-                    $sug = ['ledger_id' => (int)$party['id'], 'name' => $party['name'], 'kind' => $kind, 'po_id' => (int)$deal['id'],
-                        'ref_no' => $deal['ref_no'], 'payment_kind' => $deal['settlement_approved'] ? 'final' : 'advance'];
-                }
+            return ['matched' => $matched, 'suggested' => $suggested];
+        });
+    }
+
+    private static function lockBank(int $bank): void
+    {
+        DB::value("SELECT pg_advisory_xact_lock(hashtext('bank_import'), hashtext(?))", [(string)$bank]);
+    }
+
+    private static function parties(): array
+    {
+        return DB::all("SELECT l.id, l.name, l.party_name, g.name AS grp FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
+            WHERE l.is_active AND g.name IN ('Sundry Creditors','Sundry Debtors') ORDER BY l.id");
+    }
+
+    private static function partyScores(array $line, array $parties): array
+    {
+        $description = self::words($line['description']);
+        $scores = [];
+        foreach ($parties as $party) {
+            if ((float)$line['debit'] > 0 && $party['grp'] !== 'Sundry Creditors') continue;
+            foreach ([$party['name'], (string)$party['party_name']] as $name) {
+                $parts = explode(' - ', $name, 2);
+                $core = self::words(preg_replace('/\b(traders|trading|impex|mills?|dhall|dal|and|co|pvt|ltd|private|limited)\b/i', '', end($parts)));
+                $score = max(self::nameScore($description, self::words($name)), self::nameScore($description, $core));
+                if ($score) $scores[$party['id']] = max($score, $scores[$party['id']] ?? 0);
             }
-            $hasSuggestion = isset($sug['ledger_id']);
-            DB::exec("UPDATE bank_lines SET status = ?, suggestion = ? WHERE id = ?", [$hasSuggestion ? 'suggested' : 'unmatched', json_encode($sug), $l['id']]);
-            if ($hasSuggestion) $suggested++;
         }
-        return ['matched' => $matched, 'suggested' => $suggested];
+        arsort($scores);
+        return $scores;
+    }
+
+    private static function suggestion(array $line, array $parties, array $scores, array $matches, array &$deals, bool $reviewOnly): array
+    {
+        $isPayment = (float)$line['debit'] > 0;
+        $suggestion = ['kind' => $isPayment ? 'payment' : 'receipt'];
+        $categories = self::categories($line['description']);
+        if (count($categories) === 1) {
+            $suggestion += ['category' => $categories[0], 'evidence' => ['Category from statement narration']];
+        }
+        if ($matches['recommended']) {
+            $voucher = $matches['recommended'];
+            $suggestion['voucher'] = array_intersect_key($voucher, array_flip(['id', 'voucher_no', 'voucher_type', 'voucher_date', 'party', 'ref_no', 'categories', 'evidence']));
+            return $suggestion;
+        }
+        $best = array_key_first($scores);
+        if ($best && count(array_keys($scores, $scores[$best], true)) === 1) {
+            $party = array_column($parties, null, 'id')[$best];
+            $suggestion += ['ledger_id' => (int)$best, 'name' => $party['name']];
+            $suggestion['evidence'][] = 'Counterparty name in the statement narration';
+        }
+        if ($isPayment && (!$categories || $categories === ['Advance']) && !$matches['vouchers'] && !$matches['blocked']) {
+            $pick = self::suggestDeal($line, (float)$line['debit'], $parties, $scores, $deals, $reviewOnly);
+            if ($pick) {
+                [$party, $deal, $evidence, $paymentKind] = $pick;
+                $suggestion = array_replace($suggestion, ['ledger_id' => (int)$party['id'], 'name' => $party['name'], 'po_id' => (int)$deal['id'],
+                    'ref_no' => $deal['ref_no'], 'payment_kind' => $paymentKind,
+                    'evidence' => array_values(array_unique([...($suggestion['evidence'] ?? []), ...$evidence]))]);
+            }
+        }
+        if ($matches['vouchers'] || $matches['blocked'] || count($categories) > 1 || count(BankPurchaseReview::dealRefs($line)) > 1
+            || (count($scores) > 1 && !isset($suggestion['po_id']))) {
+            $suggestion['review'] = 'Check the statement and supporting records before allocating this line.';
+        }
+        return $suggestion;
     }
 
     private static function words(string $value): string
@@ -236,64 +335,245 @@ final class Bank
         return strlen($name) >= 4 && str_contains(" $description ", " $name ") ? strlen($name) : 0;
     }
 
-    private static function suggestDeal(array $line, float $amount, array $parties, array $scores, array &$deals): ?array
+    private static function suggestDeal(array $line, float $amount, array $parties, array $scores, array &$deals, bool $reviewOnly): ?array
     {
-        $text = $line['description'] . ' ' . $line['ref_no'];
-        $transfer = preg_match('/\b(?:RTGS|UTR)\b|\b[A-Z]{4}[A-Z]?\d{10,}\b/i', $text);
+        $refs = BankPurchaseReview::dealRefs($line);
+        if (count($refs) > 1 || ($reviewOnly && !$refs && count($scores) > 1)) return null;
+        $transfer = preg_match('/\b(?:RTGS|UTR)\b/i', $line['description']) || BankPurchaseReview::references($line);
+        $advance = self::classify($line['description']) === 'Advance';
         $candidates = [];
         foreach ($parties as $party) {
             $id = (int)$party['id'];
             $nameScore = $scores[$id] ?? 0;
-            if ($party['grp'] !== 'Sundry Creditors' || ($scores && !$nameScore) || (!$nameScore && !$transfer)) continue;
+            if ($party['grp'] !== 'Sundry Creditors' || ($scores && !$nameScore)
+                || (!$nameScore && !$refs && ($reviewOnly || !$transfer))) continue;
             $deals[$id] ??= Settlement::openFor($id);
             foreach ($deals[$id] as $deal) {
-                if (round((float)$deal['balance'] - $amount, 2) != 0) continue;
-                // The mill's Ref number is stronger evidence than an equal amount alone.
-                $ref = preg_quote((string)$deal['ref_no'], '/');
-                $refMatch = preg_match('/\b(?:ref|deal)\s*[-:#]?\s*' . $ref . '\b/i', $text);
-                $candidates[] = ['score' => $nameScore + ($refMatch ? 1000 : 0), 'party' => $party, 'deal' => $deal];
+                $refMatch = in_array((int)$deal['ref_no'], $refs, true);
+                if ($refs && !$refMatch) continue;
+                $sameBalance = round((float)$deal['balance'] - $amount, 2) === 0.0;
+                $kind = $advance || !$deal['settlement_approved'] ? 'advance' : 'final';
+                $eligibleAdvance = $advance && $refMatch && $amount <= (float)$deal['advance_available'];
+                if (!$sameBalance && !$eligibleAdvance) continue;
+                $evidence = [];
+                if ($refMatch) $evidence[] = "Purchase Ref {$deal['ref_no']} in the statement";
+                if ($nameScore) $evidence[] = 'Counterparty name in the statement narration';
+                $evidence[] = $sameBalance ? 'Amount equals the current booked deal balance' : 'Amount is within the remaining advance availability';
+                $candidates[] = ['score' => $nameScore + ($refMatch ? 1000 : 0), 'party' => $party, 'deal' => $deal,
+                    'evidence' => $evidence, 'kind' => $kind];
             }
         }
         usort($candidates, fn($a, $b) => $b['score'] <=> $a['score']);
         $first = $candidates[0] ?? null;
-        return $first && $first['score'] !== ($candidates[1]['score'] ?? null) ? [$first['party'], $first['deal']] : null;
+        return $first && $first['score'] !== ($candidates[1]['score'] ?? null)
+            ? [$first['party'], $first['deal'], $first['evidence'], $first['kind']] : null;
     }
 
-    /** Post an open line as a Payment (money out) or Receipt (money in) against the chosen ledger. */
-    public static function post(int $lineId, array $in): array
+    private static function openLine(int $id, bool $lock = false): array
     {
+        $sql = 'SELECT b.*, s.bank_ledger_id, s.document_id, s.review_required, s.source_name, s.source_fingerprint
+            FROM bank_lines b JOIN bank_statements s ON s.id = b.statement_id WHERE b.id = ?';
+        if ($lock) {
+            $bank = DB::value('SELECT s.bank_ledger_id FROM bank_lines b JOIN bank_statements s ON s.id = b.statement_id WHERE b.id = ?', [$id]);
+            if (!$bank) throw new HttpError('Bank line not found.', 404);
+            self::lockBank((int)$bank);
+            if (!DB::value("SELECT 1 FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
+                WHERE l.id = ? AND l.is_active AND g.name IN ('Bank Accounts','Bank OD A/c') FOR SHARE OF l", [$bank])) {
+                throw new HttpError('The statement bank ledger is unavailable. Check the bank account with accounts.', 409);
+            }
+        }
+        $line = DB::one($sql . ($lock ? ' FOR UPDATE OF b' : ''), [$id]) ?? throw new HttpError('Bank line not found.', 404);
+        if (!in_array($line['status'], ['unmatched', 'suggested'], true)) throw new HttpError('This bank line is already matched or no longer open. Refresh the list.', 409);
+        return $line;
+    }
+
+    private static function reviewState(array $line, bool $lockSource = false): array
+    {
+        $parties = self::parties();
+        $scores = self::partyScores($line, $parties);
+        $bank = (int)$line['bank_ledger_id'];
+        $matches = BankPurchaseReview::vouchers($line, $bank, $scores);
+        $source = BankPurchaseReview::source($line, $lockSource);
+        $deals = [];
+        $suggestion = self::suggestion($line, $parties, $scores, $matches, $deals, true);
+        $categories = self::categories($line['description']);
+        $reason = null;
+        if (!$source['available']) {
+            $reason = 'The original statement source has changed or is unavailable. Ask accounts to check the imported line.';
+        } elseif ($matches['vouchers'] || $matches['blocked']) {
+            $reason = 'Review the existing voucher evidence before entering another transaction.';
+        } elseif (count($categories) > 1 || array_intersect($categories, ['TDS', 'Cash discount', 'Freight'])) {
+            $reason = 'Check the supporting records and enter the verified voucher in Accounts if required.';
+        }
+        $state = ['source' => $source, 'suggestion' => $suggestion, 'candidates' => $matches['vouchers'],
+            'recommended_voucher_id' => $matches['recommended']['id'] ?? null,
+            'accounting_evidence' => BankPurchaseReview::accountingEvidence($line), 'categories' => $categories,
+            'deal_refs' => BankPurchaseReview::dealRefs($line), 'can_post' => $reason === null, 'posting_message' => $reason];
+        $state['review_token'] = BankPurchaseReview::fingerprint([$line, $state]);
+        return $state;
+    }
+
+    public static function review(int $lineId): array
+    {
+        if (!Auth::seesMoney()) throw new HttpError('Ask the owner or accounts staff to review this bank line.', 403);
+        $line = self::openLine($lineId);
+        $state = self::reviewState($line);
+        unset($state['source']['fingerprint']);
+        foreach ($state['candidates'] as &$voucher) {
+            unset($voucher['fingerprint'], $voucher['document']['fingerprint']);
+        }
+        return $state;
+    }
+
+    private static function assertReview(array $state, array $in): void
+    {
+        if (!$state['source']['available']) throw new HttpError($state['posting_message'], 409);
+        $token = V::str($in, 'review_token', true, 64);
+        if (!hash_equals($state['review_token'], $token)) {
+            throw new HttpError('The bank line or its supporting records changed. Refresh the review before confirming.', 409);
+        }
+    }
+
+    /** Reconcile a posted voucher or keep an investigation note on the open line. */
+    public static function resolveReview(int $lineId, array $in): array
+    {
+        if (!Auth::seesMoney()) throw new HttpError('Ask the owner or accounts staff to review this bank line.', 403);
+        $action = V::oneOf($in, 'action', ['match', 'investigate']);
+        if (!$action) throw new HttpError('Choose whether to match the voucher or keep the line for investigation.', 422);
+        $voucherId = $action === 'match' ? V::int($in, 'voucher_id') : null;
+        $note = V::str($in, 'note', $action === 'investigate', 500);
+        return DB::tx(function () use ($lineId, $in, $action, $voucherId, $note) {
+            $line = self::openLine($lineId, true);
+            $bank = (int)$line['bank_ledger_id'];
+            $state = self::reviewState($line, true);
+            self::assertReview($state, $in);
+            $voucher = null;
+            if ($voucherId !== null) {
+                $voucher = array_column($state['candidates'], null, 'id')[$voucherId] ?? null;
+                if (!$voucher || $voucher['evidence_missing'] || $voucher['reference_conflict'] || $voucher['document_conflict']) {
+                    throw new HttpError('Choose an available posted voucher with matching references and current evidence.', 409);
+                }
+                BankPurchaseReview::lockVoucher($voucher);
+                $state = self::reviewState($line, true);
+                self::assertReview($state, $in);
+                BankPurchaseReview::assertDates($bank, $line['line_date'], $voucher['voucher_date']);
+            } else {
+                BankPurchaseReview::assertDates($bank, $line['line_date']);
+            }
+            $links = BankPurchaseReview::links($in + [
+                'po_id' => $voucher['po_id'] ?? null,
+                'counterparty_ledger_id' => $voucher['ledger_id'] ?? null,
+                'category' => count($voucher['categories'] ?? []) === 1 ? $voucher['categories'][0] : null,
+            ]);
+            if ($links['review_ledger_id'] === $bank) throw new HttpError('Choose a counterparty ledger separate from this bank ledger.', 422);
+            if ($voucher) {
+                if ($links['review_ledger_id'] && !in_array($links['review_ledger_id'], array_column($voucher['counterparties'], 'id'), true)) {
+                    throw new HttpError('Choose a counterparty ledger on the posted voucher.', 422);
+                }
+                if ($voucher['po_id'] && $links['review_po_id'] && $voucher['po_id'] !== $links['review_po_id']) {
+                    throw new HttpError('The posted voucher already belongs to a different purchase deal.', 422);
+                }
+                if (array_intersect($state['categories'], ['TDS', 'Cash discount', 'Freight'])
+                    && !array_intersect($state['categories'], $voucher['categories'])) {
+                    throw new HttpError('Check the category against the posted voucher and its ledgers before matching.', 422);
+                }
+                if ($links['category'] && $links['category'] !== 'Other' && !in_array($links['category'], $voucher['categories'], true)) {
+                    throw new HttpError('Choose a category supported by the posted voucher or its ledgers.', 422);
+                }
+                if ($voucher['deal_conflict'] && !Auth::is('owner')) {
+                    throw new HttpError('Ask the owner to review the different purchase Ref before matching.', 403);
+                }
+                if (!$note && ($state['recommended_voucher_id'] !== $voucherId || $links['review_po_id'] !== $voucher['po_id'])) {
+                    throw new HttpError('Record why this voucher and purchase deal belong to the statement line.', 422);
+                }
+            }
+            $after = $links + ['status' => $voucher ? 'matched' : $line['status'], 'voucher_id' => $voucherId,
+                'review_record' => self::reviewRecord($action, $state, $note, $voucher)];
+            DB::update('bank_lines', $lineId, $after);
+            Audit::log($action === 'match' ? 'match' : 'investigate', 'bank_line', $lineId, $line, $after);
+            return ['status' => $after['status'], 'voucher_id' => $voucherId];
+        });
+    }
+
+    private static function reviewRecord(string $action, array $state, ?string $note, ?array $voucher = null): array
+    {
+        return ['action' => $action, 'by' => Auth::id(), 'at' => date(DATE_ATOM), 'note' => $note,
+            'source' => $state['source'], 'evidence' => $voucher['evidence'] ?? $state['suggestion']['evidence'] ?? [],
+            'voucher_document' => $voucher['document'] ?? null, 'voucher_fingerprint' => $voucher['fingerprint'] ?? null];
+    }
+
+    /** Record a new transfer only after review and explicit selection of the ledger and allocation. */
+    public static function post(int $lineId, array $in, bool $requireReview = false): array
+    {
+        if (!Auth::seesMoney()) throw new HttpError('Ask the owner or accounts staff to record this bank line.', 403);
         $ledger = V::int($in, 'ledger_id');
         $ref = V::str($in, 'agst_ref', false, 40);
-        $vid = DB::tx(function () use ($lineId, $in, $ledger, $ref) {
-            $l = DB::one('SELECT b.*, s.bank_ledger_id FROM bank_lines b JOIN bank_statements s ON s.id = b.statement_id
-                           WHERE b.id = ? FOR UPDATE OF b', [$lineId]) ?? throw new HttpError('Bank line not found.', 404);
-            if (!in_array($l['status'], ['unmatched', 'suggested'], true)) {
-                throw new HttpError('This bank line is already matched or no longer open. Refresh the list.', 409);
+        $vid = DB::tx(function () use ($lineId, $in, $ledger, $ref, $requireReview) {
+            $line = self::openLine($lineId, true);
+            $bank = (int)$line['bank_ledger_id'];
+            $isReceipt = (float)$line['credit'] > 0;
+            $amount = (float)($isReceipt ? $line['credit'] : $line['debit']);
+            BankPurchaseReview::assertDates($bank, $line['line_date']);
+            $poId = V::int($in, 'po_id', false);
+            $override = V::str($in, 'override_reason', false);
+            $references = BankPurchaseReview::references($line);
+            $transferRef = $references[0] ?? trim((string)$line['ref_no']);
+            sort($references);
+            foreach ($references as $reference) {
+                DB::value("SELECT pg_advisory_xact_lock(hashtext('purchase_payment_reference'), hashtext(?))", [$bank . '|' . strtolower($reference)]);
             }
-            $isReceipt = (float)$l['credit'] > 0;
-            $amount = (float)($isReceipt ? $l['credit'] : $l['debit']);
+            if ($poId !== null) DB::value('SELECT id FROM purchase_orders WHERE id = ? FOR UPDATE', [$poId]);
+            $state = self::reviewState($line, true);
+            $review = $requireReview || $line['review_required'] || isset($in['review_token']);
+            if ($review) self::assertReview($state, $in);
+            if (!$state['can_post']) throw new HttpError($state['posting_message'], 409);
             if (!empty($in['confirm_suggestion'])) {
-                $poId = V::int($in, 'po_id');
-                $suggestion = json_decode((string)$l['suggestion'], true);
-                if ($isReceipt || (int)($suggestion['ledger_id'] ?? 0) !== $ledger || (int)($suggestion['po_id'] ?? 0) !== $poId
-                    || !DB::value('SELECT id FROM purchase_orders WHERE id = ? AND party_ledger_id = ? FOR UPDATE', [$poId, $ledger])) {
-                    throw new HttpError('The suggested payment changed. Review the bank line before posting.', 409);
-                }
+                $suggestion = $review ? $state['suggestion'] : json_decode((string)$line['suggestion'], true);
                 $deal = array_column(Settlement::openFor($ledger), null, 'id')[$poId] ?? null;
-                if (!$deal || round($amount - (float)$deal['balance'], 2) != 0
-                    || ($in['payment_kind'] ?? null) !== ($deal['settlement_approved'] ? 'final' : 'advance')) {
-                    throw new HttpError('The deal balance or approval changed. Review the bank line before posting.', 409);
+                $advance = $state['categories'] === ['Advance'] && $deal && $amount <= (float)$deal['advance_available'];
+                $currentKind = $advance || empty($deal['settlement_approved']) ? 'advance' : 'final';
+                if ($isReceipt || !$deal || (int)($suggestion['ledger_id'] ?? 0) !== $ledger || (int)($suggestion['po_id'] ?? 0) !== $poId
+                    || ($in['payment_kind'] ?? null) !== $currentKind
+                    || (!$advance && round($amount - (float)$deal['balance'], 2) != 0)) {
+                    throw new HttpError('The suggested payment or deal balance changed. Review the bank line before posting.', 409);
                 }
             }
-            $narr = trim(($l['ref_no'] ? $l['ref_no'] . ' ' : '') . $l['description']);
+            $category = V::oneOf($in, 'category', BankPurchaseReview::CATEGORIES);
+            if ($review && $category === null) throw new HttpError('Choose a category before posting this line.', 422);
+            if (in_array($category, ['TDS', 'Cash discount', 'Freight'], true)) {
+                throw new HttpError('Enter the verified voucher in Accounts, then match it to the statement line.', 422);
+            }
+            $counterparty = DB::one('SELECT l.name, g.name AS group_name FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
+                WHERE l.id = ? AND l.is_active FOR SHARE OF l', [$ledger]);
+            if (!$counterparty || in_array($counterparty['group_name'], ['Bank Accounts', 'Bank OD A/c', 'Cash-in-Hand'], true)) {
+                throw new HttpError('Choose a counterparty ledger. Enter verified transfers between cash and bank accounts as Contra vouchers.', 422);
+            }
+            if ($review && array_intersect(self::categories($counterparty['name']), ['TDS', 'Cash discount', 'Freight'])) {
+                throw new HttpError('Enter the verified voucher against this ledger in Accounts, then match it to the statement line.', 422);
+            }
+            if ($category === 'Petty expense' && ($isReceipt || !in_array($counterparty['group_name'], ['Direct Expenses', 'Indirect Expenses'], true))) {
+                throw new HttpError('Choose an expense ledger for the petty expense withdrawal.', 422);
+            }
+            if (($category === 'Advance' || $state['categories'] === ['Advance']) && ($in['payment_kind'] ?? null) !== 'advance') {
+                throw new HttpError('Select the purchase deal and mark this transfer as an advance.', 422);
+            }
+            $poRef = $poId ? (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$poId]) : null;
+            $differentRef = $state['deal_refs'] && $state['deal_refs'] !== [$poRef];
+            $suggestedPo = $state['suggestion']['po_id'] ?? null;
+            if (($differentRef || ($suggestedPo && $suggestedPo !== $poId)) && (!Auth::is('owner') || !$override)) {
+                throw new HttpError('The proposed purchase allocation differs from the selected deal. Ask the owner to enter the allocation reason.', 422);
+            }
+            $narr = $references ? "Payment reference $transferRef" : trim($transferRef . ' ' . $line['description']);
             $kind = $ref ? 'agst' : (($in['payment_kind'] ?? '') === 'advance' && !$isReceipt ? 'advance' : 'on_account');
             $vid = Settlement::postTransfer(
-                ['type' => $isReceipt ? 'Receipt' : 'Payment', 'date' => $l['line_date'], 'party_ledger_id' => $ledger,
+                ['type' => $isReceipt ? 'Receipt' : 'Payment', 'date' => $line['line_date'], 'party_ledger_id' => $ledger,
                     'narration' => mb_substr($narr, 0, 300), 'created_by' => Auth::id()],
-                $isReceipt ? [[(int)$l['bank_ledger_id'], $amount], [$ledger, -$amount, $kind, $ref]]
-                           : [[$ledger, $amount, $kind, $ref], [(int)$l['bank_ledger_id'], -$amount]], $in);
-            DB::exec("UPDATE bank_lines SET status = 'matched', voucher_id = ? WHERE id = ?", [$vid, $lineId]);
-            Audit::log('post', 'bank_line', $lineId, ['status' => $l['status']], ['status' => 'matched', 'voucher_id' => $vid]);
+                $isReceipt ? [[$bank, $amount], [$ledger, -$amount, $kind, $ref]]
+                           : [[$ledger, $amount, $kind, $ref], [$bank, -$amount]], $in);
+            $after = ['status' => 'matched', 'voucher_id' => $vid, 'category' => $category,
+                'review_ledger_id' => $ledger, 'review_po_id' => $poId, 'review_record' => self::reviewRecord('post', $state, $override)];
+            DB::update('bank_lines', $lineId, $after);
+            Audit::log('post', 'bank_line', $lineId, $line, $after);
             return $vid;
         });
         return ['voucher_id' => $vid];
@@ -301,9 +581,13 @@ final class Bank
 
     public static function lines(?int $bankLedgerId): array
     {
-        return DB::all("SELECT b.*, s.bank_ledger_id, v.voucher_no, t.name AS voucher_type, pl.name AS voucher_party
+        return DB::all("SELECT b.*, s.bank_ledger_id, s.document_id, s.source_name, s.review_required,
+                            v.voucher_no, v.status AS voucher_status, t.name AS voucher_type, pl.name AS voucher_party,
+                            rl.name AS review_ledger, rp.ref_no AS review_ref_no
                           FROM bank_lines b JOIN bank_statements s ON s.id = b.statement_id
-                          LEFT JOIN vouchers v ON v.id = b.voucher_id LEFT JOIN voucher_types t ON t.id = v.voucher_type_id LEFT JOIN ledgers pl ON pl.id = v.party_ledger_id
+                          LEFT JOIN vouchers v ON v.id = b.voucher_id LEFT JOIN voucher_types t ON t.id = v.voucher_type_id
+                          LEFT JOIN ledgers pl ON pl.id = v.party_ledger_id LEFT JOIN ledgers rl ON rl.id = b.review_ledger_id
+                          LEFT JOIN purchase_orders rp ON rp.id = b.review_po_id
                          WHERE (?::bigint IS NULL OR s.bank_ledger_id = ?::bigint) ORDER BY b.line_date DESC, b.id DESC LIMIT 1000", [$bankLedgerId, $bankLedgerId]);
     }
 }

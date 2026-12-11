@@ -19,6 +19,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { RecordTabs, ActivityTab, useTab } from '@/components/record'
+import { DeliverySchedule } from '@/components/purchase/DeliverySchedule'
 
 const PAY: Record<string, string> = { advance: 'Advance', against_lr: 'Against LR', cad: 'Cash against documents', credit: 'Credit' }
 const CL_ICON: Record<string, JSX.Element> = {
@@ -127,7 +128,7 @@ export default function DealDetail() {
   const q = useApi<any>(`/purchase/deals/${id}`)
   const cl = useApi<any>(seesMoney ? `/purchase/deals/${id}/clearance` : null)
   const docsQ = useApi<any[]>('/documents')
-  const [tab, setTab] = useTab('loads', ['loads', 'clearance', 'settlement', 'checklist', 'documents', 'activity'] as const)
+  const [tab, setTab] = useTab('loads', ['loads', 'delivery', 'clearance', 'settlement', 'checklist', 'documents', 'activity'] as const)
   const [saving, setSaving] = useState(false)
   const setTerms = async (key?: string, status?: string) => {
     setSaving(true)
@@ -174,6 +175,7 @@ export default function DealDetail() {
 
           <RecordTabs value={tab} onChange={setTab} tabs={[
             { value: 'loads', label: 'Loads', icon: Truck, count: po.loads_list.length },
+            { value: 'delivery', label: 'Delivery schedule', icon: Truck, hidden: !seesMoney },
             { value: 'clearance', label: 'Clearance', icon: HandCoins, hidden: !seesMoney },
             { value: 'settlement', label: 'Settlement', icon: ReceiptText, hidden: !seesMoney },
             { value: 'checklist', label: 'Checklist', icon: ListChecks, count: po.checklist.length },
@@ -213,7 +215,7 @@ export default function DealDetail() {
                     {Number(cl.data.freight_recovered) !== 0 && <div className="flex justify-between"><dt className="text-muted-foreground">Freight recovered</dt><dd className="tabular-nums">{inr(-cl.data.freight_recovered, 2)}</dd></div>}
                     {Number(cl.data.debit_notes) !== 0 && <div className="flex justify-between"><dt className="text-muted-foreground">Claim recoveries</dt><dd className="tabular-nums">{inr(-cl.data.debit_notes, 2)}</dd></div>}
                     {(cl.data.cash_discount_expected > 0 || cl.data.cash_discount) ? <div className="flex justify-between">
-                      <dt className="text-muted-foreground">Cash discount{cl.data.cash_discount_status === 'pending' && ' (not yet approved)'}</dt>
+                      <dt className="text-muted-foreground">Cash cutting{cl.data.cash_discount_status === 'pending' && ' (not yet approved)'}</dt>
                       <dd className="tabular-nums">{cl.data.cash_discount_status === 'waived' ? 'Waived' : inr(-(cl.data.cash_discount_status === 'booked' ? cl.data.cash_discount : cl.data.cash_discount_expected), 2)}</dd>
                     </div> : null}
                     <div className="flex justify-between border-t pt-2 text-base font-semibold"><dt>Balance payable</dt><dd className="tabular-nums">{inr(cl.data.balance_payable)}</dd></div>
@@ -228,6 +230,7 @@ export default function DealDetail() {
               {seesMoney && cl.loading && !cl.data && <SectionLoader label="Working out the clearance" />}
             </>}
             {tab === 'settlement' && seesMoney && <SettlementTab key={po.id} id={po.id} canBuild={['open', 'complete'].includes(po.status)} onChange={cl.reload} />}
+            {tab === 'delivery' && seesMoney && <DeliverySchedule key={po.id} dealId={po.id} onChange={q.reload} />}
             {tab === 'checklist' && <>
               {seesMoney && po.status === 'draft' && po.capture_document_id && <p className="text-sm text-muted-foreground">
                 Fill in the missing terms using Edit draft, then confirm the checklist to open the deal for posting.

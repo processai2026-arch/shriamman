@@ -40,6 +40,9 @@ final class Purchase
         if (array_key_exists('credit_days', $in)) $row['credit_days'] = V::int($in, 'credit_days', false);
         if (array_key_exists('cd_percent', $in)) $row['cd_percent'] = V::num($in, 'cd_percent', false, 0) ?? 0;
         elseif (!$partial) $row['cd_percent'] = 0;
+        if (array_key_exists('cash_discount_mode', $in)) {
+            $row['cash_discount_mode'] = V::oneOf($in, 'cash_discount_mode', ['deal','payment','off'], 'payment');
+        }
         return $row;
     }
 
@@ -54,9 +57,20 @@ final class Purchase
     public static function create(array $in, string $source = 'form', string $via = 'screen'): array
     {
         $row = self::clean($in);
+        if (($row['payment_terms'] ?? null) === 'credit') {
+            $row['cd_percent'] = 0;
+            $row['cash_discount_mode'] = 'off';
+        } else {
+            $row['cash_discount_mode'] ??= $row['cd_percent'] > 0 ? 'payment' : 'off';
+        }
+        if ($row['cd_percent'] > 10) throw new HttpError('Enter cash cutting between 0% and 10%.', 422);
         $row['source'] = $source;
         $row['status'] = 'open';
-        return self::insert($row, $via);
+        return DB::tx(function () use ($row, $in, $via) {
+            $deal = self::insert($row, $via);
+            if (array_key_exists('delivery_plans', $in)) PurchaseDeliverySchedule::addPlans((int)$deal['id'], $in['delivery_plans'], $via);
+            return $deal;
+        });
     }
 
     public static function createCapturedDraft(array $in, int $documentId, int $rowNo, string $source): array
@@ -98,6 +112,7 @@ final class Purchase
             if (in_array($po['status'], ['settled', 'cancelled'], true)) throw new HttpError('This deal is ' . $po['status'] . ' and cannot change', 409);
             $draft = $po['status'] === 'draft' && $po['capture_document_id'];
             $row = self::clean($draft ? self::captureTerms($in) : $in, true);
+            if (!$draft) unset($row['cash_discount_mode']);
             if (array_key_exists('order_date', $row) && $row['order_date'] === null) throw new HttpError('Enter the deal date.', 422);
             $terms = $row + $po;
             if ($terms['delivery_from'] && $terms['delivery_to'] && $terms['delivery_to'] < $terms['delivery_from']) {
@@ -115,6 +130,7 @@ final class Purchase
                 self::buildChecklist($id);
                 Audit::log('update', 'purchase_order', $id, $po, $row, $via, $reason);
             }
+            if (array_key_exists('delivery_plans', $in)) PurchaseDeliverySchedule::addPlans($id, $in['delivery_plans'], $via);
             return self::get($id);
         });
     }
@@ -128,7 +144,11 @@ final class Purchase
                 'spot' => 'Spot' . ($po['spot_location'] ? ' - ' . $po['spot_location'] : '') . ' - freight is our cost',
                 'theni' => 'Theni delivery - freight is supplier\'s', default => null,
             },
-            'cash_discount' => $po['cd_percent'] === null ? null : ((float)$po['cd_percent'] > 0 ? $po['cd_percent'] . '% on this deal' : 'none on this deal'),
+            'cash_discount' => $po['cd_percent'] === null ? null : match (true) {
+                $po['cash_discount_mode'] === 'off' => 'No cash cutting on this deal',
+                $po['cash_discount_mode'] === 'payment' => $po['cd_percent'] . '% on confirmed immediate payments',
+                default => (float)$po['cd_percent'] > 0 ? $po['cd_percent'] . '% on this deal' : 'none on this deal',
+            },
             'weight_shortage' => 'Theni slip vs bill, every load',
             'quality' => 'ask on arrival',
             'advance' => 'round-figure advances tracked',
@@ -172,7 +192,10 @@ final class Purchase
                 }
             }
             if ($capturedDraft && !self::checklistBlocks($id, true)) {
-                DB::update('purchase_orders', $id, ['status' => 'open', 'last_activity_at' => date('c')]);
+                $mode = $po['payment_terms'] !== 'credit' && (float)$po['cd_percent'] > 0 ? 'payment' : 'off';
+                DB::update('purchase_orders', $id, ['status' => 'open', 'cash_discount_mode' => $mode, 'last_activity_at' => date('c')]);
+                DB::exec("UPDATE po_checklist SET value = ? WHERE po_id = ? AND key = 'cash_discount'",
+                    [$mode === 'off' ? 'No cash cutting on this deal' : $po['cd_percent'] . '% on confirmed immediate payments', $id]);
                 Audit::log('open draft', 'purchase_order', $id, ['status' => 'draft'], ['status' => 'open']);
             }
             return self::get($id);

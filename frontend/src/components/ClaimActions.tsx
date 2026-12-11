@@ -95,6 +95,14 @@ export function ClaimActions({ id, status, amount, canLetter, initialHistory = f
     page.document.body.append(body)
     page.print()
   }
+  const downloadLetter = () => {
+    const url = URL.createObjectURL(new Blob([letterText], { type: 'text/plain;charset=utf-8' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `supplier-claim-${id}.txt`
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
   const submit = () => {
     if (mode === 'defer') return run(async () => { await api(`${path}/defer`, { body: { follow_up_on: day, note } }) }, 'Follow-up saved')
     if (mode === 'reopen') return run(async () => { await api(`${path}/reopen`, { body: { reason: note } }) }, 'Claim reopened')
@@ -151,6 +159,7 @@ export function ClaimActions({ id, status, amount, canLetter, initialHistory = f
           <DialogFooter>
             {mode === 'letter' ? <>
               <Button variant="outline" disabled={busy || !letterText.trim()} onClick={print}>Print</Button>
+              <Button variant="outline" disabled={busy || !letterText.trim()} onClick={downloadLetter}>Download</Button>
               {isOwner && <>
                 <Button variant="outline" disabled={busy || !letterText.trim() || letter?.text === letterText.trim()} onClick={() => run(async () => { await persistLetter() }, 'Letter saved', false)}>Save draft</Button>
                 <Button disabled={busy || !letterText.trim() || !!alreadyQueued} onClick={send}><BusyLabel busy={busy}>{alreadyQueued ? 'Already queued' : 'Approve and send'}</BusyLabel></Button>
