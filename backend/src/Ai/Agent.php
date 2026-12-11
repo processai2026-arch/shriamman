@@ -56,13 +56,20 @@ TXT;
         return self::SYSTEM . "\n\nLive voice: Speak briefly and say numbers clearly. Match the user's language and script in Tamil, English or Tanglish."
             . " Party and broker names may be provided in full and should be spoken as given. Never read privacy codes or private identifiers aloud."
             . " When a purchase draft reports a new party and the user asks to add it, use draft_vendor. Collect the business name and town, ask whether it is GST registered and collect GSTIN if registered. Ask for PAN, phone and email if available; accept an explicit skip for optional details. Never guess a missing value."
+            . " A lorry arriving or goods being received is an arrival against an existing purchase, never a new purchase or a request to post. Ask for the purchase Ref or vendor if missing. If given a vendor, use draft_lorry_arrival to look up matching open Refs and ask which Ref if ambiguous. Ask for the proforma invoice number, vehicle registration and actual received weight if missing. Preserve details already given and convert tonnes to kg. Prepare the arrival and read back the Ref, proforma, lorry and received weight before asking for confirmation. After saving, ask for receipt documents for cross-checking."
             . " For a complete draft with a voice_confirmation, summarize the proposed record, then ask the user to say that exact phrase as a separate reply. The app handles this reply; never issue a tool call in response to the confirmation phrase itself. Wait for the ERP confirmation result before saying anything was saved. After the ERP confirms the vendor was saved, announce it and prepare the intended purchase again using the new ledger name and the already collected deal details."
             . " In $approvalMode approval mode, all other actions still require screen confirmation. Ask for missing details before requesting approval, including the price unit.";
     }
 
     public static function liveTools(): array
     {
-        return [...self::tools(), ['name' => 'draft_vendor',
+        return [...self::tools(), ['name' => 'draft_lorry_arrival',
+            'description' => 'Find open purchase references by vendor or prepare an actual lorry arrival against a selected Ref for approval.',
+            'schema' => ['type' => 'object', 'properties' => [
+                'vendor' => ['type' => 'string'], 'ref_no' => ['type' => 'integer'],
+                'vehicle_no' => ['type' => 'string'], 'proforma_no' => ['type' => 'string'],
+                'theni_net_kg' => ['type' => 'number']]]],
+            ['name' => 'draft_vendor',
             'description' => 'Prepare a new supplier ledger for explicit approval. Collect business name, town, GST registration and GSTIN when registered. Ask for optional PAN, phone and email.',
             'schema' => ['type' => 'object', 'properties' => [
                 'name' => ['type' => 'string'], 'place' => ['type' => 'string'],
@@ -179,6 +186,7 @@ TXT;
         $action = match ($name) {
             'draft_purchase_order' => 'create_purchase_order',
             'draft_vendor' => 'create_vendor',
+            'draft_lorry_arrival' => 'record_lorry_arrival',
             default => $name,
         };
         if (isset(self::ACTION_ROLES[$action]) && !self::allowed($action)) {
@@ -196,6 +204,30 @@ TXT;
                          'source' => $draft['source'], 'options' => $draft['options']];
                 return [['draft' => $draft['labels'], 'missing' => $draft['missing'],
                     'new_party' => $draft['fields']['new_party'] ?? null], $card, true];
+
+            case 'draft_lorry_arrival':
+                $ref = V::int($a, 'ref_no', false);
+                if ($ref === null) {
+                    $vendor = V::str($a, 'vendor', true, 120);
+                    $deals = DB::all("SELECT p.ref_no, l.name AS party, i.name AS item
+                        FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id
+                        JOIN stock_items i ON i.id = p.item_id
+                        WHERE p.status = 'open' AND strpos(lower(l.name), lower(?)) > 0
+                        ORDER BY p.order_date, p.ref_no LIMIT 20", [$vendor]);
+                    return [['matching_deals' => $deals, 'missing' => ['Purchase Ref']], null, false];
+                }
+                $deal = DB::one("SELECT p.id, l.name AS party FROM purchase_orders p
+                    JOIN ledgers l ON l.id = p.party_ledger_id WHERE p.ref_no = ? AND p.status = 'open'", [$ref])
+                    ?? throw new HttpError('Choose an open purchase Ref for this arrival.', 404);
+                $vehicle = V::vehicle(V::str($a, 'vehicle_no', true));
+                $proforma = V::str($a, 'proforma_no', true, 120);
+                $weight = round(V::num($a, 'theni_net_kg', true, 0.001), 3);
+                $token = self::mint('record_lorry_arrival', ['po_id' => (int)$deal['id'], 'vehicle_no' => $vehicle,
+                    'proforma_no' => $proforma, 'theni_net_kg' => $weight], $cid);
+                $lines = [['Purchase Ref', (string)$ref], ['Vendor', $deal['party']], ['Proforma', $proforma],
+                    ['Lorry', $vehicle], ['Received', "$weight kg"]];
+                return [['prepared' => true, 'arrival' => $lines], ['type' => 'confirm', 'token' => $token,
+                    'title' => 'Record lorry arrival', 'lines' => $lines, 'button' => 'Record arrival'], true];
 
             case 'draft_vendor':
                 $vendor = self::vendorFields($a);
@@ -259,6 +291,7 @@ TXT;
             'read_data' => 'Read ' . str_replace('_', ' ', (string)($a['dataset'] ?? 'data')),
             'draft_purchase_order' => 'Drafted a purchase deal',
             'draft_vendor' => 'Prepared a vendor ledger',
+            'draft_lorry_arrival' => 'Checked lorry arrival details',
             'find_lorry' => 'Opened lorry ' . ($a['vehicle_no'] ?? ''),
             'post_lorry' => 'Prepared posting',
             'decide_exception' => 'Prepared your decision',
@@ -270,6 +303,7 @@ TXT;
     /** Who may confirm each card: the same roles as the screen that does the same thing (owner and super_admin always). */
     private const ACTION_ROLES = [
         'create_vendor' => ['manager', 'accountant'],
+        'record_lorry_arrival' => ['manager', 'accountant', 'mill', 'store'],
         'create_purchase_order' => ['manager', 'accountant'],
         'post_lorry' => ['manager', 'accountant'],
         'decide_exception' => ['manager', 'accountant'],
@@ -331,7 +365,7 @@ TXT;
         if (strtotime($t['expires_at']) < time()) throw new HttpError('This card has expired. Ask again.', 410);
         if (!self::allowed((string)$t['action'])) throw new HttpError('Your role cannot do this. Ask the owner or the accountant.', 403);
         $payload = json_decode($t['payload'], true);
-        if ($t['action'] !== 'create_vendor') $payload = array_merge($payload, array_diff_key($edits, array_flip(self::LOCKED)));
+        if (!in_array($t['action'], ['create_vendor', 'record_lorry_arrival'], true)) $payload = array_merge($payload, array_diff_key($edits, array_flip(self::LOCKED)));
         $claimed = DB::exec('UPDATE ai_confirm_tokens SET used_at = now() WHERE token = ? AND used_at IS NULL', [$token]);
         if (!$claimed) throw new HttpError('Already done', 409);
         try {
@@ -348,6 +382,11 @@ TXT;
                     $po = Purchase::create($payload, $payload['source'] ?? 'agent', 'agent');
                     return ['text' => "Saved - Ref {$po['ref_no']}. Your permanent checklist is now attached to this deal.", 'po' => $po,
                             'card' => ['type' => 'checklist', 'title' => "Checklist - Ref {$po['ref_no']} - {$po['party']}", 'items' => $po['checklist'], 'link' => "/purchase/deals/{$po['id']}"]];
+                })(),
+                'record_lorry_arrival' => (function () use ($payload) {
+                    $load = Loads::recordArrival($payload);
+                    return ['text' => "Arrival recorded for {$load['vehicle_no']} on Ref {$load['ref_no']}. Upload the lorry documents for cross-checking.",
+                        'card' => ['type' => 'lorry', 'load' => self::lorryCard($load)]];
                 })(),
                 'post_lorry' => (function () use ($payload) {
                     $r = Loads::post((int)$payload['load_id'], 'agent');

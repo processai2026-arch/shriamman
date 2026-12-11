@@ -13,6 +13,7 @@ use App\Core\V;
 final class LiveVoice
 {
     private const VOICE_CONFIRMATIONS = [
+        'draft_lorry_arrival' => 'confirm arrival',
         'draft_vendor' => 'confirm vendor',
         'draft_purchase_order' => 'confirm purchase order',
     ];
@@ -170,7 +171,7 @@ final class LiveVoice
             if ($name === 'draft_purchase_order') $args['source'] = 'voice';
             [$result, $card, $action] = Agent::runTool($name, $args, $cid);
             if ($action) $result['confirmation_required'] = true;
-            $phrase = self::VOICE_CONFIRMATIONS[$name] ?? null;
+            $phrase = $action ? (self::VOICE_CONFIRMATIONS[$name] ?? null) : null;
             if ($name === 'draft_purchase_order' && (!empty($result['missing']) || empty($args['rate_unit']))) {
                 if (empty($args['rate_unit'])) $result['missing'][] = 'Rate unit';
                 $phrase = null;

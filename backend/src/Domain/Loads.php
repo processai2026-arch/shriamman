@@ -45,6 +45,7 @@ final class Loads
             if (!in_array($po['status'], ['open', 'draft'], true)) throw new HttpError('Choose an open deal to add a lorry', 409);
             $no = (int)DB::value('SELECT COALESCE(MAX(load_no),0)+1 FROM loads WHERE po_id = ?', [$poId]);
             $id = DB::insert('loads', ['po_id' => $poId, 'load_no' => $no, 'vehicle_no' => $vehicle,
+                'proforma_no' => V::str($in, 'proforma_no', false, 120),
                 'bags' => V::int($in, 'bags', false), 'origin_net_kg' => V::num($in, 'origin_net_kg', false, 0),
                 'theni_net_kg' => V::num($in, 'theni_net_kg', false, 0), 'bill_no' => V::str($in, 'bill_no', false),
                 'bill_rate_per_kg' => V::num($in, 'bill_rate_per_kg', false, 0), 'bill_amount' => V::num($in, 'bill_amount', false, 0)]);
@@ -52,6 +53,35 @@ final class Loads
             DB::exec('INSERT INTO vehicles (regn_no) VALUES (?) ON CONFLICT DO NOTHING', [$vehicle]);
             Audit::log('create', 'load', $id, null, ['po_id' => $poId, 'vehicle_no' => $vehicle], $via);
             return self::get($id);
+        });
+    }
+
+    public static function recordArrival(array $in): array
+    {
+        return DB::tx(function () use ($in) {
+            $poId = (int)$in['po_id'];
+            $status = DB::value('SELECT status FROM purchase_orders WHERE id = ? FOR UPDATE', [$poId]);
+            if ($status !== 'open') throw new HttpError('Choose an open purchase Ref for this arrival.', 409);
+
+            $rows = DB::all("SELECT id, vehicle_no, proforma_no, theni_net_kg, status FROM loads
+                WHERE po_id = ? AND (lower(proforma_no) = lower(?) OR
+                    (vehicle_no = ? AND proforma_no IS NULL AND status IN ('arriving','reading','needs_you','accepted')))
+                ORDER BY id FOR UPDATE", [$poId, $in['proforma_no'], $in['vehicle_no']]);
+            if (!$rows) return self::create($poId, $in, 'voice');
+            $load = $rows[0];
+            if (count($rows) > 1 || $load['vehicle_no'] !== $in['vehicle_no']
+                || ($load['theni_net_kg'] !== null && abs((float)$load['theni_net_kg'] - $in['theni_net_kg']) >= 0.0005)) {
+                throw new HttpError('This arrival conflicts with an existing lorry. Review the lorry on the purchase screen.', 409);
+            }
+            if ($load['proforma_no'] !== null && $load['theni_net_kg'] !== null) return self::get((int)$load['id']);
+            if (!in_array($load['status'], self::CHECKABLE, true)) {
+                throw new HttpError('This lorry can no longer be edited.', 409);
+            }
+            $fields = ['proforma_no' => $load['proforma_no'] ?? $in['proforma_no'], 'theni_net_kg' => $in['theni_net_kg']];
+            DB::update('loads', (int)$load['id'], $fields);
+            DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$poId]);
+            Audit::log('update', 'load', (int)$load['id'], array_intersect_key($load, $fields), $fields, 'voice');
+            return self::get((int)$load['id']);
         });
     }
 

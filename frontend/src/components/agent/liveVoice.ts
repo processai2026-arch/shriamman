@@ -370,7 +370,9 @@ export class VoiceSession {
       if (!this.stopping) {
         const notice = proposal.phrase === 'confirm vendor'
           ? 'ERP confirmation result: the approved vendor was saved. Continue the pending purchase draft using this vendor.'
-          : 'ERP confirmation result: the approved purchase order was saved and its checklist is available. Tell the user it was saved.'
+          : proposal.phrase === 'confirm arrival'
+            ? 'ERP confirmation result: the lorry arrival was saved. Ask for the lorry documents for cross-checking.'
+            : 'ERP confirmation result: the approved purchase order was saved and its checklist is available. Tell the user it was saved.'
         this.send({ realtimeInput: { text: notice } })
       }
     } catch (e) {
