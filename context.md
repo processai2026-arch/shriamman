@@ -701,8 +701,8 @@ The developer staging branch is `develop`. Production releases use `build/erp-v1
 - Owners can type `/correction-flow` in chat or say “correction flow” in Talk, then review and save a report.
 - Migration 022 stores the correction queue, statuses, and follow-up questions and answers. A question appears
   in the app even when the Agent panel is closed. The worker gets a redacted report and UI counts.
-- `amman-corrections <cx-account> <codex-session-id>` opens the selected session in a local terminal.
-  While the terminal is open, `scripts/correction_worker.py` uses that session's saved context in an isolated
+- `amman-corrections <cx-account>` continues one project conversation across CX accounts in a local terminal.
+  While the terminal is open, `scripts/correction_worker.py` uses the conversation's saved context in an isolated
   checkout, verifies the candidate, and publishes only to a separately configured staging site. See
   `docs/CORRECTION-FLOW.md` for configuration and the staging adapter contract.
 - A completed Talk tool card stays visible even if Gemini interrupts the turn after the ERP returned the card.
