@@ -215,6 +215,31 @@ try {
         verify(array_column($models, 'model_id') === [$model], 'Non-live models appeared or the next page was skipped');
         refused(fn() => LiveVoice::saveSettings(['enabled' => true, 'model' => ['provider' => 'j_voice_scenario', 'model_id' => 'invented-text-model']]), 422, 'supports Live voice');
     });
+
+    $scenario('6. Correction recordings use the selected Live model without ERP tools or chat history', function () use ($selectModel, $model, &$requests) {
+        $selectModel();
+        Auth::actAs('mill');
+        try {
+            refused(fn() => startVoice(['purpose' => 'correction']), 403, 'Ask the owner');
+        } finally {
+            Auth::actAs('owner');
+        }
+
+        [$session, $response] = startVoice(['purpose' => 'correction']);
+        [, , $body] = end($requests);
+        $setup = $body['bidiGenerateContentSetup'];
+        verify($response['model'] === "models/$model", 'Correction chose a different model from Talk');
+        verify($setup['tools'] === [] && in_array('tools', explode(',', $body['fieldMask']), true), 'Correction exposed tools');
+        verify(is_object($setup['inputAudioTranscription']), 'Correction did not enable input transcription');
+        verify(strtotime($body['expireTime']) - strtotime($body['newSessionExpireTime']) === 120, 'Correction session expiry is wrong');
+        refused(fn() => LiveVoice::tool($session + ['id' => 'correction-action', 'name' => 'find_lorry',
+            'args' => ['vehicle_no' => 'ZZ00TEST']]), 403, 'only captures speech');
+        LiveVoice::end($session + ['transcript' => [['role' => 'user', 'text' => 'An invented problem.']]]);
+        verify(DB::value('SELECT purpose FROM ai_live_sessions WHERE id = ?', [$session['session_id']]) === 'correction', 'Correction purpose missing');
+        verify((int)DB::value('SELECT count(*) FROM ai_messages WHERE conversation_id = ?', [$session['conversation_id']]) === 0,
+            'Correction transcript was copied into chat history');
+        verify((bool)DB::value('SELECT archived FROM ai_conversations WHERE id = ?', [$session['conversation_id']]), 'Correction created a visible chat');
+    });
 } catch (Throwable $e) {
     $failures++;
     echo "FAIL live voice fixture: {$e->getMessage()}\n";

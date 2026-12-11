@@ -82,9 +82,9 @@ export class VoiceSession {
 
   constructor(private readonly events: {
     state: (state: VoiceState) => void
-    done: (id?: number, error?: string) => void
+    done: (id?: number, error?: string, transcript?: string) => void
     userTurn?: (text: string, state: VoiceState, conversationId?: number) => void
-  }) {}
+  }, private readonly purpose: 'talk' | 'correction' = 'talk') {}
 
   async start(conversationId: number | null, approvalMode: string) {
     this.update({})
@@ -99,7 +99,9 @@ export class VoiceSession {
       this.started = Date.now()
       this.visibility()
       this.timer = window.setInterval(this.tick, 1000)
-      this.opening = api<Session>('/agent/live/session', { body: { session_id: this.id, conversation_id: conversationId, approval_mode: approvalMode } })
+      this.opening = api<Session>('/agent/live/session', { body: {
+        session_id: this.id, conversation_id: conversationId, approval_mode: approvalMode, purpose: this.purpose,
+      } })
       const session = await this.opening
       this.conversationId = session.conversation_id
       if (this.stopping) return
@@ -109,8 +111,10 @@ export class VoiceSession {
       const mic = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } })
       if (this.stopping) { mic.getTracks().forEach((track) => track.stop()); return }
       this.mic = mic
-      this.playback = new AudioWorkletNode(context, 'voice-playback', { numberOfInputs: 0, outputChannelCount: [1] })
-      this.playback.connect(context.destination)
+      if (this.purpose === 'talk') {
+        this.playback = new AudioWorkletNode(context, 'voice-playback', { numberOfInputs: 0, outputChannelCount: [1] })
+        this.playback.connect(context.destination)
+      }
       this.capture = new AudioWorkletNode(context, 'voice-capture', { channelCount: 1, channelCountMode: 'explicit', outputChannelCount: [1] })
       context.createMediaStreamSource(mic).connect(this.capture)
       this.capture.connect(context.destination) // The capture worklet outputs silence.
@@ -168,7 +172,7 @@ export class VoiceSession {
     this.update({ phase: 'saving', level: 0 })
     if (!leaving && !message && wasLive && this.socket?.readyState === WebSocket.OPEN) {
       this.send({ realtimeInput: { audioStreamEnd: true } })
-      this.drainTimeout = window.setTimeout(() => void this.finish(), 1500)
+      this.drainTimeout = window.setTimeout(() => void this.finish(), this.purpose === 'correction' ? 4500 : 1500)
     } else {
       void this.finish(leaving)
     }
@@ -198,7 +202,7 @@ export class VoiceSession {
     this.update({ phase: 'saving', error: undefined })
     try {
       if (this.conversationId) {
-        const body = this.body({ transcript: this.transcript })
+        const body = this.body({ transcript: this.purpose === 'correction' ? [] : this.transcript })
         const keepalive = leaving && new Blob([JSON.stringify(body)]).size < 60_000
         const saved = await Promise.allSettled([
           post('end', body, keepalive),
@@ -206,7 +210,7 @@ export class VoiceSession {
         ])
         if (saved.some((result) => result.status === 'rejected')) throw new Error('Could not save Live voice. Reconnect and tap Retry to save the transcript and usage.')
       }
-      this.events.done(this.conversationId, this.error)
+      this.events.done(this.conversationId, this.error, this.purpose === 'correction' ? this.state.user : undefined)
     } catch (e) {
       this.update({ phase: 'retry', error: (e as Error).message })
     } finally { this.saving = false }
@@ -219,7 +223,8 @@ export class VoiceSession {
 
   private tick = () => {
     const now = Date.now()
-    if (now - this.started >= FIFTEEN_MINUTES || (this.hiddenAt && now - this.hiddenAt >= TWO_MINUTES)) this.stop()
+    const limit = this.purpose === 'correction' ? TWO_MINUTES : FIFTEEN_MINUTES
+    if (now - this.started >= limit || (this.hiddenAt && now - this.hiddenAt >= TWO_MINUTES)) this.stop()
     else this.update({ seconds: Math.floor((now - this.started) / 1000) })
   }
 
@@ -247,20 +252,21 @@ export class VoiceSession {
   private receive(message: LiveMessage) {
     if (message.setupComplete && !this.stopping) {
       window.clearTimeout(this.connectTimeout)
+      if (this.purpose === 'correction') this.started = Date.now()
       this.update({ phase: 'live' })
     }
     const content = message.serverContent
     if (content?.interrupted) this.playback?.port.postMessage('clear')
     this.caption('user', content?.inputTranscription?.text)
-    this.caption('assistant', content?.outputTranscription?.text)
-    if (!this.stopping && !content?.interrupted) for (const part of content?.modelTurn?.parts ?? []) {
+    if (this.purpose === 'talk') this.caption('assistant', content?.outputTranscription?.text)
+    if (this.playback && !this.stopping && !content?.interrupted) for (const part of content?.modelTurn?.parts ?? []) {
       if (part.inlineData?.mimeType.startsWith('audio/pcm')) {
         const pcm = decode(part.inlineData.data)
         this.playback?.port.postMessage(pcm, [pcm])
       }
     }
     for (const id of message.toolCallCancellation?.ids ?? []) this.cancelled.add(id)
-    if (message.toolCall && !this.stopping) this.track(this.tools(message.toolCall.functionCalls))
+    if (message.toolCall && !this.stopping && this.purpose === 'talk') this.track(this.tools(message.toolCall.functionCalls))
     if (message.usageMetadata) {
       const id = String(++this.report)
       const metadata = message.usageMetadata
@@ -297,7 +303,9 @@ export class VoiceSession {
       this.lastLine[role] = line
     }
     line.text += text
-    this.update({ [role]: line.text })
+    this.update({ [role]: this.purpose === 'correction'
+      ? this.transcript.flatMap((entry) => entry.role === 'user' ? [entry.text.trim()] : []).join(' ')
+      : line.text })
     if (role === 'user' && this.events.userTurn && !this.stopping) {
       // Some Live sessions send the words without marking the transcription as finished.
       window.clearTimeout(this.userTurnTimeout)

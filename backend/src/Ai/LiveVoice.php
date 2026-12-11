@@ -13,6 +13,8 @@ use App\Core\V;
 final class LiveVoice
 {
     private const PRICES = ['in_usd', 'out_usd', 'audio_in_usd', 'audio_out_usd'];
+    private const CORRECTION_INSTRUCTION = 'The owner is dictating a software issue for a correction report. Let them speak. '
+        . 'Do not answer their question, suggest changes, or take actions. If an acknowledgement is needed, keep it to one word.';
 
     public static function enabled(): bool
     {
@@ -94,6 +96,9 @@ final class LiveVoice
 
     public static function start(array $in): array
     {
+        $purpose = V::oneOf($in, 'purpose', ['talk', 'correction'], 'talk');
+        $correction = $purpose === 'correction';
+        if ($correction && !Auth::is('owner')) throw new HttpError('Ask the owner to record a correction.', 403);
         if (!self::enabled()) throw new HttpError('Live voice is off. Ask the owner to turn it on in Settings under AI assistant.', 422);
         $wallet = Wallet::state();
         if ($wallet['available_inr'] <= 0) throw new HttpError('The AI wallet is empty. Top up to start Live voice.', 402);
@@ -108,12 +113,15 @@ final class LiveVoice
         $conv = $cid ? DB::one('SELECT * FROM ai_conversations WHERE id = ? AND user_id = ? AND NOT archived', [$cid, $uid]) : null;
         if ($cid && !$conv) throw new HttpError('Open one of your own chats or start a new chat to use Live voice.', 404);
         $mode = $conv['approval_mode'] ?? V::oneOf($in, 'approval_mode', ['auto', 'manual'], 'manual');
+        // Allow time for browser setup and the two-minute microphone recording.
+        $seconds = $correction ? 180 : 900;
         $now = time();
         $token = null;
         $error = null;
         foreach ($keys as $key) {
             try {
-                $token = GeminiLive::mint($key, $m['model_id'], Agent::liveInstruction($mode), Agent::tools(), $now);
+                $token = GeminiLive::mint($key, $m['model_id'], $correction ? self::CORRECTION_INSTRUCTION : Agent::liveInstruction($mode),
+                    $correction ? [] : Agent::tools(), $now, $seconds);
                 break;
             } catch (HttpError $e) {
                 $error = $e;
@@ -121,18 +129,19 @@ final class LiveVoice
         }
         if (!$token) throw $error ?? new HttpError('Check the Gemini connection in AI settings.', 502);
 
-        return DB::tx(function () use ($sessionId, $cid, $uid, $m, $mode, $now, $token) {
-            if ($cid) {
+        return DB::tx(function () use ($sessionId, $cid, $uid, $m, $mode, $now, $token, $purpose, $correction, $seconds) {
+            if ($cid && !$correction) {
                 if (!DB::exec("UPDATE ai_conversations SET channel = 'voice', updated_at = now() WHERE id = ? AND user_id = ? AND NOT archived", [$cid, $uid])) {
                     throw new HttpError('Open a chat before starting Live voice.', 404);
                 }
-            } else {
-                $cid = DB::insert('ai_conversations', ['user_id' => $uid, 'title' => 'Live voice', 'channel' => 'voice', 'approval_mode' => $mode]);
+            } elseif (!$cid) {
+                $cid = DB::insert('ai_conversations', ['user_id' => $uid, 'title' => $correction ? 'Correction recording' : 'Live voice',
+                    'channel' => 'voice', 'approval_mode' => $mode, 'archived' => $correction]);
             }
             $prices = array_intersect_key($m, array_flip([...self::PRICES, 'cache_read_usd', 'cache_write_usd', 'label']));
             DB::insert('ai_live_sessions', ['id' => $sessionId, 'conversation_id' => $cid, 'model_id' => $m['id'], 'user_role' => Auth::user()['role'],
-                'prices' => $prices, 'expires_at' => date('c', $now + 900)], false);
-            Audit::log('live_start', 'ai_conversation', $cid, null, ['model_id' => (int)$m['id'], 'approval_mode' => $mode], 'agent');
+                'prices' => $prices, 'purpose' => $purpose, 'expires_at' => date('c', $now + $seconds)], false);
+            Audit::log('live_start', 'ai_conversation', $cid, null, ['model_id' => (int)$m['id'], 'approval_mode' => $mode, 'purpose' => $purpose], 'agent');
             return ['token' => $token, 'model' => 'models/' . $m['model_id'], 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL];
         });
     }
@@ -148,6 +157,7 @@ final class LiveVoice
         }
         return DB::tx(function () use ($in, $id, $name, $args) {
             $s = self::lock($in);
+            if ($s['purpose'] === 'correction') throw new HttpError('A correction recording only captures speech.', 403);
             if ($s['ended_at'] || strtotime($s['expires_at']) <= time() || !self::enabled()) {
                 throw new HttpError('Live voice has ended. Start a new session or use chat.', 410);
             }
@@ -178,6 +188,10 @@ final class LiveVoice
         return DB::tx(function () use ($in, $transcript) {
             $s = self::lock($in);
             if ($s['ended_at']) return ['ok' => true];
+            if ($s['purpose'] === 'correction') {
+                DB::exec("UPDATE ai_live_sessions SET ended_at = now(), tool_calls = '{}' WHERE id = ?", [$s['id']]);
+                return ['ok' => true];
+            }
             $cid = (int)$s['conversation_id'];
             $masker = new Masker($cid);
             $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);

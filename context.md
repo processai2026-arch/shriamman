@@ -705,4 +705,5 @@ The developer staging branch is `develop`. Production releases use `build/erp-v1
   checkout, verifies the candidate, and publishes only to a separately configured staging site. See
   `docs/CORRECTION-FLOW.md` for configuration and the staging adapter contract.
 - A completed Talk tool card stays visible even if Gemini interrupts the turn after the ERP returned the card.
+- The report recorder uses the configured Gemini Live model in a separate session without ERP tools (migration 023).
 

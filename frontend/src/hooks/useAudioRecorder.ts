@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 
-export function useAudioRecorder(onFile: (file: File) => void, maxSeconds = 60 * 60) {
+export function useAudioRecorder(onFile: (file: File) => void) {
   const [recording, setRecording] = useState(false)
   const [starting, setStarting] = useState(false)
   const [seconds, setSeconds] = useState(0)
@@ -34,10 +34,8 @@ export function useAudioRecorder(onFile: (file: File) => void, maxSeconds = 60 *
       const started = Date.now()
       const finish = () => { if (recorder.state !== 'inactive') recorder.stop() }
       const tick = window.setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 1000)
-      const warning = maxSeconds === 60 * 60
-        ? window.setTimeout(() => toast.warning('Recording has reached 55 minutes. It stops at 60 minutes.'), 55 * 60 * 1000)
-        : undefined
-      const limit = window.setTimeout(finish, maxSeconds * 1000)
+      const warning = window.setTimeout(() => toast.warning('Recording has reached 55 minutes. It stops at 60 minutes.'), 55 * 60 * 1000)
+      const limit = window.setTimeout(finish, 60 * 60 * 1000)
       const clean = () => {
         for (const timer of [tick, warning, limit]) window.clearTimeout(timer)
         stream?.getTracks().forEach((track) => track.stop())

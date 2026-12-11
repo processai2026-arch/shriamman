@@ -34,7 +34,7 @@ final class GeminiLive
         return $models;
     }
 
-    public static function mint(string $key, string $model, string $instruction, array $tools, int $now): string
+    public static function mint(string $key, string $model, string $instruction, array $tools, int $now, int $seconds = 900): string
     {
         $setup = [
             'model' => 'models/' . $model,
@@ -42,14 +42,14 @@ final class GeminiLive
             'inputAudioTranscription' => (object)[],
             'outputAudioTranscription' => (object)[],
             'systemInstruction' => ['parts' => [['text' => $instruction]]],
-            'tools' => [['functionDeclarations' => array_map(fn($tool) => [
+            'tools' => $tools ? [['functionDeclarations' => array_map(fn($tool) => [
                 'name' => $tool['name'], 'description' => $tool['description'], 'parameters' => GeminiProvider::schema($tool['schema']),
-            ], $tools)]],
+            ], $tools)]] : [],
         ];
         // REST takes the WebSocket setup and field mask directly. The SDK calls these liveConnectConstraints.
         $res = self::request('POST', '/v1alpha/auth_tokens', $key, [
             'uses' => 1, 'newSessionExpireTime' => gmdate('Y-m-d\TH:i:s\Z', $now + 60),
-            'expireTime' => gmdate('Y-m-d\TH:i:s\Z', $now + 900),
+            'expireTime' => gmdate('Y-m-d\TH:i:s\Z', $now + $seconds),
             'bidiGenerateContentSetup' => $setup,
             'fieldMask' => 'model,generationConfig.responseModalities,inputAudioTranscription,outputAudioTranscription,systemInstruction,tools',
         ]);

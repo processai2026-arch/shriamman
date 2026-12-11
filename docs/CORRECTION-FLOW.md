@@ -4,7 +4,7 @@ Use `develop` for the developer staging site and `build/erp-v1` for production. 
 
 ## Report an issue
 
-Sign in as the owner or super admin. Type **/correction-flow** in Agent chat, optionally followed by what happened. In **Talk**, say **“correction flow”** followed by the problem. If Talk misses it or disconnects, select **Report a problem → Record issue**, speak, and select **Stop and transcribe**. The recording is used to fill the report and is not added to Documents. Review the description and select **Save correction**. Use sample values in place of private data.
+Sign in as the owner or super admin. Type **/correction-flow** in Agent chat, optionally followed by what happened. In **Talk**, say **“correction flow”** followed by the problem. You can also select **Report a problem → Record issue**, speak, and select **Stop recording**. The recorder uses the model selected under **Settings → AI assistant → Live voice**, shows the captions as you speak, and puts the text in the report. Review it and select **Save correction**. Use sample values in place of private data.
 
 The report stores what happened, what you expected, the screen and a small amount of UI context. It stays linked to your conversation when one exists. The local worker receives the redacted description, answers and UI counts. It does not receive the full conversation, audio, uploaded documents or session credentials.
 
@@ -12,7 +12,7 @@ Use the wrench button in the Agent header to open **Corrections**. If the worker
 
 ## Set up the reporting API
 
-1. Apply migration 022 with the reporting site's normal release process.
+1. Apply migrations 022 and 023 with the reporting site's normal release process. Migration 023 separates issue recording from ordinary Talk sessions so it does not run ERP tools or add the report transcript to chat history.
 2. Set `CORRECTION_STAGING_URL` to the separate staging origin. Use the same URL for the worker's `--stage-url`.
 3. Set `CORRECTION_WORKER_TOKEN` to a dedicated random token of at least 32 characters. Keep the token in the reporting site's backend environment and in a private environment file on the local computer. The worker does not pass it to Codex or the staging adapter.
 

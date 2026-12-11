@@ -6,7 +6,7 @@ import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Textarea } from '@/components/ui/textarea'
-import { useAudioRecorder } from '@/hooks/useAudioRecorder'
+import { VoiceSession, type VoiceState } from './liveVoice'
 
 type Report = {
   source: 'chat' | 'live_talk'
@@ -45,25 +45,62 @@ export function correctionText(text: string, spoken: boolean): string | null {
   return command ? text.trim().slice(command[0].length).trim() : null
 }
 
-function CorrectionRecorder({ disabled, transcribing, onFile, onActive }: {
+function CorrectionRecorder({ disabled, conversationId, onTranscript, onActive }: {
   disabled: boolean
-  transcribing: boolean
-  onFile: (file: File) => void
+  conversationId: number | null
+  onTranscript: (text: string) => void
   onActive: (active: boolean) => void
 }) {
-  const mic = useAudioRecorder(onFile, 120)
+  const session = useRef<VoiceSession | null>(null)
+  const [voice, setVoice] = useState<VoiceState | null>(null)
+  const [error, setError] = useState('')
+  const active = voice !== null
   useEffect(() => {
-    onActive(mic.recording || mic.starting)
+    onActive(active)
     return () => onActive(false)
-  }, [mic.recording, mic.starting, onActive])
+  }, [active, onActive])
+  useEffect(() => () => {
+    const recording = session.current
+    session.current = null
+    recording?.stop()
+  }, [])
+
+  const toggle = () => {
+    if (session.current) {
+      if (voice?.phase === 'retry') session.current.retry()
+      else session.current.stop()
+      return
+    }
+    if (!globalThis.crypto?.randomUUID) { setError('Recording needs a recent browser over HTTPS.'); return }
+    setError('')
+    const recording = new VoiceSession({
+      state: (state) => { if (session.current === recording) setVoice(state) },
+      done: (_id, reason, text) => {
+        if (session.current !== recording) return
+        session.current = null
+        setVoice(null)
+        if (text?.trim()) onTranscript(text)
+        setError(reason ?? (text?.trim() ? '' : 'No speech was heard. Try again or type the issue below.'))
+      },
+    }, 'correction')
+    session.current = recording
+    void recording.start(conversationId, 'manual')
+  }
+
+  const finishing = voice?.phase === 'saving'
+  const connecting = voice?.phase === 'connecting'
   return (
-    <div className="flex flex-wrap items-center gap-2">
-      <Button type="button" variant="outline" size="sm" disabled={disabled || mic.starting || transcribing} onClick={() => void mic.toggle()}>
-        {mic.recording ? <Square className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-        {mic.recording ? 'Stop and transcribe' : 'Record issue'}
-      </Button>
-      {mic.recording && <span className="text-xs text-muted-foreground" role="status">Recording · {mic.seconds}s</span>}
-      {transcribing && <span className="text-xs text-muted-foreground" role="status">Transcribing your issue…</span>}
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="button" variant="outline" size="sm" disabled={disabled || connecting || finishing} onClick={toggle}>
+          {voice?.phase === 'live' ? <Square className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+          {connecting ? 'Connecting…' : finishing ? 'Finishing transcript…'
+            : voice?.phase === 'retry' ? 'Retry saving session' : voice?.phase === 'live' ? 'Stop recording' : 'Record issue'}
+        </Button>
+        {voice?.phase === 'live' && <span className="text-xs text-muted-foreground" role="status">Listening · {voice.seconds}s</span>}
+      </div>
+      {voice?.user && <p className="max-h-32 overflow-y-auto whitespace-pre-wrap break-words rounded-md border p-2 text-sm">{voice.user}</p>}
+      {(voice?.error || error) && <p className="text-xs text-destructive" role="alert">{voice?.error || error}</p>}
     </div>
   )
 }
@@ -80,7 +117,6 @@ export function CorrectionFlowProvider({ children }: { children: ReactNode }) {
   const [dismissed, setDismissed] = useState<number[]>([])
   const [busy, setBusy] = useState(false)
   const [recording, setRecording] = useState(false)
-  const [transcribing, setTranscribing] = useState(false)
   const [error, setError] = useState('')
   const requestId = useRef<string | null>(null)
   const pendingVoice = useRef(false)
@@ -148,7 +184,7 @@ export function CorrectionFlowProvider({ children }: { children: ReactNode }) {
       ?? (mode ? undefined : pending.find(({ note }) => !dismissed.includes(note.id)))
 
   const close = () => {
-    if (busy || transcribing) return
+    if (busy) return
     if (prompt) setDismissed((ids) => [...ids, prompt.note.id])
     setExpandedQuestion(null)
     setMode(null)
@@ -159,7 +195,7 @@ export function CorrectionFlowProvider({ children }: { children: ReactNode }) {
   }
 
   const submitReport = async () => {
-    if (!draft || !observed.trim() || recording || transcribing) return
+    if (!draft || !observed.trim() || recording) return
     setBusy(true)
     setError('')
     try {
@@ -176,17 +212,9 @@ export function CorrectionFlowProvider({ children }: { children: ReactNode }) {
     finally { setBusy(false) }
   }
 
-  const transcribeIssue = async (file: File) => {
-    setTranscribing(true)
-    setError('')
-    const form = new FormData()
-    form.append('file', file)
-    try {
-      const { text } = await api<{ text: string }>('/agent/corrections/transcribe', { form })
-      setObserved((previous) => [previous.trim(), text.trim()].filter(Boolean).join('\n').slice(0, 4000))
-    } catch (e) { setError((e as Error).message) }
-    finally { setTranscribing(false) }
-  }
+  const addTranscript = useCallback((text: string) => {
+    setObserved((previous) => [previous.trim(), text.trim()].filter(Boolean).join('\n').slice(0, 4000))
+  }, [])
 
   const submitAnswer = async () => {
     if (!prompt || !answer.trim()) return
@@ -237,14 +265,15 @@ export function CorrectionFlowProvider({ children }: { children: ReactNode }) {
                   setDraft({ ...draft, waitForVoice: false })
                 }}>Record separately</Button>
               </div>}
-              {!draft?.waitForVoice && <CorrectionRecorder disabled={busy} transcribing={transcribing} onFile={transcribeIssue} onActive={setRecording} />}
+              {!draft?.waitForVoice && <CorrectionRecorder disabled={busy} conversationId={draft?.conversation_id ?? null}
+                onTranscript={addTranscript} onActive={setRecording} />}
               <label className="block space-y-1.5 text-sm"><span>What happened?</span>
                 <Textarea required maxLength={4000} value={observed} onChange={(e) => setObserved(e.target.value)} />
               </label>
               <label className="block space-y-1.5 text-sm"><span>What should have happened?</span>
                 <Textarea maxLength={3000} value={expected} onChange={(e) => setExpected(e.target.value)} />
               </label>
-              <DialogFooter><Button type="submit" disabled={busy || recording || transcribing || !observed.trim()}>{busy ? 'Saving…' : 'Save correction'}</Button></DialogFooter>
+              <DialogFooter><Button type="submit" disabled={busy || recording || !observed.trim()}>{busy ? 'Saving…' : 'Save correction'}</Button></DialogFooter>
             </form>
           ) : prompt ? (
             <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); void submitAnswer() }}>
