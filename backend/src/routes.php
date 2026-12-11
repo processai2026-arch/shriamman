@@ -540,6 +540,10 @@ $router->post('/agent/correction-worker/{id}/renew', function ($p) {
     CorrectionFlow::renew((int)$p['id'], Request::body());
     Response::json(['ok' => true]);
 }, []);
+$router->post('/agent/correction-worker/{id}/release', function ($p) {
+    CorrectionFlow::release((int)$p['id'], Request::body());
+    Response::json(['ok' => true]);
+}, []);
 $router->post('/agent/correction-worker/{id}/finish', function ($p) {
     CorrectionFlow::finish((int)$p['id'], Request::body());
     Response::json(['ok' => true]);

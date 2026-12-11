@@ -112,6 +112,17 @@ final class CorrectionFlow
         }
     }
 
+    public static function release(int $id, array $in): void
+    {
+        self::requireWorker();
+        $token = self::uuid($in['lease_token'] ?? null);
+        if (!DB::exec("UPDATE agent_corrections SET status = 'queued', attempts = GREATEST(attempts - 1, 0),
+            lease_token = NULL, lease_until = NULL, updated_at = now()
+            WHERE id = ? AND status = 'working' AND lease_token = ?", [$id, $token])) {
+            throw new HttpError('This correction is no longer claimed by this worker.', 409);
+        }
+    }
+
     public static function finish(int $id, array $in): void
     {
         self::requireWorker();

@@ -16,7 +16,7 @@ Use the wrench button in the Agent header to open **Corrections**. If the worker
 2. Set `CORRECTION_STAGING_URL` to the separate staging origin. Use the same URL for the worker's `--stage-url`.
 3. Set `CORRECTION_WORKER_TOKEN` to a dedicated random token of at least 32 characters. Keep the token in the reporting site's backend environment and in a private environment file on the local computer. The worker does not pass it to Codex or the staging adapter.
 
-Each correction is assigned to one worker at a time. A stopped worker's lease expires after 35 minutes. The queue retries an expired assignment up to three attempts. Keep one worker per staging site and keep its state folder between restarts.
+Each correction is assigned to one worker at a time. Closing the correction terminal returns an unfinished draft to the queue. If the connection is lost during shutdown, the lease expires after 35 minutes. When a staging deployment was already submitted, the next terminal checks the deployed release before starting more work. Keep one worker per staging site and keep its state folder between sessions.
 
 ## Connect a staging adapter
 
@@ -32,9 +32,13 @@ The worker starts the adapter from the verified candidate checkout and provides:
 
 The adapter installs or reuses the backend Composer dependencies on staging and uses the candidate's frontend build. Have it write the candidate SHA into the deployed backend's `RELEASE` file, as the standard app packaging already does. A release is only marked **Available on staging** once `/api/health` reports that SHA (or its short form) with a healthy database. Use the staging adapter's normal rollback procedure if it fails.
 
-## Start the local worker
+## Open a correction terminal
 
-Prerequisites: Python 3.10+, Git, PHP CLI, Node/npm, the local Codex CLI with a signed-in account, and `pdftotext` if passing the requirements PDF. Run this on the local computer, with the worker token already loaded in its environment:
+On the configured development computer, run `amman-corrections <cx-account> <codex-session-id>` in a terminal. Get the session ID from `/status` in the Codex session you want to resume, or use the ID in its `codex resume` command. Reports can be submitted anytime. They are processed while the selected session is open through this launcher.
+
+Each correction starts from the saved context of that session and runs in an isolated checkout. Your interactive conversation stays available for normal use. Close the terminal and run the launcher with the other CX account and one of that account's sessions to switch. The selected session must belong to this project.
+
+To configure another development computer, install Python 3.10+, Git, PHP CLI, Node/npm, the Codex CLI with a signed-in account, and `pdftotext` if using the requirements PDF. Load the private worker token into the environment and run the terminal launcher with your site's configuration.
 
 ~~~bash
 python3 scripts/correction_worker.py \
@@ -43,13 +47,14 @@ python3 scripts/correction_worker.py \
   --api-url https://reporting-site.example \
   --stage-url https://staging-site.example \
   --stage-command '["/path/to/deploy-amman-staging"]' \
+  --codex-command '["cx","personal"]' \
+  --context-session 01234567-89ab-cdef-0123-456789abcdef \
   --requirements "/path/to/Shri Amman Dhall Mill - AI Personal Secretary Requirements.pdf"
 ~~~
 
-- Add `--once` to claim at most one report. Without it, the worker checks for queued reports every five seconds while the computer and worker are running.
-- Optionally pass `--codex-command` as a JSON argument array to select a local account launcher. It must accept the same arguments as `codex`.
+- Use `--codex-command` to select a local account launcher that accepts Codex CLI arguments. The default is `["codex"]`.
 - Optionally pass `--verify-command` as a JSON argument array for the staging regression suite. Built-in checks restrict the diff, lint changed PHP, type-check and build the frontend before the adapter can run.
 - The initial `--base` is copied into private state. Successful corrections advance the staging history for later fixes. The app branch and other developers' worktrees stay separate. If the team resets staging onto a different app base, stop the worker and start it with a fresh private state directory and the intended `--base`.
-- The private state folder defaults to `~/.local/state/shriamman-corrections`. It contains candidate checkouts and logs. Restrict access and remove completed scratch folders as appropriate. Keep the worker running in a terminal or as a local user service.
+- The private state folder defaults to `~/.local/state/shriamman-corrections`. It contains candidate checkouts and logs, including `terminal-worker.log`. Keep it private.
 
 The worker gives Codex a disposable checkout, runs it with workspace write restrictions and disabled shell network access, and limits automatic stage candidates to app source and tests. Changes to migration, deploy, dependency or host configuration need a separate review.

@@ -7,14 +7,23 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import select
+import signal
 import subprocess
+import sys
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import UUID
 
 
 class WorkerError(RuntimeError):
+    pass
+
+
+class TerminalClosed(Exception):
     pass
 
 
@@ -33,6 +42,8 @@ HTTP = build_opener(NoRedirect())
 GIT_OPTIONS = ("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false")
 STAGED_REF = "refs/heads/corrections-staging"
 PRODUCTION_HOST = "amman.kynetropo.com"
+DEPLOY_TIMEOUT = 240
+SHUTDOWN_SIGNALS = {signal.SIGHUP, signal.SIGTERM}
 RESULT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -103,6 +114,89 @@ def command(value):
     return args
 
 
+def session_directory(cfg):
+    messages = (
+        {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "amman-corrections", "version": "1.0"}}},
+        {"method": "initialized"},
+        {"id": 2, "method": "thread/read", "params": {"threadId": str(cfg.context_session), "includeTurns": False}},
+    )
+    with subprocess.Popen((*cfg.codex_command, "app-server"), cwd=cfg.repo, env=clean_env(),
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as server:
+        try:
+            server.stdin.write("".join(json.dumps(msg) + "\n" for msg in messages).encode())
+            server.stdin.flush()
+            deadline = time.monotonic() + 12
+            pending = b""
+            while select.select([server.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                chunk = os.read(server.stdout.fileno(), 65536)
+                if not chunk or time.monotonic() >= deadline:
+                    break
+                pending += chunk
+                while b"\n" in pending:
+                    line, pending = pending.split(b"\n", 1)
+                    reply = json.loads(line)
+                    if reply.get("id") == 2:
+                        thread = reply.get("result", {}).get("thread", {})
+                        if thread.get("id") != str(cfg.context_session):
+                            raise WorkerError("This Codex session was not found in the selected account.")
+                        cwd = Path(thread["cwd"])
+                        try:
+                            repo = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                        except (OSError, subprocess.SubprocessError) as error:
+                            raise WorkerError("The selected session must belong to this project's Git repository.") from error
+                        if repo != git(cfg.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"):
+                            raise WorkerError("The selected session belongs to a different Git repository.")
+                        return cwd
+        finally:
+            server.kill()
+    raise WorkerError("Could not check the selected Codex session. Verify the account and session ID.")
+
+
+def require_terminal(cfg, timeout=0):
+    if select.select([cfg.terminal_fd], [], [], timeout)[0]:
+        raise TerminalClosed()
+
+
+def stop_on_signal(_signum, _frame):
+    for signum in SHUTDOWN_SIGNALS:
+        signal.signal(signum, signal.SIG_IGN)
+    raise TerminalClosed()
+
+
+def watch_terminal(fd):
+    select.select([fd], [], [])
+    os.killpg(os.getpgrp(), signal.SIGTERM)
+
+
+def launch_terminal(cfg, root):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise WorkerError("Open an interactive terminal to run corrections with a Codex session.")
+    cwd = session_directory(cfg)
+    read_fd, write_fd = os.pipe()
+    worker = None
+    session = None
+    try:
+        session = subprocess.Popen((*cfg.codex_command, "resume", str(cfg.context_session)), cwd=cwd, env=clean_env())
+        with (root / "terminal-worker.log").open("a", encoding="utf-8") as log:
+            worker = subprocess.Popen((sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:],
+                                       "--terminal-fd", str(read_fd)),
+                                      stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                      start_new_session=True, pass_fds=(read_fd,))
+        return session.wait()
+    finally:
+        os.close(write_fd)
+        os.close(read_fd)
+        if session is not None and session.poll() is None:
+            session.terminate()
+        if worker is not None:
+            try:
+                worker.wait(timeout=16)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(worker.pid, signal.SIGKILL)
+                worker.wait()
+
+
 def requirements(path):
     if not path:
         return "Use the requirements and acceptance examples in docs/ and context.md."
@@ -148,9 +242,11 @@ Product requirements
     schema = folder / "result-schema.json"
     schema.write_text(json.dumps(RESULT_SCHEMA), encoding="utf-8")
     result = folder / "result.json"
-    cmd = (*cfg.codex_command, "--ask-for-approval", "never", "exec", "--ignore-user-config", "--ephemeral",
-           "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=false",
-           "--output-schema", str(schema), "--output-last-message", str(result), "--color", "never", "-")
+    cmd = (*cfg.codex_command, "--ask-for-approval", "never", "exec", "--sandbox", "workspace-write",
+           "--cd", str(checkout), "--color", "never", "fork", "--ignore-user-config", "--ephemeral",
+           "-c", "sandbox_workspace_write.network_access=false", "--output-schema", str(schema),
+           "--output-last-message", str(result), str(cfg.context_session), "-")
+    require_terminal(cfg)
     run(cmd, cwd=checkout, stdin=prompt, timeout=1200, log=folder / "codex.log")
     outcome = json.loads(result.read_text(encoding="utf-8"))
     if not isinstance(outcome, dict) or outcome.get("status") not in {"fixed", "needs_input", "cannot_fix"}:
@@ -206,44 +302,93 @@ def call(cfg, path, payload):
     return request(cfg.api_url + "/api/agent/correction-worker/" + path, token=cfg.token, payload=payload)
 
 
-def flush_outcomes(cfg, root):
+def staged_release(cfg, release):
+    state = request(cfg.stage_url + "/api/health")
+    if not isinstance(state, dict) or state.get("db") is not True:
+        raise WorkerError("Staging did not report a healthy database.")
+    reported = state.get("release")
+    return isinstance(reported, str) and len(reported) >= 7 and release.startswith(reported)
+
+
+def record_staging(history, checkout, release):
+    git(history, "fetch", "--no-tags", str(checkout), release)
+    git(history, "update-ref", STAGED_REF, release)
+
+
+def flush_outcomes(cfg, root, history):
     for folder in root.iterdir():
         if not folder.is_dir() or not folder.name.partition("-")[0].isdigit():
             continue
         pending = folder / "finish.json"
+        deploying = folder / "stage.json"
+        job = int(folder.name.partition("-")[0])
+        if deploying.is_file() and not pending.is_file():
+            payload = json.loads(deploying.read_text(encoding="utf-8"))
+            if staged_release(cfg, payload["release_id"]):
+                record_staging(history, folder / "checkout", payload["release_id"])
+                deploying.replace(pending)
+            else:
+                base = git(history, "rev-parse", STAGED_REF)
+                if time.time() - deploying.stat().st_mtime < DEPLOY_TIMEOUT or not staged_release(cfg, base):
+                    raise WorkerError("Waiting to confirm the interrupted staging deployment.")
+                release_claim(cfg, job, {"lease_token": payload["lease_token"]})
+                deploying.unlink()
         if not pending.is_file():
             continue
-        job = int(folder.name.partition("-")[0])
         payload = json.loads(pending.read_text(encoding="utf-8"))
         try:
             call(cfg, f"{job}/finish", payload)
         except EndpointError as error:
             if error.code != 409:
                 raise
+        deploying.unlink(missing_ok=True)
         pending.unlink()
         print(f"Correction {job}: {payload['status']}", flush=True)
 
 
-def stage(cfg, history, folder, checkout, release, job, lease):
+def stage(cfg, history, folder, checkout, job, lease, outcome):
+    release = outcome["release_id"]
     call(cfg, f"{job}/renew", lease)
     env = clean_env() | {"AMMAN_STAGING_URL": cfg.stage_url, "AMMAN_STAGING_RELEASE": release,
                          "AMMAN_STAGING_CHECKOUT": str(checkout)}
-    run(cfg.stage_command, cwd=checkout, timeout=240, log=folder / "stage.log", env=env)
+    require_terminal(cfg)
+    save_outcome(folder, "stage.json", lease | outcome)
+    require_terminal(cfg)
+    run(cfg.stage_command, cwd=checkout, timeout=DEPLOY_TIMEOUT, log=folder / "stage.log", env=env)
     for attempt in range(6):
         try:
-            state = request(cfg.stage_url + "/api/health")
-            if not isinstance(state, dict):
-                raise WorkerError("Staging did not return a health result.")
-            reported = state.get("release") or ""
-            if state.get("db") is True and isinstance(reported, str) and len(reported) >= 7 and release.startswith(reported):
-                git(history, "fetch", "--no-tags", str(checkout), release)
-                git(history, "update-ref", STAGED_REF, release)
+            if staged_release(cfg, release):
+                record_staging(history, checkout, release)
                 return
         except WorkerError:
             pass
         if attempt < 5:
             time.sleep(3)
     raise WorkerError("Staging did not report the candidate release and a healthy database. Check the staging deploy log.")
+
+
+def save_outcome(folder, name, payload):
+    pending = folder / "finish.tmp"
+    pending.write_text(json.dumps(payload), encoding="utf-8")
+    pending.replace(folder / name)
+
+
+def release_claim(cfg, job, lease):
+    try:
+        call(cfg, f"{job}/release", lease)
+    except EndpointError as error:
+        if error.code != 409:
+            raise
+
+
+def pause_report(cfg, root, report):
+    job = int(report["id"])
+    folder = root / f"{job}-{report['lease_token']}"
+    if not (folder / "finish.json").exists() and not (folder / "stage.json").exists():
+        try:
+            release_claim(cfg, job, {"lease_token": report["lease_token"]})
+        except WorkerError:
+            print(f"Correction {job} will be available again when its lease expires.", flush=True)
 
 
 def handle(cfg, root, history, report, spec):
@@ -253,6 +398,7 @@ def handle(cfg, root, history, report, spec):
     folder.mkdir(mode=0o700)
     checkout = folder / "checkout"
     try:
+        require_terminal(cfg)
         git(folder, "clone", "--no-local", "--single-branch", "--branch", "corrections-staging", str(history), str(checkout))
         git(checkout, "remote", "remove", "origin")
         base = git(checkout, "rev-parse", "HEAD")
@@ -267,19 +413,19 @@ def handle(cfg, root, history, report, spec):
             outcome = {"status": "failed", "summary": result["summary"][:1800]}
         else:
             paths = validate_diff(checkout, base)
+            require_terminal(cfg)
             release = verify(cfg, folder, checkout, paths)
-            stage(cfg, history, folder, checkout, release, job, lease)
             outcome = {"status": "staged", "summary": result["summary"][:1800],
                        "staging_url": cfg.stage_url, "release_id": release}
+            stage(cfg, history, folder, checkout, job, lease, outcome)
     except (OSError, WorkerError, ValueError, subprocess.SubprocessError) as error:
+        require_terminal(cfg)
         with (folder / "worker.log").open("a", encoding="utf-8") as handle:
             print(type(error).__name__, str(error), file=handle)
         message = str(error) if isinstance(error, WorkerError) else "The local correction or verification failed. Check its worker logs."
         outcome = {"status": "failed", "summary": message}
-    pending = folder / "finish.tmp"
-    pending.write_text(json.dumps(lease | outcome), encoding="utf-8")
-    pending.replace(folder / "finish.json")
-    flush_outcomes(cfg, root)
+    save_outcome(folder, "finish.json", lease | outcome)
+    flush_outcomes(cfg, root, history)
 
 
 def main():
@@ -291,9 +437,10 @@ def main():
     parser.add_argument("--stage-command", required=True, type=command, help="Trusted deploy command as a JSON argv array")
     parser.add_argument("--verify-command", type=command, help="Optional trusted project check as a JSON argv array")
     parser.add_argument("--codex-command", type=command, default=["codex"], help="Local Codex launcher as a JSON argv array")
+    parser.add_argument("--context-session", required=True, type=UUID, help="Saved session ID in the selected Codex account")
+    parser.add_argument("--terminal-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--requirements", type=Path, help="Approved PDF or text requirements for Codex")
     parser.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/shriamman-corrections")
-    parser.add_argument("--once", action="store_true")
     cfg = parser.parse_args()
     cfg.repo = cfg.repo.resolve(strict=True)
     cfg.api_url = origin(cfg.api_url)
@@ -312,6 +459,16 @@ def main():
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
         raise WorkerError("The correction state folder must belong to this user and be private.")
+    for signum in SHUTDOWN_SIGNALS:
+        signal.signal(signum, stop_on_signal)
+    if cfg.terminal_fd is None:
+        return launch_terminal(cfg, root)
+    require_terminal(cfg)
+    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, SHUTDOWN_SIGNALS)
+    try:
+        threading.Thread(target=watch_terminal, args=(cfg.terminal_fd,), daemon=True).start()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
     with (root / "worker.lock").open("w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -321,25 +478,34 @@ def main():
         spec = requirements(cfg.requirements)
         print("Watching the correction queue for " + cfg.api_url, flush=True)
         while True:
+            report = None
             try:
-                flush_outcomes(cfg, root)
-                report = call(cfg, "claim", {})
+                try:
+                    require_terminal(cfg)
+                    flush_outcomes(cfg, root, history)
+                    require_terminal(cfg)
+                    # A shutdown after the server assigns the lease must receive the result before releasing it.
+                    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, SHUTDOWN_SIGNALS)
+                    try:
+                        report = call(cfg, "claim", {})
+                    finally:
+                        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+                    if report:
+                        handle(cfg, root, history, report, spec)
+                    else:
+                        require_terminal(cfg, timeout=5)
+                except WorkerError as error:
+                    print(str(error), flush=True)
+                    require_terminal(cfg, timeout=15)
+            except TerminalClosed:
                 if report:
-                    handle(cfg, root, history, report, spec)
-                if cfg.once:
-                    return
-                if not report:
-                    time.sleep(5)
-            except WorkerError as error:
-                print(str(error), flush=True)
-                if cfg.once:
-                    raise
-                time.sleep(15)
+                    pause_report(cfg, root, report)
+                return
 
 
 if __name__ == "__main__":
-    with contextlib.suppress(KeyboardInterrupt):
+    with contextlib.suppress(KeyboardInterrupt, TerminalClosed):
         try:
-            main()
+            raise SystemExit(main())
         except WorkerError as error:
             raise SystemExit(str(error)) from error
