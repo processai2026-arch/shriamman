@@ -105,13 +105,16 @@ TXT;
         }
         $cid = (int)$conv['id'];
         $masker = new Masker($cid);
-        $masked = $masker->mask($text);
+        $masked = $masker->mask(PurchaseConversation::maskVendorReply($cid, $text));
         DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'user', 'content' => $text, 'masked_content' => $masked,
             'attachments' => DB::arr($attachmentIds)]);
 
         $steps = [];
         $cards = [];
-        $direct = self::purchaseReply($cid, $text);
+        $input = PurchaseConversation::input($cid, $text);
+        $step = PurchaseRules::stageFor($input[0] ?? (PurchaseConversation::state($cid)['active'] ?? null));
+        $rules = $step ? PurchaseRules::forStage($step) : [];
+        $direct = self::purchaseReply($cid, $text, $rules ? null : $input);
         if ($direct !== null) {
             [$reply, $card] = $direct;
             return self::reply($cid, $reply, $masker, $card ? [$card] : [], [], null, 0.0, (int)$conv['tokens_in_context']);
@@ -123,6 +126,8 @@ TXT;
             ['text' => self::SYSTEM . "\n\n" . self::PURCHASE_INSTRUCTION . "\n\n" . PurchaseAssistant::INSTRUCTIONS, 'cache' => true],
             ['text' => 'Today: ' . date('l, j M Y, g:i A') . '. User role: ' . Auth::user()['role'] . ($screen ? ". Screen open: $screen" : '') . '.'
                 . "\n" . PurchaseConversation::hint($cid)
+                . ($rules ? "\nEnabled rules for this purchase step: " . json_encode($masker->maskDeep($rules), JSON_UNESCAPED_UNICODE)
+                    . "\nAsk any required question from these rules before proposing a change." : '')
                 . ($documents ? "\nDocument status for files in this conversation: " . json_encode($masker->maskDeep($documents), JSON_UNESCAPED_UNICODE) : '')
                 . ($conv['pinned_memory'] ? "\n\nEarlier in this chat (summary):\n" . $conv['pinned_memory'] : ''), 'cache' => false],
         ];
@@ -175,7 +180,7 @@ TXT;
         return self::reply($cid, $reply, $masker, $cards, $steps, $model, $charge, (int)(strlen(json_encode($messages)) / 4));
     }
 
-    private static function purchaseReply(int $cid, string $text): ?array
+    private static function purchaseReply(int $cid, string $text, ?array $input): ?array
     {
         $words = self::approvalWords($text);
         if (in_array($words, ['yes', 'no', ...PurchaseConversation::PHRASES], true)) {
@@ -194,7 +199,6 @@ TXT;
                 }
             }
         }
-        $input = PurchaseConversation::input($cid, $text);
         if (!$input) return null;
         try {
             [, $card] = self::runTool($input[0], $input[1], $cid, 'agent', $text);
@@ -206,7 +210,12 @@ TXT;
 
     public static function approvalWords(string $words): string
     {
-        return strtolower(preg_replace('/\s+/', ' ', trim(rtrim(trim($words), '.!?,'))));
+        $words = strtolower(trim(rtrim(trim(preg_replace('/\s+/u', ' ', $words)), '.!?,')));
+        return match ($words) {
+            'ஆம்', 'ஆமாம்', 'ஆமா', 'aam', 'aama', 'aamaa', 'aamam', 'aamaam' => 'yes',
+            'இல்லை', 'இல்ல', 'வேண்டாம்', 'வேணாம்', 'illai', 'illa', 'vendam', 'vendaam', 'venam', 'venaam' => 'no',
+            default => $words,
+        };
     }
 
     private static function reply(int $cid, string $reply, Masker $masker, array $cards, array $steps, ?array $model, float $charge, int $tokens): array
@@ -230,9 +239,11 @@ TXT;
         }
         if ($name === 'purchase_step') return [['rules' => PurchaseRules::forStage((string)($a['stage'] ?? ''))], null, false];
         if (isset(PurchaseAssistant::TO_ACTION[$name])) {
-            return DB::tx(function () use ($name, $a, $cid) {
+            return DB::tx(function () use ($name, $a, $cid, $source) {
                 PurchaseConversation::lock($cid);
-                $proposal = self::preparePurchaseAction($name, $a, $cid);
+                $question = $name === 'draft_purchase_plan' && $source !== 'voice' ? PurchaseConversation::planningQuestion($cid, $a) : null;
+                if (($a['planned_on'] ?? null) === 'unknown') unset($a['planned_on']);
+                $proposal = $question ? [$question['result'], $question['card'], false] : self::preparePurchaseAction($name, $a, $cid);
                 PurchaseConversation::activate($cid, $name, $proposal[1]['token'] ?? null);
                 return $proposal;
             });
@@ -421,6 +432,7 @@ TXT;
                     $result['card'] = $next;
                     $result['resume_purchase'] = true;
                 }
+                if (!$decline) $result = PurchaseConversation::advanceArrivalQuestions($cid, $t['action'], $payload, $result);
                 DB::exec('UPDATE ai_confirm_tokens SET used_at = now(), result = ? WHERE token = ?',
                     [json_encode($result, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE), $token]);
                 $masker = new Masker($cid);

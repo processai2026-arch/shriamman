@@ -11,6 +11,7 @@ use App\Core\Rules;
 use App\Domain\Purchase;
 use App\Domain\PurchaseChecklist;
 use App\Domain\PurchaseInsights;
+use App\Domain\PurchaseVerification;
 use App\Domain\Stock;
 use App\Domain\Reports;
 use App\Domain\OwnerReports;
@@ -59,7 +60,8 @@ final class DataSets
         $month = $month ?: (new \DateTimeImmutable('first day of next month'))->format('Y-m');
         $insights = PurchaseInsights::summary($month);
         $season = array_slice($insights['season'], 0, 12);
-        return ['result' => ['month' => $month, 'season' => $season, 'negative_stock' => array_slice($insights['negative_stock'], 0, 15)],
+        return ['result' => ['month' => $month, 'season' => $season, 'negative_stock' => array_slice($insights['negative_stock'], 0, 15),
+            'overpayments_through' => $insights['overpayments_through'], 'overpayments' => array_slice($insights['overpayments'], 0, 15)],
             'card' => ['type' => 'table', 'title' => 'Seasonal purchase planning', 'link' => '/purchase/checklist?month=' . $month,
                 'columns' => ['Item', 'Sales history (kg)', 'Finished on hand (kg)', 'Estimated raw purchase (kg)'],
                 'rows' => array_map(fn($row) => [$row['item'], $row['demand_kg'], $row['finished_kg'], $row['raw_purchase_kg'] ?? 'Insufficient basis'], $season)]];
@@ -131,6 +133,12 @@ final class DataSets
         $result = ['ref_no' => $po['ref_no'], 'party' => $po['party'], 'qty_kg' => (float)$po['qty_kg'], 'billed_kg' => (float)$po['billed_kg'],
                    'received_kg' => (float)$po['received_kg'], 'short_kg' => (float)$po['short_kg'], 'status' => $po['status'],
                    'balance_payable' => $clear['balance_payable'] ?? null, 'loads' => (int)$po['loads'], 'pending_loads' => (int)$po['pending_loads']];
+        if ($money) {
+            $verify = PurchaseVerification::read((int)$id);
+            $result += ['verification' => $verify['verification'], 'clearance' => $verify['clearance'],
+                'pending_tasks' => array_slice($verify['tasks'], 0, 10), 'petty_expense_total' => $verify['petty_expense_total'],
+                'verification_link' => "/purchase/deals/$id?tab=verification"];
+        }
         return ['result' => $result, 'card' => ['type' => 'deal', 'po' => $po, 'clearance' => $clear]];
     }
 

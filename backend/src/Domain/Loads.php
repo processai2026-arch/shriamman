@@ -41,12 +41,14 @@ final class Loads
         self::checkEditPermissions($in, $via === 'screen');
         $vehicle = V::vehicle($in['vehicle_no'] ?? null) ?? throw new HttpError('Lorry number is required', 422);
         return DB::tx(function () use ($poId, $vehicle, $in, $via) {
-            $po = DB::one('SELECT status FROM purchase_orders WHERE id = ? FOR UPDATE', [$poId]) ?? throw new HttpError('Deal not found', 404);
+            $po = DB::one('SELECT status, delivery_place FROM purchase_orders WHERE id = ? FOR UPDATE', [$poId]) ?? throw new HttpError('Deal not found', 404);
             if (!in_array($po['status'], ['open', 'draft'], true)) throw new HttpError('Choose an open deal to add a lorry', 409);
             $no = (int)DB::value('SELECT COALESCE(MAX(load_no),0)+1 FROM loads WHERE po_id = ?', [$poId]);
             $tracked = $via === 'agent';
+            $delivery = $tracked ? V::oneOf($in, 'arrival_delivery_place', ['theni', 'spot']) : null;
             $id = DB::insert('loads', ['po_id' => $poId, 'load_no' => $no, 'vehicle_no' => $vehicle,
                 'proforma_no' => V::str($in, 'proforma_no', false, 120),
+                'arrival_delivery_place' => $delivery,
                 'bags' => V::int($in, 'bags', false), 'origin_net_kg' => V::num($in, 'origin_net_kg', false, 0),
                 'theni_net_kg' => V::num($in, 'theni_net_kg', false, 0), 'bill_no' => V::str($in, 'bill_no', false),
                 'bill_rate_per_kg' => V::num($in, 'bill_rate_per_kg', false, 0), 'bill_amount' => V::num($in, 'bill_amount', false, 0),
@@ -55,6 +57,7 @@ final class Loads
             DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$poId]);
             DB::exec('INSERT INTO vehicles (regn_no) VALUES (?) ON CONFLICT DO NOTHING', [$vehicle]);
             Audit::log('create', 'load', $id, null, ['po_id' => $poId, 'vehicle_no' => $vehicle], $via);
+            if ($delivery !== null) self::auditArrivalDelivery($id, null, $po['delivery_place'], $delivery);
             return $tracked ? self::crossCheck($id, false) : self::get($id);
         });
     }
@@ -63,34 +66,59 @@ final class Loads
     {
         return DB::tx(function () use ($in) {
             $poId = (int)$in['po_id'];
-            $status = DB::value('SELECT status FROM purchase_orders WHERE id = ? FOR UPDATE', [$poId]);
-            if ($status !== 'open') throw new HttpError('Choose an open purchase Ref for this arrival.', 409);
+            $po = DB::one('SELECT status, delivery_place FROM purchase_orders WHERE id = ? FOR UPDATE', [$poId]);
+            if (($po['status'] ?? null) !== 'open') throw new HttpError('Choose an open purchase Ref for this arrival.', 409);
 
-            $rows = DB::all("SELECT id, vehicle_no, proforma_no, theni_net_kg, status, evidence_started_at FROM loads
-                WHERE po_id = ? AND (lower(proforma_no) = lower(?) OR
-                    (vehicle_no = ? AND proforma_no IS NULL AND status IN ('arriving','reading','needs_you','accepted')))
-                ORDER BY id FOR UPDATE", [$poId, $in['proforma_no'], $in['vehicle_no']]);
+            $matchedId = $in['load_id'] ?? null;
+            $rows = DB::all("SELECT id, vehicle_no, proforma_no, theni_net_kg, status, evidence_started_at, arrival_delivery_place FROM loads
+                WHERE po_id = ? AND (id = ? OR (?::bigint IS NULL AND (lower(proforma_no) = lower(?) OR
+                    (vehicle_no = ? AND proforma_no IS NULL AND status IN ('arriving','reading','needs_you','accepted')))))
+                ORDER BY id FOR UPDATE", [$poId, $matchedId, $matchedId, $in['proforma_no'], $in['vehicle_no']]);
+            if (!$rows && $matchedId !== null) throw new HttpError('The matched lorry changed. Ask for a fresh arrival card.', 409);
             if (!$rows) return self::create($poId, $in, 'agent');
             $load = $rows[0];
             if (count($rows) > 1 || $load['vehicle_no'] !== $in['vehicle_no']
-                || ($load['theni_net_kg'] !== null && abs((float)$load['theni_net_kg'] - $in['theni_net_kg']) >= 0.0005)) {
+                || (isset($in['proforma_no'], $load['proforma_no']) && strcasecmp($load['proforma_no'], $in['proforma_no']) !== 0)
+                || (isset($in['theni_net_kg'], $load['theni_net_kg']) && abs((float)$load['theni_net_kg'] - $in['theni_net_kg']) >= 0.0005)) {
                 throw new HttpError('This arrival conflicts with an existing lorry. Review the lorry on the purchase screen.', 409);
             }
+            $id = (int)$load['id'];
             $checkable = in_array($load['status'], self::CHECKABLE, true);
-            if ($load['proforma_no'] !== null && $load['theni_net_kg'] !== null && ($load['evidence_started_at'] || !$checkable)) {
-                return self::get((int)$load['id']);
+            $delivery = V::oneOf($in, 'arrival_delivery_place', ['theni', 'spot']);
+            $recorded = $load['arrival_delivery_place'];
+            $termsChanged = $delivery !== null && $delivery !== $recorded;
+            if ($termsChanged && !$checkable && $delivery !== ($recorded ?? $po['delivery_place'])) {
+                throw new HttpError('This lorry is closed. Review its posting before changing the delivery terms.', 409);
+            }
+            if ($termsChanged && $checkable) {
+                if (array_key_exists('expected_arrival_delivery_place', $in) && $in['expected_arrival_delivery_place'] !== $recorded) {
+                    throw new HttpError('Delivery terms changed after review. Ask for a fresh arrival card.', 409);
+                }
+                DB::update('loads', $id, ['arrival_delivery_place' => $delivery]);
+                DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$poId]);
+                self::auditArrivalDelivery($id, $recorded, $po['delivery_place'], $delivery);
+            }
+            if (!empty($in['await']) || ($load['proforma_no'] !== null && $load['theni_net_kg'] !== null && ($load['evidence_started_at'] || !$checkable))) {
+                return $termsChanged && $checkable && $load['evidence_started_at'] ? self::crossCheck($id, false) : self::get($id);
             }
             if (!$checkable) {
                 throw new HttpError('This lorry can no longer be edited.', 409);
             }
             $fields = ['proforma_no' => $load['proforma_no'] ?? $in['proforma_no'], 'theni_net_kg' => $in['theni_net_kg']];
             if (!$load['evidence_started_at']) $fields['evidence_started_at'] = date('c');
-            DB::update('loads', (int)$load['id'], $fields);
+            DB::update('loads', $id, $fields);
             DB::exec("UPDATE loads SET evidence_derived = evidence_derived - 'theni_net_kg' - 'proforma_no' WHERE id = ?", [$load['id']]);
             DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$poId]);
-            Audit::log('update', 'load', (int)$load['id'], array_intersect_key($load, $fields), $fields, 'agent');
-            return self::crossCheck((int)$load['id'], false);
+            Audit::log('update', 'load', $id, array_intersect_key($load, $fields), $fields, 'agent');
+            return self::crossCheck($id, false);
         });
+    }
+
+    private static function auditArrivalDelivery(int $id, ?string $previous, ?string $orderDelivery, string $confirmed): void
+    {
+        Audit::log('confirm arrival delivery', 'load', $id,
+            ['arrival_delivery_place' => $previous, 'order_delivery_place' => $orderDelivery],
+            ['arrival_delivery_place' => $confirmed], 'agent');
     }
 
     public static function get(int $id): array
@@ -127,7 +155,8 @@ final class Loads
     private static function row(int $id, bool $lock = false): array
     {
         if ($lock) self::lockDeal($id);
-        return DB::one('SELECT ld.*, p.ref_no, p.rate_per_kg AS po_rate, p.delivery_place, p.party_ledger_id, l.name AS party
+        return DB::one('SELECT ld.*, p.ref_no, p.rate_per_kg AS po_rate, COALESCE(ld.arrival_delivery_place, p.delivery_place) AS delivery_place,
+            p.party_ledger_id, l.name AS party
             FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id JOIN ledgers l ON l.id = p.party_ledger_id WHERE ld.id = ?'
             . ($lock ? ' FOR UPDATE OF ld' : ''), [$id]) ?? throw new HttpError('Lorry not found', 404);
     }
@@ -663,7 +692,7 @@ final class Loads
     private static function bookFreight(array $po, array $l, string $via): int
     {
         $amount = (float)$l['freight_amount'];
-        $paidBy = $po['delivery_place'] === 'spot' ? 'mill_cost' : 'mill_for_supplier';
+        $paidBy = $l['delivery_place'] === 'spot' ? 'mill_cost' : 'mill_for_supplier';
         $freightPayable = Books::ledgerId('Lorry Freight Payable', 'Current Liabilities');
         $debit = $paidBy === 'mill_cost' ? Books::ledgerId('Lorry Freight Inward', 'Direct Expenses') : (int)$po['party_ledger_id'];
         $jid = Books::post(['type' => 'Journal', 'date' => $l['bill_date'] ?: date('Y-m-d'), 'po_id' => $po['id'], 'load_id' => $l['id'],

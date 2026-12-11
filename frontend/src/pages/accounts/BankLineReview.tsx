@@ -45,12 +45,13 @@ type Review = {
   review_token: string; suggestion: Suggestion; candidates: Candidate[]
   recommended_voucher_id: number | null; accounting_evidence: Voucher[]
   categories: string[]; deal_refs: number[]; can_post: boolean; posting_message: string | null
+  purchase_posting: { category: string; sources: { id: number; voucher_no: string; ref_no: number; available: number }[] } | null
   source: { kind: 'spreadsheet' | 'scan'; name: string | null; document_id: number | null; page: number | null; available: boolean }
 }
 type Ledger = { id: number; name: string; group_name: string }
 type Deal = { id: number; ref_no: number; party: string; item: string; status: string }
 type Bills = { parties: { ledger_id: number; bills: { bill: string; pending: number }[] }[] }
-type Action = 'match' | 'investigate' | 'post'
+type Action = 'match' | 'investigate' | 'post' | 'purchase'
 
 const stringId = (id: number | null | undefined) => id ? String(id) : ''
 const voucherLabel = (v: Voucher) => `${v.voucher_type} ${v.voucher_no}`
@@ -74,6 +75,7 @@ function ReviewForm({ line, review, onSaved, onClose, onRefresh }: {
   const [note, setNote] = useState<string>(investigation?.note ?? '')
   const [ref, setRef] = useState('')
   const [dealPayment, setDealPayment] = useState(emptyDealPayment)
+  const [sourceIds, setSourceIds] = useState<number[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const ledgers = useApi<Ledger[]>('/masters/ledgers')
@@ -82,6 +84,17 @@ function ReviewForm({ line, review, onSaved, onClose, onRefresh }: {
   const ledgerOptions = action === 'match' ? voucher?.counterparties ?? [] : (ledgers.data ?? []).filter((l) =>
     action !== 'post' || !['Bank Accounts', 'Bank OD A/c', 'Cash-in-Hand'].includes(l.group_name))
   const party = ledgers.data?.find((l) => String(l.id) === ledger)
+  const guide = review.purchase_posting
+  const chosenSources = (guide?.sources ?? []).filter((row) => sourceIds.includes(row.id))
+  let remaining = amount
+  const allocations = chosenSources.map((row) => {
+    const applied = Math.min(Number(row.available), remaining)
+    remaining = Math.round((remaining - applied) * 100) / 100
+    return { ...row, applied }
+  })
+  const canPostPurchase = !!guide && !!note.trim() && (guide.sources.length > 0
+    ? remaining === 0 && allocations.every((row) => row.applied > 0)
+    : !!po && (isReceipt || !!ledger))
   const supplierKey = party?.group_name === 'Sundry Creditors' ? `${ledger}:${type}` : ''
   const postDeal = dealPaymentBody(dealPayment, supplierKey)
   const postingRef = postDeal.po_id === s.po_id ? s.ref_no : undefined
@@ -116,17 +129,23 @@ function ReviewForm({ line, review, onSaved, onClose, onRefresh }: {
   if (voucher?.po_id && !dealOptions.some((d) => d.value === voucher.po_id)) {
     dealOptions.unshift({ value: voucher.po_id, label: `Ref ${voucher.ref_no}`, meta: voucher.party ?? '' })
   }
-  const noteRequired = action === 'investigate' || (action === 'match' && !!voucher &&
+  const noteRequired = action === 'investigate' || action === 'purchase' || (action === 'match' && !!voucher &&
     (voucher.id !== review.recommended_voucher_id || po !== stringId(voucher.po_id)))
   const canSave = review.source.available && !busy && (!noteRequired || !!note.trim()) &&
     (action === 'investigate' || (action === 'match' ? !!voucher && !voucher.evidence_missing && !voucher.reference_conflict && !voucher.document_conflict
-      : review.can_post && !!category && !!party && (!supplierKey || !!postDeal.payment_kind)))
+      : action === 'purchase' ? canPostPurchase : review.can_post && !!category && !!party && (!supplierKey || !!postDeal.payment_kind)))
 
   const save = async () => {
     setBusy(true)
     setError('')
     try {
-      if (action === 'post') {
+      if (action === 'purchase') {
+        await api(`/bank/lines/${line.id}/post`, { body: {
+          review_token: review.review_token, confirm_purchase_post: true, category: guide?.category,
+          po_id: guide?.sources.length ? null : Number(po), ledger_id: ledger ? Number(ledger) : null,
+          source_voucher_ids: sourceIds, note: note.trim(),
+        } })
+      } else if (action === 'post') {
         await api(`/bank/lines/${line.id}/post`, { body: {
           review_token: review.review_token, category, ledger_id: Number(ledger), agst_ref: ref || null,
           ...postDeal, override_reason: (conflictingRef ? note.trim() : '') || postDeal.override_reason,
@@ -138,7 +157,7 @@ function ReviewForm({ line, review, onSaved, onClose, onRefresh }: {
           po_id: po ? Number(po) : null, counterparty_ledger_id: ledger ? Number(ledger) : null, note: note.trim() || null,
         } })
       }
-      toast.success(action === 'match' ? 'Voucher matched' : action === 'post' ? `${type} posted` : 'Investigation saved')
+      toast.success(action === 'match' ? 'Voucher matched' : action === 'post' || action === 'purchase' ? `${type} posted` : 'Investigation saved')
       onSaved()
       onClose()
     } catch (e) {
@@ -175,6 +194,8 @@ function ReviewForm({ line, review, onSaved, onClose, onRefresh }: {
           onClick={() => chooseAction('match')}>Match existing voucher</Button>}
         {review.can_post && <Button size="sm" variant={action === 'post' ? 'default' : 'outline'} disabled={busy}
           onClick={() => chooseAction('post')}>Enter verified {type.toLowerCase()}</Button>}
+        {guide && <Button size="sm" variant={action === 'purchase' ? 'default' : 'outline'} disabled={busy}
+          onClick={() => chooseAction('purchase')}>{guide.category === 'Cash discount' ? 'Record cash cutting refund' : `Allocate ${guide.category.toLowerCase()} to purchases`}</Button>}
         <Button size="sm" variant={action === 'investigate' ? 'default' : 'outline'} disabled={busy}
           onClick={() => chooseAction('investigate')}>Keep for investigation</Button>
       </div>
@@ -194,7 +215,34 @@ function ReviewForm({ line, review, onSaved, onClose, onRefresh }: {
           {voucher.evidence_missing && <p className="text-destructive">The linked payment document is unavailable. Check the voucher evidence in Accounts.</p>}
         </div>}
       </div>}
-      <div className="grid gap-3 sm:grid-cols-2">
+      {action === 'purchase' && guide ? (
+        guide.sources.length ? <fieldset className="space-y-2 rounded-md border p-3 text-sm">
+          <legend className="px-1 font-medium">Posted liabilities for this payment</legend>
+          {guide.sources.map((source) => <div key={source.id} className="flex flex-wrap items-center justify-between gap-2">
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={sourceIds.includes(source.id)} disabled={busy} onChange={(e) => {
+                setSourceIds((previous) => e.target.checked ? [...previous, source.id] : previous.filter((id) => id !== source.id))
+              }} />
+              Ref {source.ref_no} · {source.voucher_no} · {inr(source.available, 2)} due
+            </label>
+            {allocations.find((row) => row.id === source.id)?.applied ? <span>
+              Paying {inr(allocations.find((row) => row.id === source.id)!.applied, 2)}
+            </span> : null}
+          </div>)}
+          {remaining > 0 && <p className="text-muted-foreground">{inr(remaining, 2)} to allocate.</p>}
+        </fieldset> : <div className="grid gap-3 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <Label>Purchase order</Label>
+            <Choice value={po} onChange={setPo} placeholder="Choose the purchase order"
+              options={dealOptions.filter((deal) => !review.deal_refs.length || review.deal_refs.some((ref) => deal.label.startsWith(`Ref ${ref} ·`)))} />
+          </div>
+          {!isReceipt && <div className="space-y-1.5">
+            <Label>Expense ledger</Label>
+            <Choice value={ledger} onChange={setLedger} placeholder="Choose the expense ledger" options={(ledgers.data ?? [])
+              .filter((row) => ['Direct Expenses', 'Indirect Expenses'].includes(row.group_name)).map((row) => ({ value: row.id, label: row.name }))} />
+          </div>}
+        </div>
+      ) : <div className="grid gap-3 sm:grid-cols-2">
         <div className="space-y-1.5">
           <Label>Category</Label>
           <Choice value={category} placeholder="Choose a category…" onChange={(value) => setCategory(optionalSelection(value))}
@@ -212,8 +260,8 @@ function ReviewForm({ line, review, onSaved, onClose, onRefresh }: {
             value: l.id, label: l.name, meta: 'group_name' in l ? String(l.group_name) : undefined,
           }))]} />
         </div>
-      </div>
-      {action !== 'post' && <div className="space-y-1.5">
+      </div>}
+      {['match', 'investigate'].includes(action) && <div className="space-y-1.5">
         <Label>Purchase deal</Label>
         <Choice value={po} onChange={(value) => setPo(optionalSelection(value))} placeholder="Choose an existing purchase deal…"
           options={voucher?.po_id && action === 'match' ? dealOptions.filter((d) => d.value === voucher.po_id) : [noSelection, ...dealOptions]} />
@@ -228,7 +276,8 @@ function ReviewForm({ line, review, onSaved, onClose, onRefresh }: {
       </>}
       {(action !== 'post' || conflictingRef) && <div className="space-y-1.5">
         <Label htmlFor="bank-review-note">{action === 'post' ? 'Owner allocation reason if the deal differs'
-          : action === 'investigate' ? 'Investigation note' : noteRequired ? 'Match reason' : 'Review note (optional)'}</Label>
+          : action === 'purchase' ? 'Payment evidence or approval reference'
+            : action === 'investigate' ? 'Investigation note' : noteRequired ? 'Match reason' : 'Review note (optional)'}</Label>
         <Input id="bank-review-note" value={note} onChange={(e) => setNote(e.target.value)} maxLength={500} />
       </div>}
       {(error || !review.source.available) && <p className="text-sm text-destructive" role="alert">{error || review.posting_message}</p>}
@@ -237,7 +286,7 @@ function ReviewForm({ line, review, onSaved, onClose, onRefresh }: {
       {error && <Button variant="outline" onClick={onRefresh} disabled={busy}>Refresh evidence</Button>}
       <Button variant="outline" onClick={onClose} disabled={busy}>Close</Button>
       <Button onClick={save} disabled={!canSave}><BusyLabel busy={busy}>
-        {action === 'match' ? 'Confirm voucher match' : action === 'post' ? `Confirm and post ${type.toLowerCase()}` : 'Save investigation'}
+        {action === 'match' ? 'Confirm voucher match' : action === 'post' || action === 'purchase' ? `Confirm and post ${type.toLowerCase()}` : 'Save investigation'}
       </BusyLabel></Button>
     </DialogFooter>
   </>

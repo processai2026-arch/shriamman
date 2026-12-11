@@ -28,7 +28,7 @@ final class Documents
     private const MAX_AUDIO_BYTES = 100 * 1024 * 1024;
     private const UPLOAD_CATEGORIES = ['general', 'bank_page', 'rc', 'purchase_register', 'store_only', 'bank_statement'];
 
-    public static function upload(array $file, ?int $loadId, ?int $poId, string $source = 'upload', ?string $category = null, bool $sendOnce = false): array
+    public static function upload(array $file, ?int $loadId, ?int $poId, string $source = 'upload', ?string $category = null, bool $sendOnce = false, ?int $liveConversationId = null): array
     {
         [$mime, $bytes] = self::validateUpload($file);
         if ($category === 'bank_statement') {
@@ -37,12 +37,18 @@ final class Documents
         }
         if (!in_array($source, ['upload', 'share', 'camera', 'email', 'agent'], true)) throw new HttpError('Upload this file again from the Documents screen.', 422);
         $audio = str_starts_with($mime, 'audio/');
+        if ($liveConversationId !== null && ($audio || !in_array($category, ['general', 'rc', 'store_only'], true))) {
+            throw new HttpError('Choose a supplier or lorry photo or PDF for Live Talk.', 422);
+        }
         $category = $audio ? null : self::uploadCategory($category);
         $sha = hash_file('sha256', $file['tmp_name']);
-        [$id, $duplicate] = DB::tx(function () use ($file, $loadId, $poId, $source, $category, $audio, $mime, $bytes, $sha) {
+        [$id, $duplicate] = DB::tx(function () use ($file, $loadId, $poId, $source, $category, $audio, $mime, $bytes, $sha, $liveConversationId) {
             DB::value('SELECT pg_advisory_xact_lock(hashtext(?))', ["document-upload:$sha"]);
             $existing = DB::value('SELECT id FROM documents WHERE sha256 = ? AND page_no IS NULL', [$sha]);
-            if ($existing) return [(int)$existing, true];
+            if ($existing) {
+                if ($liveConversationId !== null) self::bindLiveUpload((int)$existing, $liveConversationId);
+                return [(int)$existing, true];
+            }
             $rel = 'docs/' . date('Y/m') . "/$sha." . self::TYPES[$mime];
             $abs = storage_path($rel);
             $dir = dirname($abs);
@@ -55,7 +61,7 @@ final class Documents
             try {
                 $id = DB::insert('documents', ['load_id' => $loadId, 'po_id' => $poId, 'file_path' => $rel,
                     'original_name' => mb_substr((string)$file['name'], 0, 200), 'mime' => $mime, 'size_bytes' => $bytes, 'sha256' => $sha,
-                    'source' => $source, 'uploaded_by' => Auth::id(), 'upload_category' => $category,
+                    'source' => $source, 'uploaded_by' => Auth::id(), 'upload_category' => $category, 'live_conversation_id' => $liveConversationId,
                     'doc_type' => $audio ? 'voice_note' : (in_array($category, ['bank_page', 'rc', 'purchase_register', 'bank_statement'], true) ? $category : 'unknown')]);
                 Audit::log('upload', 'document', $id, null, ['name' => $file['name'], 'mime' => $mime]);
                 return [$id, false];
@@ -94,6 +100,26 @@ final class Documents
         }
         if (($category === null && !$audio) || $category === 'store_only') return self::get($id);
         return $audio ? self::transcribe($id) : self::read($id, $category, $sendOnce);
+    }
+
+    private static function bindLiveUpload(int $id, int $cid): void
+    {
+        $doc = DB::one('SELECT uploaded_by, live_conversation_id, doc_type, upload_category, evidence_superseded_at
+            FROM documents WHERE id = ? FOR UPDATE', [$id]);
+        if ((int)$doc['uploaded_by'] !== Auth::id() || $doc['evidence_superseded_at'] !== null
+            || in_array($doc['doc_type'], ['bank_page', 'bank_statement', 'purchase_register'], true)
+            || in_array($doc['upload_category'], ['bank_page', 'bank_statement', 'purchase_register'], true)
+            || (!Auth::seesMoney() && DB::value("SELECT 1 FROM documents WHERE (id = ? OR parent_id = ?) AND doc_type = 'supplier_payment_voucher'", [$id, $id]))) {
+            throw new HttpError('This file is unavailable for Live Talk evidence.', 404);
+        }
+        if ($doc['live_conversation_id'] !== null && (int)$doc['live_conversation_id'] === $cid) return;
+        if ($doc['live_conversation_id'] !== null || DB::value("SELECT 1 FROM ai_messages m JOIN documents d ON d.id = ANY(m.attachments)
+                JOIN ai_conversations c ON c.id = m.conversation_id
+                WHERE m.role = 'user' AND c.user_id = ? AND m.conversation_id <> ? AND (d.id = ? OR d.parent_id = ?) LIMIT 1",
+                [Auth::id(), $cid, $id, $id])) {
+            throw new HttpError('This file is already attached to another conversation.', 409);
+        }
+        DB::update('documents', $id, ['live_conversation_id' => $cid]);
     }
 
     public static function validateUpload(array $file): array
@@ -404,24 +430,25 @@ TXT;
         // A bill can establish the lorry for other pages in the same upload.
         $priority = ['bill_of_supply' => 0, 'tax_invoice' => 0, 'proforma' => 1];
         usort($pages, fn($a, $b) => ($priority[$a['type']] ?? 2) <=> ($priority[$b['type']] ?? 2));
+        $liveEvidence = self::isLiveEvidence([$id]);
         $touched = [];
         foreach ($pages as $page) {
             if ($page['type'] === 'purchase_register') continue;
-            $loadId = self::matchRead($page['id']);
+            $loadId = self::matchRead($page['id'], !$liveEvidence);
             if ($loadId) $touched[$loadId] = true;
-            if ($page['type'] === 'material_report') self::saveQuality($page['fields'], $loadId, $page['id']);
+            if ($page['type'] === 'material_report' && (!$liveEvidence || $loadId)) self::saveQuality($page['fields'], $loadId, $page['id']);
         }
         foreach (array_keys($touched) as $lid) {
-            Loads::crossCheck($lid);
+            Loads::crossCheck($lid, !$liveEvidence);
         }
         return self::get($id) + ['children' => DB::all('SELECT id, doc_type, page_no, load_id FROM documents WHERE parent_id = ? ORDER BY page_no', [$id]),
                                  'loads' => array_keys($touched), 'model' => $model];
     }
 
     /** Assign the stored OCR result. The caller checks the affected lorries after processing all pages. */
-    public static function matchRead(int $id): ?int
+    public static function matchRead(int $id, bool $allowAutoMatch = true): ?int
     {
-        return DB::tx(function () use ($id) {
+        return DB::tx(function () use ($id, $allowAutoMatch) {
             $doc = DB::one('SELECT id, load_id, po_id, doc_type, fields, status FROM documents WHERE id = ? FOR UPDATE', [$id])
                 ?? throw new HttpError('Document not found', 404);
             if ($doc['status'] !== 'read' || $doc['fields'] === null
@@ -432,6 +459,10 @@ TXT;
                 self::link($id, (int)$load['po_id'], (int)$load['id'], 'auto');
                 if (in_array($doc['doc_type'], ['proforma','tax_invoice'], true)) LoadEvidence::startFromRead((int)$load['id']);
                 return (int)$load['id'];
+            }
+            if (!$allowAutoMatch) {
+                DB::update('documents', $id, ['match_status' => 'unmatched', 'match_reason' => 'Confirm which lorry to attach this document to.']);
+                return null;
             }
             $f = json_decode($doc['fields'], true) ?: [];
             [$loadId, $reason] = self::matchLoad($f, $doc['doc_type'], $doc['po_id'] === null ? null : (int)$doc['po_id']);
@@ -533,9 +564,13 @@ TXT;
     public static function assign(int $id, int $poId, ?int $loadId, bool $check = true): array
     {
         return DB::tx(function () use ($id, $poId, $loadId, $check) {
-            $d = DB::one('SELECT load_id, doc_type, fields, match_status FROM documents WHERE id = ? FOR UPDATE', [$id])
+            $d = DB::one('SELECT load_id, doc_type, fields, match_status, status, evidence_superseded_at FROM documents WHERE id = ? FOR UPDATE', [$id])
                 ?? throw new HttpError('Document not found', 404);
             if ($d['load_id'] || $d['match_status'] !== 'unmatched') throw new HttpError('Refresh the list and choose a document still waiting for a lorry', 409);
+            $liveEvidence = self::isLiveEvidence([$id]);
+            if ($liveEvidence && ($d['status'] !== 'read' || $d['evidence_superseded_at'] !== null)) {
+                throw new HttpError('Choose the current readable document before attaching it.', 409);
+            }
             if ($loadId === null) {
                 $f = json_decode((string)$d['fields'], true) ?: [];
                 $vehicle = self::vehicle($f) ?? throw new HttpError('Lorry number was not read. Choose an existing lorry.', 422);
@@ -550,9 +585,16 @@ TXT;
             }
             self::link($id, $poId, $loadId, 'screen');
             if (in_array($d['doc_type'], ['proforma','tax_invoice'], true)) LoadEvidence::startFromRead($loadId);
-            if ($check) Loads::crossCheck($loadId);
+            if ($liveEvidence && $d['doc_type'] === 'material_report') self::saveQuality(json_decode($d['fields'] ?? 'null', true) ?? [], $loadId, $id);
+            if ($check) Loads::crossCheck($loadId, !$liveEvidence);
             return self::get($id);
         });
+    }
+
+    public static function isLiveEvidence(array $ids): bool
+    {
+        return (bool)DB::value('SELECT 1 FROM documents d JOIN documents root ON root.id = COALESCE(d.parent_id, d.id)
+            WHERE d.id = ANY(?::bigint[]) AND root.live_conversation_id IS NOT NULL LIMIT 1', [DB::arr($ids)]);
     }
 
     public static function unmatched(): array
@@ -585,10 +627,10 @@ TXT;
     private static function normalise(array $f): array
     {
         foreach (['vehicle_no', 'plate'] as $k) if (!empty($f[$k])) $f[$k] = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string)$f[$k]));
-        foreach (['bags', 'kg', 'net', 'gross', 'tare', 'amount', 'rate_per_kg', 'freight', 'qty', 'rate', 'handwritten_kg', 'handwritten_amount', 'weight_ton', 'advance', 'taxable_amount', 'tax_amount', 'round_off', 'lat', 'lng'] as $k) {
+        foreach (['bags', 'kg', 'net', 'gross', 'tare', 'amount', 'rate_per_kg', 'freight', 'qty', 'rate', 'handwritten_kg', 'handwritten_amount', 'weight_ton', 'reported_weight', 'advance', 'taxable_amount', 'tax_amount', 'round_off', 'lat', 'lng'] as $k) {
             if (isset($f[$k]) && is_string($f[$k])) {
                 $n = str_replace([',', '₹', ' '], '', $f[$k]);
-                $f[$k] = is_numeric($n) ? (float)$n : null;
+                $f[$k] = is_numeric($n) ? (float)$n : ($k === 'reported_weight' && $n !== '' ? 'unknown' : null);
             }
         }
         if (!empty($f['vehicles']) && is_array($f['vehicles'])) $f['vehicles'] = array_map(fn($v) => strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string)$v)), $f['vehicles']);
@@ -629,11 +671,14 @@ For bills and proformas, include seller, seller_gstin, broker, grade, and buyer'
 - proforma: proforma_no, date, vehicle_no (often in "Marks"), item, bags, qty, qty_unit (qtl|kg|mt), rate, rate_unit, amount, handwritten_kg, handwritten_amount
 - origin_weighbridge (outside Theni, e.g. Chennai): vehicle_no, material, gross, tare, net, at (YYYY-MM-DD HH:MM), bags, bridge
 - theni_weighbridge (Theni, e.g. Fores Bridges): vehicle_no, material, gross, tare, net, at, bags, bridge
-- lorry_receipt: lr_no, date, vehicle_no, transporter, from, to, weight_ton, freight, advance
+- lorry_receipt: lr_no, date, vehicle_no, transporter, from, to, weight_ton, freight, advance. Use weight_ton for the goods weight at dispatch in metric tonnes, with an explicit unit. Omit gross, tare or other weighments.
 - declaration_194c: declarant, transporter, signed_on (date the declaration was signed, YYYY-MM-DD), fy (YYYY-YY), vehicles (array)
 - rc: vehicle_no, owner_name, regn_date
 - gps_photo: plate, place, lat, lng, at
 - mill_voucher: voucher_no, date, payee, vehicle_no, purpose, amount, lr_no. Read whether the purpose is freight, unloading labour or another charge.
+  For freight, capture reported_weight as written, weight_unit (kg|tonne|qtl), and weight_basis (origin_net|origin_gross|origin_tare|receiving_net|receiving_gross|receiving_tare).
+  Use only a stated number, unit and measurement basis. Never infer the place or net/gross/tare from the number, rates or other documents.
+  If a weight entry is present but a part is unclear, use "unknown" for that part. Omit all three fields when there is no weight entry.
 - supplier_payment_voucher: vendor, paid_on (YYYY-MM-DD), amount, reference (a voucher number or transfer ID, never an account number), purchase_ref, payment_kind (advance or final if explicit). Use only for a supplier payment; lorry freight and petty cash stay mill_voucher. Do not output any bank account number.
 - bank_page: holder, bank, ifsc, account_no
 - material_report: date, bill_no, party, material_from, vehicle_no, origin_kg, theni_kg, mesh6_g, mesh4_g, mesh_size_alt, moisture_pct, quality_notes, outturn_min, outturn_max

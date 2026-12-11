@@ -173,6 +173,10 @@ final class Books
     {
         $v = DB::one('SELECT * FROM vouchers WHERE id = ? FOR UPDATE', [$voucherId]);
         if (!$v || $v['status'] !== 'active') throw new HttpError('Voucher not found or already cancelled', 404);
+        if (DB::value("SELECT 1 FROM purchase_bank_allocations a JOIN vouchers v ON v.id = a.voucher_id
+            WHERE a.source_voucher_id = ? AND v.status = 'active' LIMIT 1", [$voucherId])) {
+            throw new HttpError('This liability is linked to a posted bank payment. Review that payment before cancelling the liability.', 409);
+        }
         $moves = DB::all('SELECT * FROM stock_moves WHERE voucher_id = ?', [$voucherId]);
         DB::exec('DELETE FROM stock_moves WHERE voucher_id = ?', [$voucherId]);
         DB::exec("UPDATE vouchers SET status = 'cancelled' WHERE id = ?", [$voucherId]);

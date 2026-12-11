@@ -139,6 +139,19 @@ final class PurchaseInsights
         });
     }
 
+    public static function overpayments(string $through): array
+    {
+        return DB::all("SELECT p.id AS deal_id, p.ref_no, l.name AS supplier, sum(e.amount) AS overpaid
+            FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id
+            JOIN vouchers v ON v.po_id = p.id AND v.status = 'active' AND v.voucher_date <= ?
+            JOIN voucher_types t ON t.id = v.voucher_type_id
+            JOIN voucher_entries e ON e.voucher_id = v.id AND e.ledger_id = p.party_ledger_id
+            WHERE p.status <> 'cancelled'
+            GROUP BY p.id, l.name
+            HAVING sum(e.amount) > 0 AND bool_or(t.base_type = 'Purchase') AND bool_or(t.base_type = 'Payment')
+            ORDER BY sum(e.amount) DESC, p.ref_no", [$through]);
+    }
+
     public static function summary(string $month): array
     {
         $target = new \DateTimeImmutable(V::date(['month' => $month . '-01'], 'month'));
@@ -147,6 +160,7 @@ final class PurchaseInsights
         $season = self::season($target->format('Y-m'));
         foreach ($season as &$row) $row['samples'] = json_decode((string)$row['samples'], true, flags: JSON_THROW_ON_ERROR);
         unset($row);
-        return ['month' => $target->format('Y-m'), 'season' => $season, 'negative_stock' => self::negativeStock($from, $to)];
+        return ['month' => $target->format('Y-m'), 'season' => $season, 'negative_stock' => self::negativeStock($from, $to),
+            'overpayments_through' => $to, 'overpayments' => self::overpayments($to)];
     }
 }

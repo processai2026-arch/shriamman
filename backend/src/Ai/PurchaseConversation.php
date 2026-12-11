@@ -32,7 +32,9 @@ final class PurchaseConversation
         ...PurchaseAssistant::PHRASES,
     ];
     private const MARKER = 'purchase-conversation ';
-    private const PRIVATE_FIELDS = ['gstin', 'pan', 'phone', 'email'];
+    private const PRIVATE_FIELDS = ['gstin', 'pan', 'phone', 'email', 'address', 'state_name'];
+    private const OPTIONAL_VENDOR_FIELDS = ['pan', 'phone', 'email', 'address', 'state_name', 'opening_balance'];
+    public const VENDOR_POSTAL_REPLY_MASK = '[Supplier postal details provided.]';
     private const PAY = ['advance' => 'Advance', 'against_lr' => 'Against LR', 'cad' => 'Cash against documents', 'credit' => 'Credit'];
 
     public static function tools(): array
@@ -54,13 +56,14 @@ final class PurchaseConversation
                     'cd_percent' => $num, 'broker' => $str, 'note' => $str]],
             'draft_vendor' => ['Collect a new Sundry Creditor only when the user asks to add one. Ask every missing field and use skip for optional entries.',
                 ['name' => $str, 'place' => $str, 'gst_status' => $enum('registered', 'unregistered'),
-                    'gstin' => $str, 'pan' => $str, 'phone' => $str, 'email' => $str, 'opening_balance' => $num,
+                    'gstin' => $str, 'pan' => $str, 'phone' => $str, 'email' => $str, 'address' => $str, 'state_name' => $str, 'opening_balance' => $num,
                     'opening_side' => $enum('dr', 'cr')]],
             'draft_purchase_revision' => ['Change quantity or price on an existing purchase, with the purchase Ref and the user’s reason.',
                 $trade + ['ref_no' => $ref, 'reason' => $str]],
             'draft_lorry_arrival' => ['Resolve a receipt against an existing order. Use commodity and actual kg first, or the supplied Ref or vendor. Wait for evidence when the user explicitly requests it.',
                 ['commodity' => $str, 'grade' => $str, 'vendor' => $str, 'ref_no' => $ref,
                     'theni_net_kg' => $num, 'vehicle_no' => $str, 'proforma_no' => $str,
+                    'delivery_place' => $enum('theni', 'spot') + ['description' => 'Terms explicitly stated by the user for this physical lorry. Ask even if the order has default terms.'],
                     'delivery_plan_no' => $ref + ['description' => 'Planned lorry number, or 0 if the user says this arrival is unscheduled.'],
                     'evidence' => $enum('await')]],
         ];
@@ -110,7 +113,68 @@ final class PurchaseConversation
         $state = self::state($cid);
         $name = $state['active'] ?? null;
         $draft = $state[$name] ?? [];
-        return $name ? 'Pending purchase workflow tool: ' . $name . '. Pending question: ' . ($draft['question'] ?? 'review approval') . '.' : '';
+        $hint = $name ? 'Pending purchase workflow tool: ' . $name . '. Pending question: ' . ($draft['question'] ?? 'review approval') . '.' : '';
+        $follow = $state['arrival_question'] ?? null;
+        if ($follow) $hint .= " Continue the arrival for lorry ID {$follow['load_id']}. " . ($follow['step'] === 'quality'
+            ? 'Ask about a quality dispute, then use draft_arrival_quality with its reason, source and estimate.'
+            : 'Ask for the production or storage plan and its date, then use draft_purchase_plan.');
+        return $hint;
+    }
+
+    /** Carry the next arrival decision into the result of both clicked and spoken approval. */
+    public static function advanceArrivalQuestions(int $cid, string $action, array $payload, array $result): array
+    {
+        $state = self::state($cid);
+        $load = $result['card']['load'] ?? null;
+        $id = (int)($payload['load_id'] ?? $load['id'] ?? 0);
+        if (!$id) return $result;
+        if ($action === 'save_purchase_plan') {
+            if (($state['arrival_question']['load_id'] ?? null) === $id) {
+                unset($state['arrival_question']);
+                self::save($cid, $state);
+            }
+            return $result;
+        }
+        if ($action === 'record_lorry_arrival' && $load && !in_array($load['status'], ['posted', 'rejected'], true)) {
+            $review = DB::one('SELECT id, quality_checked_at FROM loads WHERE id = ?', [$id]);
+            $step = Auth::seesMoney() && !\App\Domain\LoadEvidence::qualityRecorded($review) ? 'quality' : 'planning';
+        } elseif ($action === 'review_arrival_quality') {
+            $step = 'planning';
+        } else {
+            return $result;
+        }
+        if ($step === 'planning' && \App\Domain\PurchaseChecklist::plan($id)) {
+            unset($state['arrival_question']);
+            self::save($cid, $state);
+            return $result;
+        }
+        $state['arrival_question'] = ['load_id' => $id, 'step' => $step];
+        self::save($cid, $state);
+        $card = $step === 'quality' ? self::question('Quality', 'Was there a quality dispute with this lorry?', ['No dispute'])['card']
+            : self::question('Material plan', 'Will this material go into production or stay in inventory?', ['Production', 'Storage'])['card'];
+        $card['reply_label'] = $card['field'];
+        if ($action === 'record_lorry_arrival') {
+            $result['text'] = "Arrival recorded for {$load['vehicle_no']} on Ref {$load['ref_no']}. Upload the receipt documents for cross-checking.";
+        }
+        $result['text'] .= ' ' . $card['text'];
+        $result['follow_up'] = ['load_id' => $id, 'stage' => $step === 'quality' ? 'evidence' : 'planning', 'card' => $card];
+        $result['card'] ??= $card;
+        return $result;
+    }
+
+    public static function planningQuestion(int $cid, array $fields): ?array
+    {
+        $state = self::state($cid);
+        $arrival = $state['arrival_question'] ?? [];
+        if (($arrival['load_id'] ?? null) !== (int)($fields['load_id'] ?? 0)) return null;
+        if ($arrival['step'] === 'quality') return self::question('Quality', 'Review the arrival quality first. Was there a dispute?', ['No dispute']);
+        if (!empty($fields['planned_on'])) return null;
+        $disposition = V::oneOf($fields, 'disposition', ['production','storage']);
+        if (!$disposition) return self::question('Material plan', 'Will this material go into production or stay in inventory?', ['Production', 'Storage']);
+        $state['arrival_question']['disposition'] = $disposition;
+        self::save($cid, $state);
+        return self::question('Plan date', $disposition === 'production' ? 'When should this load go into production?'
+            : 'When should we review this load in storage?', ['Date undecided']);
     }
 
     public static function prepare(string $name, array $a, int $cid, string $source, string $words): array
@@ -137,7 +201,23 @@ final class PurchaseConversation
             }
             if (isset($provided['qty_input'])) unset($fields['qty_kg']);
             if (isset($provided['qty_kg'])) unset($fields['qty_input'], $fields['qty_unit']);
-            if ($name === 'draft_lorry_arrival' && isset($provided['ref_no']) && !isset($provided['vendor'])) unset($fields['vendor']);
+            if ($name === 'draft_lorry_arrival') {
+                if (isset($provided['ref_no']) && !isset($provided['vendor'])) unset($fields['vendor']);
+                $plate = fn($value) => strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string)$value));
+                if (isset($fields['vehicle_no'], $provided['vehicle_no']) && $plate($fields['vehicle_no']) !== $plate($provided['vehicle_no'])) {
+                    unset($fields['delivery_place']);
+                }
+                foreach (['proforma_no', 'delivery_plan_no'] as $identity) {
+                    if (isset($fields[$identity], $provided[$identity])
+                        && strcasecmp((string)$fields[$identity], (string)$provided[$identity]) !== 0) {
+                        unset($fields['delivery_place']);
+                    }
+                }
+                if ((!isset($provided['vehicle_no']) && !isset($fields['vehicle_no']))
+                    || ($provided['delivery_place'] ?? null) !== self::statedArrivalDelivery($words)) {
+                    unset($provided['delivery_place']);
+                }
+            }
             if (isset($provided['rate_input']) && (float)($fields['rate_input'] ?? -1) !== (float)$provided['rate_input']
                 && !isset($provided['rate_unit'])) unset($fields['rate_unit']);
             if (isset($provided['commodity']) && strcasecmp((string)($fields['commodity'] ?? ''), (string)$provided['commodity']) !== 0) unset($fields['grade']);
@@ -151,13 +231,14 @@ final class PurchaseConversation
             }
             foreach (['vendor', 'commodity', 'grade', 'ref_no'] as $selector) {
                 if (isset($provided[$selector]) && (string)$provided[$selector] !== (string)($fields[$selector] ?? '')) {
+                    if ($name === 'draft_lorry_arrival' && isset($draft['po_id'])) unset($fields['delivery_place']);
                     unset($draft['po_id'], $draft['mapped']);
                     if (!isset($provided['delivery_plan_no'])) unset($fields['delivery_plan_no']);
                 }
             }
             $fields = array_replace($fields, $provided);
             $skip = array_fill_keys($draft['skip'] ?? [], true);
-            $optional = $name === 'draft_vendor' ? ['pan', 'phone', 'email', 'opening_balance']
+            $optional = $name === 'draft_vendor' ? self::OPTIONAL_VENDOR_FIELDS
                 : ['broker', 'note', 'spot_location', 'credit_days', 'advance_terms', 'cd_percent'];
             foreach (self::explicitSkips((string)($a['skip'] ?? ''), $words, $previous['question'] ?? null, $optional) as $key) {
                 if (in_array($key, $optional, true) && !isset($provided[$key])) {
@@ -207,7 +288,7 @@ final class PurchaseConversation
         if (preg_match('/(?:skip|omit)\s+(?:all\s+)?(?:the\s+)?optional/u', $words)) return $optional;
         if (!preg_match('/\b(skip|omit|none|no|unavailable|unknown|not available|vendam|venam|illa|illai|leave blank)\b|வேண்டாம்|இல்லை/u', $words)) return [];
         $keys = array_map('trim', explode(',', $requested));
-        $labels = ['opening_balance' => 'opening balance', 'advance_terms' => 'advance', 'cd_percent' => 'discount|cd',
+        $labels = ['opening_balance' => 'opening balance', 'state_name' => 'state', 'advance_terms' => 'advance', 'cd_percent' => 'discount|cd',
             'credit_days' => 'credit days', 'spot_location' => 'spot|location'];
         return array_values(array_filter($keys, fn($key) => $key === $question
             || (in_array($key, $optional, true) && preg_match('/\b(?:' . ($labels[$key] ?? $key) . ')\b/u', $words))));
@@ -234,6 +315,8 @@ final class PurchaseConversation
             'pan' => 'PAN',
             'gstin' => 'GSTIN',
             'gst_status' => 'GST registration',
+            'address' => 'Postal address',
+            'state_name' => 'State',
             default => ucfirst(str_replace('_', ' ', $field)),
         };
     }
@@ -438,19 +521,23 @@ final class PurchaseConversation
         }
         $email = V::str($f, 'email', false, 254);
         if (!isset($skip['email']) && (!$email || !filter_var($email, FILTER_VALIDATE_EMAIL))) return self::question('email', 'What is the supplier’s email address?', [], true);
+        ['address' => $address, 'state_name' => $state] = Ledgers::postalFields($f);
+        if ($address === null && !isset($skip['address'])) return self::question('address', 'What is the supplier’s postal address?', [], true);
+        if ($state === null && !isset($skip['state_name'])) return self::question('state_name', 'What state goes on the supplier ledger?', [], true);
         $opening = self::number($f, 'opening_balance', 0, 99999999999999.99, 2);
         if ($opening === null && !isset($skip['opening_balance'])) return self::question('opening_balance', 'What opening balance should the ledger carry? Include Dr or Cr for a nonzero amount.', [], true);
         $side = V::oneOf($f, 'opening_side', ['dr', 'cr']);
         if ($opening && !$side) return self::question('opening_side', 'Is the opening balance Dr or Cr?', ['dr', 'cr']);
         $vendor = ['name' => "$place - $party", 'group' => 'Sundry Creditors', 'gstin' => $gstin ? strtoupper($gstin) : null,
-            'pan' => $pan ? strtoupper($pan) : null, 'phone' => $phone, 'email' => $email,
+            'pan' => $pan ? strtoupper($pan) : null, 'phone' => $phone, 'email' => $email, 'address' => $address, 'state_name' => $state,
             'opening_balance' => ($opening ?? 0) * ($side === 'cr' ? -1 : 1)];
         $existing = self::vendorDuplicate($vendor);
         if ($existing) return self::question('name', 'A ledger already uses that name or GSTIN. Use the existing supplier ledger.');
         $lines = [['Ledger', $vendor['name']], ['Group', $vendor['group']], ['GST registration', ucfirst($status)],
             ['Opening balance', Fmt::inr($opening ?? 0, 2) . ($opening ? ' ' . strtoupper($side) : '')]];
         return self::approval('Create supplier ledger?', [...$lines, ['GSTIN', $vendor['gstin'] ?? '—'], ['PAN', $vendor['pan'] ?? 'Skipped'],
-            ['Phone', $vendor['phone'] ?? 'Skipped'], ['Email', $vendor['email'] ?? 'Skipped']], $vendor, $lines);
+            ['Phone', $vendor['phone'] ?? 'Skipped'], ['Email', $vendor['email'] ?? 'Skipped'],
+            ['Postal address', $address ?? 'Skipped'], ['State', $state ?? 'Skipped']], $vendor, $lines);
     }
 
     private static function vendorDuplicate(array $vendor): bool
@@ -584,21 +671,52 @@ final class PurchaseConversation
                 . ' You can choose “Await evidence” to save this lorry against the order and supply the missing evidence later.', ['Await evidence']);
         }
         if ($kg !== null && $kg > $before) return self::question('theni_net_kg', "Check the actual weight against Ref $ref’s remaining quantity.");
+        $recordedDelivery = $load['arrival_delivery_place'] ?? null;
+        $delivery = V::oneOf($f, 'delivery_place', ['theni', 'spot']);
+        if (!$delivery) {
+            $default = $recordedDelivery ? 'This lorry has ' . self::deliveryLabel($recordedDelivery) . ' on record.'
+                : "Ref $ref defaults to " . self::deliveryLabel($order['delivery_place']) . '.';
+            return self::question('delivery_place', "$default For lorry $vehicle, confirm Theni delivery (supplier pays freight) or spot delivery (mill pays freight).",
+                ['Theni delivery', 'Spot delivery']);
+        }
+        if (($load['status'] ?? null) === 'posted' && $delivery !== ($recordedDelivery ?? $order['delivery_place'])) {
+            return self::question('delivery_place', "Lorry $vehicle is already posted with " . self::deliveryLabel($recordedDelivery ?? $order['delivery_place'])
+                . '. Review the posted lorry before changing the terms.', [], false, ['lorry_id' => (int)$load['id']]);
+        }
         $reserve = (float)($load['origin_net_kg'] ?? 0) ?: ($kg ?? 0);
         $lines = [['Ref', (string)$ref], ['Supplier', $order['party']], ['Commodity', $order['item']], ['Ordered', self::weight((float)$order['qty_kg'])],
             ['Remaining before this lorry', self::weight($before)], ['Received on this lorry', $kg !== null ? self::weight($kg) : 'Awaiting actual weight'],
             ['Remaining after this lorry', $kg !== null ? self::weight(max(0, $before - $reserve)) : 'Awaiting weight'],
-            ['Lorry', $vehicle], ['Proforma', $proforma ?? 'Awaiting proforma'], ['Status', 'Awaiting evidence and cross-checks']];
+            ['Lorry', $vehicle], ['Delivery for this lorry', self::deliveryLabel($delivery)], ['Proforma', $proforma ?? 'Awaiting proforma'],
+            ['Status', 'Awaiting evidence and cross-checks']];
         if ($plan) $lines[] = ['Link planned lorry', (string)$plan['plan_no'] . ($plan['expected_from'] ? ' · ' . $plan['expected_from'] : '')];
         return self::approval($missing ? 'Save lorry awaiting evidence?' : 'Record lorry arrival?', $lines,
             ['po_id' => $id, 'vehicle_no' => $vehicle, 'proforma_no' => $proforma, 'theni_net_kg' => $kg,
                 'load_id' => $load ? (int)$load['id'] : null, 'await' => $missing, 'remaining_kg' => $before,
-                'ordered_kg' => (float)$order['qty_kg'], 'party_ledger_id' => (int)$order['party_ledger_id'], 'item_id' => (int)$order['item_id'], 'plan_id' => $planId]);
+                'ordered_kg' => (float)$order['qty_kg'], 'party_ledger_id' => (int)$order['party_ledger_id'], 'item_id' => (int)$order['item_id'], 'plan_id' => $planId,
+                'arrival_delivery_place' => $delivery, 'expected_arrival_delivery_place' => $recordedDelivery]);
+    }
+
+    private static function deliveryLabel(string $delivery): string
+    {
+        return $delivery === 'spot' ? 'Spot delivery' : 'Theni delivery';
+    }
+
+    private static function statedArrivalDelivery(string $words): ?string
+    {
+        $words = strtolower(trim($words, " \t\n\r.!?"));
+        $words = preg_replace('/^delivery[ _]place\s*:\s*/u', '', $words);
+        if (in_array($words, ['theni', 'teni', 'தேனி'], true)) return 'theni';
+        if (in_array($words, ['spot', 'ஸ்பாட்'], true)) return 'spot';
+        if (preg_match('/\b(?:not|no)\s+(?:(?:a|on)\s+)?(?:theni|teni|spot|delivery)\b/u', $words)) return null;
+        $theni = preg_match('/\b(?:theni|teni)\s+delivery\b|\bdelivery\s+(?:is\s+|at\s+)?(?:theni|teni)\b|தேனி\s+டெலிவரி/u', $words);
+        $spot = preg_match('/\bspot\s+delivery\b|\bdelivery\s+(?:is\s+|at\s+)?spot\b|ஸ்பாட்\s+டெலிவரி/u', $words);
+        return $spot === $theni ? null : ($spot ? 'spot' : 'theni');
     }
 
     private static function openOrders(?int $id, ?int $ref, array $items, array $parties): array
     {
-        return DB::all("SELECT p.id, p.ref_no, p.qty_kg, p.party_ledger_id, p.item_id, l.name AS party, i.name AS item
+        return DB::all("SELECT p.id, p.ref_no, p.qty_kg, p.party_ledger_id, p.item_id, p.delivery_place, l.name AS party, i.name AS item
             FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id JOIN stock_items i ON i.id = p.item_id
             WHERE p.status = 'open' AND (?::bigint IS NULL OR p.id = ?) AND (?::bigint IS NULL OR p.ref_no = ?)
             AND (cardinality(?::bigint[]) = 0 OR p.item_id = ANY(?::bigint[]))
@@ -609,7 +727,7 @@ final class PurchaseConversation
     private static function arrivalLoad(int $id, ?string $vehicle, ?string $proforma): ?array
     {
         if (!$vehicle && !$proforma) return null;
-        $rows = DB::all("SELECT id, vehicle_no, proforma_no, theni_net_kg, origin_net_kg, status FROM loads WHERE po_id = ?
+        $rows = DB::all("SELECT id, vehicle_no, proforma_no, theni_net_kg, origin_net_kg, arrival_delivery_place, status FROM loads WHERE po_id = ?
             AND (lower(proforma_no) = lower(?) OR (vehicle_no = ? AND (proforma_no IS NULL OR ?::text IS NULL)
                 AND status IN ('arriving','reading','needs_you','accepted'))) ORDER BY id", [$id, $proforma, $vehicle, $proforma]);
         if (count($rows) > 1) throw new HttpError('More than one lorry matches this evidence. Review the lorries on the purchase screen.', 409);
@@ -679,6 +797,9 @@ final class PurchaseConversation
             return ['text' => "Ref {$po['ref_no']} selected for " . self::weight($p['theni_net_kg']) . '.',
                 'card' => self::question('vehicle_no', $prompt)['card'], 'await_evidence' => true, 'arrival_order_selected' => true];
         }
+        if (!isset($p['arrival_delivery_place'])) {
+            throw new HttpError('Confirm the delivery terms for this lorry on a fresh arrival card.', 409);
+        }
         $existing = self::arrivalLoad($id, $p['vehicle_no'], $p['proforma_no']);
         if ($existing) {
             DB::one('SELECT id FROM loads WHERE id = ? FOR UPDATE', [$existing['id']]);
@@ -689,7 +810,7 @@ final class PurchaseConversation
         $identical = $existing && ($p['proforma_no'] === null || strcasecmp($p['proforma_no'], $existing['proforma_no'] ?? '') === 0)
             && ($p['theni_net_kg'] === null || ($existing['theni_net_kg'] !== null && abs((float)$existing['theni_net_kg'] - $p['theni_net_kg']) < 0.0005));
         if ($identical) {
-            $load = !$p['await'] ? Loads::recordArrival($p) : Loads::get($loadId);
+            $load = Loads::recordArrival(['load_id' => $loadId] + $p);
         } else {
             $remaining = round((float)$po['qty_kg'] - self::assignedKg($id, $loadId), 3);
             if ($loadId !== ($p['load_id'] === null ? null : (int)$p['load_id'])
@@ -697,7 +818,7 @@ final class PurchaseConversation
                 || ($p['theni_net_kg'] !== null && $p['theni_net_kg'] > $remaining)) {
                 throw new HttpError('The lorry or remaining quantity changed after review. Ask for a fresh arrival card.', 409);
             }
-            $input = array_intersect_key($p, array_flip(['po_id', 'vehicle_no', 'proforma_no', 'theni_net_kg']));
+            $input = array_intersect_key($p, array_flip(['po_id', 'vehicle_no', 'proforma_no', 'theni_net_kg', 'arrival_delivery_place']));
             if ($existing) throw new HttpError('Attach the new evidence on the lorry screen.', 409);
             $load = Loads::create($id, $input, 'agent');
         }
@@ -771,6 +892,21 @@ final class PurchaseConversation
         if (preg_match('/^(?:create|start|draft) (?:a )?(?:new )?purchase order[.!]?$/iu', $words)) {
             return ['draft_purchase_order', ['start_new' => 'yes']];
         }
+        $follow = $state['arrival_question'] ?? null;
+        if (!$tool && ($follow['step'] ?? null) === 'quality'
+            && (Agent::approvalWords($words) === 'no' || preg_match('/^(?:quality:\s*)?no (?:quality )?dispute[.!]?$/i', $words))) {
+            return ['draft_arrival_quality', ['load_id' => $follow['load_id'], 'outcome' => 'no_dispute']];
+        }
+        if (!$tool && ($follow['step'] ?? null) === 'planning') {
+            $answer = strtolower(trim(preg_replace('/^(?:material plan|plan date):\s*/i', '', $words)));
+            if (in_array($answer, ['production', 'storage'], true)) {
+                return ['draft_purchase_plan', ['load_id' => $follow['load_id'], 'disposition' => $answer]];
+            }
+            if (isset($follow['disposition']) && ($answer === 'date undecided' || preg_match('/^\d{4}-\d{2}-\d{2}$/D', $answer))) {
+                return ['draft_purchase_plan', ['load_id' => $follow['load_id'], 'disposition' => $follow['disposition'],
+                    'planned_on' => $answer === 'date undecided' ? 'unknown' : $answer]];
+            }
+        }
         if (!$tool) return null;
         $explicit = $field && preg_match('/^([a-z_ ]+)\s*:\s*(.+)$/isu', $words, $m)
             && (strcasecmp(trim($m[1]), $field) === 0 || strcasecmp(trim($m[1]), self::replyLabel($field)) === 0);
@@ -779,6 +915,14 @@ final class PurchaseConversation
         if (!$field) return null;
         $answer = self::answer($field, $words, (bool)$explicit, $tool);
         return $answer ? [$tool, $answer] : null;
+    }
+
+    public static function maskVendorReply(int $cid, string $text): string
+    {
+        if (!preg_match('/^\s*(?:postal address|address|state(?:[ _]name)?)\s*:/i', $text)) return $text;
+        [$tool, $fields] = self::input($cid, $text) ?? [null, []];
+        return $tool === 'draft_vendor' && (isset($fields['address']) || isset($fields['state_name']))
+            ? self::VENDOR_POSTAL_REPLY_MASK : $text;
     }
 
     private const QTY_PATTERN = '([\d,]+(?:\.\d+)?)\s*(kg|kgs|tonnes?|tons?|mt|quintals?|qtl|bags?|box(?:es)?)\b';
@@ -816,8 +960,12 @@ final class PurchaseConversation
             if (preg_match('/^(?:plan\s+)?(\d+)(?:\s*·.*)?$/u', $lower, $m)) return [$field => (int)$m[1]];
         }
         if (in_array($lower, ['skip', 'none', 'no broker', 'no note'], true)
-            && in_array($field, ['pan', 'phone', 'email', 'opening_balance', 'broker', 'note', 'spot_location', 'credit_days', 'advance_terms', 'cd_percent'], true)) {
+            && in_array($field, [...self::OPTIONAL_VENDOR_FIELDS, 'broker', 'note', 'spot_location', 'credit_days', 'advance_terms', 'cd_percent'], true)) {
             return ['skip' => $field];
+        }
+        if ($tool === 'draft_lorry_arrival' && $field === 'delivery_place') {
+            $delivery = self::statedArrivalDelivery($words);
+            return $delivery ? [$field => $delivery] : [];
         }
         if (in_array($field, ['quantity', 'theni_net_kg', 'change'], true)) {
             $q = self::purchaseText($words, 'quantity');
@@ -857,7 +1005,7 @@ final class PurchaseConversation
         if ($field === 'vehicle_no' && preg_match('/^[A-Z]{2}\s*\d{1,2}\s*[A-Z]{0,3}\s*\d{1,4}$/i', $words)) return [$field => $words];
         if (in_array($field, ['party', 'vendor', 'broker'], true) && ($explicit || count(self::parties($words, $field === 'broker')) === 1)) return [$field => $words];
         if ($field === 'commodity' && ($explicit || self::items($words, null))) return [$field => $words];
-        if ($explicit && in_array($field, ['name', 'place', 'gstin', 'pan', 'phone', 'email', 'spot_location',
+        if ($explicit && in_array($field, ['name', 'place', ...self::PRIVATE_FIELDS, 'spot_location',
             'advance_terms', 'note', 'reason', 'proforma_no'], true)) return [$field => $words];
         return [];
     }

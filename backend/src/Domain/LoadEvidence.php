@@ -24,7 +24,7 @@ final class LoadEvidence
         'lorry_receipt' => ['lr_no', 'date', 'vehicle_no', 'transporter', 'from', 'to', 'weight_ton', 'freight', 'advance'],
         'origin_weighbridge' => ['vehicle_no', 'material', 'gross', 'tare', 'net', 'at', 'bags', 'bridge'],
         'theni_weighbridge' => ['vehicle_no', 'material', 'gross', 'tare', 'net', 'at', 'bags', 'bridge'],
-        'mill_voucher' => ['voucher_no', 'date', 'vehicle_no', 'payee', 'purpose', 'amount', 'lr_no'],
+        'mill_voucher' => ['voucher_no', 'date', 'vehicle_no', 'payee', 'purpose', 'amount', 'lr_no', 'reported_weight', 'weight_unit', 'weight_basis'],
         'gps_photo' => ['plate', 'at', 'place', 'lat', 'lng'],
         'declaration_194c' => ['declarant', 'transporter', 'signed_on', 'fy', 'vehicles'],
         'tax_invoice' => ['bill_no', 'bill_date', 'vehicle_no', 'seller', 'item', 'bags', 'kg', 'rate_per_kg', 'amount', 'is_original',
@@ -33,8 +33,10 @@ final class LoadEvidence
     ];
     private const EXTRA_FIELDS = ['seller_gstin', 'broker', 'grade', 'po_ref'];
     private const NUMERIC = ['bags', 'qty', 'handwritten_kg', 'rate', 'amount', 'handwritten_amount', 'weight_ton', 'freight',
-        'advance', 'gross', 'tare', 'net', 'lat', 'lng', 'kg', 'rate_per_kg', 'taxable_amount', 'tax_amount', 'round_off'];
+        'advance', 'gross', 'tare', 'net', 'lat', 'lng', 'kg', 'rate_per_kg', 'taxable_amount', 'tax_amount', 'round_off', 'reported_weight'];
     private const DATES = ['date', 'bill_date', 'signed_on', 'regn_date'];
+    private const FREIGHT_WEIGHT_FIELDS = ['reported_weight', 'weight_unit', 'weight_basis'];
+    private const FREIGHT_WEIGHT_BASES = ['origin_net', 'origin_gross', 'origin_tare', 'receiving_net', 'receiving_gross', 'receiving_tare'];
 
     /** A proforma or tax invoice starts the incremental workflow for an active lorry. */
     public static function startFromRead(int $id): void
@@ -104,7 +106,15 @@ final class LoadEvidence
         }
         if ((int)$row['document_id'] > $docId) throw new HttpError('Verify the latest attached document for this class.', 409);
         if (!is_array($fields)) throw new HttpError('Enter the fields you can read on the attached document.', 422);
-        $fields = self::cleanFields($kind, $fields);
+        $raw = $fields;
+        $fields = self::cleanFields($kind, $raw);
+        if ($kind === 'mill_voucher') {
+            $extracted = json_decode($doc['fields'] ?? 'null', true) ?: [];
+            if (self::freightWeightReported($extracted) && !self::freightWeightReported($raw)) {
+                throw new HttpError('Verify the freight weight or confirm that the voucher has no printed weight.', 422);
+            }
+            if ($problem = self::freightWeightProblem($raw, $fields, true)) throw new HttpError($problem, 422);
+        }
         if ($missing = self::missing($kind, $fields)) {
             throw new HttpError('Complete the fields from the document — ' . implode(', ', $missing) . '. Re-upload if they cannot be read.', 422);
         }
@@ -278,6 +288,57 @@ final class LoadEvidence
         return (bool)preg_match('/\b(freight|lorry hire|transport charges?)\b/i', (string)($fields['purpose'] ?? ''));
     }
 
+    private static function freightWeightReported(array $fields): bool
+    {
+        foreach (self::FREIGHT_WEIGHT_FIELDS as $key) {
+            if (isset($fields[$key]) && $fields[$key] !== '') return true;
+        }
+        return false;
+    }
+
+    public static function freightWeightKg(array $fields): ?float
+    {
+        $factor = match (strtolower($fields['weight_unit'] ?? '')) {
+            'kg', 'kgs' => 1,
+            'tonne', 'tonnes', 'ton', 'tons', 'mt', 't' => 1000,
+            'qtl', 'quintal', 'quintals' => 100,
+            default => null,
+        };
+        $weight = $fields['reported_weight'] ?? 0;
+        return $factor !== null && $weight > 0 ? $weight * $factor : null;
+    }
+
+    private static function freightWeightProblem(array $raw, array $fields, bool $manual): ?string
+    {
+        if (!self::freightWeightReported($raw)) return null;
+        $basis = $fields['weight_basis'] ?? '';
+        if ($manual && $basis === 'not_printed' && !self::freightWeightReported(array_diff_key($raw, ['weight_basis' => true]))) return null;
+        if (self::freightWeightKg($fields) === null || !in_array($basis, self::FREIGHT_WEIGHT_BASES, true)) {
+            return 'Verify the freight weight, its unit (kg, tonnes or qtl) and its measurement basis (origin or receiving, net, gross or tare).';
+        }
+        return null;
+    }
+
+    private static function compareFreightWeight(array $voucher, array $origin, array $theni, array $lr, string $plate, float $tolerance): array
+    {
+        [$site, $measurement] = explode('_', $voucher['weight_basis']);
+        $bridge = $site === 'origin' ? $origin : $theni;
+        $weight = self::freightWeightKg($voucher);
+        $issues = [];
+        $review = [];
+        if (($bridge['vehicle_no'] ?? null) !== $plate || !isset($bridge[$measurement])) {
+            $review[] = "Verify the $site $measurement weight on the matching weighbridge slip.";
+        } elseif (self::differs($weight, $bridge[$measurement], $tolerance)) {
+            $issues[] = "Freight voucher weight differs from the $site $measurement weighbridge weight ($weight kg vs {$bridge[$measurement]} kg).";
+        }
+        if ($voucher['weight_basis'] === 'origin_net' && isset($lr['weight_ton']) && $lr['vehicle_no'] === $plate
+            && ($voucher['lr_no'] ?? $lr['lr_no']) === $lr['lr_no'] && self::differs($weight, $lr['weight_ton'] * 1000, $tolerance)) {
+            $lrKg = $lr['weight_ton'] * 1000;
+            $issues[] = "Freight voucher origin net weight differs from the LR weight ($weight kg vs $lrKg kg).";
+        }
+        return [$issues, $review];
+    }
+
     /** Choose the latest received page for each class. Previous reads and their files remain attached. */
     private static function sources(int $id, array $rows): array
     {
@@ -325,6 +386,7 @@ final class LoadEvidence
                 }
             }
             if ($missing = self::missing($kind, $fields)) $review[$kind][] = 'Verify ' . implode(', ', $missing) . '.';
+            if ($kind === 'mill_voucher' && ($problem = self::freightWeightProblem($raw, $fields, $manual))) $review[$kind][] = $problem;
             if (!isset($review[$kind])) $usable[$kind] = $fields;
         }
 
@@ -442,6 +504,11 @@ final class LoadEvidence
                 || ($voucher['lr_no'] ?? $lr['lr_no']) !== $lr['lr_no']) {
                 $issues['mill_voucher'][] = 'Payee, date or LR number differs from the lorry receipt.';
             }
+        }
+        if (isset($voucher['reported_weight'])) {
+            [$weightIssues, $weightReview] = self::compareFreightWeight($voucher, $origin, $theni, $lr, $load['vehicle_no'], $weightTol);
+            if ($weightIssues) $issues['mill_voucher'] = [...($issues['mill_voucher'] ?? []), ...$weightIssues];
+            if ($weightReview) $review['mill_voucher'] = [...($review['mill_voucher'] ?? []), ...$weightReview];
         }
         if ($origin && $theni) {
             $duration = Loads::timestamp($theni['at']) - Loads::timestamp($origin['at']);

@@ -29,4 +29,13 @@ Verification uses synthetic orders and evidence on a disposable database. The fu
 
 ## Verification results
 
-The frontend production build and all 98 backend scenarios passed with a freshly migrated PostgreSQL database and synthetic fixtures. The cases cover batched evidence, Chat and Talk approvals, lorry planning, bank reconciliation, payment and tax adjustments, the claim outbox and historical stock corrections. Browser checks cover the checklist, material planning, rules, delivery schedule, TDS opening figures and bank import review. Staging acceptance still requires a real phone conversation, provider OCR on the owner’s document set and delivery through a configured SMTP account.
+The backend scenarios use synthetic fixtures on freshly migrated PostgreSQL. The browser checks cover the verification tab, bank allocation and Live Talk attachments with a simulated voice provider. Staging acceptance uses the owner’s phone conversation, real supplier OCR and delivery through a configured SMTP account.
+
+## Purchase verification and Live Talk
+
+- Attach supplier or lorry photos and PDFs while Talk stays open. The Agent receives upload status and document identifiers. Confirm the lorry link before the ERP attaches the evidence. A lorry ready for posting has a separate posting approval.
+- The Agent asks for postal address and state on a new supplier and accepts an explicit skip. At arrival, confirm Theni or spot for the physical lorry. Freight follows that confirmed term. The freight voucher compares its printed weight and measurement basis with the corresponding slip and LR when present.
+- Chat and Talk carry the quality question into material planning for that lorry. The plan records the move date or storage review date, with a follow-up when the date is undecided. Talk accepts the supported Tamil and Tanglish Yes and No responses on the latest approval.
+- The purchase order’s **Verification** tab shows lorry evidence, weights, claims, deductions and the amount payable. An order stays unverified while receiving, decisions, material planning or supplier clearance are outstanding. The checklist stops adding tasks when these items are resolved.
+- The owner can allocate confirmed bank debits to one or more existing TDS or freight liabilities. Actual supplier cash cutting refunds are receipts. Petty expenses are visible as mill costs on the purchase order. Purchase overpayments are listed by Ref in the month-end report.
+- When an owner approves a quality claim card that includes a supplier email, the ERP queues the report for the displayed recipient. Choose download only to keep the report in the ERP. An SMTP account is required for inbox delivery.

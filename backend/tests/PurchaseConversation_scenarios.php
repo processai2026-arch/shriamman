@@ -172,8 +172,18 @@ try {
         check($phone['card']['field'] === 'phone' && tokenCount($cid) === 0, 'Unstated optional skips were accepted');
         $email = liveTool($session, 'vendor-phone', 'purchase_answer', [], 'Phone: 6000000000');
         check($email['card']['field'] === 'email', 'The Live card answer did not update the shared workflow');
-        $optional = liveTool($session, 'vendor-optional', $name, ['skip' => 'email'], 'Skip email.');
-        check($optional['card']['field'] === 'opening_balance', 'Opening balance was not asked');
+        $optional = liveTool($session, 'vendor-optional', $name, ['skip' => 'email,state_name'], 'Skip email.');
+        check($optional['card']['field'] === 'address' && $optional['card']['skip'], 'Optional postal address was not asked');
+        $invented = liveTool($session, 'vendor-invented-address', $name, ['address' => 'Invented address'], 'I will check it.');
+        check($invented['card']['field'] === 'address' && !$invented['voice_confirmation'], 'Invented postal address was accepted');
+        $address = '12 Synthetic Lane, Fixture District 000001';
+        $postal = Agent::message($cid, "Postal address: $address")['message']['cards'][0];
+        check($postal['field'] === 'state_name' && $postal['skip'], 'Optional state was not asked');
+        check(!str_contains(DB::value("SELECT masked_content FROM ai_messages WHERE conversation_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1", [$cid]), $address),
+            'Postal address leaked to chat model history');
+        $state = 'Tamil Nadu';
+        $stateReply = liveTool($session, 'vendor-state', 'purchase_answer', [], "State: $state");
+        check($stateReply['card']['field'] === 'opening_balance', 'Opening balance was not asked');
         $side = liveTool($session, 'vendor-opening', $name, ['opening_balance' => 300], 'Opening is 300.');
         check($side['card']['field'] === 'opening_side' && tokenCount($cid) === 0, 'Opening Dr/Cr was assumed');
         $vendorReady = liveTool($session, 'vendor-ready', $name, ['opening_side' => 'cr'], 'Credit.');
@@ -182,10 +192,40 @@ try {
         check($approved['resume_purchase'] && isset($approved['card']['token']), 'Supplier approval did not resume the pending order');
         $ledger = DB::one('SELECT * FROM ledgers WHERE name = ?', ["Fixture Town - $party"]);
         check($ledger['gstin'] === $vendor['gstin'] && $ledger['pan'] === null && $ledger['email'] === null
-            && $ledger['phone'] === '6000000000' && (float)$ledger['opening_balance'] === -300.0, 'Supplier approval persisted incorrect terms');
-        check(!str_contains(json_encode($vendorReady['result']), '6000000000'), 'Supplier phone was included in the voice review');
+            && $ledger['phone'] === '6000000000' && $ledger['address'] === $address && $ledger['state_name'] === $state
+            && (float)$ledger['opening_balance'] === -300.0, 'Supplier approval persisted incorrect terms');
+        $fields = array_column($vendorReady['card']['lines'], 1, 0);
+        check($fields['Postal address'] === $address && $fields['State'] === $state, 'The owner card did not show the postal details');
+        foreach (['6000000000', $address, $state] as $private) {
+            check(!str_contains(json_encode($vendorReady['result']), $private), 'Private supplier data was included in the voice review');
+        }
+        LiveVoice::end($session + ['transcript' => [
+            ['role' => 'user', 'text' => "State: $state"], ['role' => 'tool', 'id' => 'vendor-state'],
+        ]]);
+        $masked = DB::value("SELECT masked_content FROM ai_messages WHERE conversation_id = ? AND role = 'user' AND content = ?", [$cid, "State: $state"]);
+        check($masked === PurchaseConversation::VENDOR_POSTAL_REPLY_MASK, 'The typed Live state answer leaked to chat model history');
         $po = Agent::execute($approved['card']['token'])['po'];
         check(str_contains($po['note'], 'Multiple lorries') && (int)$po['credit_days'] === 14 && $po['delivery_from'] === null, 'Multiple-lorry ETA or credit terms were lost');
+    });
+
+    $scenario('Supplier postal fields can each be skipped and ledger creation validates submitted values', function () {
+        $cid = chat();
+        $name = 'Postal Skip Supplier';
+        $first = tool($cid, 'draft_vendor', ['name' => $name, 'place' => 'Fixture Town', 'gst_status' => 'unregistered',
+            'skip' => 'pan,phone,email,opening_balance'], 'Skip PAN, phone, email and opening balance.');
+        check($first['field'] === 'address', 'Postal address was assumed or skipped');
+        $next = Agent::message($cid, 'Postal address: skip')['message']['cards'][0];
+        check($next['field'] === 'state_name' && !isset($next['token']), 'Skipping address also skipped state');
+        $ready = Agent::message($cid, 'State: skip')['message']['cards'][0];
+        Agent::execute($ready['token']);
+        $ledger = DB::one('SELECT address, state_name FROM ledgers WHERE name = ?', ["Fixture Town - $name"]);
+        check($ledger === ['address' => null, 'state_name' => null], 'Skipped postal fields were populated');
+        $input = ['name' => 'Screen Postal Fixture', 'group' => 'Sundry Creditors'];
+        rejected(fn() => Ledgers::create($input + ['address' => str_repeat('x', 501)]), 422);
+        rejected(fn() => Ledgers::create($input + ['state_name' => ['Tamil Nadu']]), 422);
+        rejected(fn() => Ledgers::create($input + ['state_name' => str_repeat('x', 121)]), 422);
+        $direct = Ledgers::create($input + ['address' => "  5 Synthetic Road\nFixture City  ", 'state_name' => ' Tamil Nadu ']);
+        check($direct['address'] === "5 Synthetic Road\nFixture City" && $direct['state_name'] === 'Tamil Nadu', 'Ledger creation dropped or altered postal details');
     });
 
     $scenario('3. Approved revision preserves captured draft status and negotiated history', function () {
@@ -223,19 +263,24 @@ try {
         $cid = chat();
         $first = Agent::message($cid, 'I am receiving 30 tonnes of FAQ urad')['message']['cards'][0];
         $initialLines = array_column($first['lines'], 1, 0);
-        check($initialLines['Ref'] === (string)$old['ref_no'] && $initialLines['Ordered'] === '120 t' && $initialLines['Receiving'] === '30 t',
+        check($initialLines['Ref'] === (string)$old['ref_no'] && $initialLines['Ordered'] === '120 t' && $initialLines['Receiving'] === '30 t'
+            && !isset($initialLines['Delivery for this lorry']),
             'Quantity-first confirmation did not match the eligible order and weight.');
         $loadsBefore = (int)DB::value('SELECT count(*) FROM loads');
         $selected = Agent::execute($first['token']);
         check($selected['card']['field'] === 'vehicle_no' && (int)DB::value('SELECT count(*) FROM loads') === $loadsBefore,
             'Order selection did not keep the receipt pending registration.');
         tool($cid, 'draft_lorry_arrival', ['vehicle_no' => 'ZZ99PX1001']);
-        $review = tool($cid, 'draft_lorry_arrival', ['proforma_no' => 'SYNTH-ARRIVAL']);
+        $delivery = tool($cid, 'draft_lorry_arrival', ['proforma_no' => 'SYNTH-ARRIVAL', 'delivery_place' => 'theni'], 'Proforma SYNTH-ARRIVAL.');
+        check($delivery['field'] === 'delivery_place' && !isset($delivery['token']) && str_contains($delivery['text'], 'ZZ99PX1001'),
+            'The assistant assumed the delivery terms from the default');
+        $review = Agent::message($cid, 'Delivery place: Theni delivery')['message']['cards'][0];
         $lines = array_column($review['lines'], 1, 0);
         check($lines['Ref'] === (string)$old['ref_no'] && $lines['Ordered'] === '120 t'
-            && $lines['Received on this lorry'] === '30 t' && $lines['Remaining after this lorry'] === '90 t', 'Approval did not retain/order the actual weight');
+            && $lines['Received on this lorry'] === '30 t' && $lines['Remaining after this lorry'] === '90 t'
+            && $lines['Delivery for this lorry'] === 'Theni delivery', 'Approval did not retain the actual weight and confirmed terms');
         $override = tool($cid, 'draft_lorry_arrival', ['ref_no' => (int)$new['ref_no']]);
-        check(array_column($override['lines'], 1, 0)['Ref'] === (string)$new['ref_no'], 'Valid explicit Ref did not override');
+        check($override['field'] === 'delivery_place' && str_contains($override['text'], "Ref {$new['ref_no']}"), 'Changed Ref reused stale delivery confirmation');
         rejected(fn() => Agent::execute($review['token']), 409);
         PurchaseDeliverySchedule::addPlans((int)$new['id'], [
             ['expected_from' => '2026-12-12', 'qty_kg' => 30000],
@@ -243,7 +288,9 @@ try {
         ]);
         $question = tool($cid, 'draft_lorry_arrival', []);
         check($question['field'] === 'delivery_plan_no' && count($question['choices']) === 3, 'Multiple plans did not ask for a lorry.');
-        $chosen = Agent::message($cid, $question['choices'][1])['message']['cards'][0];
+        $planned = Agent::message($cid, $question['choices'][1])['message']['cards'][0];
+        check($planned['field'] === 'delivery_place', 'Linking a plan silently answered the delivery question');
+        $chosen = Agent::message($cid, 'Spot delivery')['message']['cards'][0];
         check(str_starts_with(array_column($chosen['lines'], 1, 0)['Link planned lorry'], '2 ·'), 'Selected plan was not shown for confirmation.');
         $before = books();
         $result = Agent::execute($chosen['token']);
@@ -265,7 +312,7 @@ try {
         $multi = tool($cid, $name, $loading);
         check($multi['field'] === 'vendor' && count($multi['choices']) === 2 && tokenCount($cid) === 0, 'Distinct suppliers did not require a real choice');
         check(tool($cid, $name, ['vendor' => 'Imaginary supplier'])['field'] === 'vendor' && tokenCount($cid) === 0, 'Unknown vendor fell back to a guessed choice');
-        $ready = tool($cid, $name, ['vendor' => $second['name']]);
+        $ready = tool($cid, $name, ['vendor' => $second['name'], 'delivery_place' => 'theni'], 'Theni delivery.');
         check(array_column($ready['lines'], 1, 0)['Ref'] === (string)$target['ref_no'], 'Choice did not resolve to the eligible order');
         $large = tool($cid, $name, ['theni_net_kg' => 130000]);
         check($large['field'] === 'ref_no' && !isset($large['token']), 'Over-receipt remained runnable');
@@ -287,8 +334,10 @@ try {
         $session = live($cid);
         $incomplete = liveTool($session, 'need-evidence', $name, $args);
         check($incomplete['card']['field'] === 'proforma_no' && $incomplete['voice_confirmation'] === null && tokenCount($cid) === 0, 'Incomplete spoken receipt exposed approval');
-        $ready = liveTool($session, 'await', $name, ['evidence' => 'await'], 'Await evidence.');
-        $same = liveTool($session, 'await', $name, ['evidence' => 'await'], 'Await evidence.');
+        $waiting = liveTool($session, 'await-documents', $name, ['evidence' => 'await'], 'Await evidence.');
+        check($waiting['card']['field'] === 'delivery_place' && !$waiting['voice_confirmation'], 'Awaiting evidence skipped delivery confirmation');
+        $ready = liveTool($session, 'await', 'purchase_answer', [], 'Delivery place: Theni delivery');
+        $same = liveTool($session, 'await', 'purchase_answer', [], 'Delivery place: Theni delivery');
         check($same == $ready, 'Live tool retry has changed the token');
         rejected(fn() => spoken($session, 'await', 'confirm purchase order'), 422);
         $token = $ready['card']['token'];
@@ -297,7 +346,7 @@ try {
         Auth::actAs($mill);
         $otherChat = chat();
         $competing = tool($otherChat, $name, ['ref_no' => (int)$po['ref_no'], 'vehicle_no' => 'ZZ99PX1004',
-            'theni_net_kg' => 100000, 'proforma_no' => 'SYNTH-COMPETE']);
+            'theni_net_kg' => 100000, 'proforma_no' => 'SYNTH-COMPETE', 'delivery_place' => 'theni'], 'Theni delivery.');
         $manually = Agent::execute($token);
         $voice = spoken($session, 'await', 'Confirm arrival.');
         check($manually['card'] == $voice['card'] && $voice == spoken($session, 'await', 'confirm arrival'), 'Talk and manual approval do not share an idempotent result');
@@ -312,7 +361,7 @@ try {
         check($attach['card']['field'] === 'evidence' && str_ends_with($attach['card']['link'], '/' . $loadId)
             && $attach['voice_confirmation'] === null, 'Later evidence was not handed off to the same lorry');
         $expiry = tool(chat(), $name, ['ref_no' => (int)$po['ref_no'], 'vehicle_no' => 'ZZ99PX1005',
-            'theni_net_kg' => 1000, 'proforma_no' => 'SYNTH-EXPIRED']);
+            'theni_net_kg' => 1000, 'proforma_no' => 'SYNTH-EXPIRED', 'delivery_place' => 'theni'], 'Theni delivery.');
         DB::exec("UPDATE ai_confirm_tokens SET expires_at = clock_timestamp() - interval '1 second' WHERE token = ?", [$expiry['token']]);
         rejected(fn() => Agent::execute($expiry['token']), 410);
     });
@@ -324,15 +373,49 @@ try {
         $proforma = 'SYNTH-REPLAY';
         $load = Loads::create((int)$po['id'], ['vehicle_no' => $vehicle, 'proforma_no' => $proforma, 'theni_net_kg' => 30000]);
         $session = live(chat());
-        $args = ['ref_no' => (int)$po['ref_no'], 'vehicle_no' => $vehicle, 'proforma_no' => $proforma, 'theni_net_kg' => 30000];
-        $draft = liveTool($session, 'reject', 'draft_lorry_arrival', $args);
+        $args = ['ref_no' => (int)$po['ref_no'], 'vehicle_no' => $vehicle, 'proforma_no' => $proforma, 'theni_net_kg' => 30000, 'delivery_place' => 'spot'];
+        $draft = liveTool($session, 'reject', 'draft_lorry_arrival', $args, 'Spot delivery.');
         $no = spoken($session, 'reject', 'No.');
         check($no['declined'] && $no == spoken($session, 'reject', 'no'), 'Voice decline was not idempotent');
         rejected(fn() => Agent::execute($draft['card']['token']), 409);
-        liveTool($session, 'accept', 'draft_lorry_arrival', $args);
+        liveTool($session, 'accept', 'draft_lorry_arrival', $args, 'Spot delivery.');
         $save = spoken($session, 'accept', 'confirm arrival');
         check((int)$save['card']['load']['id'] === (int)$load['id']
             && (int)DB::value('SELECT count(*) FROM loads WHERE po_id = ?', [$po['id']]) === 1, 'Existing arrival was duplicated');
+        check(Loads::get((int)$load['id'])['delivery_place'] === 'spot' && Purchase::get((int)$po['id'])['delivery_place'] === 'theni',
+            'Changing actual delivery affected the order default or failed to affect the original lorry');
+        $repeat = tool(chat(), 'draft_lorry_arrival', $args, 'Spot delivery.');
+        Agent::execute($repeat['token']);
+        check((int)DB::value("SELECT count(*) FROM audit_log WHERE entity = 'load' AND entity_id = ? AND action = 'confirm arrival delivery'", [$load['id']]) === 1,
+            'Reconfirming identical delivery terms repeated the audit entry');
+    });
+
+    $scenario('Changing the physical lorry or concurrently changing terms requires a fresh arrival review', function () {
+        $po = order(supplier(), item('syntheticdeliveries'), '2026-12-01');
+        $load = Loads::create((int)$po['id'], ['vehicle_no' => 'ZZ99PX1008', 'proforma_no' => 'SYNTH-TERMS', 'theni_net_kg' => 10000]);
+        $args = ['ref_no' => (int)$po['ref_no'], 'vehicle_no' => $load['vehicle_no'], 'proforma_no' => $load['proforma_no'], 'theni_net_kg' => 10000];
+        $name = 'draft_lorry_arrival';
+        $cid = chat();
+        $stale = tool($cid, $name, $args + ['delivery_place' => 'theni'], 'Theni delivery.');
+        $spot = tool(chat(), $name, $args + ['delivery_place' => 'spot'], 'Spot delivery.');
+        Agent::execute($spot['token']);
+        rejected(fn() => Agent::execute($stale['token']), 409);
+        check(Loads::get((int)$load['id'])['delivery_place'] === 'spot', 'A stale confirmation overwrote the lorry terms');
+        $change = tool($cid, $name, ['vehicle_no' => 'ZZ99PX1009', 'proforma_no' => 'SYNTH-NEXT']);
+        check($change['field'] === 'delivery_place' && !isset($change['token']), 'Another lorry inherited an earlier lorry’s explicit answer');
+    });
+
+    $scenario('Arrival approval reuses the same lorry when a proforma is attached during review', function () {
+        $po = order(supplier(), item('syntheticattachduringreview'), '2026-12-01');
+        $plate = 'ZZ99PX1010';
+        $load = Loads::create((int)$po['id'], ['vehicle_no' => $plate, 'theni_net_kg' => 10000]);
+        $args = ['ref_no' => (int)$po['ref_no'], 'vehicle_no' => $plate, 'evidence' => 'await', 'delivery_place' => 'spot'];
+        $draft = tool(chat(), 'draft_lorry_arrival', $args, 'Spot delivery. Await evidence.');
+        DB::update('loads', (int)$load['id'], ['proforma_no' => 'SYNTH-ATTACHED']);
+        $saved = Agent::execute($draft['token']);
+        check((int)$saved['card']['load']['id'] === (int)$load['id']
+            && (int)DB::value('SELECT count(*) FROM loads WHERE po_id = ?', [$po['id']]) === 1, 'Attachment during review duplicated the lorry');
+        check(Loads::get((int)$load['id'])['delivery_place'] === 'spot', 'The matched lorry missed the confirmed terms');
     });
 
     $scenario('8. Live purchase approvals post only the latest action and preserve the recorded payment', function () {

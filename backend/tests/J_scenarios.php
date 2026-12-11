@@ -4,7 +4,9 @@ declare(strict_types=1);
 require __DIR__ . '/../src/bootstrap.php';
 
 use App\Ai\Agent;
+use App\Ai\Documents;
 use App\Ai\LiveVoice;
+use App\Ai\PurchaseAssistant;
 use App\Ai\Providers\GeminiLive;
 use App\Core\Auth;
 use App\Core\DB;
@@ -44,6 +46,29 @@ function bookCounts(): array
 {
     return DB::one('SELECT (SELECT count(*) FROM purchase_orders) AS deals, (SELECT count(*) FROM vouchers) AS vouchers,
         (SELECT count(*) FROM voucher_entries) AS entries, (SELECT count(*) FROM stock_moves) AS moves');
+}
+
+function syntheticLorry(): array
+{
+    $suffix = bin2hex(random_bytes(5));
+    $party = Books::ledgerId("Invented Evidence Supplier $suffix", 'Sundry Creditors');
+    $item = DB::insert('stock_items', ['name' => "Invented Evidence Urad $suffix", 'kind' => 'raw', 'commodity' => 'urad',
+        'unit_id' => DB::value("SELECT id FROM units WHERE symbol = 'Bag'")]);
+    $po = DB::insert('purchase_orders', ['party_ledger_id' => $party, 'item_id' => $item, 'qty_kg' => 1000, 'rate_per_kg' => 50, 'status' => 'open']);
+    do { $plate = 'ZZ99EE' . random_int(1000, 9999); } while (DB::value('SELECT 1 FROM loads WHERE vehicle_no = ?', [$plate]));
+    return [$po, $plate];
+}
+
+function syntheticPdf(array $session, string $contents): array
+{
+    $tmp = tempnam(sys_get_temp_dir(), 'live-fixture-');
+    file_put_contents($tmp, "%PDF-1.4\n% Synthetic fixture $contents\n%%EOF\n");
+    try {
+        return LiveVoice::uploadEvidence(['error' => UPLOAD_ERR_OK, 'tmp_name' => $tmp, 'name' => '6000000000-invented@example.test.pdf'],
+            $session + ['category' => 'store_only']);
+    } finally {
+        if (is_file($tmp)) unlink($tmp);
+    }
 }
 
 $failures = 0;
@@ -189,9 +214,9 @@ try {
         $party = 'Invented Talk Vendor ' . bin2hex(random_bytes(5));
         $ledgerName = "Fixture Town - $party";
         $vendor = ['id' => 'vendor-01', 'name' => 'draft_vendor',
-            'user_words' => 'PAN ZZZZZ9000Z, email supplier@example.test, phone 6000000000, skip opening balance.', 'args' => [
+            'user_words' => 'PAN ZZZZZ9000Z, email supplier@example.test, phone 6000000000, skip address, state and opening balance.', 'args' => [
             'name' => $party, 'place' => 'Fixture Town', 'gst_status' => 'unregistered',
-            'pan' => 'ZZZZZ9000Z', 'email' => 'supplier@example.test', 'phone' => '6000000000', 'skip' => 'opening_balance',
+            'pan' => 'ZZZZZ9000Z', 'email' => 'supplier@example.test', 'phone' => '6000000000', 'skip' => 'address,state_name,opening_balance',
         ]];
         $registered = $vendor;
         $registered['id'] = 'vendor-registered';
@@ -207,7 +232,12 @@ try {
         $newer = LiveVoice::tool($session + ['id' => 'v2'] + $vendor);
         verify($newer['voice_confirmation'] === 'confirm vendor', 'Replacement draft has no approval');
         refused(fn() => $confirm('vendor-01', 'confirm vendor'), 409, 'latest draft');
-        $saved = $confirm('v2', 'Confirm vendor.');
+        refused(fn() => $confirm('vendor-01', 'ஆம்'), 409, 'latest draft');
+        foreach (['yes please', 'ஆமாம் வேண்டாம்', 'aama illa', 'vendam, confirm vendor', 'இல்லை ஆனால் ஆமாம்', 'sari'] as $unsafe) {
+            refused(fn() => $confirm('v2', $unsafe), 422, 'confirmation phrase');
+        }
+        verify(!DB::value('SELECT used_at FROM ai_confirm_tokens WHERE token = ?', [$newer['card']['token']]), 'An invalid reply consumed the latest card');
+        $saved = $confirm('v2', 'ஆமாம்.');
         verify($saved === $confirm('v2', 'confirm vendor'), 'Repeated confirmation returned a different result');
         $ledger = DB::one('SELECT id, pan, email, phone FROM ledgers WHERE name = ?', [$ledgerName]);
         verify($ledger && $ledger['pan'] === 'ZZZZZ9000Z' && $ledger['phone'] === '6000000000'
@@ -227,10 +257,114 @@ try {
         $order['args']['rate_unit'] = 'kg';
         $complete = LiveVoice::tool($session + ['id' => 'complete'] + $order);
         verify($complete['voice_confirmation'] === 'confirm purchase order', 'Complete order has no spoken approval');
-        $approved = $confirm('complete', 'Yes.');
-        verify($approved['card']['type'] === 'checklist' && $approved == $confirm('complete', 'confirm purchase order'), 'Order approval did not return its checklist');
+        $declined = $confirm('complete', 'Illai.');
+        verify($declined['declined'] && $declined === $confirm('complete', 'வேண்டாம்'), 'Exact decline was not idempotent on the same card');
+        verify(!DB::value('SELECT id FROM purchase_orders WHERE party_ledger_id = ?', [$ledger['id']]), 'Decline saved a purchase');
+        LiveVoice::tool($session + ['id' => 'complete-again'] + $order);
+        $approved = $confirm('complete-again', 'Aama!');
+        verify($approved['card']['type'] === 'checklist' && $approved == $confirm('complete-again', 'confirm purchase order'), 'Order approval did not return its checklist');
         $rows = DB::all('SELECT rate_unit, rate_per_kg FROM purchase_orders WHERE party_ledger_id = ?', [$ledger['id']]);
         verify(count($rows) === 1 && $rows[0]['rate_unit'] === 'kg' && (float)$rows[0]['rate_per_kg'] === 1500.0, 'Purchase was duplicated or the agreed rate unit changed');
+    });
+
+    $scenario('Live evidence stays in its own conversation, omits private text, and links only after review', function () use ($selectModel) {
+        $selectModel();
+        [$session] = startVoice(['approval_mode' => 'auto']);
+        [$other] = startVoice();
+        $cid = $session['conversation_id'];
+        $suffix = bin2hex(random_bytes(8));
+        $paths = [];
+        try {
+            $doc = syntheticPdf($session, $suffix . '-bundle');
+            [$paths[]] = Documents::path($doc['id']);
+            $unreadable = syntheticPdf($session, $suffix . '-unreadable');
+            [$paths[]] = Documents::path($unreadable['id']);
+            verify($doc['status'] === 'queued' && $doc === syntheticPdf($session, $suffix . '-bundle'), 'Retry did not reuse its stored upload');
+            refused(fn() => syntheticPdf($other, $suffix . '-bundle'), 409, 'another conversation');
+            refused(fn() => LiveVoice::registerEvidence($other + ['document_ids' => [$doc['id']]]), 404, 'from this Live Talk');
+            refused(fn() => LiveVoice::registerEvidence(['session_id' => $other['session_id'], 'conversation_id' => $cid, 'document_ids' => [$doc['id']]]), 404, 'session is unavailable');
+            Auth::actAs('mill');
+            [$mill] = startVoice();
+            refused(fn() => syntheticPdf($mill, $suffix . '-bundle'), 404, 'unavailable');
+            refused(fn() => LiveVoice::registerEvidence($session + ['document_ids' => [$doc['id']]]), 404, 'session is unavailable');
+            Auth::actAs('owner');
+
+            [$po, $plate] = syntheticLorry();
+            $load = DB::insert('loads', ['po_id' => $po, 'load_no' => 1, 'vehicle_no' => $plate]);
+            $root = DB::one('SELECT file_path, sha256 FROM documents WHERE id = ?', [$doc['id']]);
+            DB::update('documents', $doc['id'], ['doc_type' => 'other', 'status' => 'read']);
+            $page = DB::insert('documents', $root + ['parent_id' => $doc['id'], 'page_no' => 1, 'uploaded_by' => Auth::id(), 'mime' => 'application/pdf',
+                'doc_type' => 'lorry_receipt', 'status' => 'read', 'fields' => ['vehicle_no' => $plate, 'note' => 'Private fixture note']]);
+            Documents::matchRead($page, false);
+            DB::update('documents', $unreadable['id'], ['status' => 'failed', 'error' => 'Private fixture error']);
+            refused(fn() => LiveVoice::registerEvidence($session + ['document_ids' => [$doc['id'], $page]]), 404, 'available uploads');
+            verify(!PurchaseAssistant::attachments($cid), 'An invalid batch partially registered evidence');
+            $batch = $session + ['document_ids' => [$doc['id'], $unreadable['id']]];
+            $evidence = LiveVoice::registerEvidence($batch);
+            verify($evidence === LiveVoice::registerEvidence($batch), 'Evidence retry changed the response');
+            verify((int)DB::value("SELECT count(*) FROM ai_messages WHERE conversation_id = ? AND cardinality(attachments) > 0", [$cid]) === 1, 'Evidence retry duplicated the message');
+            $byId = array_column($evidence['documents'], null, 'id');
+            verify($byId[$page]['match_status'] === 'unmatched' && $byId[$unreadable['id']]['status'] === 'failed', 'Usefulness of document evidence was lost');
+            foreach ([$plate, 'Private fixture', '6000000000', 'example.test'] as $private) {
+                verify(!str_contains(json_encode($evidence), $private), 'Private document text reached the Live provider payload');
+            }
+            DB::insert('ai_messages', ['conversation_id' => $other['conversation_id'], 'role' => 'user', 'attachments' => DB::arr([$doc['id'], $page])]);
+            verify(!PurchaseAssistant::attachments($other['conversation_id']), 'Chat could reuse evidence reserved for Live Talk');
+            $books = bookCounts();
+            $link = LiveVoice::tool($session + ['id' => 'link', 'name' => 'draft_attach_lorry_documents', 'args' => ['load_id' => $load, 'document_ids' => [$page]]]);
+            verify($link['voice_confirmation'] === 'confirm lorry documents' && !DB::value('SELECT load_id FROM documents WHERE id = ?', [$page]), 'Link bypassed approval');
+            $saved = LiveVoice::confirm($session + ['id' => 'link', 'spoken' => 'ஆம்']);
+            verify((int)$saved['card']['load']['id'] === $load && (int)DB::value('SELECT load_id FROM documents WHERE id = ?', [$page]) === $load, 'Approval did not attach the page');
+            verify(bookCounts() === $books, 'Attaching evidence posted into the books');
+            LiveVoice::end($session + ['transcript' => []]);
+            refused(fn() => LiveVoice::registerEvidence($batch), 410, 'has ended');
+            verify(count(PurchaseAssistant::attachments($cid)) === 3, 'Evidence disappeared when Talk ended');
+        } finally {
+            foreach ($paths as $path) if (is_file($path)) unlink($path);
+        }
+    });
+
+    $scenario('Live arrival asks for quality, disposition and date on the actual load', function () use ($selectModel) {
+        $selectModel();
+        [$session] = startVoice();
+        [$po, $plate] = syntheticLorry();
+        $books = bookCounts();
+        $call = fn(string $id, string $name, array $args = [], string $words = '') => LiveVoice::tool($session + ['id' => $id, 'name' => $name, 'args' => $args, 'user_words' => $words]);
+        $confirm = fn(string $id, string $words = 'Yes') => LiveVoice::confirm($session + ['id' => $id, 'spoken' => $words]);
+        $draft = $call('arrival', 'draft_lorry_arrival', ['ref_no' => (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$po]),
+            'vehicle_no' => $plate, 'theni_net_kg' => 350, 'proforma_no' => 'INVENTED-LIVE-ARRIVAL', 'delivery_place' => 'theni'],
+            'Theni delivery');
+        verify($draft['voice_confirmation'] === 'confirm arrival', 'No arrival approval');
+        $saved = $confirm('arrival');
+        $load = (int)$saved['card']['load']['id'];
+        verify($saved['follow_up']['load_id'] === $load && $saved['follow_up']['card']['field'] === 'Quality', 'Quality question was not tied to the saved arrival');
+        refused(fn() => $call('too-early', 'draft_purchase_plan', ['load_id' => $load, 'disposition' => 'storage']), 409, 'quality dispute');
+        $quality = $call('quality', 'purchase_answer', [], 'Quality: No dispute');
+        verify($quality['voice_confirmation'] === 'confirm quality review', 'No quality approval');
+        verify(!DB::value('SELECT quality_checked_at FROM loads WHERE id = ?', [$load]), 'Quality was recorded before confirmation');
+        $planned = $confirm('quality', 'Aamaa');
+        verify($planned['follow_up']['card']['choices'] === ['Production', 'Storage'], 'The material plan question was omitted');
+        $question = $call('storage', 'purchase_answer', [], 'Material plan: Storage');
+        verify($question['voice_confirmation'] === null && $question['card']['field'] === 'Plan date', 'A plan could be confirmed without asking for its date');
+        $plan = $call('date', 'purchase_answer', [], 'Plan date: 2030-01-15');
+        verify($plan['voice_confirmation'] === 'confirm material plan' && !DB::value('SELECT 1 FROM purchase_load_plans WHERE load_id = ?', [$load]), 'The plan bypassed confirmation');
+        $done = $confirm('date');
+        verify(!isset($done['follow_up']) && DB::one('SELECT disposition, planned_on FROM purchase_load_plans WHERE load_id = ?', [$load])
+            === ['disposition' => 'storage', 'planned_on' => '2030-01-15'], 'The plan did not save the selected date and disposition');
+        verify(bookCounts() === $books, 'Arrival follow-up posted into the books');
+    });
+
+    $scenario('Live purchase reads enabled rules for the active step before proposing an action', function () use ($selectModel) {
+        $selectModel();
+        [$session] = startVoice();
+        App\Ai\PurchaseRules::save(['stage' => 'order', 'category' => 'question', 'instruction' => 'Ask whether the broker confirmed the rate.']);
+        App\Ai\PurchaseRules::save(['stage' => 'payment', 'category' => 'task', 'instruction' => 'Check the fixture challan.']);
+        $step = LiveVoice::tool($session + ['id' => 'rule-review', 'name' => 'draft_purchase_order', 'args' => ['start_new' => 'yes']]);
+        verify($step['card'] === null && $step['result']['rules'] === [
+            ['category' => 'question', 'instruction' => 'Ask whether the broker confirmed the rate.'],
+        ], 'The live purchase missed or mixed the rules for the current step.');
+        $next = LiveVoice::tool($session + ['id' => 'after-rule-review', 'name' => 'draft_purchase_order', 'args' => ['start_new' => 'yes']]);
+        verify($next['card']['type'] === 'purchase_question', 'The draft could not resume after reading the rules.');
     });
 
     $scenario('4. Both transcript sides and tool calls are saved and each usage report is charged once', function () use ($selectModel) {

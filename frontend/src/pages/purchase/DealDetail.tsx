@@ -20,6 +20,7 @@ import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { RecordTabs, ActivityTab, useTab } from '@/components/record'
 import { DeliverySchedule } from '@/components/purchase/DeliverySchedule'
+import { PurchaseVerification } from '@/components/purchase/PurchaseVerification'
 
 const PAY: Record<string, string> = { advance: 'Advance', against_lr: 'Against LR', cad: 'Cash against documents', credit: 'Credit' }
 const CL_ICON: Record<string, JSX.Element> = {
@@ -128,7 +129,7 @@ export default function DealDetail() {
   const q = useApi<any>(`/purchase/deals/${id}`)
   const cl = useApi<any>(seesMoney ? `/purchase/deals/${id}/clearance` : null)
   const docsQ = useApi<any[]>('/documents')
-  const [tab, setTab] = useTab('loads', ['loads', 'delivery', 'clearance', 'settlement', 'checklist', 'documents', 'activity'] as const)
+  const [tab, setTab] = useTab('loads', ['loads', 'verification', 'delivery', 'clearance', 'settlement', 'checklist', 'documents', 'activity'] as const)
   const [saving, setSaving] = useState(false)
   const setTerms = async (key?: string, status?: string) => {
     setSaving(true)
@@ -175,6 +176,7 @@ export default function DealDetail() {
 
           <RecordTabs value={tab} onChange={setTab} tabs={[
             { value: 'loads', label: 'Loads', icon: Truck, count: po.loads_list.length },
+            { value: 'verification', label: 'Verification', icon: ListChecks, hidden: !seesMoney },
             { value: 'delivery', label: 'Delivery schedule', icon: Truck, hidden: !seesMoney },
             { value: 'clearance', label: 'Clearance', icon: HandCoins, hidden: !seesMoney },
             { value: 'settlement', label: 'Settlement', icon: ReceiptText, hidden: !seesMoney },
@@ -230,6 +232,7 @@ export default function DealDetail() {
               {seesMoney && cl.loading && !cl.data && <SectionLoader label="Working out the clearance" />}
             </>}
             {tab === 'settlement' && seesMoney && <SettlementTab key={po.id} id={po.id} canBuild={['open', 'complete'].includes(po.status)} onChange={cl.reload} />}
+            {tab === 'verification' && seesMoney && <PurchaseVerification key={po.id} dealId={po.id} />}
             {tab === 'delivery' && seesMoney && <DeliverySchedule key={po.id} dealId={po.id} onChange={q.reload} />}
             {tab === 'checklist' && <>
               {seesMoney && po.status === 'draft' && po.capture_document_id && <p className="text-sm text-muted-foreground">

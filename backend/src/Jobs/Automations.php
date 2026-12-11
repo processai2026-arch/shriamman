@@ -77,7 +77,12 @@ final class Automations
             if ($stock) self::notify('month_end_ledger_check', "Stock exceptions for $month",
                 count($stock) . ' stock movements need review. Open purchase insights to see the affected vouchers and quantities.',
                 'warn', '/purchase/checklist?month=' . $through->modify('first day of next month')->format('Y-m'));
-            return ['through' => $through->format('Y-m-d'), 'ledgers' => count($rows), 'stock_exceptions' => count($stock)];
+            $overpaid = PurchaseInsights::overpayments($through->format('Y-m-d'));
+            if ($overpaid) self::notify('month_end_ledger_check', "Purchase overpayments for $month",
+                count($overpaid) . ' purchase orders had a supplier debit balance at month-end. Total ' . Fmt::inr(array_sum(array_column($overpaid, 'overpaid')), 2) . '.',
+                'warn', '/purchase/checklist?month=' . $through->modify('first day of next month')->format('Y-m'));
+            return ['through' => $through->format('Y-m-d'), 'ledgers' => count($rows), 'stock_exceptions' => count($stock),
+                'overpaid_deals' => count($overpaid)];
         });
     }
 

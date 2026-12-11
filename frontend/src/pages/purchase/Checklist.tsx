@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useApi } from '@/lib/useApi'
 import { date, inr, kg } from '@/lib/format'
-import { Loadable, Page, PageHeader, Section, Stat, Table, td, tdNum } from '@/components/page'
+import { Loadable, Page, PageHeader, Pill, Section, Stat, Table, td, tdNum } from '@/components/page'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { StockInvestigation, type StockExceptionKey } from '@/components/purchase/StockInvestigation'
@@ -11,6 +11,7 @@ type Task = { ref_no: number; kind: string; detail: string; link: string; due: b
 type Deal = {
   id: number; ref_no: number; party: string; item: string; ordered_kg: number; received_kg: number
   pending_loads: number; arrivals_today: number; paid_today: number; balance_payable: number
+  verification: 'verified' | 'unverified'
   billed: number; paid: number; tds: number; cash_discount: number; cash_discount_expected: number
   cash_discount_status: 'pending' | 'booked' | 'waived'
   freight_recovered: number; freight_pending: number; debit_notes: number
@@ -44,7 +45,10 @@ export default function PurchaseChecklist() {
       <Section title="Purchase activity and ledger clearance" flush>
         <Table head={['Ref / supplier', 'Received / ordered', 'Today', 'Billed', 'Paid', 'TDS', 'Freight recovered', 'Cash cutting', 'Debit notes', 'Balance to pay']} empty={!deals.length}>
           {deals.map((deal) => <tr key={deal.id}>
-            <td className={td}><Link to={`/purchase/deals/${deal.id}`} className="font-medium text-primary hover:underline">Ref {deal.ref_no} · {deal.party}</Link><div>{deal.item}</div></td>
+            <td className={td}><Link to={`/purchase/deals/${deal.id}?tab=verification`} className="font-medium text-primary hover:underline">Ref {deal.ref_no} · {deal.party}</Link>
+              <div className="mt-0.5 flex items-center gap-2">{deal.item}
+                <Pill s={deal.verification === 'verified' ? 'complete' : 'pending'} label={deal.verification === 'verified' ? 'Verified' : 'Unverified'} />
+              </div></td>
             <td className={td}><div className="whitespace-nowrap">{kg(deal.received_kg)} / {kg(deal.ordered_kg)}</div>
               <progress className="h-2 w-full accent-primary" aria-label={`Received for Ref ${deal.ref_no}`} max={Math.max(1, deal.ordered_kg)} value={Math.min(deal.ordered_kg, deal.received_kg)} />
             </td>
@@ -69,7 +73,10 @@ export default function PurchaseChecklist() {
 type Season = { item_id: number; item: string; years: number; samples: { month: string; kg: number }[]
   demand_kg: number; finished_kg: number; raw_purchase_kg: number | null; dal_yield_pct: number | null }
 type Negative = StockExceptionKey & { voucher_no: string; voucher_date: string; item: string; godown: string; book_kg: number; book_bags: number; resolved_by_voucher: number | null }
-type Insights = { month: string; season: Season[]; negative_stock: Negative[] }
+type Insights = {
+  month: string; season: Season[]; negative_stock: Negative[]; overpayments_through: string
+  overpayments: { deal_id: number; ref_no: number; supplier: string; overpaid: number }[]
+}
 
 function PurchaseInsights() {
   const [search, setSearch] = useSearchParams()
@@ -91,6 +98,14 @@ function PurchaseInsights() {
           </td>
           <td className={tdNum}>{kg(row.demand_kg)}</td><td className={tdNum}>{kg(row.finished_kg)}</td>
           <td className={tdNum}>{row.raw_purchase_kg == null ? 'Insufficient basis' : kg(row.raw_purchase_kg)}</td>
+        </tr>)}
+      </Table>
+    </Section>
+    <Section title={`Purchase overpayments at ${date(q.data?.overpayments_through)}`} flush>
+      <Table head={['Purchase order', 'Supplier', 'Overpaid']} empty={!q.data?.overpayments.length}>
+        {q.data?.overpayments.map((row) => <tr key={row.deal_id}>
+          <td className={td}><Link to={`/purchase/deals/${row.deal_id}?tab=verification`} className="text-primary hover:underline">Ref {row.ref_no}</Link></td>
+          <td className={td}>{row.supplier}</td><td className={tdNum}>{inr(row.overpaid, 2)}</td>
         </tr>)}
       </Table>
     </Section>

@@ -196,9 +196,14 @@ final class Claims
             throw new HttpError('Ask the owner to approve the supplier claim email.', 403);
         }
         return DB::tx(function () use ($loadId, $in, $outcome, $send) {
-            $load = DB::one("SELECT l.* FROM loads l JOIN purchase_orders p ON p.id = l.po_id
+            $load = DB::one("SELECT l.*, p.party_ledger_id FROM loads l JOIN purchase_orders p ON p.id = l.po_id
                 WHERE l.id = ? AND p.status NOT IN ('cancelled','settled') FOR UPDATE OF p", [$loadId]);
             if (!$load || $load['status'] === 'rejected') throw new HttpError('Choose an active arrival.', 409);
+            $approvedEmail = V::str($in, 'expected_supplier_email', false, 254);
+            if ($send && $approvedEmail !== null) {
+                $email = trim((string)DB::value('SELECT email FROM ledgers WHERE id = ? FOR SHARE', [$load['party_ledger_id']]));
+                if ($approvedEmail !== $email) throw new HttpError('The supplier email changed. Review the new recipient before sending the report.', 409);
+            }
             if (DB::value("SELECT 1 FROM exceptions WHERE load_id = ? AND kind = 'quality' AND status IN ('open', 'deferred') LIMIT 1", [$loadId])) {
                 throw new HttpError('Review or resolve the existing quality claim before opening another.', 409);
             }
@@ -206,7 +211,7 @@ final class Claims
             $mail = null;
             if ($claim) {
                 $draft = self::draftLetter((int)$claim['id']);
-                if ($send) $mail = self::sendLetter((int)$claim['id'], (int)$draft['id']);
+                if ($send) $mail = self::sendLetter((int)$claim['id'], (int)$draft['id'], $approvedEmail);
             }
             DB::update('loads', $loadId, ['quality_checked_by' => Auth::id(), 'quality_checked_at' => date('c')]);
             $after = ['load_id' => $loadId, 'outcome' => $outcome, 'claim_id' => $claim['id'] ?? null, 'outbox_id' => $mail['id'] ?? null];
@@ -239,15 +244,18 @@ final class Claims
         });
     }
 
-    public static function sendLetter(int $id, int $draftId): array
+    public static function sendLetter(int $id, int $draftId, ?string $approvedEmail = null): array
     {
         if (!Auth::is('owner')) throw new HttpError('Ask the owner to approve and send this letter.', 403);
-        return DB::tx(function () use ($id, $draftId) {
+        return DB::tx(function () use ($id, $draftId, $approvedEmail) {
             self::lockException($id);
             $c = self::context($id);
             $draft = self::latestLetter($id);
             if (!$draft || (int)$draft['id'] !== $draftId) throw new HttpError('Open the latest letter draft and approve it before sending.', 409);
             $email = trim((string)$c['email']);
+            if ($approvedEmail !== null && $approvedEmail !== $email) {
+                throw new HttpError('The supplier email changed. Review the new recipient before sending the report.', 409);
+            }
             if (!$email) throw new HttpError('This supplier has no email address. Print the saved letter, or add an email to the supplier ledger and try again.', 422);
             $already = DB::value("SELECT 1 FROM exception_events WHERE exception_id = ? AND action = 'letter_sent' AND after->>'draft_id' = ?", [$id, (string)$draftId]);
             if ($already) throw new HttpError('This draft is already in the email outbox. Check its delivery in the claim history.', 409);

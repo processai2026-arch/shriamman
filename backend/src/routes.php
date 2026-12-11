@@ -38,6 +38,7 @@ use App\Domain\PurchaseDeliverySchedule;
 use App\Domain\PurchaseInsights;
 use App\Domain\PurchasePlanning;
 use App\Domain\PurchaseTax;
+use App\Domain\PurchaseVerification;
 use App\Domain\SalesOrders;
 use App\Domain\Settlement;
 use App\Domain\Stock;
@@ -231,6 +232,7 @@ $router->post('/purchase/deals', fn() => Response::json(Purchase::create(Request
 $router->get('/purchase/deals/{id}', fn($p) => Response::json(Purchase::get((int)$p['id'])), PURCHASE_ROLES);
 $router->put('/purchase/deals/{id}', fn($p) => Response::json(Purchase::update((int)$p['id'], Request::body(), Request::body()['reason'] ?? null)), MONEY);
 $router->get('/purchase/deals/{id}/clearance', fn($p) => Response::json(Purchase::clearance((int)$p['id'])), MONEY);
+$router->get('/purchase/deals/{id}/verification', fn($p) => Response::json(PurchaseVerification::read((int)$p['id'])), MONEY);
 $router->put('/purchase/deals/{id}/checklist/{key}', fn($p) => Response::json(Purchase::setChecklist((int)$p['id'], $p['key'],
     V::oneOf(Request::body(), 'status', ['ok', 'issue', 'na']))), MONEY);
 $router->post('/purchase/deals/{id}/checklist/confirm', fn($p) => Response::json(Purchase::setChecklist((int)$p['id'], null, null)), MONEY);
@@ -313,6 +315,9 @@ $router->post('/documents', function () {
     if (empty($_FILES['file'])) {
         if ((int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 100 * 1024 * 1024) throw new HttpError('Choose audio up to 100 MB or a photo or PDF up to 15 MB.', 413);
         throw new HttpError('Choose a file to upload.', 422);
+    }
+    if (array_key_exists('session_id', $_POST)) {
+        Response::json(LiveVoice::uploadEvidence($_FILES['file'], $_POST), 201);
     }
     $load = isset($_POST['load_id']) && $_POST['load_id'] !== '' ? (int)$_POST['load_id'] : null;
     $po = isset($_POST['po_id']) && $_POST['po_id'] !== '' ? (int)$_POST['po_id'] : null;
@@ -553,6 +558,7 @@ $router->post('/agent/live/session', function () {
     Response::json(LiveVoice::start(Request::body()));
 });
 $router->post('/agent/live/tool', fn() => Response::json(LiveVoice::tool(Request::body())));
+$router->post('/agent/live/documents', fn() => Response::json(LiveVoice::registerEvidence(Request::body())), PURCHASE_ROLES);
 $router->post('/agent/live/confirm', fn() => Response::json(LiveVoice::confirm(Request::body())));
 $router->post('/agent/live/end', fn() => Response::json(LiveVoice::end(Request::body())));
 $router->post('/agent/live/usage', fn() => Response::json(LiveVoice::usage(Request::body())));

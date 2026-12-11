@@ -10,6 +10,8 @@ use App\Core\HttpError;
 use App\Domain\Bank;
 use App\Domain\Books;
 use App\Domain\Purchase;
+use App\Domain\PurchaseBankPosting;
+use App\Domain\Settlement;
 
 function verify(bool $condition, string $message): void
 {
@@ -227,6 +229,55 @@ $scenarios = [
         $expense = Books::ledgerId('Invented Unloading Expense', 'Direct Expenses');
         $posted = Bank::post($line, $in + ['ledger_id' => $expense]);
         verify((int)DB::value('SELECT review_ledger_id FROM bank_lines WHERE voucher_id = ?', [$posted['voucher_id']]) === $expense, 'The chosen expense ledger was not saved.');
+    },
+    'Owner can remit two existing TDS accruals in one statement debit' => function () {
+        $f = fixture();
+        $tax = Books::ledgerId('TDS Payable (194Q)', 'Duties & Taxes');
+        $sources = [];
+        foreach ([40, 60] as $amount) {
+            $journal = Books::post(['type' => 'Journal', 'date' => '2091-04-01', 'po_id' => $f['po'],
+                'narration' => 'Fixture TDS withheld'], [[$f['supplier'], $amount], [$tax, -$amount]]);
+            DB::insert('tds_entries', ['section' => '194Q', 'fy' => '2091-92', 'party_ledger_id' => $f['supplier'],
+                'voucher_id' => $journal, 'base_amount' => $amount * 1000, 'rate_pct' => .1, 'tds_amount' => $amount]);
+            $sources[] = $journal;
+        }
+        $line = bankLine($f, "TDS 194Q Ref {$f['ref']}", 100, 'MOCK981024569');
+        $review = Bank::review($line);
+        verify(array_map('intval', array_column($review['purchase_posting']['sources'], 'id')) === $sources,
+            'TDS remittance did not find the two booked liabilities.');
+        $in = ['review_token' => $review['review_token'], 'confirm_purchase_post' => true, 'category' => 'TDS',
+            'note' => 'Checked the synthetic TDS challan reference.'];
+        refuse(fn() => Bank::post($line, $in + ['source_voucher_ids' => [$sources[0]]], true), 422, 'do not cover');
+        $posted = Bank::post($line, $in + ['source_voucher_ids' => $sources], true);
+        verify((float)DB::value('SELECT sum(amount) FROM purchase_bank_allocations WHERE voucher_id = ?', [$posted['voucher_id']]) === 100.0
+            && (float)DB::value('SELECT amount FROM voucher_entries WHERE voucher_id = ? AND ledger_id = ?', [$posted['voucher_id'], $tax]) === 100.0,
+            'Remittance did not clear the liability exactly once.');
+        refuse(fn() => Books::cancel($sources[0], 'Fixture cancellation'), 409, 'linked to a posted bank payment');
+    },
+    'Guided petty expense links to the order without reducing supplier balance' => function () {
+        $f = fixture();
+        $expense = Books::ledgerId('Fixture petty expenses', 'Direct Expenses');
+        $line = bankLine($f, "Unloading charges Ref {$f['ref']}", 43);
+        $review = Bank::review($line);
+        $before = Settlement::bookValues(Purchase::get($f['po']))['balance_payable'];
+        $posted = Bank::post($line, ['review_token' => $review['review_token'], 'confirm_purchase_post' => true,
+            'po_id' => $f['po'], 'category' => 'Petty expense', 'ledger_id' => $expense, 'note' => 'Owner verified the receipt.'], true);
+        $costs = PurchaseBankPosting::pettyExpenses($f['po']);
+        verify(count($costs) === 1 && (int)$costs[0]['id'] === (int)$posted['voucher_id'] && (float)$costs[0]['amount'] === 43.0,
+            'The posted expense was absent from the purchase cost.');
+        verify(Settlement::bookValues(Purchase::get($f['po']))['balance_payable'] === $before, 'An expense changed the supplier balance.');
+    },
+    'Cash cutting requires a real credit for a supplier refund' => function () {
+        $f = fixture();
+        $withdrawal = bankLine($f, "Cash cutting Ref {$f['ref']}", 57);
+        verify(!Bank::review($withdrawal)['purchase_posting'], 'A non-cash deduction became a new withdrawal.');
+        $credit = bankLine($f, "Cash cutting refund Ref {$f['ref']}", -57);
+        $review = Bank::review($credit);
+        $posted = Bank::post($credit, ['review_token' => $review['review_token'], 'confirm_purchase_post' => true,
+            'po_id' => $f['po'], 'category' => 'Cash discount', 'note' => 'Synthetic supplier refund verified.'], true);
+        verify((float)DB::value('SELECT amount FROM voucher_entries WHERE voucher_id = ? AND ledger_id = ?', [$posted['voucher_id'], $f['bank']]) === 57.0,
+            'The confirmed cash cutting refund was not recorded as a bank credit.');
+        refuse(fn() => Bank::post($credit, ['confirm_purchase_post' => true], true), 409, 'already matched');
     },
     'Direct callers retain straightforward legacy automatic matching' => function () {
         $f = fixture();

@@ -405,10 +405,14 @@ final class Bank
         } elseif (count($categories) > 1 || array_intersect($categories, ['TDS', 'Cash discount', 'Freight'])) {
             $reason = 'Check the supporting records and enter the verified voucher in Accounts if required.';
         }
+        $refs = BankPurchaseReview::dealRefs($line);
+        $purchasePosting = $source['available'] && !$matches['vouchers'] && !$matches['blocked']
+            ? PurchaseBankPosting::options($line, $categories, $refs) : null;
         $state = ['source' => $source, 'suggestion' => $suggestion, 'candidates' => $matches['vouchers'],
             'recommended_voucher_id' => $matches['recommended']['id'] ?? null,
             'accounting_evidence' => BankPurchaseReview::accountingEvidence($line), 'categories' => $categories,
-            'deal_refs' => BankPurchaseReview::dealRefs($line), 'can_post' => $reason === null, 'posting_message' => $reason];
+            'deal_refs' => $refs, 'can_post' => $reason === null, 'posting_message' => $reason,
+            'purchase_posting' => $purchasePosting];
         $state['review_token'] = BankPurchaseReview::fingerprint([$line, $state]);
         return $state;
     }
@@ -506,9 +510,10 @@ final class Bank
     public static function post(int $lineId, array $in, bool $requireReview = false): array
     {
         if (!Auth::seesMoney()) throw new HttpError('Ask the owner or accounts staff to record this bank line.', 403);
-        $ledger = V::int($in, 'ledger_id');
+        $guided = ($in['confirm_purchase_post'] ?? false) === true;
+        $ledger = V::int($in, 'ledger_id', !$guided);
         $ref = V::str($in, 'agst_ref', false, 40);
-        $vid = DB::tx(function () use ($lineId, $in, $ledger, $ref, $requireReview) {
+        $vid = DB::tx(function () use ($lineId, $in, $ledger, $ref, $requireReview, $guided) {
             $line = self::openLine($lineId, true);
             $bank = (int)$line['bank_ledger_id'];
             $isReceipt = (float)$line['credit'] > 0;
@@ -526,6 +531,14 @@ final class Bank
             $state = self::reviewState($line, true);
             $review = $requireReview || $line['review_required'] || isset($in['review_token']);
             if ($review) self::assertReview($state, $in);
+            if ($guided) {
+                if (!$review) self::assertReview($state, $in);
+                $posted = PurchaseBankPosting::post($line, $state, $in, $transferRef);
+                $after = $posted + ['status' => 'matched', 'review_record' => self::reviewRecord('post', $state, $in['note'])];
+                DB::update('bank_lines', $lineId, $after);
+                Audit::log('bank purchase posting', 'bank_line', $lineId, ['status' => $line['status']], $after);
+                return $posted['voucher_id'];
+            }
             if (!$state['can_post']) throw new HttpError($state['posting_message'], 409);
             if (!empty($in['confirm_suggestion'])) {
                 $suggestion = $review ? $state['suggestion'] : json_decode((string)$line['suggestion'], true);

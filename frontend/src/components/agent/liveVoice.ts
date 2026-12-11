@@ -1,4 +1,5 @@
 import { api, ApiError } from '@/lib/api'
+import { uploadDocument, type Attachment } from '@/components/DocumentUploadDialog'
 import type { Card } from './Cards'
 
 const FIFTEEN_MINUTES = 15 * 60 * 1000
@@ -22,7 +23,13 @@ type LiveMessage = {
 type Session = { token: string; model: string; conversation_id: number; ws_url: string }
 type VoiceProposal = { id: string; phrase: string }
 type ToolReply = { result: Record<string, unknown>; card?: Card; voice_confirmation: string | null; sequence: number; workflow: boolean }
-type ApprovalResult = { text: string; card?: Card | null; declined?: boolean; resume_purchase?: boolean }
+type ArrivalFollowUp = { load_id: number; stage: 'evidence' | 'planning'; card: Card }
+type ApprovalResult = { text: string; card?: Card | null; declined?: boolean; resume_purchase?: boolean; follow_up?: ArrivalFollowUp }
+type EvidenceReply = {
+  documents: { id: number; parent_id: number | null; type: string; status: string; load_id: number | null; match_status: string | null }[]
+  arrival_load_id: number | null
+}
+type EvidenceUpload = { attachment: Attachment; id?: number }
 export type VoiceState = {
   phase: 'connecting' | 'live' | 'saving' | 'retry'
   seconds: number
@@ -34,10 +41,15 @@ export type VoiceState = {
   error?: string
   confirmation?: string
   confirmationMessage?: string
+  followUp?: ArrivalFollowUp
+  evidence?: { uploading: boolean; retry: boolean; message: string }
 }
 
 function approvalWords(text: string) {
-  return text.trim().replace(/[.!?,]+$/, '').trim().toLowerCase().replace(/\s+/g, ' ')
+  const words = text.trim().replace(/[.!?,]+$/, '').trim().toLowerCase().replace(/\s+/g, ' ')
+  if (['ஆம்', 'ஆமாம்', 'ஆமா', 'aam', 'aama', 'aamaa', 'aamam', 'aamaam'].includes(words)) return 'yes'
+  if (['இல்லை', 'இல்ல', 'வேண்டாம்', 'வேணாம்', 'illai', 'illa', 'vendam', 'vendaam', 'venam', 'venaam'].includes(words)) return 'no'
+  return words
 }
 
 function encode(pcm: ArrayBuffer) {
@@ -91,6 +103,7 @@ export class VoiceSession {
   private confirming = false
   private proposalSequence = 0
   private workflowCardId?: string
+  private evidenceUploads: EvidenceUpload[] = []
   private meter = 0
 
   constructor(private readonly events: {
@@ -193,6 +206,65 @@ export class VoiceSession {
 
   retry() { void this.save() }
 
+  attachEvidence(attachments: Attachment[]) {
+    if (this.purpose !== 'talk' || this.stopping || this.state.phase !== 'live') throw new Error('Start Live Talk before attaching evidence.')
+    if (this.state.evidence?.uploading) throw new Error('Wait for the current upload to finish.')
+    if (attachments.length > 12) throw new Error('Choose up to 12 files at a time.')
+    if (attachments.some(({ category }) => category !== 'general' && category !== 'rc' && category !== 'store_only')) {
+      throw new Error('Choose a supplier or lorry photo or PDF for Live Talk.')
+    }
+    this.evidenceUploads = attachments.map((attachment) => ({ attachment }))
+    this.retryEvidence()
+  }
+
+  retryEvidence() {
+    if (this.stopping || this.state.phase !== 'live' || this.state.evidence?.uploading || !this.evidenceUploads.length) return
+    this.track(this.uploadEvidence())
+  }
+
+  private async uploadEvidence() {
+    const uploads = [...this.evidenceUploads]
+    this.update({ evidence: { uploading: true, retry: false, message: 'Uploading evidence…' } })
+    const errors = new Map<EvidenceUpload, string>()
+    for (const upload of uploads) {
+      if (this.stopping) break
+      if (upload.id !== undefined) continue
+      try {
+        const doc = await uploadDocument(upload.attachment, { source: 'agent', session_id: this.id, conversation_id: String(this.conversationId) })
+        upload.id = doc.id
+      } catch (e) {
+        errors.set(upload, e instanceof ApiError && e.status < 500 ? e.message : 'The file could not be uploaded.')
+      }
+    }
+    const uploaded = uploads.filter((upload) => upload.id !== undefined)
+    let status = ''
+    if (uploaded.length) {
+      try {
+        const result = await post<EvidenceReply>('documents', this.body({ document_ids: uploaded.map(({ id }) => id) }))
+        const roots = new Map(result.documents.filter((doc) => doc.parent_id === null).map((doc) => [doc.id, doc]))
+        const received = [...roots.values()]
+        const read = received.filter((doc) => doc.status === 'read').length
+        const failed = received.filter((doc) => doc.status === 'failed').length
+        const linked = received.filter((doc) => doc.load_id !== null || result.documents.some((page) => page.parent_id === doc.id && page.load_id !== null)).length
+        status = [`${received.length} attached to Talk`, read ? `${read} read` : '', linked ? `${linked} linked to a lorry` : '',
+          failed ? `${failed} could not be read` : '', received.length > read + failed ? `${received.length - read - failed} awaiting reading` : '',
+        ].filter(Boolean).join(' · ')
+        this.evidenceUploads = uploads.filter((upload) => {
+          if (upload.id === undefined) return true
+          if (roots.get(upload.id)?.status !== 'failed') return false
+          upload.id = undefined // Retry the reading via the deduplicated upload.
+          return true
+        })
+        if (!this.stopping) this.send({ realtimeInput: { text: `ERP evidence status. ${JSON.stringify(result)}` } })
+      } catch (e) {
+        status = e instanceof ApiError && e.status < 500 ? e.message : 'Could not attach the uploaded files. Retry to register them.'
+      }
+    }
+    this.update({ evidence: { uploading: false, retry: this.evidenceUploads.length > 0,
+      message: [status, ...new Set(errors.values())].filter(Boolean).join(' · '),
+    } })
+  }
+
   private async finish(leaving = false) {
     if (this.stopped) return
     this.stopped = true
@@ -283,6 +355,19 @@ export class VoiceSession {
     return true
   }
 
+  async executeCard(token: string, decline: boolean) {
+    const entry = this.state.cards.find(({ id, card }) => id === this.workflowCardId && card.token === token)
+    if (!entry) return false
+    if (this.confirming) throw new Error('Your confirmation is being saved.')
+    this.confirming = true
+    const request = post<ApprovalResult>('confirm', this.body({ id: entry.id, spoken: decline ? 'no' : 'yes' }))
+    this.track(request)
+    try {
+      this.showApproval(entry.id, await request)
+      return true
+    } finally { this.confirming = false }
+  }
+
   private body<T extends object>(data: T) {
     return { ...data, session_id: this.id, conversation_id: this.conversationId }
   }
@@ -338,7 +423,7 @@ export class VoiceSession {
       && (spoken === line.proposal.phrase || spoken === 'yes' || spoken === 'no')) {
       this.lastUserTurn = line
       delete this.lastLine.user
-      this.track(this.confirm(line.proposal, spoken))
+      this.track(this.confirm(line.proposal, line.text))
       return
     }
     if (line === this.lastUserTurn) return
@@ -430,10 +515,11 @@ export class VoiceSession {
     const cards = this.state.cards.filter((entry) => entry.id !== id)
     if (result.card) cards.push({ id, card: result.card })
     if (this.proposal?.id === id) this.proposal = undefined
-    this.update({ cards, confirmation: this.proposal?.phrase ?? undefined, confirmationMessage: result.text })
+    this.update({ cards, confirmation: this.proposal?.phrase ?? undefined, confirmationMessage: result.text, followUp: result.follow_up })
     if (!this.stopping) {
       const followUp = result.resume_purchase ? ' Continue the pending purchase by calling draft_purchase_order with no new terms.' : ''
-      this.send({ realtimeInput: { text: `ERP confirmation result: ${result.text}${followUp}` } })
+      const question = result.follow_up ? ` Next ERP question for load ${result.follow_up.load_id}: ${result.follow_up.card.text}` : ''
+      this.send({ realtimeInput: { text: `ERP confirmation result: ${result.text}${followUp}${question}` } })
     }
   }
 

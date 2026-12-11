@@ -14,6 +14,20 @@ final class PurchaseRules
     public const STAGES = ['order', 'arrival', 'evidence', 'payment', 'planning', 'reporting'];
     public const CATEGORIES = ['approval', 'question', 'task'];
 
+    public static function stageFor(?string $tool): ?string
+    {
+        return match ($tool) {
+            'draft_purchase_order', 'draft_vendor', 'draft_purchase_revision' => 'order',
+            'draft_lorry_arrival' => 'arrival',
+            'find_lorry', 'draft_arrival_quality', 'draft_supplier_claim_email', 'draft_evidence_waiver',
+            'draft_attach_lorry_documents', 'post_lorry', 'decide_exception' => 'evidence',
+            'draft_purchase_payment' => 'payment',
+            'draft_purchase_plan' => 'planning',
+            'read_data' => 'reporting',
+            default => null,
+        };
+    }
+
     public static function all(): array
     {
         self::requireOwner();

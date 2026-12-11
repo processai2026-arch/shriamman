@@ -56,7 +56,7 @@ final class PurchaseAssistant
     ];
 
     public const INSTRUCTIONS = <<<'TXT'
-For purchase work, first identify the current step and call purchase_step once when the step changes to read any matching instructions. Follow those instructions within your permissions. Use database lookups and ask one short question when more information is needed. An explicit user confirmation is required for action cards. For lorry evidence, read the lorry checklist with find_lorry. Show the existing checks and counts, distinguish unreadable from missing, and explain any hold. If a document is unlinked, ask which lorry before proposing to attach it. Ask whether a received load has a quality dispute, and whether it is planned for production or storage. Use the actual load ID from the ERP. Ask for the date or when to check the plan. A plan never moves stock. Keep a shortage or quality dispute open while the owner negotiates. Prepare the supplier claim email only when asked. When given a supplier payment voucher, ask which purchase it belongs to using the supplier and amount, show the existing balance, separate advance and final payments, and ask for the source ledger, date and reference if unknown. Record only a payment the user says was made. The ERP does not transfer funds. For pending purchase tasks use purchase_checklist, and for seasonal demand and historical stock discrepancies use purchase_insights.
+For purchase work, first identify the current step and call purchase_step once when the step changes to read any matching instructions. Follow those instructions within your permissions. Use database lookups and ask one short question when more information is needed. An explicit user confirmation is required for action cards. For lorry evidence, read the lorry checklist with find_lorry. Show the existing checks and counts, distinguish unreadable from missing, and explain any hold. If a document is unlinked, ask which lorry before proposing to attach it. Ask whether a received load has a quality dispute, and whether it is planned for production or storage. Use the actual load ID from the ERP. Ask for the date or when to check the plan. A plan never moves stock. Keep a shortage or quality dispute open while the owner negotiates. For a quality claim, tell the owner when approval will send the report and ask them to check the recipient displayed on the card. Use email_report=download_only if the owner wants to keep the report for download without emailing it. When given a supplier payment voucher, ask which purchase it belongs to using the supplier and amount, show the existing balance, separate advance and final payments, and ask for the source ledger, date and reference if unknown. When asking whether cash cutting applies, use cash_discount_decision=stop for an explicit No or do not ask again, and use skip only if the user says it is for this payment only. Never infer this decision from another question. Record only a payment the user says was made. The ERP does not transfer funds. For pending purchase tasks use purchase_checklist, and for seasonal demand, overpayments and historical stock discrepancies use purchase_insights.
 TXT;
 
     public static function tools(): array
@@ -78,7 +78,7 @@ TXT;
             self::tool('draft_arrival_quality', 'Propose recording no quality dispute, or raise one with the actual type and source/description in note and an estimated amount. The claim does not book a deduction.', [
                 'load_id' => $i, 'outcome' => $choice(['no_dispute','claim']), 'reason' => $choice(array_keys(Claims::QUALITY)),
                 'note' => $s, 'amount' => $n, 'basis' => $choice(['amount','weight']), 'kg' => $n, 'rate' => $n,
-                'email_report' => $choice(['send_after_confirmation']),
+                'email_report' => $choice(['send_after_confirmation','download_only']),
             ], ['load_id','outcome']),
             self::tool('draft_supplier_claim_email', 'Show a saved supplier letter and propose emailing it after the owner approves.', ['claim_id' => $i], ['claim_id']),
             self::tool('draft_purchase_rule', 'Prepare an owner-requested purchase rule for confirmation. It can guide questions, approvals or tasks in its own stage.', [
@@ -112,7 +112,8 @@ TXT;
             $id = V::int($a, 'claim_id');
             $letter = Claims::letterForApproval($id);
             if (!$letter['draft']) return [['missing' => ['Saved supplier letter'], 'link' => "/needs-you?claim=$id"], null, false];
-            return self::card($action, ['claim_id' => $id, 'draft_id' => (int)$letter['draft']['id']], $cid,
+            return self::card($action, ['claim_id' => $id, 'draft_id' => (int)$letter['draft']['id'],
+                'expected_supplier_email' => $letter['claim']['email']], $cid,
                 'Email supplier claim', [['Supplier', $letter['claim']['party']], ['Email', $letter['claim']['email']],
                 ['Letter', $letter['draft']['text']]], 'Send supplier email');
         }
@@ -122,12 +123,12 @@ TXT;
         if ($action === 'assign_load_documents') {
             $ids = array_values(array_unique(array_map('intval', (array)($a['document_ids'] ?? []))));
             sort($ids);
-            $docs = array_column(self::attachments($cid), null, 'id');
             if (!$ids || count($ids) > 12) throw new HttpError('Choose up to 12 lorry documents at a time.', 422);
+            $docs = array_column(self::attachments($cid, $ids), null, 'id');
             $lines = $context;
             foreach ($ids as $id) {
                 $doc = $docs[$id] ?? null;
-                if (!$doc || $doc['load_id'] !== null || $doc['match_status'] !== 'unmatched'
+                if (!$doc || $doc['status'] !== 'read' || $doc['load_id'] !== null || $doc['match_status'] !== 'unmatched'
                     || !in_array($doc['type'], ['lorry_receipt','mill_voucher','origin_weighbridge','theni_weighbridge','proforma',
                         'gps_photo','declaration_194c','tax_invoice','bill_of_supply','rc','material_report'], true)) {
                     throw new HttpError('Choose a readable lorry document from this chat that is still waiting for a match.', 422);
@@ -160,28 +161,38 @@ TXT;
             $lines[] = ['Type', Claims::QUALITY[$fields['reason']]];
             $lines[] = ['Description', $fields['note']];
             $lines[] = ['Expected recovery', $fields['amount'] === null ? 'To be agreed' : Fmt::inr($fields['amount'], 2)];
-            if (($a['email_report'] ?? null) === 'send_after_confirmation') {
-                if (!Auth::is('owner')) throw new HttpError('Ask the owner to approve the supplier claim email.', 403);
-                $email = (string)DB::value('SELECT email FROM ledgers WHERE id = ?', [$load['party_ledger_id']]);
-                if (!filter_var($email, FILTER_VALIDATE_EMAIL)) throw new HttpError('Add the supplier email or save the report for download.', 422);
-                $fields['send_supplier_email'] = true;
-                $lines[] = ['Email report after approval', $email];
+            $emailChoice = V::oneOf($a, 'email_report', ['send_after_confirmation','download_only']);
+            if ($emailChoice === 'send_after_confirmation' && !Auth::is('owner')) {
+                throw new HttpError('Ask the owner to approve the supplier claim email.', 403);
+            }
+            if (Auth::is('owner') && $emailChoice !== 'download_only') {
+                $email = trim((string)DB::value('SELECT email FROM ledgers WHERE id = ?', [$load['party_ledger_id']]));
+                if (filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                    $fields['send_supplier_email'] = true;
+                    $fields['expected_supplier_email'] = $email;
+                    $lines[] = ['Email report after approval', $email];
+                } elseif ($emailChoice === 'send_after_confirmation') {
+                    throw new HttpError('Add the supplier email or save the report for download.', 422);
+                }
             }
         }
         return self::card($action, $fields, $cid, 'Record arrival quality', $lines);
     }
 
-    public static function attachments(int $cid): array
+    public static function attachments(int $cid, array $ids = []): array
     {
         if (!Auth::is('manager', 'accountant', 'mill', 'store')) return [];
         return DB::all("SELECT DISTINCT d.id, d.doc_type AS type, d.status, d.load_id, d.match_status,
             l.vehicle_no, p.ref_no
             FROM ai_messages m JOIN documents d ON d.id = ANY(m.attachments) OR d.parent_id = ANY(m.attachments)
+            JOIN documents root ON root.id = COALESCE(d.parent_id, d.id)
             LEFT JOIN loads l ON l.id = d.load_id LEFT JOIN purchase_orders p ON p.id = COALESCE(d.po_id, l.po_id)
             WHERE m.conversation_id = ? AND m.role = 'user' AND d.uploaded_by = ?
+              AND (root.live_conversation_id IS NULL OR root.live_conversation_id = m.conversation_id)
               AND d.evidence_superseded_at IS NULL AND d.doc_type NOT IN ('voice_note','bank_statement','bank_page')
               AND (?::boolean OR d.doc_type <> 'supplier_payment_voucher')
-            ORDER BY d.id DESC LIMIT 20", [$cid, Auth::id(), Auth::seesMoney() ? 'true' : 'false']);
+              AND (cardinality(?::bigint[]) = 0 OR d.id = ANY(?::bigint[]))
+            ORDER BY d.id DESC LIMIT 20", [$cid, Auth::id(), Auth::seesMoney() ? 'true' : 'false', DB::arr($ids), DB::arr($ids)]);
     }
 
     private static function payment(array $a, int $cid): array
@@ -244,7 +255,7 @@ TXT;
 
     private static function readPaymentDocument(int $cid, int $id): array
     {
-        $doc = array_column(self::attachments($cid), null, 'id')[$id] ?? null;
+        $doc = self::attachments($cid, [$id])[0] ?? null;
         if (!$doc || $doc['type'] !== 'supplier_payment_voucher' || $doc['status'] !== 'read') {
             throw new HttpError('Select the supplier payment voucher from this conversation.', 422);
         }
@@ -285,7 +296,7 @@ TXT;
                     ? "Quality claim {$review['claim_id']} saved. " . ($review['outbox_id'] ? 'The approved report was queued for email.' : 'The supplier letter is ready to review.')
                     : 'Arrival quality review saved. No dispute was recorded.'];
             case 'send_supplier_claim':
-                $mail = Claims::sendLetter((int)$payload['claim_id'], (int)$payload['draft_id']);
+                $mail = Claims::sendLetter((int)$payload['claim_id'], (int)$payload['draft_id'], $payload['expected_supplier_email'] ?? null);
                 return ['text' => 'The approved supplier letter was queued for email.', 'outbox_id' => $mail['id']];
             case 'create_purchase_rule':
                 $rule = PurchaseRules::save($payload, via: 'agent');
@@ -296,7 +307,7 @@ TXT;
             case 'assign_load_documents':
                 $loadId = (int)$payload['load_id'];
                 foreach ($payload['document_ids'] as $id) Documents::assign((int)$id, (int)$payload['po_id'], $loadId, false);
-                $load = Loads::crossCheck($loadId);
+                $load = Loads::crossCheck($loadId, !Documents::isLiveEvidence($payload['document_ids']));
                 return ['text' => 'Documents attached and the lorry checklist updated.', 'card' => ['type' => 'lorry', 'load' => Agent::lorryCard($load)]];
             case 'post_lorry':
                 $load = Loads::post((int)$payload['load_id'], 'agent');

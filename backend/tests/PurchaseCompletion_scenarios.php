@@ -12,6 +12,8 @@ use App\Domain\Loads;
 use App\Domain\Purchase;
 use App\Domain\PurchaseInsights;
 use App\Domain\PurchaseTax;
+use App\Domain\PurchasePlanning;
+use App\Domain\PurchaseVerification;
 use App\Domain\Reports;
 use App\Domain\Settlement;
 
@@ -106,6 +108,9 @@ try {
     $claim = freshDeal('claim email');
     DB::update('ledgers', $claim['party'], ['email' => 'supplier-test@example.invalid']);
     $load = Loads::create((int)$claim['deal']['id'], ['vehicle_no' => 'TN60ZZ0202', 'theni_net_kg' => 1000], 'agent');
+    reject(fn() => Claims::reviewArrival((int)$load['id'], ['outcome' => 'claim', 'reason' => 'mesh_size',
+        'note' => 'Fixture sample too small.', 'amount' => 1000, 'send_supplier_email' => true,
+        'expected_supplier_email' => 'previous-address@example.invalid']), 409);
     $result = Claims::reviewArrival((int)$load['id'], ['outcome' => 'claim', 'reason' => 'mesh_size', 'note' => 'Fixture sample too small.',
         'amount' => 1000, 'send_supplier_email' => true]);
     check($result['outbox_id'] !== null && DB::value('SELECT status FROM email_outbox WHERE id = ?', [$result['outbox_id']]) === 'queued',
@@ -128,6 +133,23 @@ try {
     $report = array_column(PurchaseInsights::negativeStock('2026-12-01', '2026-12-31'), null, 'voucher_id');
     check((int)$report[$out]['resolved_by_voucher'] === $inward, 'The confirmed stock resolution was not retained.');
     echo "PASS historical deficit tracing and confirmed resolution\n";
+
+    $finished = freshDeal('verification clearance', 'credit');
+    $dealId = (int)$finished['deal']['id'];
+    $lot = Loads::create($dealId, ['vehicle_no' => 'TN60ZZ9191', 'origin_net_kg' => 2000, 'theni_net_kg' => 2000]);
+    $invoice = bill($finished, 100000, '2026-12-11', 'VERIFY-FIXTURE');
+    DB::update('vouchers', $invoice, ['load_id' => $lot['id']]);
+    DB::update('loads', (int)$lot['id'], ['status' => 'posted', 'quality_checked_at' => date('c')]);
+    DB::update('purchase_orders', $dealId, ['status' => 'complete']);
+    DB::exec("UPDATE po_checklist SET status = 'ok' WHERE po_id = ?", [$dealId]);
+    PurchasePlanning::save((int)$lot['id'], ['disposition' => 'production', 'planned_on' => '2026-12-11']);
+    check(PurchaseVerification::read($dealId)['verification'] === 'unverified', 'The order verified before payments and planning were closed.');
+    pay($finished, 100000, []);
+    PurchasePlanning::complete((int)$lot['id']);
+    $verified = PurchaseVerification::read($dealId);
+    check($verified['verification'] === 'verified' && $verified['tasks'] === [] && $verified['clearance']['balance_payable'] === 0.0,
+        'Closed receiving and clearance left a pending verification reminder.');
+    echo "PASS fully accounted purchase verifies and stops checklist reminders\n";
 } finally {
     DB::pdo()->rollBack();
 }

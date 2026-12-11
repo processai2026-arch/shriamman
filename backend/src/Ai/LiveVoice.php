@@ -9,12 +9,19 @@ use App\Core\Auth;
 use App\Core\DB;
 use App\Core\HttpError;
 use App\Core\V;
+use App\Domain\LoadEvidence;
 
 final class LiveVoice
 {
     private const PRICES = ['in_usd', 'out_usd', 'audio_in_usd', 'audio_out_usd'];
     private const CORRECTION_INSTRUCTION = 'The owner is dictating a software issue for a correction report. Let them speak. '
         . 'Do not answer their question, suggest changes, or take actions. If an acknowledgement is needed, keep it to one word.';
+    private const EVIDENCE_INSTRUCTION = 'When the app sends ERP evidence status, report whether the files are ready, waiting, unreadable, or already linked. '
+        . 'For readable lorry evidence, ask which lorry if the ERP has no known arrival, then offer the document-linking review card. '
+        . 'For a supplier payment voucher, ask which purchase and whether a payment was made before preparing a payment. '
+        . 'Do not offer or prepare ledger posting from an upload or checklist update. A document-linking approval only attaches documents. '
+        . 'Ask the next ERP arrival question as written in the user’s language. Review quality before planning, and ask for the production or storage review date. '
+        . 'For an ERP arrival follow-up, use planned_on=unknown only if the user explicitly says the date is undecided.';
 
     public static function enabled(): bool
     {
@@ -120,7 +127,9 @@ final class LiveVoice
         $error = null;
         foreach ($keys as $key) {
             try {
-                $token = GeminiLive::mint($key, $m['model_id'], $correction ? self::CORRECTION_INSTRUCTION : Agent::liveInstruction($mode, $cid ? PurchaseConversation::hint($cid) : ''),
+                $instruction = $correction ? self::CORRECTION_INSTRUCTION
+                    : Agent::liveInstruction($mode, $cid ? PurchaseConversation::hint($cid) : '') . "\n" . self::EVIDENCE_INSTRUCTION;
+                $token = GeminiLive::mint($key, $m['model_id'], $instruction,
                     $correction ? [] : Agent::liveTools(), $now, $seconds);
                 break;
             } catch (HttpError $e) {
@@ -146,6 +155,66 @@ final class LiveVoice
         });
     }
 
+    public static function uploadEvidence(array $file, array $in): array
+    {
+        self::requireEvidenceAccess($in);
+        $session = DB::tx(fn() => self::activeTalk($in));
+        // OCR can take time. Release the session lock so the live call can continue during the upload.
+        $doc = Documents::upload($file, null, null, 'agent', V::str($in, 'category', false, 30), false,
+            (int)$session['conversation_id']);
+        if (in_array($doc['doc_type'], ['bank_page', 'bank_statement', 'purchase_register'], true)) {
+            throw new HttpError('Choose a supplier or lorry photo or PDF for Live Talk.', 422);
+        }
+        return array_intersect_key($doc, array_flip(['id', 'doc_type', 'status']));
+    }
+
+    public static function registerEvidence(array $in): array
+    {
+        self::requireEvidenceAccess($in);
+        $ids = $in['document_ids'] ?? null;
+        if (!is_array($ids) || !array_is_list($ids) || !$ids || count($ids) > 12
+            || array_filter($ids, fn($id) => !is_int($id) || $id < 1)) {
+            throw new HttpError('Choose up to 12 uploaded documents.', 422);
+        }
+        $ids = array_values(array_unique($ids));
+        return DB::tx(function () use ($in, $ids) {
+            $s = self::activeTalk($in);
+            $cid = (int)$s['conversation_id'];
+            $roots = DB::all("SELECT id FROM documents WHERE id = ANY(?::bigint[]) AND parent_id IS NULL
+                AND live_conversation_id = ? AND uploaded_by = ? AND evidence_superseded_at IS NULL
+                AND mime IN ('image/jpeg','image/png','image/webp','application/pdf')
+                AND status IN ('queued','reading','read','failed')
+                AND doc_type NOT IN ('bank_page','bank_statement','purchase_register','voice_note')
+                AND (?::boolean OR doc_type <> 'supplier_payment_voucher') ORDER BY id FOR SHARE",
+                [DB::arr($ids), $cid, Auth::id(), Auth::seesMoney() ? 'true' : 'false']);
+            if (count($roots) !== count($ids)) throw new HttpError('Choose available uploads from this Live Talk conversation.', 404);
+            $new = DB::all("SELECT document_id FROM unnest(?::bigint[]) AS selected(document_id) WHERE NOT EXISTS (
+                SELECT 1 FROM ai_messages WHERE conversation_id = ? AND role = 'user' AND selected.document_id = ANY(attachments))", [DB::arr($ids), $cid]);
+            if ($new) {
+                $text = count($new) === 1 ? 'Attached a document in Live Talk.' : 'Attached documents in Live Talk.';
+                DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'user', 'content' => $text, 'masked_content' => $text,
+                    'attachments' => DB::arr(array_column($new, 'document_id'))]);
+                DB::exec('UPDATE ai_conversations SET updated_at = now() WHERE id = ?', [$cid]);
+            }
+            // Only structured status goes to the voice provider. OCR text, file names, errors and match reasons stay in the ERP.
+            $documents = DB::all("SELECT d.id, d.parent_id, d.doc_type AS type, d.status, d.load_id, d.match_status, p.ref_no
+                FROM documents d LEFT JOIN loads l ON l.id = d.load_id LEFT JOIN purchase_orders p ON p.id = COALESCE(d.po_id, l.po_id)
+                WHERE (d.id = ANY(?::bigint[]) OR d.parent_id = ANY(?::bigint[])) AND d.uploaded_by = ?
+                    AND d.evidence_superseded_at IS NULL AND d.doc_type NOT IN ('bank_page','bank_statement','purchase_register','voice_note')
+                    AND (?::boolean OR d.doc_type <> 'supplier_payment_voucher')
+                ORDER BY (d.parent_id IS NOT NULL), COALESCE(d.parent_id, d.id), d.page_no LIMIT 60",
+                [DB::arr($ids), DB::arr($ids), Auth::id(), Auth::seesMoney() ? 'true' : 'false']);
+            $state = self::arrivalState($s);
+            return ['documents' => $documents, 'arrival_load_id' => $state['load_id'] ?? null];
+        });
+    }
+
+    private static function requireEvidenceAccess(array $in): void
+    {
+        if (!Auth::is('manager', 'accountant', 'mill', 'store')) throw new HttpError('You cannot attach purchase evidence.', 403);
+        if (!self::sessionId($in)) throw new HttpError('Start a Live voice session first.', 422);
+    }
+
     public static function tool(array $in): array
     {
         $id = self::eventId($in, 'id');
@@ -169,17 +238,30 @@ final class LiveVoice
             }
             $cid = (int)$s['conversation_id'];
             $masker = new Masker($cid);
+            $arrival = self::arrivalState($s);
             [$tool, $fields] = $typed
-                ? (PurchaseConversation::input($cid, $words) ?? throw new HttpError('Answer the current question or say the details aloud.', 422))
+                ? (self::arrivalAnswer($arrival, $words) ?? PurchaseConversation::input($cid, $words)
+                    ?? throw new HttpError('Answer the current question or say the details aloud.', 422))
                 : [$name, $masker->unmaskDeep($args)];
             $actionName = PurchaseConversation::ACTIONS[$tool] ?? null;
-            [$result, $card, $action] = Agent::runTool($tool, $fields, $cid, 'voice', $words);
+            $step = $tool === 'purchase_step' ? (string)($fields['stage'] ?? '') : PurchaseRules::stageFor($tool);
+            $lastRuleStep = array_values(array_filter(array_column(array_reverse($calls), 'rule_stage')))[0] ?? null;
+            $rules = !$typed && $actionName && $step && $step !== $lastRuleStep ? PurchaseRules::forStage($step) : [];
+            if ($rules) {
+                [$result, $card, $action] = [['rules' => $rules,
+                    'question' => 'Apply these enabled rules for the current step, then retry the proposed action with the verified details.'], null, false];
+            } else {
+                [$result, $card, $action] = $tool === 'draft_purchase_plan' && (int)($fields['load_id'] ?? 0) === ($arrival['load_id'] ?? null)
+                    ? self::arrivalPlan($s, $arrival, $fields, $words)
+                    : Agent::runTool($tool, $fields, $cid, 'voice', $words);
+            }
             if ($action) $result['confirmation_required'] = true;
             $phrase = $action && $actionName ? PurchaseConversation::PHRASES[$actionName] : null;
             if ($phrase !== null) $result['voice_confirmation'] = $phrase;
             $response = ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $card,
                 'voice_confirmation' => $phrase, 'sequence' => count($calls) + 1, 'workflow' => $actionName !== null];
-            $calls[$id] = ['name' => $name, 'args' => $args, 'response' => $response] + ($typed ? ['answer' => $words, 'tool' => $tool] : []);
+            $calls[$id] = ['name' => $name, 'args' => $args, 'response' => $response, 'rule_stage' => $step] + ($typed ? ['answer' => $words, 'tool' => $tool,
+                'private_answer' => $tool === 'draft_vendor' && (isset($fields['address']) || isset($fields['state_name']))] : []);
             DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
             return $response;
         });
@@ -207,15 +289,106 @@ final class LiveVoice
             $saved = Agent::execute($proposal['card']['token'], ['decline' => $words === 'no']);
             $response = ['text' => $saved['text'], 'card' => $saved['card'] ?? null,
                 'declined' => $saved['declined'] ?? false, 'resume_purchase' => $saved['resume_purchase'] ?? false];
+            $arrival = self::arrivalState($s);
+            if (!isset($calls[$id]['confirmed'])) {
+                $action = DB::value('SELECT action FROM ai_confirm_tokens WHERE token = ?', [$proposal['card']['token']]);
+                $load = $saved['card']['load'] ?? null;
+                if (!$response['declined'] && $action === 'record_lorry_arrival') {
+                    $arrival = $load && $load['status'] !== 'posted' && $load['theni_kg'] !== null
+                        ? ['load_id' => (int)$load['id']] : [];
+                    self::saveArrivalState($s, $arrival);
+                }
+                $calls[$id]['confirmed'] = true;
+                DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
+            }
+            if ($followUp = self::arrivalQuestion($arrival)) $response['follow_up'] = $followUp;
             return $response;
         });
+    }
+
+    private static function arrivalState(array $session): array
+    {
+        $local = json_decode($session['arrival_follow_up'] ?? 'null', true, flags: JSON_THROW_ON_ERROR) ?? [];
+        $shared = PurchaseConversation::state((int)$session['conversation_id'])['arrival_question'] ?? [];
+        return (isset($shared['load_id']) && $shared['load_id'] !== ($local['load_id'] ?? null)) ? $shared : ($local + $shared);
+    }
+
+    private static function saveArrivalState(array $session, array $arrival): void
+    {
+        DB::exec('UPDATE ai_live_sessions SET arrival_follow_up = ? WHERE id = ?', [json_encode($arrival, JSON_THROW_ON_ERROR), $session['id']]);
+    }
+
+    private static function arrivalQuestion(array $arrival): ?array
+    {
+        $id = $arrival['load_id'] ?? null;
+        if (!$id) return null;
+        $load = DB::one("SELECT id, quality_checked_at FROM loads WHERE id = ? AND status NOT IN ('posted','rejected')", [$id]);
+        if (!$load) return null;
+        if (!LoadEvidence::qualityRecorded($load)) {
+            $card = Auth::seesMoney()
+                ? self::arrivalCard('Quality', 'Was there a quality dispute with this lorry? If there was, describe the issue.', ['No dispute'])
+                : ['type' => 'notice', 'text' => 'Ask the owner or accounts to record the arrival quality review.'];
+            return ['load_id' => $id, 'stage' => 'evidence', 'card' => $card];
+        }
+        if (DB::value('SELECT 1 FROM purchase_load_plans WHERE load_id = ?', [$id])) return null;
+        $card = isset($arrival['disposition'])
+            ? self::arrivalDateCard($arrival['disposition'])
+            : self::arrivalCard('Material plan', 'Is this load going into production or storage?', ['Production', 'Storage']);
+        return ['load_id' => $id, 'stage' => 'planning', 'card' => $card];
+    }
+
+    private static function arrivalCard(string $label, string $question, array $choices): array
+    {
+        return ['type' => 'purchase_question', 'field' => $label, 'text' => $question, 'choices' => $choices];
+    }
+
+    private static function arrivalDateCard(string $disposition): array
+    {
+        return self::arrivalCard('Plan date', $disposition === 'production'
+            ? 'On what date should this load go into production?'
+            : 'When should we review this load in storage?', ['Date undecided']);
+    }
+
+    private static function arrivalAnswer(array $arrival, string $words): ?array
+    {
+        $next = self::arrivalQuestion($arrival);
+        if (!$next || $next['card']['type'] !== 'purchase_question') return null;
+        $id = $next['load_id'];
+        [$label, $answer] = array_pad(explode(':', $words, 2), 2, '');
+        $answer = trim($answer);
+        if (trim($label) !== $next['card']['field']) return null;
+        return match (trim($label)) {
+            'Quality' => in_array(Agent::approvalWords($answer), ['no', 'no dispute'], true)
+                ? ['draft_arrival_quality', ['load_id' => $id, 'outcome' => 'no_dispute']] : null,
+            'Material plan' => ['draft_purchase_plan', ['load_id' => $id, 'disposition' => strtolower($answer)]],
+            'Plan date' => ['draft_purchase_plan', ['load_id' => $id, 'disposition' => $arrival['disposition'],
+                'planned_on' => strtolower($answer) === 'date undecided' ? 'unknown' : $answer]],
+            default => null,
+        };
+    }
+
+    private static function arrivalPlan(array $session, array $arrival, array $fields, string $words): array
+    {
+        $next = self::arrivalQuestion($arrival);
+        if (($next['stage'] ?? null) === 'evidence') throw new HttpError($next['card']['text'], 409);
+        $disposition = V::oneOf($fields, 'disposition', ['production', 'storage'])
+            ?? throw new HttpError('Choose production or storage for this load.', 422);
+        if (empty($fields['planned_on'])) {
+            $arrival['disposition'] = $disposition;
+            self::saveArrivalState($session, $arrival);
+            PurchaseConversation::activate((int)$session['conversation_id'], 'draft_purchase_plan', null);
+            $card = self::arrivalDateCard($disposition);
+            return [['question' => $card['text'], 'load_id' => $arrival['load_id'], 'disposition' => $disposition], $card, false];
+        }
+        if ($fields['planned_on'] === 'unknown') unset($fields['planned_on']);
+        return Agent::runTool('draft_purchase_plan', $fields, (int)$session['conversation_id'], 'voice', $words);
     }
 
     private static function activeTalk(array $in): array
     {
         $s = self::lock($in);
         if ($s['purpose'] === 'correction') throw new HttpError('A correction recording only captures speech.', 403);
-        if ($s['ended_at'] || strtotime($s['expires_at']) <= time() || !self::enabled()) {
+        if ($s['archived'] || $s['ended_at'] || strtotime($s['expires_at']) <= time() || !self::enabled()) {
             throw new HttpError('Live voice has ended. Start a new session or use chat.', 410);
         }
         if ($s['user_role'] !== Auth::user()['role']) throw new HttpError('Your access changed. Start a new Live voice session.', 403);
@@ -238,6 +411,7 @@ final class LiveVoice
             $cid = (int)$s['conversation_id'];
             $masker = new Masker($cid);
             $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
+            $privateAnswers = array_fill_keys(array_column(array_filter($calls, fn($call) => $call['private_answer'] ?? false), 'answer'), true);
             $title = null;
             $shown = [];
             foreach ($transcript as $entry) {
@@ -263,7 +437,8 @@ final class LiveVoice
                 }
                 $text = trim($entry['text']);
                 if ($text === '') continue;
-                DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => $role, 'content' => $text, 'masked_content' => $masker->mask($text)]);
+                $masked = $masker->mask(isset($privateAnswers[$text]) ? PurchaseConversation::VENDOR_POSTAL_REPLY_MASK : $text);
+                DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => $role, 'content' => $text, 'masked_content' => $masked]);
                 if ($role === 'user') $title ??= mb_substr($text, 0, 60);
             }
             // Keep tool cards that arrived after the browser started stopping the session.
@@ -298,7 +473,7 @@ final class LiveVoice
     private static function lock(array $in): array
     {
         $id = self::sessionId($in);
-        return DB::one('SELECT s.* FROM ai_live_sessions s JOIN ai_conversations c ON c.id = s.conversation_id
+        return DB::one('SELECT s.*, c.archived FROM ai_live_sessions s JOIN ai_conversations c ON c.id = s.conversation_id
             WHERE c.id = ? AND c.user_id = ?' . ($id ? ' AND s.id = ?' : '') . ' ORDER BY s.started_at DESC LIMIT 1 FOR UPDATE OF s, c',
             [V::int($in, 'conversation_id'), Auth::id(), ...($id ? [$id] : [])])
             ?? throw new HttpError('This Live voice session is unavailable. Start a new session.', 404);

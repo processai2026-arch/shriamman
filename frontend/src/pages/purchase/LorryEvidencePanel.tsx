@@ -50,7 +50,16 @@ const FIELD_LABELS: Record<string, string> = {
   fy: 'Financial year (YYYY-YY)', vehicles: 'Vehicle numbers (comma separated)',
   qty_unit: 'Quantity unit (kg, qtl or mt)', rate_unit: 'Rate unit (kg, qtl or mt)',
   weight_ton: 'Weight (tonnes)', po_ref: 'Purchase Ref', plate: 'Plate in photo',
+  reported_weight: 'Reported weight (if printed)', weight_unit: 'Reported weight unit', weight_basis: 'Reported weight basis',
   hsn: 'HSN', lr_no: 'LR number', seller_gstin: 'Supplier GSTIN',
+}
+const WEIGHT_OPTIONS: Record<string, Record<string, string>> = {
+  weight_unit: { kg: 'kg', tonne: 'Tonnes', qtl: 'Quintals (qtl)' },
+  weight_basis: {
+    origin_net: 'Origin net', origin_gross: 'Origin gross', origin_tare: 'Origin tare',
+    receiving_net: 'Receiving net', receiving_gross: 'Receiving gross', receiving_tare: 'Receiving tare',
+    not_printed: 'No weight printed',
+  },
 }
 
 function eligibleFile(file: EvidenceFile, kind: string) {
@@ -177,8 +186,20 @@ export function LorryEvidencePanel({ id, evidence, documents, editable, qualityC
                 </label>
                 : <label key={key} className="space-y-1 text-sm">
                   <span className="capitalize">{FIELD_LABELS[key] ?? words(key)}</span>
-                  <Input value={String(fields[key] ?? '')} maxLength={200} disabled={busy}
-                    onChange={(e) => setFields({ ...fields, [key]: e.target.value })} />
+                  {WEIGHT_OPTIONS[key] ? <select className="w-full rounded-md border bg-background p-2"
+                    value={String(fields[key] ?? '')} disabled={busy || (key === 'weight_unit' && fields.weight_basis === 'not_printed')}
+                    onChange={(e) => {
+                      const value = e.target.value
+                      setFields(value === 'not_printed' ? { ...fields, [key]: value, reported_weight: '', weight_unit: '' }
+                        : { ...fields, [key]: value })
+                    }}>
+                    <option value="">Choose if printed</option>
+                    {fields[key] && !(String(fields[key]) in WEIGHT_OPTIONS[key]) &&
+                      <option value={String(fields[key])}>Unclear reading</option>}
+                    {Object.entries(WEIGHT_OPTIONS[key]).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                  </select> : <Input value={String(fields[key] ?? '')} maxLength={200} inputMode={key === 'reported_weight' ? 'decimal' : undefined}
+                    disabled={busy || (key === 'reported_weight' && fields.weight_basis === 'not_printed')}
+                    onChange={(e) => setFields({ ...fields, [key]: e.target.value })} />}
                 </label>)}
             </div>}
           </>}

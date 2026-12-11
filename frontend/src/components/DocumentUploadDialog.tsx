@@ -40,8 +40,9 @@ export function uploadDocument(attachment: Attachment, extra: Record<string, str
   return api<DocumentReading>('/documents', { form })
 }
 
-export function DocumentUploadDialog({ title, accept, preset, multiple, submitLabel, onClose, onSubmit }: {
+export function DocumentUploadDialog({ title, accept, preset, multiple, submitLabel, onClose, onSubmit, allowedCategories }: {
   title: string; accept: string; preset?: Category; multiple?: boolean; submitLabel: string
+  allowedCategories?: string[]
   onClose: () => void; onSubmit: (files: Attachment[]) => Promise<void> | void
 }) {
   const { isOwner } = useAuth()
@@ -49,6 +50,7 @@ export function DocumentUploadDialog({ title, accept, preset, multiple, submitLa
   const [files, setFiles] = useState<Attachment[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const categories = allowedCategories ? CATEGORIES.filter((entry) => allowedCategories.includes(entry.value)) : CATEGORIES
   const disabled = !files.length || files.some((entry) => !isAudioFile(entry.file) && !entry.category)
   const send = async () => {
     setBusy(true); setError('')
@@ -61,7 +63,8 @@ export function DocumentUploadDialog({ title, accept, preset, multiple, submitLa
     <DialogContent className="max-h-[90vh] max-w-lg overflow-auto">
       <DialogHeader>
         <DialogTitle>{title}</DialogTitle>
-        <DialogDescription>Choose the type of each file before sending. Photos and PDFs can be up to 15 MB. Audio can be up to 100 MB.</DialogDescription>
+        <DialogDescription>Choose the type of each file before sending. Photos and PDFs can be up to 15 MB.
+          {accept.includes('audio/') ? ' Audio can be up to 100 MB.' : ''}</DialogDescription>
       </DialogHeader>
       <Input type="file" aria-label="Choose files" accept={accept} multiple={multiple} disabled={busy}
         onChange={(e) => setFiles(Array.from(e.target.files ?? [], (file) => ({ file, category: preset })))} />
@@ -72,7 +75,7 @@ export function DocumentUploadDialog({ title, accept, preset, multiple, submitLa
         const update = (changes: Partial<Attachment>) => setFiles((current) => current.map((file, i) => i === index ? { ...file, ...changes } : file))
         return <div key={index} className="space-y-2 rounded-md border p-3 text-sm">
           <div className="break-words font-medium">{entry.file.name}</div>
-          {!isAudioFile(entry.file) && !preset && <Choice ariaLabel={`Type of ${entry.file.name}`} value={entry.category ?? ''} options={CATEGORIES}
+          {!isAudioFile(entry.file) && !preset && <Choice ariaLabel={`Type of ${entry.file.name}`} value={entry.category ?? ''} options={categories}
             placeholder="Choose document type" disabled={busy} onChange={(value) => update({ category: value as Category, sendOnce: false })} />}
           {sensitive && <p className="text-warning">This file contains personal details. If read with AI, the full file goes to the AI provider. Choose Store without AI to keep it on the server.</p>}
           {bankConsent && (isOwner

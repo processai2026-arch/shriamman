@@ -729,3 +729,17 @@ The developer staging branch is `develop`. Production releases use `build/erp-v1
 - The verified purchase candidate is packaged from `develop-purchase-workflow` for `dallmill-test.kynetropo.com`.
   The correction worker’s staging history follows the verified deployed commit.
 
+## Y. Purchase walkthrough follow-up
+
+- Migration 030 stores confirmed Theni or spot terms on the physical lorry. Freight validation compares the
+  voucher’s reported weight against the named measurement. Supplier address and state are optional fields.
+- Migration 031 binds evidence files uploaded during Live Talk to the conversation. Documents require link
+  approval before they can contribute to a lorry’s evidence checklist. Posting uses its own approval. Tamil
+  and Tanglish confirmation words use the same latest-card check as English.
+- The follow-up questions cover arrival quality and the material plan and date. Enabled purchase instructions
+  are scoped to the current step. The order verification tab combines evidence, claims and clearance.
+- Migration 032 links verified bank payments to booked freight or TDS liabilities. Purchase petty expenses
+  appear separately from the supplier payable. Month-end review lists purchase overpayments by Ref.
+- Supplier email queues with the recipient on the owner’s quality approval card. The staging sender and
+  inbox test are configured separately. See [Purchase workflow acceptance guide](docs/PURCHASE-WORKFLOW.md).
+

@@ -8,11 +8,14 @@ use App\Core\Fmt;
 
 final class PurchaseChecklist
 {
-    public static function read(string $day = ''): array
+    public static function read(string $day = '', ?int $onlyDeal = null): array
     {
         $day = $day ?: date('Y-m-d');
-        $deals = DB::all("SELECT p.*, s.name AS party, i.name AS item, pg.received_kg, pg.pending_loads,
+        $deals = DB::all("SELECT p.*, s.name AS party, i.name AS item, pg.received_kg, pg.billed_kg, pg.pending_loads,
+            (SELECT count(*) FROM po_checklist c WHERE c.po_id = p.id AND c.status IN ('pending','issue')) AS terms_pending,
             EXISTS (SELECT 1 FROM purchase_delivery_schedule planned WHERE planned.po_id = p.id) AS has_delivery_schedule,
+            EXISTS (SELECT 1 FROM purchase_delivery_schedule planned WHERE planned.po_id = p.id AND planned.status = 'planned'
+                AND planned.expected_from IS NULL) AS has_undated_plan,
             (SELECT COUNT(*) FROM loads l WHERE l.po_id = p.id AND l.status <> 'rejected'
                 AND COALESCE(l.theni_at, l.created_at)::date = ?::date) AS arrivals_today,
             (SELECT COALESCE(SUM(e.amount), 0) FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
@@ -20,7 +23,8 @@ final class PurchaseChecklist
                 WHERE v.po_id = p.id AND v.status = 'active' AND v.voucher_date = ? AND t.base_type = 'Payment') AS paid_today
             FROM purchase_orders p JOIN ledgers s ON s.id = p.party_ledger_id
             JOIN stock_items i ON i.id = p.item_id JOIN po_progress pg ON pg.po_id = p.id
-            WHERE p.status IN ('draft', 'open', 'complete') ORDER BY p.delivery_to NULLS LAST, p.order_date, p.id", [$day, $day]);
+            WHERE (p.status IN ('draft', 'open', 'complete') OR p.id = ?) AND (?::bigint IS NULL OR p.id = ?)
+            ORDER BY p.delivery_to NULLS LAST, p.order_date, p.id", [$day, $day, $onlyDeal, $onlyDeal, $onlyDeal]);
         $loads = DB::all("SELECT l.id, l.po_id, l.vehicle_no, l.status, l.theni_net_kg, l.theni_at,
             pl.disposition, pl.planned_on, pl.notes AS plan_note, pl.completed_at,
             l.quality_checked_at, qc.id AS quality_check_id,
@@ -28,15 +32,17 @@ final class PurchaseChecklist
             FROM loads l JOIN purchase_orders po ON po.id = l.po_id LEFT JOIN purchase_load_plans pl ON pl.load_id = l.id
             LEFT JOIN load_evidence le ON le.load_id = l.id
             LEFT JOIN LATERAL (SELECT q.id FROM quality_checks q WHERE q.load_id = l.id ORDER BY q.id DESC LIMIT 1) qc ON true
-            WHERE po.status NOT IN ('settled', 'cancelled') AND l.status <> 'rejected'
-            GROUP BY l.id, pl.load_id, qc.id ORDER BY l.load_no, l.id");
+            WHERE po.status <> 'cancelled' AND l.status <> 'rejected' AND (?::bigint IS NULL OR po.id = ?)
+            GROUP BY l.id, pl.load_id, qc.id ORDER BY l.load_no, l.id", [$onlyDeal, $onlyDeal]);
         $claims = DB::all("SELECT e.id, COALESCE(e.po_id, l.po_id) AS po_id, e.kind, e.amount, e.status, e.follow_up_on
-            FROM exceptions e LEFT JOIN loads l ON l.id = e.load_id WHERE e.status IN ('open','deferred') ORDER BY e.id");
+            FROM exceptions e LEFT JOIN loads l ON l.id = e.load_id WHERE e.status IN ('open','deferred')
+            AND (?::bigint IS NULL OR COALESCE(e.po_id, l.po_id) = ?) ORDER BY e.id", [$onlyDeal, $onlyDeal]);
         $loadsByDeal = $claimsByDeal = [];
         foreach ($loads as $load) $loadsByDeal[$load['po_id']][] = $load;
         foreach ($claims as $claim) $claimsByDeal[$claim['po_id'] ?? 0][] = $claim;
 
         $tasks = PurchaseDeliverySchedule::dueTasks($day);
+        if ($onlyDeal !== null) $tasks = array_values(array_filter($tasks, fn($task) => $task['deal_id'] === $onlyDeal));
         $rows = [];
         foreach ($deals as $deal) {
             $id = (int)$deal['id'];
@@ -45,9 +51,14 @@ final class PurchaseChecklist
             $receipt = (float)$deal['received_kg'];
             $remaining = max(0, (float)$deal['qty_kg'] - $receipt);
             $values = Settlement::bookValues($deal);
-            if ($deal['status'] === 'draft') {
+            if ($deal['status'] === 'cancelled') continue;
+            if ($deal['status'] === 'draft' || (int)$deal['terms_pending'] > 0) {
                 $tasks[] = self::task($ref, 'terms', 'Finish and approve the purchase terms.', $href);
-            } elseif (!$deal['has_delivery_schedule'] && $deal['status'] === 'open' && $remaining > 0
+            }
+            if ($deal['status'] !== 'draft' && $deal['has_undated_plan']) {
+                $tasks[] = self::task($ref, 'arrival', 'Confirm the date or arrival of the unscheduled delivery plan.', "$href?tab=delivery", false);
+            }
+            if (!$deal['has_delivery_schedule'] && $deal['status'] === 'open' && $remaining > 0
                 && ($deal['delivery_from'] || $deal['delivery_to'])) {
                 $from = $deal['delivery_from'] ?? $deal['delivery_to'];
                 $to = $deal['delivery_to'] ?? $deal['delivery_from'];
@@ -63,7 +74,7 @@ final class PurchaseChecklist
             if ($values['freight_pending'] > 0) {
                 $tasks[] = self::task($ref, 'freight', 'Claim or waive ' . Fmt::inr($values['freight_pending'], 2) . ' in supplier freight.', $href);
             }
-            if ($values['cash_discount_status'] === 'pending' && $values['cash_discount_expected'] > 0) {
+            if ($balance > 0 && $values['cash_discount_status'] === 'pending' && $values['cash_discount_expected'] > 0) {
                 $tasks[] = self::task($ref, 'discount', 'Review ' . Fmt::inr($values['cash_discount_expected'], 2) . ' in cash cutting before the next immediate payment.', $href);
             }
             foreach ($loadsByDeal[$id] ?? [] as $load) {
@@ -79,6 +90,8 @@ final class PurchaseChecklist
                 }
                 if (!$load['disposition']) {
                     $tasks[] = self::task($ref, 'planning', "Plan storage or production for {$load['vehicle_no']}.", $loadHref);
+                } elseif (!$load['completed_at'] && !$load['planned_on']) {
+                    $tasks[] = self::task($ref, 'planning', "Set the production or storage review date for {$load['vehicle_no']} when it is known.", $loadHref);
                 } elseif (!$load['completed_at'] && $load['planned_on']) {
                     $action = $load['disposition'] === 'production' ? 'Production planned' : 'Review stored material';
                     $tasks[] = self::task($ref, 'planning', "$action on {$load['planned_on']} for {$load['vehicle_no']}.",
@@ -92,8 +105,16 @@ final class PurchaseChecklist
                 $tasks[] = self::task($ref, 'claim', ucfirst($kind) . "$estimate.$when", "/needs-you?claim={$claim['id']}",
                     !$claim['follow_up_on'] || $claim['follow_up_on'] <= $day);
             }
+            $uncovered = round((float)$deal['qty_kg'] - (float)$deal['billed_kg'], 3);
+            if ($uncovered > 0 && $deal['status'] !== 'draft' && (int)$deal['pending_loads'] === 0
+                && !array_filter($tasks, fn($task) => $task['ref_no'] === $ref && $task['kind'] === 'arrival')) {
+                $tasks[] = self::task($ref, 'arrival', number_format($uncovered, 3) . ' kg still awaiting verification. Record the delivery or confirm a revised order quantity.', $href);
+            }
+            $verified = $deal['status'] !== 'draft' && $uncovered <= 0 && (int)$deal['pending_loads'] === 0
+                && !array_filter($tasks, fn($task) => $task['ref_no'] === $ref);
             $rows[] = ['id' => $id, 'ref_no' => $ref, 'party' => $deal['party'], 'item' => $deal['item'],
-                'status' => $deal['status'], 'ordered_kg' => (float)$deal['qty_kg'], 'received_kg' => $receipt,
+                'status' => $deal['status'], 'verification' => $verified ? 'verified' : 'unverified',
+                'ordered_kg' => (float)$deal['qty_kg'], 'received_kg' => $receipt,
                 'pending_loads' => (int)$deal['pending_loads'], 'arrivals_today' => (int)$deal['arrivals_today'],
                 'paid_today' => (float)$deal['paid_today'], 'last_activity_at' => $deal['last_activity_at']] + $values;
         }

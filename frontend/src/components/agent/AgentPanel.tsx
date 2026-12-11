@@ -147,6 +147,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
   const [text, setText] = useState('')
   const [files, setFiles] = useState<Attachment[]>([])
   const [chooseFiles, setChooseFiles] = useState(false)
+  const [chooseLiveEvidence, setChooseLiveEvidence] = useState<VoiceSession | null>(null)
   const [pending, setPending] = useState<Activity[] | null>(null)
   const [phase, setPhase] = useState(0)
   const [approval, setApproval] = useState<'manual' | 'auto'>('manual')
@@ -176,7 +177,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
   }, [pending])
 
   const voiceCards = voice?.cards.length
-  useEffect(() => { scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' }) }, [msgs, pending, voiceCards])
+  const voiceQuestion = voice?.followUp?.card.text
+  useEffect(() => { scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' }) }, [msgs, pending, voiceCards, voiceQuestion])
 
   useEffect(() => { if (!open) voiceRef.current?.stop() }, [open])
   useEffect(() => () => voiceRef.current?.stop(), [])
@@ -265,6 +267,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
     execute: async (token, edits) => {
       setPending(['waiting', 'writing'])
       try {
+        if (await voiceRef.current?.executeCard(token, edits?.decline === true)) return
         const r = await api<any>('/agent/execute', { body: { token, edits: edits ?? {} } })
         if (voiceRef.current?.approvalResult(token, r)) return
         setMsgs((m) => [...m, { role: 'assistant', content: r.text, cards: r.card ? [r.card] : r.load ? [{ type: 'lorry', load: r.load }] : [] }])
@@ -325,6 +328,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
         if (issue) session.stop()
       } else if (correction.fillVoiceReport(spoken)) session.stop()
     }, done: (id, error) => {
+      setChooseLiveEvidence(null)
       if (id) void openConv(id)
       voiceRef.current = null
       setVoice(null)
@@ -459,6 +463,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
                     </div>
                   ))}
                   {voice?.cards.map(({ id, card }) => <AgentCard key={id} card={card} act={act} />)}
+                  {voice?.followUp && !voice.cards.some(({ card }) => card.type === 'confirm' || card.type === 'purchase_question')
+                    && <AgentCard key={voice.followUp.card.text} card={voice.followUp.card} act={act} />}
                   {activity && !listening && <ActivityLoader kind={activity} />}
                 </div>
               )}
@@ -484,6 +490,15 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
                 : <Button size="lg" variant="destructive" onClick={() => voiceRef.current?.stop()} disabled={voice.phase === 'saving'}><Square className="h-4 w-4" />Stop</Button>}
             </div>
             {voice.error && <p role="alert" className="text-sm text-destructive">{voice.error}</p>}
+            {voice.phase === 'live' && (isOwner || ['manager', 'accountant', 'mill', 'store'].includes(me?.role ?? '')) && (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button size="sm" variant="outline" disabled={voice.evidence?.uploading} onClick={() => setChooseLiveEvidence(voiceRef.current)}>
+                  <Plus className="h-4 w-4" />Attach evidence
+                </Button>
+                {voice.evidence?.retry && <Button size="sm" variant="outline" onClick={() => voiceRef.current?.retryEvidence()}>Retry evidence</Button>}
+                {voice.evidence && <p role="status" className="text-sm text-muted-foreground">{voice.evidence.message}</p>}
+              </div>
+            )}
             {voice.confirmation && <p className="text-sm">Say <strong>“Yes”</strong> or <strong>“{voice.confirmation}”</strong> to confirm, or <strong>“No”</strong> to decline.</p>}
             {voice.confirmationMessage && <p role="status" className="text-sm">{voice.confirmationMessage}</p>}
             {correction && <Button size="sm" variant="outline" onClick={reportLiveProblem}>Report a problem</Button>}
@@ -530,6 +545,9 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
       </div>
       {chooseFiles && <DocumentUploadDialog title="Attach files" accept={`${DOCUMENT_FILES},${AUDIO_FILES}`} multiple submitLabel="Attach files"
         onClose={() => setChooseFiles(false)} onSubmit={(attachments) => { setFiles((current) => [...current, ...attachments]) }} />}
+      {chooseLiveEvidence && <DocumentUploadDialog title="Attach evidence in Live Talk" accept={DOCUMENT_FILES} multiple submitLabel="Upload evidence"
+        allowedCategories={['general', 'rc', 'store_only']}
+        onClose={() => setChooseLiveEvidence(null)} onSubmit={(attachments) => chooseLiveEvidence.attachEvidence(attachments)} />}
     </aside>
   )
 }

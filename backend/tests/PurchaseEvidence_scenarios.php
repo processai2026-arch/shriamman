@@ -4,6 +4,7 @@ declare(strict_types=1);
 // Run only on a disposable database with the application migrations applied.
 require __DIR__ . '/../src/bootstrap.php';
 
+use App\Ai\Agent;
 use App\Ai\Documents;
 use App\Core\Auth;
 use App\Core\DB;
@@ -80,12 +81,12 @@ try {
     $party = Books::ledgerId($seller, 'Sundry Creditors');
     $item = DB::insert('stock_items', ['name' => "Synthetic FAQ Urad $token", 'kind' => 'raw', 'commodity' => 'Urad', 'grade' => 'FAQ',
         'unit_id' => DB::value("SELECT id FROM units WHERE symbol = 'Bag'")]);
-    $make = function (bool $freight = false, bool $tracked = true) use ($seller, $party, $item): array {
+    $make = function (bool $freight = false, bool $tracked = true, ?string $actual = null, ?string $default = null) use ($seller, $party, $item): array {
         $po = (int)Purchase::create(['party_ledger_id' => $party, 'item_id' => $item, 'qty_kg' => 100000,
-            'rate_input' => 90, 'order_date' => '2026-11-01', 'delivery_place' => $freight ? 'spot' : 'theni'])['id'];
+            'rate_input' => 90, 'order_date' => '2026-11-01', 'delivery_place' => $default ?? ($freight ? 'spot' : 'theni')])['id'];
         Purchase::setChecklist($po, null, null);
         do { $plate = 'ZZ99QE' . random_int(1000, 9999); } while (DB::value('SELECT 1 FROM vehicles WHERE regn_no = ?', [$plate]));
-        $load = Loads::create($po, ['vehicle_no' => $plate]);
+        $load = Loads::create($po, ['vehicle_no' => $plate, 'arrival_delivery_place' => $actual], $actual === null ? 'screen' : 'agent');
         $id = (int)$load['id'];
         if ($tracked) LoadEvidence::change($id, ['action' => 'start']);
         $truck = ['vehicle_no' => $plate];
@@ -138,6 +139,72 @@ try {
         refuses(fn() => Loads::post($id), 409, 'already posted');
     });
 
+    scenario('Freight follows the physical lorry’s confirmed terms in both directions', function () use ($make, $add, $quality, $party) {
+        foreach (['spot' => 'theni', 'theni' => 'spot'] as $default => $actual) {
+            [$id, $docs, $po] = $make(true, true, $actual, $default);
+            $legacy = Loads::create($po, ['vehicle_no' => 'ZZ99ZZ9999']);
+            verify($legacy['arrival_delivery_place'] === null && $legacy['delivery_place'] === $default, 'A legacy lorry lost the order default.');
+            $add($id, $docs);
+            $quality($id);
+            verify(Loads::crossCheck($id)['status'] === 'posted', 'Complete freight evidence did not post.');
+            $booking = DB::one("SELECT voucher_id, paid_by FROM freight_bookings WHERE load_id = ? AND status = 'active'", [$id]);
+            $payer = $actual === 'theni' ? 'mill_for_supplier' : 'mill_cost';
+            verify($booking['paid_by'] === $payer && Purchase::get($po)['delivery_place'] === $default, 'The freight booking used the wrong lorry terms.');
+            $debit = $actual === 'theni' ? $party : Books::ledgerId('Lorry Freight Inward', 'Direct Expenses');
+            verify((float)DB::value('SELECT amount FROM voucher_entries WHERE voucher_id = ? AND ledger_id = ?', [$booking['voucher_id'], $debit]) === 5000.0,
+                'Freight did not debit the supplier or the mill according to the confirmed terms.');
+            refuses(fn() => Loads::recordArrival(['po_id' => $po, 'vehicle_no' => $docs['proforma']['vehicle_no'],
+                'proforma_no' => $docs['proforma']['proforma_no'], 'theni_net_kg' => 20000, 'arrival_delivery_place' => $default]), 409, 'closed');
+            Loads::crossCheck($id);
+            verify((int)DB::value('SELECT count(*) FROM freight_bookings WHERE load_id = ?', [$id]) === 1, 'A posted retry duplicated freight.');
+        }
+    });
+
+    scenario('Printed freight weight in tonnes, quintals or kg matches its own measurement basis', function () use ($make, $add, $quality) {
+        $weights = [[20, 'tonne', 'origin_net'], [310, 'qtl', 'receiving_gross'], [10000, 'kg', 'origin_tare']];
+        foreach ($weights as [$weight, $unit, $basis]) {
+            [$id, $docs] = $make(true);
+            $docs['theni_weighbridge'] += ['gross' => 31000, 'tare' => 11000];
+            $docs['mill_voucher'] += ['reported_weight' => $weight, 'weight_unit' => $unit, 'weight_basis' => $basis];
+            $add($id, $docs);
+            $reviewed = $quality($id);
+            verify(itemStatus($reviewed, 'mill_voucher') === 'verified' && $reviewed['can_post'], "Matched $basis freight weight did not verify.");
+        }
+    });
+
+    scenario('A different voucher origin net weight flags both the weighbridge and LR differences', function () use ($make, $add, $quality) {
+        [$id, $docs] = $make(true);
+        $docs['mill_voucher'] += ['reported_weight' => 198, 'weight_unit' => 'qtl', 'weight_basis' => 'origin_net'];
+        $add($id, $docs);
+        $quality($id);
+        $result = Loads::crossCheck($id);
+        $voucher = array_column($result['evidence']['items'], null, 'kind')['mill_voucher'];
+        verify($voucher['status'] === 'mismatch' && str_contains(implode(' ', $voucher['issues']), 'origin net weighbridge')
+            && str_contains(implode(' ', $voucher['issues']), 'LR weight') && $result['can_approve'], 'The reported freight weight mismatch escaped owner review.');
+        noPosting($id);
+    });
+
+    scenario('An unclear freight weight must be reviewed and a voucher without a printed weight remains valid', function () use ($make, $add, $quality) {
+        [$id, $docs] = $make(true);
+        $voucher = $docs['mill_voucher'];
+        unset($docs['mill_voucher']);
+        $add($id, $docs);
+        foreach ([['reported_weight' => 20000, 'weight_unit' => 'unknown', 'weight_basis' => 'origin_net'],
+            ['reported_weight' => 20, 'weight_unit' => 'tonne', 'weight_basis' => 'unknown']] as $uncertain) {
+            $document = document($id, 'mill_voucher', $voucher + $uncertain);
+            $result = $quality($id);
+            verify(itemStatus($result, 'mill_voucher') === 'review' && !$result['can_post'] && !$result['can_approve'],
+                'An unclear unit or basis passed verification.');
+        }
+        $review = ['action' => 'review', 'kind' => 'mill_voucher', 'document_id' => $document];
+        refuses(fn() => LoadEvidence::change($id, $review + ['fields' => $voucher]), 422, 'no printed weight');
+        $verified = LoadEvidence::change($id, $review + ['fields' => $voucher + ['reported_weight' => 200, 'weight_unit' => 'qtl', 'weight_basis' => 'origin_net']]);
+        verify(itemStatus($verified, 'mill_voucher') === 'verified', 'A corrected human reading did not resolve the uncertainty.');
+        $falseRead = document($id, 'mill_voucher', $voucher + ['reported_weight' => 'unknown']);
+        $verified = LoadEvidence::change($id, array_replace($review, ['document_id' => $falseRead, 'fields' => $voucher + ['weight_basis' => 'not_printed']]));
+        verify(itemStatus($verified, 'mill_voucher') === 'verified' && $verified['can_post'], 'A human-confirmed voucher with no printed weight was blocked.');
+    });
+
     scenario('Proforma assignment enrolls an active arrival and keeps an older posted lorry intact', function () use ($make, $add) {
         [$id, $docs, $po] = $make(false, false);
         $doc = document($id, 'proforma', $docs['proforma']);
@@ -151,6 +218,20 @@ try {
         verify(Loads::crossCheck($legacy)['status'] === 'posted', 'The Bill of Supply workflow regressed.');
         verify(Loads::get($legacy)['evidence'] === null, 'The legacy posting was enrolled after the fact.');
         refuses(fn() => LoadEvidence::change($legacy, ['action' => 'start']), 409, 'closed');
+    });
+
+    scenario('Approving Live Talk evidence leaves a fully checked lorry ready for separate posting', function () use ($make, $add, $quality) {
+        [$id, $docs] = $make();
+        $add($id, array_diff_key($docs, ['tax_invoice' => true]));
+        $quality($id);
+        $cid = DB::insert('ai_conversations', ['user_id' => Auth::id(), 'title' => 'Synthetic Live evidence', 'approval_mode' => 'auto']);
+        $invoice = document($id, 'tax_invoice', $docs['tax_invoice']);
+        DB::update('documents', $invoice, ['load_id' => null, 'match_status' => 'unmatched', 'live_conversation_id' => $cid]);
+        DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'user', 'attachments' => DB::arr([$invoice])]);
+        [, $card] = Agent::runTool('draft_attach_lorry_documents', ['load_id' => $id, 'document_ids' => [$invoice]], $cid, 'voice');
+        Agent::execute($card['token']);
+        verify(Loads::get($id)['can_post'], 'Linked evidence did not make the lorry ready to post.');
+        noPosting($id);
     });
 
     scenario('Repeated voice confirmation resumes the same draft', function () use ($make) {
