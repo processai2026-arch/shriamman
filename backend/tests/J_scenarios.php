@@ -104,8 +104,12 @@ try {
     DB::insert('ai_providers', ['key' => 'j_voice_scenario', 'kind' => 'gemini', 'label' => 'Invented Gemini connection']);
     DB::exec("UPDATE ai_routes SET model_ids = '{}' WHERE task = 'voice_live'");
     DB::exec('UPDATE wallet SET balance_inr = 1000, reserved_inr = 0, low_alert_inr = 200, usd_to_inr = 100, margin_pct = 0 WHERE id = 1');
-    GeminiLive::setTransport(function (string $method, string $url, array $headers, ?array $payload) use (&$requests, $key, $model, $token): array {
+    $rejectDurable = false;
+    GeminiLive::setTransport(function (string $method, string $url, array $headers, ?array $payload) use (&$requests, $key, $model, $token, &$rejectDurable): array {
         verify(in_array('x-goog-api-key: ' . $key, $headers, true), 'Google request lacks the API key header');
+        if ($rejectDurable && isset($payload['bidiGenerateContentSetup']['contextWindowCompression'])) {
+            throw new HttpError('Google could not answer. Check the Gemini key and Live voice model in AI settings, then try again.', 502);
+        }
         verify(!str_contains($url . json_encode($payload), $key), 'API key escaped the header');
         $requests[] = [$method, $url, $payload];
         if ($method === 'POST') {
@@ -162,9 +166,12 @@ try {
         }
         verify(count($tools) === count(Agent::liveTools()), 'Tool declarations were added or omitted');
         $mask = explode(',', $body['fieldMask']);
-        verify($mask === ['model', 'generationConfig.responseModalities', 'inputAudioTranscription', 'outputAudioTranscription', 'systemInstruction', 'tools'], 'Session constraints are not all locked');
+        verify($mask === ['model', 'generationConfig.responseModalities', 'inputAudioTranscription', 'outputAudioTranscription', 'systemInstruction', 'tools',
+            'contextWindowCompression', 'sessionResumption'], 'Session constraints are not all locked');
+        verify(isset($setup['contextWindowCompression']['slidingWindow']) && is_object($setup['sessionResumption']), 'The session cannot outlast 15 minutes or resume');
         verify($response === ['token' => $token, 'model' => "models/$model", 'conversation_id' => (int)$cid,
-            'ws_url' => GeminiLive::WS_URL, 'workflow_card' => null], 'Unexpected token response fields');
+            'ws_url' => GeminiLive::WS_URL, 'workflow_card' => null, 'approval_words' => App\Ai\Meta::glossary()['approval'],
+            'meta_version' => App\Ai\Meta::version(), 'durable' => true], 'Unexpected token response fields');
         verify(!str_contains(json_encode($response), $key), 'API key leaked to the browser');
         verify(DB::value('SELECT channel FROM ai_conversations WHERE id = ?', [$cid]) === 'voice', 'Existing chat was not marked as voice');
         verify((bool)DB::value("SELECT 1 FROM audit_log WHERE action = 'live_start' AND entity = 'ai_conversation' AND entity_id = ?", [$cid]), 'Session start was not audited');
@@ -311,13 +318,17 @@ try {
         $question = $initial['card'];
         verify($question['field'] === 'pan' && $question['workflow'] === 'Supplier draft', 'Expected the supplier PAN question.');
         $count = (int)DB::value('SELECT count(*) FROM ledgers');
-        $input = $session + ['id' => 'spoken-skip', 'name' => 'purchase_skip', 'user_words' => 'Please skip the PAN.',
-            'question_step' => $question['step_id']];
+        // The model hears "skip the PAN" and sends the skip; the ERP checks the user said it.
+        $input = $session + ['id' => 'spoken-skip', 'name' => 'draft_vendor', 'args' => ['skip' => ['pan']], 'user_words' => 'Please skip the PAN.'];
         $next = LiveVoice::tool($input);
-        verify($next['card']['field'] === 'phone' && $next['card']['skipped'] === ['PAN'] && $next['result']['record_saved'] === false,
-            'The spoken skip did not update the current ERP draft.');
+        verify($next['card']['field'] === 'phone' && $next['card']['skipped'] === ['PAN'] && $next['result']['record_saved'] === false
+            && $next['result']['erp_state']['question']['field'] === 'phone' && $next['result']['erp_state']['skipped'] === ['PAN'],
+            'The spoken skip did not update the current ERP draft and its state.');
         verify($next == LiveVoice::tool($input), 'Retrying the same spoken answer changed the draft.');
-        refused(fn() => LiveVoice::tool(array_replace($input, ['id' => 'stale-skip', 'user_words' => 'Skip'])), 409, 'current question');
+        $unsaid = LiveVoice::tool($session + ['id' => 'unsaid-skip', 'name' => 'draft_vendor', 'args' => ['skip' => ['phone']], 'user_words' => 'Let me check the number.']);
+        verify($unsaid['card']['field'] === 'phone', 'A skip the user never said was applied.');
+        refused(fn() => LiveVoice::tool($session + ['id' => 'stale-skip', 'name' => 'purchase_answer', 'user_words' => 'PAN: skip',
+            'question_step' => $question['step_id']]), 409, 'current question');
         [, $opened] = startVoice(['conversation_id' => $session['conversation_id']]);
         verify($opened['workflow_card']['step_id'] === $next['card']['step_id']
             && (int)DB::value('SELECT count(*) FROM ledgers') === $count, 'The next question was lost or the supplier was saved early.');
@@ -333,29 +344,32 @@ try {
             'user_words' => 'Skip PAN.']);
         $ask = $start['card'];
         verify($ask['field'] === 'phone' && !isset($ask['phone_review']), 'Expected an empty phone question.');
-        $send = fn($id, $words, $step) => LiveVoice::tool($session + ['id' => $id, 'name' => 'purchase_phone',
+        // The model sends the dictated number; the card's answers and the user's yes or no come back as purchase_answer.
+        $model = fn($id, $args, $words) => LiveVoice::tool($session + ['id' => $id, 'name' => 'draft_vendor', 'args' => $args, 'user_words' => $words]);
+        $answer = fn($id, $words, $step) => LiveVoice::tool($session + ['id' => $id, 'name' => 'purchase_answer',
             'user_words' => $words, 'question_step' => $step]);
-        refused(fn() => $send('phone-no-number', 'Yes', $ask['step_id']), 422, 'one complete phone number');
-        refused(fn() => $send('phone-ambiguous', '6000000000 or 6111111111', $ask['step_id']), 422, 'one complete phone number');
+        $invented = $model('phone-not-said', ['phone' => '6000000009'], 'Yes');
+        verify($invented['card']['field'] === 'phone' && !isset($invented['card']['phone_review']) && $invented['result']['not_heard'] === ['Phone'],
+            'A phone number the user never said was staged.');
         $number = 'The supplier phone number is +91 (60000) 00001.';
-        $staged = $send('phone-dictated', $number, $ask['step_id']);
+        $staged = $model('phone-dictated', ['phone' => '+916000000001'], $number);
         $first = $staged['card'];
         verify($first['phone_review'] === '+916000000001' && $staged['result']['phone_confirmation_pending']
             && !str_contains(json_encode($staged['result']), '+916000000001')
             && !isset(App\Ai\PurchaseConversation::state($cid)['draft_vendor']['fields']['phone']),
             'The ERP did not stage a private phone candidate on the review card.');
-        refused(fn() => $send('phone-stale-yes', 'Yes', $ask['step_id']), 409, 'current question');
-        $retry = $send('phone-declined', 'No', $first['step_id'])['card'];
+        refused(fn() => $answer('phone-stale-yes', 'Phone: Use this number', $ask['step_id']), 409, 'current question');
+        $retry = $answer('phone-declined', 'Phone: Enter a different number', $first['step_id'])['card'];
         verify($retry['field'] === 'phone' && !isset($retry['phone_review']) && !in_array('Phone', $retry['skipped'], true),
             'Rejecting the candidate skipped the next phone question.');
         $spoken = 'six zero zero zero zero zero zero zero zero two';
-        $corrected = $send('phone-replacement', $spoken, $retry['step_id'])['card'];
+        $corrected = $model('phone-replacement', ['phone' => '6000000002'], $spoken)['card'];
         verify($corrected['phone_review'] === '6000000002', 'The corrected spoken digits were not shown.');
-        $accepted = $send('phone-confirmed', 'Yes, correct.', $corrected['step_id']);
+        $accepted = $model('phone-confirmed', ['phone' => '6111111111'], "$spoken\nYes, correct.");
         verify($accepted['result']['draft_field_confirmed'] === 'Phone' && $accepted['card']['field'] === 'email'
             && App\Ai\PurchaseConversation::state($cid)['draft_vendor']['fields']['phone'] === '6000000002',
             'Yes did not use the number actually shown or advance to Email.');
-        verify($accepted == $send('phone-confirmed', 'Yes, correct.', $corrected['step_id'])
+        verify($accepted == $model('phone-confirmed', ['phone' => '6111111111'], "$spoken\nYes, correct.")
             && !DB::value('SELECT id FROM ledgers WHERE party_name = ?', [$name]), 'Retrying phone confirmation created a supplier.');
         LiveVoice::end($session + ['transcript' => [
             ['role' => 'user', 'text' => $number], ['role' => 'tool', 'id' => 'phone-dictated'],
@@ -437,7 +451,9 @@ try {
         $saved = $confirm('arrival');
         $load = (int)$saved['card']['load']['id'];
         verify($saved['follow_up']['load_id'] === $load && $saved['follow_up']['card']['field'] === 'Quality', 'Quality question was not tied to the saved arrival');
-        refused(fn() => $call('too-early', 'draft_purchase_plan', ['load_id' => $load, 'disposition' => 'storage']), 409, 'quality dispute');
+        $early = $call('too-early', 'draft_purchase_plan', ['load_id' => $load, 'disposition' => 'storage']);
+        verify($early['card']['field'] === 'Quality' && str_contains($early['card']['text'], 'quality first') && $early['voice_confirmation'] === null
+            && $early['card']['step_id'] === $saved['follow_up']['card']['step_id'], 'Planning before the quality review did not ask for the review first');
         $quality = $call('quality', 'purchase_answer', [], 'Quality: No dispute');
         verify($quality['voice_confirmation'] === 'confirm quality review', 'No quality approval');
         verify(!DB::value('SELECT quality_checked_at FROM loads WHERE id = ?', [$load]), 'Quality was recorded before confirmation');
@@ -453,17 +469,43 @@ try {
         verify(bookCounts() === $books, 'Arrival follow-up posted into the books');
     });
 
-    $scenario('Live purchase reads enabled rules for the active step before proposing an action', function () use ($selectModel) {
+    $scenario('Live purchase carries the enabled rules of the active step with its first reply', function () use ($selectModel) {
         $selectModel();
         [$session] = startVoice();
         App\Ai\PurchaseRules::save(['stage' => 'order', 'category' => 'question', 'instruction' => 'Ask whether the broker confirmed the rate.']);
         App\Ai\PurchaseRules::save(['stage' => 'payment', 'category' => 'task', 'instruction' => 'Check the fixture challan.']);
+        $rules = [['category' => 'question', 'instruction' => 'Ask whether the broker confirmed the rate.']];
         $step = LiveVoice::tool($session + ['id' => 'rule-review', 'name' => 'draft_purchase_order', 'args' => ['start_new' => 'yes']]);
-        verify($step['card'] === null && $step['result']['rules'] === [
-            ['category' => 'question', 'instruction' => 'Ask whether the broker confirmed the rate.'],
-        ], 'The live purchase missed or mixed the rules for the current step.');
-        $next = LiveVoice::tool($session + ['id' => 'after-rule-review', 'name' => 'draft_purchase_order', 'args' => ['start_new' => 'yes']]);
-        verify($next['card']['type'] === 'purchase_question', 'The draft could not resume after reading the rules.');
+        verify($step['card']['type'] === 'purchase_question' && $step['result']['rules'] === $rules
+            && $step['result']['erp_state']['rules']['apply'] === $rules, 'The live purchase missed or mixed the rules for the current step.');
+        $next = LiveVoice::tool($session + ['id' => 'after-rule-review', 'name' => 'draft_purchase_order', 'args' => ['party' => 'Nobody Fixture']]);
+        verify($next['card']['type'] === 'purchase_question' && !isset($next['result']['rules']), 'Rules were repeated within the same step.');
+        Auth::actAs('accountant');
+        try {
+            [$staff] = startVoice();
+            $accounts = LiveVoice::tool($staff + ['id' => 'staff-rules', 'name' => 'draft_purchase_order', 'args' => ['start_new' => 'yes']]);
+            verify(($accounts['result']['rules'] ?? null) === $rules, 'Staff using the agent did not get the owner’s rules.');
+        } finally { Auth::actAs('owner'); }
+    });
+
+    $scenario('Live Talk outlasts the 15-minute limit, resumes a dropped connection and falls back to a plain session', function () use ($selectModel, &$requests, &$rejectDurable) {
+        $selectModel();
+        [$session, $started] = startVoice();
+        verify($started['approval_words'] === App\Ai\Meta::glossary()['approval'], 'Approval words did not come from the glossary.');
+        $resumed = LiveVoice::start($session + ['resume_handle' => 'invented-resume-handle']);
+        [, , $body] = end($requests);
+        verify($resumed['resumed'] === true && $resumed['conversation_id'] === $session['conversation_id']
+            && $body['bidiGenerateContentSetup']['sessionResumption'] === ['handle' => 'invented-resume-handle'], 'Resumption did not reuse the session and handle.');
+        verify((int)DB::value('SELECT count(*) FROM ai_live_sessions WHERE id = ?', [$session['session_id']]) === 1, 'Resumption created another session.');
+        LiveVoice::end($session + ['transcript' => []]);
+        refused(fn() => LiveVoice::start($session + ['resume_handle' => 'invented-resume-handle']), 410, 'ended');
+        $rejectDurable = true;
+        try {
+            [, $plain] = startVoice();
+            [, , $body] = end($requests);
+            verify($plain['token'] && !isset($plain['durable']) && !isset($body['bidiGenerateContentSetup']['contextWindowCompression']),
+                'Live voice did not fall back to a plain session.');
+        } finally { $rejectDurable = false; }
     });
 
     $scenario('4. Both transcript sides and tool calls are saved and each usage report is charged once', function () use ($selectModel) {

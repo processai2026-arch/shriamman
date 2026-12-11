@@ -133,18 +133,21 @@ try {
         check((float)DB::value('SELECT balance FROM ledger_balances WHERE ledger_id = ?', [$supplier['id']]) === 0.0, 'Expected a newly created supplier with zero balance.');
         $cid = chat();
         $command = "Please create a new purchase order for $alias";
+        // The model (here the built-in one) reads the request and starts the draft; the ERP resolves the supplier master.
         $result = Agent::message($cid, $command);
         $card = $result['workflow_card'];
-        check($card['field'] === 'commodity' && $result['model'] === null
-            && array_column($card['draft_lines'], 1, 0)['Supplier'] === $supplier['name'], 'Chat did not find the supplier master and advance to commodity.');
+        check($card['field'] === 'commodity' && array_column($card['draft_lines'], 1, 0)['Supplier'] === $supplier['name'],
+            'Chat did not find the supplier master and advance to commodity.');
         [$found] = Agent::runTool('find_records', ['kind' => 'suppliers', 'query' => strtolower($alias)], $cid);
         check(array_column($found['records'], 'id') === [(int)$supplier['id']], 'Directory did not find the supplier independent of its transactions.');
         $voice = live(chat());
-        $talk = liveTool($voice, 'new-order', 'purchase_intent', [], $command);
+        $talk = liveTool($voice, 'new-order', 'draft_purchase_order', ['party' => $alias, 'start_new' => 'yes'], $command);
         check($talk['card']['field'] === 'commodity' && $talk['result']['supplier']['id'] === (int)$supplier['id']
-            && $talk['result']['record_saved'] === false, 'The explicit Talk request did not resolve the supplier to a draft.');
-        $fallback = liveTool(live(chat()), 'read-by-mistake', 'read_data', ['dataset' => 'party_balances'], "Create new purchase orde for $alias");
-        check($fallback['workflow'] && $fallback['card']['field'] === 'commodity', 'Talk followed the balance tool on an explicit new-order request.');
+            && $talk['result']['record_saved'] === false && $talk['result']['erp_state']['question']['field'] === 'commodity',
+            'The explicit Talk request did not resolve the supplier to a draft.');
+        // A wrong read is answered truthfully: the state shows no draft was started, so the model cannot claim one.
+        $read = liveTool(live(chat()), 'read-by-mistake', 'read_data', ['dataset' => 'party_balances'], "Create new purchase orde for $alias");
+        check(!$read['workflow'] && $read['result']['erp_state']['workflow'] === null, 'A read was reported as a purchase draft.');
         check(books() === $before && !DB::value('SELECT id FROM purchase_orders WHERE party_ledger_id = ?', [$supplier['id']]), 'Starting a draft created a purchase or touched the books.');
         Ledgers::create(['name' => "Other Place - $alias", 'group' => 'Sundry Creditors']);
         $ambiguous = Agent::message(chat(), "Create a PO for $alias")['workflow_card'];

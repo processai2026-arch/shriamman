@@ -36,6 +36,9 @@ final class ScriptedProvider implements Provider
         $tools = array_column($req['tools'] ?? [], 'name');
         $call = fn(string $name, array $args) => ['text' => '', 'tool_calls' => in_array($name, $tools, true) ? [['id' => 's' . bin2hex(random_bytes(3)), 'name' => $name, 'args' => $args]] : [], 'usage' => $usage];
 
+        // The built-in model understands the common purchase commands, as a real model would, and answers with tool calls.
+        if ($command = self::purchaseCommand($text, self::erpState($req))) return $call(...$command);
+
         if (preg_match('/\b(ton|tons|mt|qtl|quintal|kg)\b.*\b(rate|₹|rs|\d{2,3}(\.\d+)?)\b/u', $t) && preg_match('/\b(\d+(\.\d+)?)\s*(ton|mt|qtl|quintal|kg)/u', $t)) {
             return $call('draft_purchase_order', ['text' => $text]);
         }
@@ -52,6 +55,58 @@ final class ScriptedProvider implements Provider
                 . "If it keeps happening, check Settings → AI assistant → Test.", 'tool_calls' => [], 'usage' => $usage];
         }
         return ['text' => "I'm running in test mode without an AI key, so I understand a few things: a new purchase (\"120 ton FAQ urad 90.50 from …\"), a lorry arrival (\"TN30BS3659 arrived\"), stock, open deals, what needs you today, and party balances. Add a Gemini or Groq key in Settings → AI models for full answers.", 'tool_calls' => [], 'usage' => $usage];
+    }
+
+    private static function erpState(array $req): array
+    {
+        $text = implode("\n", array_map(fn($s) => $s['text'] ?? '', $req['system'] ?? []));
+        return preg_match('/^ERP state: (\{.*\})$/m', $text, $m) ? (json_decode($m[1], true) ?: []) : [];
+    }
+
+    /** @return array{0: string, 1: array}|null */
+    private static function purchaseCommand(string $text, array $state): ?array
+    {
+        $text = trim($text);
+        $qty = '([\d,]+(?:\.\d+)?)\s*(kg|kgs|tonnes?|tons?|mt|quintals?|qtl|bags?|box(?:es)?)\b';
+        if (preg_match('/^(?:please\s+)?(?:find|look up|search for)\s+(?:the\s+)?(supplier|vendor|broker|customer)\s+(.+?)[.!?]?$/iuD', $text, $m)) {
+            $kind = match (mb_strtolower($m[1])) { 'supplier', 'vendor' => 'suppliers', 'broker' => 'brokers', default => 'customers' };
+            return ['find_records', ['kind' => $kind, 'query' => $m[2]]];
+        }
+        if (preg_match('/^(?:please\s+)?(?:add|create)\s+(?:a\s+)?(?:new\s+)?(?:supplier|vendor)(?:\s+(.+?))?[.!?]?$/iuD', $text, $m)) {
+            $name = $m[1] ?? ($state['captured']['Supplier'] ?? null);
+            return ['draft_vendor', array_filter(['name' => $name, 'start_new' => 'yes'])];
+        }
+        if (preg_match('/^(?:(?:please|can you|could you|i want (?:you )?to|i would like to)\s+)*(?:create|start|draft|make|raise|place)\s+(?:me\s+)?(?:(?:a|an|the)\s+)?(?:new\s+)?'
+            . '(?:purchase\s+ord(?:er?)?|p\.?\s*o\.?)(?![\p{L}\p{N}])(?:\s+(?:for|from|with|to)\s+(.+?))?[.!?]?$/iuD', $text, $m)) {
+            $args = ['start_new' => 'yes'];
+            if (isset($m[1])) {
+                [$supplier, $terms] = array_pad(preg_split('/\s*(?:,\s*(?=(?:\d|rate\b|price\b|item\b|commodity\b))|\s+(?:with|for)\s+(?=\d))/iu', $m[1], 2), 2, '');
+                $supplier = trim($supplier, " \t\n\r.?!\"'“”‘’");
+                if (preg_match('/^' . $qty . '/iu', $supplier)) $args['text'] = $m[1];
+                elseif ($supplier !== '' && mb_strlen($supplier) <= 120) $args += ['party' => $supplier] + ($terms !== '' ? ['text' => $terms] : []);
+            }
+            return ['draft_purchase_order', $args];
+        }
+        if (preg_match('/^(?:(?:i am|i[’\x27]m|we are)\s+)?(?:(new|another)\s+)?(?:receiving|received)\s+' . $qty . '\s+(?:of\s+)?([^,;.!?]+)[.!?]?$/iu', $text, $m)
+            && !preg_match('/\b(from|ref|truck|lorry|proforma|with|on|and|for)\b/i', $m[4])) {
+            $kg = \App\Ai\Drafts::quantityKg(['qty_input' => str_replace(',', '', $m[2]), 'qty_unit' => \App\Ai\Drafts::unit($m[3])]);
+            if ($kg !== null) return ['draft_lorry_arrival', ['commodity' => trim($m[4]), 'theni_net_kg' => $kg] + (empty($m[1]) ? [] : ['start_new' => 'yes'])];
+        }
+        if (preg_match('/^alter\s+(?:the\s+)?(?:ref\s*#?\s*(\d+)\s+)?(qty|quantity|price|rate)\s+(?:to\s+)?(.+)$/iu', $text, $m)) {
+            $args = [];
+            if (in_array(mb_strtolower($m[2]), ['qty', 'quantity'], true) && preg_match('/' . $qty . '/iu', $m[3], $q)) {
+                $args = ['qty_input' => (float)str_replace(',', '', $q[1]), 'qty_unit' => \App\Ai\Drafts::unit($q[2])];
+            } elseif (preg_match('/^\s*(?:₹|rs\.?\s*)?([\d,]+(?:\.\d+)?)/iu', $m[3], $r)) {
+                $args = ['rate_input' => (float)str_replace(',', '', $r[1])];
+                if (preg_match('/(?:per\s+|\/\s*)(kg|qtl|quintals?|mt|tonnes?)\b/i', $m[3], $u)) $args['rate_unit'] = \App\Ai\Drafts::unit($u[1], true);
+            }
+            if (!$args) return null;
+            $ref = $m[1] ? (int)$m[1] : null;
+            if (!$ref && ($state['workflow']['tool'] ?? null) === 'draft_purchase_order') return ['draft_purchase_order', $args];
+            $ref ??= $state['last_saved']['ref_no'] ?? null;
+            return ['draft_purchase_revision', $args + ($ref ? ['ref_no' => $ref] : [])];
+        }
+        return null;
     }
 
     private static function party(string $text): ?string

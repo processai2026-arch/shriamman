@@ -3,7 +3,9 @@ import { uploadDocument, type Attachment } from '@/components/DocumentUploadDial
 import type { Card } from './Cards'
 
 const FIFTEEN_MINUTES = 15 * 60 * 1000
+const SIXTY_MINUTES = 60 * 60 * 1000
 const TWO_MINUTES = 2 * 60 * 1000
+const MAX_RECONNECTS = 3
 type Line = { role: 'user' | 'assistant'; text: string }
 type ToolCall = { id: string; name: string; args?: Record<string, unknown> }
 type Entry = Line | ({ role: 'tool' } & ToolCall)
@@ -12,6 +14,8 @@ type LiveMessage = {
   usageMetadata?: Record<string, unknown>
   toolCall?: { functionCalls: ToolCall[] }
   toolCallCancellation?: { ids: string[] }
+  sessionResumptionUpdate?: { newHandle?: string; resumable?: boolean }
+  goAway?: { timeLeft?: string }
   serverContent?: {
     interrupted?: boolean
     turnComplete?: boolean
@@ -20,11 +24,17 @@ type LiveMessage = {
     modelTurn?: { parts: { inlineData?: { mimeType: string; data: string } }[] }
   }
 }
-type Session = { token: string; model: string; conversation_id: number; ws_url: string; workflow_card?: Card | null }
+type Session = {
+  token: string; model: string; conversation_id: number; ws_url: string; workflow_card?: Card | null
+  approval_words?: { yes: string[]; no: string[] }; durable?: boolean; resumed?: boolean
+}
 type VoiceProposal = { id: string; phrase: string; token: string }
 type ToolReply = { result: Record<string, unknown>; card?: Card; voice_confirmation: string | null; sequence: number; workflow: boolean }
 type ArrivalFollowUp = { load_id: number; stage: 'evidence' | 'planning'; card: Card }
-type ApprovalResult = { text: string; destination?: string | null; card?: Card | null; declined?: boolean; resume_purchase?: boolean; follow_up?: ArrivalFollowUp }
+type ApprovalResult = {
+  text: string; destination?: string | null; card?: Card | null; declined?: boolean; resume_purchase?: boolean; follow_up?: ArrivalFollowUp
+  erp_state?: Record<string, unknown>
+}
 type EvidenceReply = {
   documents: { id: number; parent_id: number | null; type: string; status: string; load_id: number | null; match_status: string | null }[]
   arrival_load_id: number | null
@@ -49,38 +59,15 @@ export type VoiceState = {
   evidence?: { uploading: boolean; retry: boolean; message: string }
 }
 
+// Approval words come from the server's glossary (English, Tamil, Tanglish) when the session starts.
+let approvalLists: { yes: string[]; no: string[] } = { yes: ['yes'], no: ['no'] }
+
+/** "yes" or "no" for an approval word, otherwise the normalised words. Only an approval is decided here; the model reads everything else. */
 function approvalWords(text: string) {
   const words = text.trim().replace(/[.!?,]+$/, '').trim().toLowerCase().replace(/\s+/g, ' ')
-  if (['ஆம்', 'ஆமாம்', 'ஆமா', 'aam', 'aama', 'aamaa', 'aamam', 'aamaam'].includes(words)) return 'yes'
-  if (['இல்லை', 'இல்ல', 'வேண்டாம்', 'வேணாம்', 'illai', 'illa', 'vendam', 'vendaam', 'venam', 'venaam'].includes(words)) return 'no'
+  if (approvalLists.yes.includes(words)) return 'yes'
+  if (approvalLists.no.includes(words)) return 'no'
   return words
-}
-
-function isSpokenSkip(text: string, card?: Card) {
-  if (card?.type !== 'purchase_question' || !card.workflow) return false
-  const words = approvalWords(text)
-  if (card.skip && ['skip', 'omit', 'none', 'no', 'leave blank'].includes(words)) return true
-  if (/^(?:please )?(?:skip|omit) (?:all )?(?:the )?optional(?: fields| details)?$/.test(words)) {
-    return card.workflow === 'Supplier draft' || card.workflow === 'Purchase order draft'
-  }
-  const label = 'pan(?: card| number| no)?|பான்(?: எண்)?|(?:phone|mobile)(?: number)?|e-?mail(?: address)?|(?:postal )?address|state(?: name)?|opening balance|broker|notes?|(?:spot )?location|credit days|advance(?: terms)?|cash cutting|cash discount|cd'
-  return new RegExp(`^(?:(?:please )?(?:skip|omit|leave out) (?:the )?(?:${label})(?: please| for now)?|(?:${label}) (?:skip(?: pannunga)?|omit|none|vendam|vendaam|venam|illa|illai|வேண்டாம்|இல்லை))$`, 'u').test(words)
-}
-
-function isNewPurchase(text: string) {
-  return /^(?:(?:please|can you|could you|i want (?:you )?to|i would like to)\s+)*(?:create|start|draft|make|raise|place)\s+(?:me\s+)?(?:(?:a|an|the)\s+)?(?:new\s+)?(?:purchase\s+ord(?:er?)?|p\.?\s*o\.?)(?:\s+(?:for|from|with|to)\s+.+?)?[.!?]?$/i.test(text.trim())
-}
-
-function isSupplierPhoneReply(text: string, card?: Card) {
-  if (card?.type !== 'purchase_question' || card.field !== 'phone') return false
-  const words = approvalWords(text.replace(/,/g, ' '))
-  if (['yes', 'yes please', 'yes correct', 'correct', 'yes use it', 'use this number', 'yes put it', 'yes put it in'].includes(words)) return true
-  if (card.phone_review && ['no', 'no wrong', 'incorrect', 'wrong number', 'enter a different number'].includes(words)) return true
-  const number = words.replace(/^(?:(?:the|their|supplier(?:[’']s)?)\s+)*(?:(?:phone|mobile|contact)(?:\s+(?:number|no\.?))?\s*(?:is\s+|:\s*)?|(?:போன்|தொலைபேசி)\s*(?:எண்\s*)?)/u, '')
-    .replace(/^(?:\+\s*|plus\s+)/, '')
-  const pieces = number.split(/[\s().-]+/u).filter(Boolean)
-  const digit = /^(?:[0-9௦-௯]+|zero|oh|one|two|three|four|five|six|seven|eight|nine|பூஜ்யம்|பூஜ்ஜியம்|ஒன்று|இரண்டு|மூன்று|நான்கு|ஐந்து|ஆறு|ஏழு|எட்டு|ஒன்பது)$/u
-  return pieces.length > 0 && pieces.every((piece) => digit.test(piece))
 }
 
 function encode(pcm: ArrayBuffer) {
@@ -143,6 +130,10 @@ export class VoiceSession {
   private workflowCardId?: string
   private evidenceUploads: EvidenceUpload[] = []
   private meter = 0
+  private durable = false
+  private handle?: string
+  private reconnects = 0
+  private resuming = false
 
   constructor(private readonly events: {
     state: (state: VoiceState) => void
@@ -169,6 +160,8 @@ export class VoiceSession {
       } })
       const session = await this.opening
       this.conversationId = session.conversation_id
+      this.durable = !!session.durable
+      if (session.approval_words) approvalLists = session.approval_words
       if (this.stopping) return
       this.update({ conversationId: this.conversationId, workflowCard: session.workflow_card ?? undefined })
       await context.audioWorklet.addModule(`${import.meta.env.BASE_URL}live-voice-audio.js`)
@@ -193,20 +186,7 @@ export class VoiceSession {
         }
         this.send({ realtimeInput: { audio: { mimeType: 'audio/pcm;rate=16000', data: encode(data.pcm) } } })
       }
-      const url = new URL(session.ws_url)
-      url.searchParams.set('access_token', session.token)
-      const socket = this.socket = new WebSocket(url)
-      socket.binaryType = 'arraybuffer'
-      socket.onopen = () => this.send({ setup: { model: session.model } })
-      socket.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
-        try { this.receive(JSON.parse(typeof data === 'string' ? data : new TextDecoder().decode(data))) }
-        catch { this.stop('The Live voice connection sent an unreadable reply. Tap Talk to reconnect.') }
-      }
-      socket.onerror = () => this.stop('Could not reach Google for Live voice. Check the connection and try again.')
-      socket.onclose = () => {
-        if (!this.stopping) this.stop('The Live voice connection ended. Tap Talk to reconnect.')
-        else void this.finish()
-      }
+      this.connect(session)
     } catch (e) {
       if (this.stopping) return
       let message = 'Live voice could not start. Check your microphone and try again.'
@@ -215,6 +195,53 @@ export class VoiceSession {
       else if (!this.context && e instanceof Error) message = e.message
       this.stop(message)
     }
+  }
+
+  private connect(session: Session) {
+    const url = new URL(session.ws_url)
+    url.searchParams.set('access_token', session.token)
+    const socket = this.socket = new WebSocket(url)
+    socket.binaryType = 'arraybuffer'
+    socket.onopen = () => this.send({ setup: { model: session.model } })
+    socket.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
+      try { this.receive(JSON.parse(typeof data === 'string' ? data : new TextDecoder().decode(data))) }
+      catch { this.stop('The Live voice connection sent an unreadable reply. Tap Talk to reconnect.') }
+    }
+    socket.onerror = () => {
+      if (!this.resume()) this.stop('Could not reach Google for Live voice. Check the connection and try again.')
+    }
+    socket.onclose = () => {
+      if (this.stopping) void this.finish()
+      else if (!this.resume()) this.stop('The Live voice connection ended. Tap Talk to reconnect.')
+    }
+  }
+
+  /** Reconnect a dropped call with Google's resumption handle: same conversation, draft and history. */
+  private resume() {
+    if (this.stopping || this.purpose !== 'talk' || !this.handle || this.reconnects >= MAX_RECONNECTS) return false
+    if (this.resuming) return true
+    this.resuming = true
+    this.reconnects++
+    const old = this.socket
+    if (old) {
+      old.onopen = old.onmessage = old.onclose = old.onerror = null
+      try { old.close() } catch { /* already closed */ }
+    }
+    this.update({ phase: 'connecting' })
+    window.clearTimeout(this.connectTimeout)
+    this.connectTimeout = window.setTimeout(() => this.stop('Live voice could not reconnect. Tap Talk to start again.'), 30_000)
+    this.track(api<Session>('/agent/live/session', { body: { session_id: this.id, conversation_id: this.conversationId, resume_handle: this.handle } })
+      .then((session) => {
+        this.resuming = false
+        if (this.stopping) return
+        this.update({ workflowCard: session.workflow_card ?? this.state.workflowCard })
+        this.connect(session)
+      })
+      .catch((e) => {
+        this.resuming = false
+        this.stop(e instanceof ApiError ? e.message : 'Live voice could not reconnect. Tap Talk to start again.')
+      }))
+    return true
   }
 
   stop(message?: string, leaving = false) {
@@ -294,7 +321,7 @@ export class VoiceSession {
           upload.id = undefined // Retry the reading via the deduplicated upload.
           return true
         })
-        if (!this.stopping) this.send({ realtimeInput: { text: `ERP evidence status. ${JSON.stringify(result)}` } })
+        if (!this.stopping) this.erpUpdate(`Evidence status: ${JSON.stringify(result)}`)
       } catch (e) {
         status = e instanceof ApiError && e.status < 500 ? e.message : 'Could not attach the uploaded files. Retry to register them.'
       }
@@ -347,7 +374,7 @@ export class VoiceSession {
 
   private tick = () => {
     const now = Date.now()
-    const limit = this.purpose === 'correction' ? TWO_MINUTES : FIFTEEN_MINUTES
+    const limit = this.purpose === 'correction' ? TWO_MINUTES : this.durable ? SIXTY_MINUTES : FIFTEEN_MINUTES
     if (now - this.started >= limit || (this.hiddenAt && now - this.hiddenAt >= TWO_MINUTES)) this.stop()
     else this.update({ seconds: Math.floor((now - this.started) / 1000) })
   }
@@ -364,26 +391,36 @@ export class VoiceSession {
     if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(message))
   }
 
+  /** ERP news for the model, marked so it is never taken as the user's words or approval. */
+  private erpUpdate(text: string) {
+    if (!this.stopping) this.send({ realtimeInput: { text: `[ERP update] ${text}` } })
+  }
+
+  /** The user's last few lines: a value said one turn earlier still counts as said. */
+  private recentWords() {
+    return this.transcript.filter((entry): entry is Line => entry.role === 'user').slice(-3).map((line) => line.text.trim()).join('\n').slice(-4000)
+  }
+
   answer(text: string, step?: string) {
     if (this.state.phase !== 'live') return
     if (!/^[a-z_ ]+:\s/i.test(text)) {
       this.send({ realtimeInput: { text } })
       return
     }
-    if (!this.state.answering) this.track(this.answerQuestion(text, 'purchase_answer', step))
+    if (!this.state.answering) this.track(this.answerQuestion(text, step))
   }
 
-  private async answerQuestion(text: string, name: 'purchase_answer' | 'purchase_skip' | 'purchase_intent' | 'purchase_phone', step?: string, spoken = false) {
+  private async answerQuestion(text: string, step?: string, spoken = false) {
     const id = `answer-${crypto.randomUUID()}`
+    const name = 'purchase_answer'
     if (!spoken) this.transcript.push({ role: 'user', text })
     this.transcript.push({ role: 'tool', id, name })
     this.update({ answering: true, workflowError: undefined })
     try {
       const response = await post<ToolReply>('tool', this.body({ id, name, user_words: text, question_step: step }))
       this.showTool(id, response)
-      if (!this.stopping) this.send({ realtimeInput: { text: `ERP result for the user’s answer. ${response.result.phone_confirmation_pending
-        ? 'Ask the user to confirm the number displayed on the card. Wait for the ERP confirmation before asking for another field.'
-        : 'Read the next question or review. A draft update does not save a record.'} ${JSON.stringify(response.result)}` } })
+      this.erpUpdate(`The user answered ${spoken ? 'aloud' : 'on screen'}: "${text}". ${response.result.phone_confirmation_pending
+        ? 'Ask the user to check the number shown on the card and say yes or no.' : 'A draft update does not save a record.'} ${JSON.stringify(response.result)}`)
     } catch (e) {
       const message = e instanceof ApiError && e.status < 500 ? e.message : 'Could not save that answer. Try again.'
       this.update({ workflowError: message })
@@ -445,6 +482,9 @@ export class VoiceSession {
     }
     if (content?.turnComplete || content?.interrupted) delete this.lastLine.assistant
     for (const id of message.toolCallCancellation?.ids ?? []) this.cancelled.add(id)
+    const update = message.sessionResumptionUpdate
+    if (update?.resumable && update.newHandle) this.handle = update.newHandle
+    // Google closes the connection soon after goAway; the close handler resumes with the latest handle.
     if (message.toolCall && !this.stopping && this.purpose === 'talk') this.track(this.tools(message.toolCall.functionCalls))
     if (message.usageMetadata) {
       const id = String(++this.report)
@@ -456,7 +496,7 @@ export class VoiceSession {
     }
   }
 
-  private lastLine: Partial<Record<Line['role'], Line & { proposal?: VoiceProposal; question?: Card; handledInErp?: boolean }>> = {}
+  private lastLine: Partial<Record<Line['role'], Line & { proposal?: VoiceProposal; question?: Card }>> = {}
   private lastUserTurn?: NonNullable<typeof this.lastLine.user>
 
   private completeUserTurn() {
@@ -474,13 +514,12 @@ export class VoiceSession {
     }
     if (line === this.lastUserTurn) return
     this.lastUserTurn = line
-    if (this.purpose === 'talk' && !this.state.answering && !this.confirming) {
-      const phone = isSupplierPhoneReply(line.text, line.question)
-      const skip = isSpokenSkip(line.text, line.question)
-      if (phone || skip || isNewPurchase(line.text)) {
-        line.handledInErp = true
-        this.track(this.answerQuestion(line.text, phone ? 'purchase_phone' : skip ? 'purchase_skip' : 'purchase_intent',
-          phone || skip ? line.question?.step_id : undefined, true))
+    // A yes or no to a phone number shown for confirmation is an answer to that card, like an approval word.
+    const card = this.state.workflowCard
+    if (this.purpose === 'talk' && card?.phone_review && !this.state.answering && !this.confirming) {
+      const said = approvalWords(line.text)
+      if (said === 'yes' || said === 'no') {
+        this.track(this.answerQuestion(`Phone: ${said === 'yes' ? 'Use this number' : 'Enter a different number'}`, card.step_id, true))
         return
       }
     }
@@ -519,7 +558,8 @@ export class VoiceSession {
     const replies = await Promise.all(calls.map(async ({ id, name, args }) => {
       if (this.calls.has(id) || this.cancelled.has(id)) return null
       this.calls.add(id)
-      if (saving) return { id, name, response: { status: 'The app is handling the user’s reply.' } }
+      if (saving) return { id, name, response: { status: 'confirmation_in_progress',
+        note: 'The ERP is saving the user’s spoken reply to the approval on screen. An [ERP update] with the result follows. Do not repeat or confirm it yourself.' } }
       this.transcript.push({ role: 'tool', id, name, args })
       delete this.lastLine.assistant
       let response: Record<string, unknown>
@@ -528,13 +568,11 @@ export class VoiceSession {
         if (['draft_vendor', 'draft_purchase_order', 'read_data', 'find_records'].includes(name) && (!userLine || userLine !== this.lastUserTurn)) {
           await new Promise<void>((resolve) => window.setTimeout(resolve, 300))
         }
-        const replyLine = userLine ?? this.lastLine.user ?? this.lastUserTurn
-        if (this.confirming || replyLine?.handledInErp || (replyLine &&
-          (isSupplierPhoneReply(replyLine.text, replyLine.question) || isSpokenSkip(replyLine.text, replyLine.question) || isNewPurchase(replyLine.text)))) {
-          return { id, name, response: { status: 'The ERP is handling the answer. Wait for the updated draft and next question.' } }
+        if (this.confirming) {
+          return { id, name, response: { status: 'confirmation_in_progress',
+            note: 'The ERP is saving the user’s reply to the approval on screen. An [ERP update] with the result follows.' } }
         }
-        const words = (userLine ?? this.lastLine.user ?? this.lastUserTurn)?.text ?? ''
-        const reply = await post<ToolReply>('tool', this.body({ id, name, args: args ?? {}, user_words: words.slice(0, 4000) }))
+        const reply = await post<ToolReply>('tool', this.body({ id, name, args: args ?? {}, user_words: this.recentWords() }))
         this.showTool(id, reply)
         response = reply.result
       } catch (e) {
@@ -585,11 +623,9 @@ export class VoiceSession {
     this.update({ cards, workflowCard, confirmation: this.proposal?.phrase ?? undefined, confirmationMessage: undefined,
       followUp: result.follow_up, workflowError: undefined, receipt: { text: result.text, destination: result.destination } })
     if (!result.declined) this.events.savedRecord?.(result.destination)
-    if (!this.stopping) {
-      const followUp = result.resume_purchase ? ' Continue the pending purchase by calling draft_purchase_order with no new terms.' : ''
-      const question = result.follow_up ? ` Next ERP question for load ${result.follow_up.load_id}: ${result.follow_up.card.text}` : ''
-      this.send({ realtimeInput: { text: `ERP confirmation result: ${result.text}${followUp}${question}` } })
-    }
+    const followUp = result.resume_purchase ? ' Continue the pending purchase by calling draft_purchase_order with no new terms.' : ''
+    const question = result.follow_up ? ` Next ERP question for lorry ${result.follow_up.load_id}: ${result.follow_up.card.text}` : ''
+    this.erpUpdate(`Confirmation result: ${result.text}${followUp}${question} ${JSON.stringify({ erp_state: result.erp_state ?? null })}`)
   }
 
   private async bill(id: string, usageMetadata: Record<string, unknown>) {

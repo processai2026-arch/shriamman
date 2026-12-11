@@ -1,0 +1,1430 @@
+{
+  "about": "Kynetropo Agent workflows and actions. One entry per agent tool. Tool schemas, questions, formats, approval phrases and roles are generated from this file. Run backend/scripts/meta_check.php after editing.",
+  "workflows": {
+    "draft_vendor": {
+      "kind": "conversation",
+      "label": "Supplier draft",
+      "action": "create_vendor",
+      "stage": "order",
+      "approval_phrase": "confirm vendor",
+      "roles": [
+        "manager",
+        "accountant"
+      ],
+      "description": "Create a new supplier (Sundry Creditor ledger). Use it only when the user asks to add a supplier, or when a purchase needs a supplier that is not in the master. Send each value the user gives as soon as they give it; the ERP asks the next question.",
+      "fields": {
+        "name": {
+          "type": "string",
+          "label": "Supplier name",
+          "description": "Business name exactly as the user said it, without the town.",
+          "ask": "What is the supplier’s business name?",
+          "max": 120
+        },
+        "place": {
+          "type": "string",
+          "label": "Town",
+          "description": "Town or place for the ledger name, for example Chennai.",
+          "ask": "What town or place goes on the supplier ledger?",
+          "max": 120
+        },
+        "gst_status": {
+          "type": "string",
+          "label": "GST registration",
+          "enum": [
+            "registered",
+            "unregistered"
+          ],
+          "description": "Whether the supplier is registered for GST.",
+          "ask": "Is this supplier registered for GST?",
+          "synonyms": {
+            "registered": [
+              "gst registered",
+              "has gst",
+              "gst irukku"
+            ],
+            "unregistered": [
+              "not registered",
+              "no gst",
+              "gst illa"
+            ]
+          }
+        },
+        "gstin": {
+          "type": "string",
+          "label": "GSTIN",
+          "private": true,
+          "when": {
+            "gst_status": "registered"
+          },
+          "pattern": "^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$",
+          "format": "15 characters: 2 digits, 5 letters, 4 digits, letter, digit or letter, Z, digit or letter. Example 33ABCDE1234F1Z5. Join spoken letters and digits without spaces.",
+          "ask": "Enter the supplier’s 15-character GSTIN.",
+          "synonyms": [
+            "gst number",
+            "gstin number",
+            "ஜிஎஸ்டி"
+          ],
+          "code": true
+        },
+        "pan": {
+          "type": "string",
+          "label": "PAN",
+          "optional": true,
+          "private": true,
+          "pattern": "^[A-Z]{5}[0-9]{4}[A-Z]$",
+          "format": "10 characters: 5 letters, 4 digits, 1 letter. Example ABCDE1234F. Join spoken letters and digits without spaces.",
+          "ask": "What is the supplier’s PAN?",
+          "synonyms": [
+            "pan card",
+            "pan number",
+            "pan no",
+            "பான்",
+            "பான் எண்"
+          ],
+          "code": true
+        },
+        "phone": {
+          "type": "string",
+          "label": "Phone",
+          "optional": true,
+          "private": true,
+          "pattern": "^\\+?[0-9 ()-]{7,20}$",
+          "format": "Phone number with at least 7 digits, for example 9876543210.",
+          "ask": "What is the supplier’s phone number?",
+          "synonyms": [
+            "mobile",
+            "mobile number",
+            "phone number",
+            "cell"
+          ]
+        },
+        "email": {
+          "type": "string",
+          "label": "Email",
+          "optional": true,
+          "private": true,
+          "format": "Email address, for example accounts@supplier.in.",
+          "ask": "What is the supplier’s email address?",
+          "synonyms": [
+            "e-mail",
+            "email address",
+            "mail id"
+          ],
+          "pattern": "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+        },
+        "address": {
+          "type": "string",
+          "label": "Postal address",
+          "optional": true,
+          "private": true,
+          "description": "Street address for the ledger.",
+          "ask": "What is the supplier’s postal address?",
+          "synonyms": [
+            "postal address",
+            "address",
+            "mugavari"
+          ]
+        },
+        "state_name": {
+          "type": "string",
+          "label": "State",
+          "optional": true,
+          "private": true,
+          "description": "Indian state name, for example Tamil Nadu.",
+          "ask": "What state goes on the supplier ledger?",
+          "synonyms": [
+            "state name"
+          ]
+        },
+        "opening_balance": {
+          "type": "number",
+          "label": "Opening balance",
+          "optional": true,
+          "min": 0,
+          "description": "Opening balance in rupees, without the sign. Use opening_side for Dr or Cr.",
+          "ask": "What opening balance should the ledger carry? Include Dr or Cr, or say skip.",
+          "synonyms": [
+            "opening"
+          ]
+        },
+        "opening_side": {
+          "type": "string",
+          "label": "Opening side",
+          "enum": [
+            "dr",
+            "cr"
+          ],
+          "description": "Dr when the supplier owes the mill, Cr when the mill owes the supplier.",
+          "ask": "Is the opening balance Dr or Cr?"
+        }
+      }
+    },
+    "draft_purchase_order": {
+      "kind": "conversation",
+      "label": "Purchase order draft",
+      "action": "create_purchase_order",
+      "stage": "order",
+      "approval_phrase": "confirm purchase order",
+      "roles": [
+        "manager",
+        "accountant"
+      ],
+      "description": "Collect a new purchase deal (purchase order), or change the quantity or price on its unsaved draft. Call it on the first turn with the supplier name the user gave; it checks the supplier master. Send only the terms the user stated; the ERP asks for each missing term in order.",
+      "fields": {
+        "party": {
+          "type": "string",
+          "label": "Supplier",
+          "description": "Supplier ledger or party name as the user said it.",
+          "ask": "Which supplier ledger is this purchase for?",
+          "synonyms": [
+            "supplier",
+            "vendor",
+            "party"
+          ]
+        },
+        "commodity": {
+          "type": "string",
+          "label": "Commodity",
+          "description": "Raw item the user is buying, for example FAQ urad. Use the user’s words; the ERP matches the stock item.",
+          "ask": "Which raw stock item and grade are you buying?"
+        },
+        "grade": {
+          "type": "string",
+          "label": "Grade",
+          "description": "Grade such as FAQ, SQ or Nadu, when said separately from the commodity."
+        },
+        "qty_input": {
+          "type": "number",
+          "label": "Quantity",
+          "description": "Quantity number as spoken, with qty_unit. 120 tonnes is qty_input 120 and qty_unit ton.",
+          "ask": "What quantity are you buying? Include the unit."
+        },
+        "qty_unit": {
+          "type": "string",
+          "label": "Quantity unit",
+          "enum": [
+            "kg",
+            "ton",
+            "qtl",
+            "bag",
+            "box"
+          ],
+          "description": "Unit of qty_input."
+        },
+        "qty_kg": {
+          "type": "number",
+          "label": "Quantity (kg)",
+          "description": "Use only when the user gives the quantity in kilograms. Otherwise send qty_input and qty_unit."
+        },
+        "rate_input": {
+          "type": "number",
+          "label": "Rate",
+          "description": "Price number as spoken, with rate_unit. ₹90.50 per kg is rate_input 90.5 and rate_unit kg.",
+          "ask": "What is the price and unit? Use per kg, per quintal or per tonne."
+        },
+        "rate_unit": {
+          "type": "string",
+          "label": "Rate unit",
+          "enum": [
+            "kg",
+            "qtl",
+            "mt"
+          ],
+          "description": "Unit the price is per: kg, qtl (quintal, 100 kg) or mt (tonne).",
+          "ask": "Is that price per kg, per quintal or per tonne?"
+        },
+        "delivery_place": {
+          "type": "string",
+          "label": "Delivery place",
+          "enum": [
+            "theni",
+            "spot"
+          ],
+          "description": "theni: Theni delivery, the supplier pays lorry freight. spot: spot or camp pickup, the mill pays freight.",
+          "ask": "Is this Theni delivery (supplier pays freight) or spot (we pay freight)?"
+        },
+        "spot_location": {
+          "type": "string",
+          "label": "Spot location",
+          "optional": true,
+          "when": {
+            "delivery_place": "spot"
+          },
+          "description": "Pickup place for a spot purchase.",
+          "ask": "What is the spot pickup location?",
+          "synonyms": [
+            "spot",
+            "location",
+            "pickup place"
+          ]
+        },
+        "delivery_mode": {
+          "type": "string",
+          "label": "Delivery mode",
+          "enum": [
+            "break_bulk",
+            "container",
+            "direct_godown"
+          ],
+          "description": "How the goods arrive, only if the user says it."
+        },
+        "eta": {
+          "type": "string",
+          "label": "ETA",
+          "enum": [
+            "window",
+            "unknown",
+            "multiple_lorries"
+          ],
+          "description": "window with delivery_from and delivery_to; unknown or multiple_lorries only when the user says so.",
+          "ask": "What date or date window should we expect? You can say “unknown” or “multiple lorries” if there is no single ETA."
+        },
+        "delivery_from": {
+          "type": "string",
+          "label": "Delivery from",
+          "format": "Date YYYY-MM-DD. Use today’s date to resolve words like tomorrow."
+        },
+        "delivery_to": {
+          "type": "string",
+          "label": "Delivery to",
+          "format": "Date YYYY-MM-DD, on or after delivery_from."
+        },
+        "delivery_plans": {
+          "type": "delivery_plans",
+          "label": "Planned lorries",
+          "description": "Every planned lorry the user stated, as the complete list."
+        },
+        "payment_terms": {
+          "type": "string",
+          "label": "Payment terms",
+          "enum": [
+            "advance",
+            "against_lr",
+            "cad",
+            "credit"
+          ],
+          "description": "advance, against_lr (against lorry receipt), cad (cash against documents) or credit.",
+          "ask": "What are the payment terms?"
+        },
+        "credit_days": {
+          "type": "integer",
+          "label": "Credit days",
+          "optional": true,
+          "when": {
+            "payment_terms": "credit"
+          },
+          "min": 0,
+          "max": 36500,
+          "description": "Whole number of credit days.",
+          "ask": "How many credit days?"
+        },
+        "advance_terms": {
+          "type": "string",
+          "label": "Advance terms",
+          "optional": true,
+          "description": "Advance amount or timing as the user said it.",
+          "ask": "What advance amount or timing was agreed? Say “skip” if there are no further details.",
+          "synonyms": [
+            "advance"
+          ]
+        },
+        "cd_percent": {
+          "type": "number",
+          "label": "Cash cutting",
+          "optional": true,
+          "min": 0,
+          "max": 10,
+          "description": "Cash cutting percent taken on confirmed immediate payments. 0 when the user says no cash cutting. Never applies to credit.",
+          "ask": "Does the supplier agree to {default_cd_percent}% cash cutting for immediate payment? Say no for none or give the agreed rate.",
+          "synonyms": [
+            "cash cutting",
+            "cash discount",
+            "cd"
+          ]
+        },
+        "broker": {
+          "type": "string",
+          "label": "Broker",
+          "optional": true,
+          "description": "Broker ledger name, if any.",
+          "ask": "Who is the broker, if any?"
+        },
+        "note": {
+          "type": "string",
+          "label": "Note",
+          "optional": true,
+          "description": "Any other agreed terms.",
+          "ask": "Any other terms to include in the deal note?",
+          "synonyms": [
+            "notes"
+          ]
+        },
+        "order_date": {
+          "type": "string",
+          "label": "Deal date",
+          "format": "Date YYYY-MM-DD. Leave out for today."
+        },
+        "text": {
+          "type": "string",
+          "label": "Spoken terms",
+          "internal": true,
+          "description": "The user’s sentence with the deal terms, when it contains several terms at once."
+        }
+      }
+    },
+    "draft_purchase_revision": {
+      "kind": "conversation",
+      "label": "Purchase revision",
+      "action": "revise_purchase_order",
+      "stage": "order",
+      "approval_phrase": "confirm purchase change",
+      "roles": [
+        "manager",
+        "accountant"
+      ],
+      "description": "Change the quantity or price on an existing saved purchase order, with its Ref and the user’s reason.",
+      "fields": {
+        "ref_no": {
+          "type": "integer",
+          "label": "Purchase Ref",
+          "description": "Ref number of the saved purchase order.",
+          "ask": "Which purchase Ref are you changing?"
+        },
+        "qty_input": {
+          "type": "number",
+          "label": "Quantity",
+          "description": "New quantity number, with qty_unit."
+        },
+        "qty_unit": {
+          "type": "string",
+          "label": "Quantity unit",
+          "enum": [
+            "kg",
+            "ton",
+            "qtl",
+            "bag",
+            "box"
+          ],
+          "description": "Unit of qty_input."
+        },
+        "qty_kg": {
+          "type": "number",
+          "label": "Quantity (kg)",
+          "description": "Use only when the new quantity is given in kilograms."
+        },
+        "rate_input": {
+          "type": "number",
+          "label": "Rate",
+          "description": "New price number, with rate_unit."
+        },
+        "rate_unit": {
+          "type": "string",
+          "label": "Rate unit",
+          "enum": [
+            "kg",
+            "qtl",
+            "mt"
+          ],
+          "description": "Unit the new price is per."
+        },
+        "reason": {
+          "type": "string",
+          "label": "Reason",
+          "description": "Why the order is changing, for example renegotiated with the supplier.",
+          "ask": "What is the reason for this revision?"
+        }
+      }
+    },
+    "draft_lorry_arrival": {
+      "kind": "conversation",
+      "label": "Lorry arrival draft",
+      "action": "record_lorry_arrival",
+      "stage": "arrival",
+      "approval_phrase": "confirm arrival",
+      "roles": [
+        "manager",
+        "accountant",
+        "mill",
+        "store"
+      ],
+      "description": "Record goods arriving against an existing purchase order. Start with the commodity and actual net weight the user reports, even without a supplier or Ref; the ERP finds the eligible order and asks what it needs. Never use it to create an order.",
+      "fields": {
+        "commodity": {
+          "type": "string",
+          "label": "Commodity",
+          "description": "Item received, for example FAQ urad.",
+          "ask": "Which raw stock item and grade are you receiving, or what is the purchase Ref?"
+        },
+        "grade": {
+          "type": "string",
+          "label": "Grade",
+          "description": "Grade, when said separately."
+        },
+        "vendor": {
+          "type": "string",
+          "label": "Supplier",
+          "description": "Supplier the user names, if any.",
+          "ask": "Which supplier delivered this lorry?"
+        },
+        "ref_no": {
+          "type": "integer",
+          "label": "Purchase Ref",
+          "description": "Purchase order Ref, if the user gives one."
+        },
+        "theni_net_kg": {
+          "type": "number",
+          "label": "Actual net weight",
+          "description": "Weight actually received, converted to kg. 30 tonnes is 30000.",
+          "ask": "What actual net weight was received at Theni?"
+        },
+        "vehicle_no": {
+          "type": "string",
+          "label": "Lorry registration",
+          "pattern": "^[A-Z]{2}[0-9]{1,2}[A-Z]{0,3}[0-9]{1,4}$",
+          "format": "Indian registration, for example TN30BS3659. Join spoken letters and digits without spaces.",
+          "ask": "What is the lorry registration?",
+          "code": true
+        },
+        "proforma_no": {
+          "type": "string",
+          "label": "Proforma invoice",
+          "description": "Proforma invoice number from the driver’s copy.",
+          "ask": "What is the proforma invoice number?"
+        },
+        "delivery_place": {
+          "type": "string",
+          "label": "Delivery place",
+          "enum": [
+            "theni",
+            "spot"
+          ],
+          "description": "Terms the user states for this physical lorry. Ask even if the order has default terms.",
+          "ask": "Confirm Theni delivery (supplier pays freight) or spot delivery (mill pays freight) for this lorry."
+        },
+        "delivery_plan_no": {
+          "type": "integer",
+          "label": "Planned lorry",
+          "description": "Planned lorry number, or 0 if the user says this arrival is unscheduled.",
+          "ask": "Which planned lorry is this arrival for?"
+        },
+        "evidence": {
+          "type": "string",
+          "label": "Evidence",
+          "enum": [
+            "await"
+          ],
+          "description": "await only when the user asks to save the lorry now and give the documents later."
+        }
+      }
+    },
+    "purchase_step": {
+      "kind": "utility",
+      "label": "Purchase rules",
+      "description": "Read the owner’s rules for a purchase step. The ERP state already lists the rules for the current step, so call this only for a different step.",
+      "required": [
+        "stage"
+      ],
+      "fields": {
+        "stage": {
+          "type": "string",
+          "label": "Step",
+          "enum": [
+            "order",
+            "arrival",
+            "evidence",
+            "payment",
+            "planning",
+            "reporting"
+          ],
+          "description": "Purchase step."
+        }
+      }
+    },
+    "draft_purchase_payment": {
+      "kind": "action",
+      "label": "Supplier payment",
+      "action": "record_purchase_payment",
+      "executor": "purchase_assistant",
+      "stage": "payment",
+      "approval_phrase": "confirm payment",
+      "roles": [
+        "manager",
+        "accountant"
+      ],
+      "description": "Find the open purchase for a supplier payment already made (by vendor or Ref and amount) and prepare it for confirmation. Ask whether it is an advance or the final payment. Record only a payment the user says was made; the ERP never transfers money.",
+      "fields": {
+        "vendor": {
+          "type": "string",
+          "label": "Supplier",
+          "description": "Supplier the payment went to."
+        },
+        "ref_no": {
+          "type": "integer",
+          "label": "Purchase Ref",
+          "description": "Purchase order Ref, if known."
+        },
+        "amount": {
+          "type": "number",
+          "label": "Amount",
+          "min": 0,
+          "description": "Amount paid in rupees."
+        },
+        "bank_ledger_id": {
+          "type": "integer",
+          "label": "Paid from",
+          "description": "Bank or cash ledger id the payment came from, from the ERP’s choices."
+        },
+        "voucher_date": {
+          "type": "string",
+          "label": "Payment date",
+          "format": "Date YYYY-MM-DD."
+        },
+        "document_id": {
+          "type": "integer",
+          "label": "Payment voucher document",
+          "description": "Uploaded payment voucher document id, if any."
+        },
+        "payment_reference": {
+          "type": "string",
+          "label": "Reference",
+          "description": "Cheque, UTR or voucher reference."
+        },
+        "payment_kind": {
+          "type": "string",
+          "label": "Payment kind",
+          "enum": [
+            "advance",
+            "final"
+          ],
+          "description": "advance before settlement, final to settle the purchase."
+        },
+        "override_reason": {
+          "type": "string",
+          "label": "Reason for extra payment",
+          "description": "Why the payment exceeds the approved balance or goes to a different deal."
+        },
+        "cash_discount_decision": {
+          "type": "string",
+          "label": "Cash cutting",
+          "enum": [
+            "apply",
+            "skip",
+            "stop"
+          ],
+          "description": "apply the cash cutting to this immediate payment, skip it for this payment only, or stop asking on this deal. Never infer it from another answer."
+        },
+        "cash_discount_basis": {
+          "type": "number",
+          "label": "Cash cutting basis",
+          "min": 0,
+          "description": "Amount the cash cutting is calculated on, if the user gives it."
+        }
+      }
+    },
+    "draft_purchase_plan": {
+      "kind": "action",
+      "label": "Material plan",
+      "action": "save_purchase_plan",
+      "executor": "purchase_assistant",
+      "stage": "planning",
+      "approval_phrase": "confirm material plan",
+      "roles": [
+        "manager",
+        "accountant",
+        "mill",
+        "store"
+      ],
+      "description": "Propose the material plan for a received lorry: production or storage, and when to move it or review it. A plan never moves stock.",
+      "required": [
+        "load_id",
+        "disposition"
+      ],
+      "fields": {
+        "load_id": {
+          "type": "integer",
+          "label": "Lorry",
+          "description": "Lorry id from the ERP state or a tool result."
+        },
+        "disposition": {
+          "type": "string",
+          "label": "Material plan",
+          "enum": [
+            "production",
+            "storage"
+          ],
+          "description": "production or storage.",
+          "ask": "Will this material go into production or stay in inventory?"
+        },
+        "planned_on": {
+          "type": "string",
+          "label": "Plan date",
+          "format": "Date YYYY-MM-DD, or unknown when the user has not decided.",
+          "ask": "When should this load go into production?",
+          "ask_storage": "When should we review this load in storage?"
+        },
+        "notes": {
+          "type": "string",
+          "label": "Notes",
+          "description": "Anything else the user said about the plan."
+        }
+      }
+    },
+    "draft_arrival_quality": {
+      "kind": "action",
+      "label": "Arrival quality",
+      "action": "review_arrival_quality",
+      "executor": "purchase_assistant",
+      "stage": "evidence",
+      "approval_phrase": "confirm quality review",
+      "roles": [
+        "manager",
+        "accountant"
+      ],
+      "description": "Record that a received lorry had no quality dispute, or raise a quality claim with its type, what happened and an estimated amount. A claim does not book a deduction.",
+      "required": [
+        "load_id",
+        "outcome"
+      ],
+      "fields": {
+        "load_id": {
+          "type": "integer",
+          "label": "Lorry",
+          "description": "Lorry id from the ERP state or a tool result."
+        },
+        "outcome": {
+          "type": "string",
+          "label": "Quality",
+          "enum": [
+            "no_dispute",
+            "claim"
+          ],
+          "description": "no_dispute or claim.",
+          "ask": "Was there a quality dispute with this lorry? If there was, describe it."
+        },
+        "reason": {
+          "type": "string",
+          "label": "Dispute type",
+          "enum": [
+            "moisture",
+            "mesh_size",
+            "damaged",
+            "foreign_matter",
+            "outturn",
+            "other"
+          ],
+          "description": "Type of quality problem."
+        },
+        "note": {
+          "type": "string",
+          "label": "What happened",
+          "description": "The user’s description of the problem and where it came from."
+        },
+        "amount": {
+          "type": "number",
+          "label": "Estimated amount",
+          "min": 0,
+          "description": "Estimated claim in rupees, when basis is amount."
+        },
+        "basis": {
+          "type": "string",
+          "label": "Basis",
+          "enum": [
+            "amount",
+            "weight"
+          ],
+          "description": "amount for a rupee claim, weight for kg times rate."
+        },
+        "kg": {
+          "type": "number",
+          "label": "Weight",
+          "min": 0,
+          "description": "Affected weight in kg, when basis is weight."
+        },
+        "rate": {
+          "type": "number",
+          "label": "Rate",
+          "min": 0,
+          "description": "Rate per kg for a weight claim."
+        },
+        "email_report": {
+          "type": "string",
+          "label": "Supplier report",
+          "enum": [
+            "send_after_confirmation",
+            "download_only"
+          ],
+          "description": "download_only when the owner wants to keep the report without emailing it."
+        }
+      }
+    },
+    "draft_supplier_claim_email": {
+      "kind": "action",
+      "label": "Supplier claim email",
+      "action": "send_supplier_claim",
+      "executor": "purchase_assistant",
+      "stage": "evidence",
+      "approval_phrase": "confirm send claim",
+      "roles": [
+        "owner"
+      ],
+      "description": "Show a saved supplier claim letter and propose emailing it after the owner approves.",
+      "required": [
+        "claim_id"
+      ],
+      "fields": {
+        "claim_id": {
+          "type": "integer",
+          "label": "Claim",
+          "description": "Claim id from the ERP."
+        }
+      }
+    },
+    "draft_purchase_rule": {
+      "kind": "action",
+      "label": "Purchase rule",
+      "action": "create_purchase_rule",
+      "executor": "purchase_assistant",
+      "approval_phrase": "confirm purchase rule",
+      "roles": [
+        "owner"
+      ],
+      "description": "Save an owner instruction as a rule for one purchase step. Rules guide questions, approvals or tasks in that step.",
+      "required": [
+        "stage",
+        "category",
+        "instruction"
+      ],
+      "fields": {
+        "stage": {
+          "type": "string",
+          "label": "Step",
+          "enum": [
+            "order",
+            "arrival",
+            "evidence",
+            "payment",
+            "planning",
+            "reporting"
+          ],
+          "description": "Purchase step the rule applies to."
+        },
+        "category": {
+          "type": "string",
+          "label": "Rule type",
+          "enum": [
+            "approval",
+            "question",
+            "task"
+          ],
+          "description": "approval, question or task."
+        },
+        "instruction": {
+          "type": "string",
+          "label": "Instruction",
+          "max": 650,
+          "description": "The owner’s instruction in plain words."
+        }
+      }
+    },
+    "draft_evidence_waiver": {
+      "kind": "action",
+      "label": "Evidence waiver",
+      "action": "waive_load_evidence",
+      "executor": "purchase_assistant",
+      "stage": "evidence",
+      "approval_phrase": "confirm evidence waiver",
+      "roles": [
+        "owner"
+      ],
+      "description": "Waive a missing lorry document that the ERP marks can_waive, with the owner’s reason. A waiver never hides a mismatch.",
+      "required": [
+        "load_id",
+        "kind",
+        "reason"
+      ],
+      "fields": {
+        "load_id": {
+          "type": "integer",
+          "label": "Lorry",
+          "description": "Lorry id."
+        },
+        "kind": {
+          "type": "string",
+          "label": "Document",
+          "enum": [
+            "gps_photo",
+            "mill_voucher",
+            "rc"
+          ],
+          "description": "Missing document to waive."
+        },
+        "reason": {
+          "type": "string",
+          "label": "Reason",
+          "description": "The owner’s reason."
+        }
+      }
+    },
+    "draft_attach_lorry_documents": {
+      "kind": "action",
+      "label": "Link lorry documents",
+      "action": "assign_load_documents",
+      "executor": "purchase_assistant",
+      "stage": "evidence",
+      "approval_phrase": "confirm lorry documents",
+      "roles": [
+        "manager",
+        "accountant",
+        "mill",
+        "store"
+      ],
+      "description": "Link documents uploaded in this conversation to one identified lorry. Ask which lorry first if it is unclear.",
+      "required": [
+        "load_id",
+        "document_ids"
+      ],
+      "fields": {
+        "load_id": {
+          "type": "integer",
+          "label": "Lorry",
+          "description": "Lorry id."
+        },
+        "document_ids": {
+          "type": "integer_list",
+          "label": "Documents",
+          "description": "Ids of the uploaded documents, at most 12."
+        }
+      }
+    },
+    "decide_exception": {
+      "kind": "action",
+      "label": "Claim decision",
+      "action": "decide_exception",
+      "executor": "purchase_assistant",
+      "stage": "evidence",
+      "approval_phrase": "confirm claim decision",
+      "roles": [
+        "manager",
+        "accountant"
+      ],
+      "description": "Prepare the owner’s decision on an open claim. yes recovers the stated amount, no waives it, alter records a negotiated amount.",
+      "required": [
+        "exception_id",
+        "decision"
+      ],
+      "fields": {
+        "exception_id": {
+          "type": "integer",
+          "label": "Claim",
+          "description": "Claim id from the ERP."
+        },
+        "decision": {
+          "type": "string",
+          "label": "Decision",
+          "enum": [
+            "yes",
+            "no",
+            "alter"
+          ],
+          "description": "yes recover, no waive, alter a different amount."
+        },
+        "amount": {
+          "type": "number",
+          "label": "Recovery",
+          "min": 0,
+          "description": "New recovery amount in rupees, for alter."
+        },
+        "note": {
+          "type": "string",
+          "label": "Note",
+          "description": "Reason or negotiation note."
+        }
+      }
+    },
+    "post_lorry": {
+      "kind": "action",
+      "label": "Lorry posting",
+      "action": "post_lorry",
+      "executor": "purchase_assistant",
+      "stage": "evidence",
+      "approval_phrase": "confirm lorry posting",
+      "roles": [
+        "manager",
+        "accountant"
+      ],
+      "description": "Prepare posting a verified lorry into the books: purchase voucher, stock in, TDS and freight once.",
+      "required": [
+        "load_id"
+      ],
+      "fields": {
+        "load_id": {
+          "type": "integer",
+          "label": "Lorry",
+          "description": "Lorry id."
+        }
+      }
+    },
+    "start_milling": {
+      "kind": "action",
+      "label": "Milling batch",
+      "action": "start_milling",
+      "executor": "agent",
+      "roles": [
+        "manager",
+        "mill"
+      ],
+      "description": "Prepare starting a milling batch from raw stock.",
+      "required": [
+        "input_kg"
+      ],
+      "fields": {
+        "input_kg": {
+          "type": "number",
+          "label": "Input",
+          "min": 1,
+          "description": "Raw quantity to issue, in kg."
+        },
+        "item": {
+          "type": "string",
+          "label": "Raw item",
+          "description": "Raw stock item name, if the user names one."
+        }
+      }
+    },
+    "find_lorry": {
+      "kind": "read",
+      "label": "Lorry lookup",
+      "stage": "evidence",
+      "description": "Open a lorry by its registration: documents, evidence checklist, cross-checks and open claims.",
+      "required": [
+        "vehicle_no"
+      ],
+      "fields": {
+        "vehicle_no": {
+          "type": "string",
+          "label": "Lorry registration",
+          "format": "For example TN30BS3659."
+        }
+      }
+    }
+  },
+  "actions_about": "draft_erp_action: one generic tool for these actions. Each one calls the screen's own POST route as the user after the card is approved. body is the route's JSON with {field} placeholders; route path placeholders come from fields too.",
+  "actions": {
+    "record_customer_receipt": {
+      "label": "Customer receipt",
+      "title": "Record this receipt?",
+      "approval_phrase": "confirm receipt",
+      "roles": [
+        "manager",
+        "accountant"
+      ],
+      "route": "POST /vouchers/receipt",
+      "description": "Money received from a customer, in cash or into a bank. Never for money paid out.",
+      "body": {
+        "party_ledger_id": "{customer}",
+        "bank_ledger_id": "{received_into}",
+        "amount": "{amount}",
+        "date": "{date}",
+        "agst_ref": "{against_bill}",
+        "narration": "{note}"
+      },
+      "done": "Receipt saved.",
+      "open": "/vouchers/{voucher_id}",
+      "fields": {
+        "customer": {
+          "type": "string",
+          "label": "Customer",
+          "required": true,
+          "resolve": {
+            "ledger": [
+              "Sundry Debtors"
+            ]
+          },
+          "description": "Customer ledger name as the user said it."
+        },
+        "amount": {
+          "type": "number",
+          "label": "Amount",
+          "required": true,
+          "min": 0.01,
+          "description": "Rupees received.",
+          "money": true
+        },
+        "received_into": {
+          "type": "string",
+          "label": "Received into",
+          "required": true,
+          "resolve": {
+            "ledger": [
+              "Bank Accounts",
+              "Cash-in-Hand"
+            ]
+          },
+          "description": "Cash or the bank ledger the money came into."
+        },
+        "date": {
+          "type": "date",
+          "label": "Date",
+          "description": "Date YYYY-MM-DD; leave out for today."
+        },
+        "against_bill": {
+          "type": "string",
+          "label": "Against bill",
+          "description": "Invoice number the receipt settles, if the user names one."
+        },
+        "note": {
+          "type": "string",
+          "label": "Narration",
+          "description": "Short narration, if any."
+        }
+      }
+    },
+    "record_expense_payment": {
+      "label": "Expense payment",
+      "title": "Record this expense?",
+      "approval_phrase": "confirm expense",
+      "roles": [
+        "manager",
+        "accountant"
+      ],
+      "route": "POST /vouchers",
+      "description": "A mill expense already paid, such as electricity, oil, labour or bank interest. Not for supplier purchases (use draft_purchase_payment).",
+      "body": {
+        "type": "Payment",
+        "date": "{date}",
+        "narration": "{note}",
+        "lines": [
+          {
+            "ledger_id": "{expense}",
+            "dr": "{amount}"
+          },
+          {
+            "ledger_id": "{paid_from}",
+            "cr": "{amount}"
+          }
+        ]
+      },
+      "done": "Expense saved.",
+      "open": "/vouchers/{voucher_id}",
+      "fields": {
+        "expense": {
+          "type": "string",
+          "label": "Expense ledger",
+          "required": true,
+          "resolve": {
+            "ledger": [
+              "Direct Expenses",
+              "Indirect Expenses"
+            ]
+          },
+          "description": "Expense ledger such as Electricity, Oil or Labour."
+        },
+        "amount": {
+          "type": "number",
+          "label": "Amount",
+          "required": true,
+          "min": 0.01,
+          "description": "Rupees paid.",
+          "money": true
+        },
+        "paid_from": {
+          "type": "string",
+          "label": "Paid from",
+          "required": true,
+          "resolve": {
+            "ledger": [
+              "Bank Accounts",
+              "Cash-in-Hand"
+            ]
+          },
+          "description": "Cash or the bank ledger the money left from."
+        },
+        "date": {
+          "type": "date",
+          "label": "Date",
+          "description": "Date YYYY-MM-DD; leave out for today."
+        },
+        "note": {
+          "type": "string",
+          "label": "Narration",
+          "description": "What the payment was for."
+        }
+      }
+    },
+    "create_sales_order": {
+      "label": "Sales order",
+      "title": "Save this sales order?",
+      "approval_phrase": "confirm sales order",
+      "roles": [
+        "sales",
+        "manager",
+        "accountant"
+      ],
+      "route": "POST /sales/orders",
+      "description": "A customer's order for one item. The order stays a draft until the manager confirms it.",
+      "body": {
+        "customer_ledger_id": "{customer}",
+        "order_date": "{date}",
+        "delivery_date": "{delivery_date}",
+        "delivery_place": "{delivery_place}",
+        "note": "{note}",
+        "lines": [
+          {
+            "item_id": "{item}",
+            "bags": "{bags}",
+            "kg": "{kg}",
+            "rate_per_kg": "{rate_per_kg}"
+          }
+        ]
+      },
+      "any_of": [
+        [
+          "bags",
+          "kg"
+        ]
+      ],
+      "done": "Sales order saved as a draft.",
+      "open": "/sales/orders/{id}",
+      "fields": {
+        "customer": {
+          "type": "string",
+          "label": "Customer",
+          "required": true,
+          "resolve": {
+            "ledger": [
+              "Sundry Debtors"
+            ]
+          },
+          "description": "Customer ledger name."
+        },
+        "item": {
+          "type": "string",
+          "label": "Item",
+          "required": true,
+          "resolve": {
+            "item": [
+              "finished",
+              "byproduct",
+              "trading"
+            ]
+          },
+          "description": "Item to sell, for example Urad dal 30 kg."
+        },
+        "bags": {
+          "type": "number",
+          "label": "Bags",
+          "min": 0.001,
+          "description": "Number of bags for a packed item."
+        },
+        "kg": {
+          "type": "number",
+          "label": "Quantity (kg)",
+          "min": 0.001,
+          "description": "Kilograms for a loose item."
+        },
+        "rate_per_kg": {
+          "type": "number",
+          "label": "Rate per kg",
+          "required": true,
+          "min": 0,
+          "description": "Selling price per kg in rupees.",
+          "money": true
+        },
+        "date": {
+          "type": "date",
+          "label": "Order date",
+          "description": "Date YYYY-MM-DD; leave out for today."
+        },
+        "delivery_date": {
+          "type": "date",
+          "label": "Delivery date",
+          "description": "Date YYYY-MM-DD, if agreed."
+        },
+        "delivery_place": {
+          "type": "string",
+          "label": "Delivery place",
+          "description": "Where to deliver, if said."
+        },
+        "note": {
+          "type": "string",
+          "label": "Note",
+          "description": "Anything else agreed."
+        }
+      }
+    },
+    "repack_stock": {
+      "label": "Repack",
+      "title": "Repack this stock?",
+      "approval_phrase": "confirm repack",
+      "roles": [
+        "manager",
+        "mill",
+        "store"
+      ],
+      "route": "POST /stock/repack",
+      "description": "Move packed stock from one bag size to another, for example 50 kg bags into 30 kg bags. Loose remainder is kept separately.",
+      "body": {
+        "from_item_id": "{from_item}",
+        "from_bags": "{from_bags}",
+        "to_item_id": "{to_item}"
+      },
+      "done": "Repack saved.",
+      "open": "/production/repack",
+      "fields": {
+        "from_item": {
+          "type": "string",
+          "label": "From item",
+          "required": true,
+          "resolve": {
+            "item": [
+              "finished",
+              "byproduct",
+              "trading"
+            ]
+          },
+          "description": "Packed item to open."
+        },
+        "from_bags": {
+          "type": "number",
+          "label": "Bags to open",
+          "required": true,
+          "min": 0.01,
+          "description": "Number of bags to repack."
+        },
+        "to_item": {
+          "type": "string",
+          "label": "Into item",
+          "required": true,
+          "resolve": {
+            "item": [
+              "finished",
+              "byproduct",
+              "trading"
+            ]
+          },
+          "description": "Item and bag size to pack into."
+        }
+      }
+    },
+    "finish_milling": {
+      "label": "Milling output",
+      "title": "Close this milling batch?",
+      "approval_phrase": "confirm milling output",
+      "roles": [
+        "manager",
+        "mill"
+      ],
+      "route": "POST /stock/milling/{batch}/finish",
+      "description": "Record the measured outputs of a running milling batch and close it. Give every output weighed, in kg.",
+      "body": {
+        "outputs": {
+          "dal": "{dal_kg}",
+          "split": "{split_kg}",
+          "husk": "{husk_kg}",
+          "kurunai": "{kurunai_kg}",
+          "dust": "{dust_kg}",
+          "loss": "{loss_kg}"
+        }
+      },
+      "any_of": [
+        [
+          "dal_kg",
+          "split_kg",
+          "husk_kg",
+          "kurunai_kg",
+          "dust_kg",
+          "loss_kg"
+        ]
+      ],
+      "done": "Milling batch closed with its outputs.",
+      "open": "/milling/{batch}",
+      "fields": {
+        "batch": {
+          "type": "string",
+          "label": "Batch",
+          "required": true,
+          "resolve": {
+            "milling_batch": "running"
+          },
+          "description": "Running batch number, for example MB-12."
+        },
+        "dal_kg": {
+          "type": "number",
+          "label": "Dal (kg)",
+          "min": 0,
+          "description": "Urad dal (Uruttu) output, kg."
+        },
+        "split_kg": {
+          "type": "number",
+          "label": "Split (kg)",
+          "min": 0,
+          "description": "Split (Pattai) output, kg."
+        },
+        "husk_kg": {
+          "type": "number",
+          "label": "Husk (kg)",
+          "min": 0,
+          "description": "Husk output, kg."
+        },
+        "kurunai_kg": {
+          "type": "number",
+          "label": "Kurunai (kg)",
+          "min": 0,
+          "description": "Kurunai (broken) output, kg."
+        },
+        "dust_kg": {
+          "type": "number",
+          "label": "Dust (kg)",
+          "min": 0,
+          "description": "Dust (Thavudu) output, kg."
+        },
+        "loss_kg": {
+          "type": "number",
+          "label": "Process loss (kg)",
+          "min": 0,
+          "description": "Process loss, kg."
+        }
+      }
+    },
+    "defer_claim": {
+      "label": "Claim follow-up",
+      "title": "Keep this claim open until the follow-up date?",
+      "approval_phrase": "confirm follow up",
+      "roles": [
+        "manager",
+        "accountant"
+      ],
+      "route": "POST /exceptions/{claim}/defer",
+      "description": "Keep a shortage or quality claim open while the owner negotiates, with the date to follow up.",
+      "body": {
+        "follow_up_on": "{follow_up_on}",
+        "note": "{note}"
+      },
+      "done": "The claim stays open until the follow-up date.",
+      "open": "/needs-you?claim={claim}",
+      "fields": {
+        "claim": {
+          "type": "integer",
+          "label": "Claim",
+          "required": true,
+          "resolve": {
+            "claim": "open"
+          },
+          "description": "Claim id from the ERP state or a tool result."
+        },
+        "follow_up_on": {
+          "type": "date",
+          "label": "Follow up on",
+          "required": true,
+          "description": "Date YYYY-MM-DD to come back to it."
+        },
+        "note": {
+          "type": "string",
+          "label": "Note",
+          "required": true,
+          "description": "What is being negotiated."
+        }
+      }
+    }
+  }
+}

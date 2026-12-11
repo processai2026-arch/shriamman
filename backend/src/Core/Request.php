@@ -18,6 +18,19 @@ final class Request
         return self::$body = $data;
     }
 
+    /** Gives a route handler this body and query string for an internal ERP call, then restores the request. */
+    public static function with(array $body, array $query, callable $handler): mixed
+    {
+        [$body, self::$body] = [self::$body, $body];
+        [$query, $_GET] = [$_GET, array_map('strval', $query)];
+        try {
+            return $handler();
+        } finally {
+            self::$body = $body;
+            $_GET = $query;
+        }
+    }
+
     public static function raw(): string
     {
         return (string)file_get_contents('php://input');

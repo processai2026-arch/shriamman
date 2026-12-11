@@ -38,7 +38,7 @@ On the configured development computer, run `amman-corrections <cx-account>` in 
 
 Use the launcher for this conversation so it can carry the latest saved history across account switches. It transfers only this conversation. Each account keeps its own sign-in. If the launcher detects edits to a previously synchronized copy, it preserves both histories and asks you to resolve the divergence. Each correction starts from the saved conversation context and runs in an isolated checkout.
 
-To configure another development computer, install Python 3.10+, Git, PHP CLI, Node/npm, the Codex CLI with a signed-in account, and `pdftotext` if using the requirements PDF. Load the private worker token into the environment and run the terminal launcher with your site's configuration.
+To configure another development computer, install Python 3.10+, Git, PHP CLI with `pdo_pgsql`, the PostgreSQL server programs (`initdb`, `pg_ctl`), Node/npm, the Codex CLI with a signed-in account, and `pdftotext` if using the requirements PDF. The database tests also need PHP `mbstring` and `SimpleXML`. If they are not installed (`php8.3-mbstring`, `php8.3-xml`), put the Symfony mbstring polyfill in `~/.local/share/shriamman-test-php/polyfill-mbstring` and `simplexml.so` in `~/.local/share/shriamman-test-php/ext`, or pass another folder with `--test-support`. Load the private worker token into the environment and run the terminal launcher with your site's configuration.
 
 ~~~bash
 python3 scripts/correction_worker.py \
@@ -54,8 +54,19 @@ python3 scripts/correction_worker.py \
 
 - Use `--codex-command` to select a local account launcher that accepts Codex CLI arguments. The default is `["codex"]`.
 - For sequential account switching, use the same `--context-session` and `--state-dir` each time. Set `--context-home` to the selected launcher's Codex home and `--initial-context-home` to the Codex home with the original conversation. Both flags are optional for a single account.
-- Optionally pass `--verify-command` as a JSON argument array for the staging regression suite. Built-in checks restrict the diff, lint changed PHP, type-check and build the frontend before the adapter can run.
+- Optionally pass `--verify-command` as a JSON argument array for an extra project check. Built-in checks restrict the diff, lint changed PHP, type-check and build the frontend, and run the database tests before the adapter can run.
 - The initial `--base` is copied into private state. Successful corrections advance the staging history for later fixes. The app branch and other developers' worktrees stay separate. If the team resets staging onto a different app base, stop the worker and start it with a fresh private state directory and the intended `--base`.
 - The private state folder defaults to `~/.local/state/shriamman-corrections`. It contains candidate checkouts and logs, including `terminal-worker.log`. Keep it private.
 
 The worker gives Codex a disposable checkout, runs it with workspace write restrictions and disabled shell network access, and limits automatic stage candidates to app source and tests. Changes to migration, deploy, dependency or host configuration need a separate review.
+
+## Database tests (compulsory)
+
+Codex's sandbox cannot reach a database, so the worker runs the database tests itself, outside the sandbox. No setting turns them off.
+
+1. Before Codex starts, the worker runs every `backend/tests/*_scenarios.php` on the untouched staging release. This baseline records how many scenarios pass in each file.
+2. After Codex's fix passes the lint and build checks, the worker creates a fresh, throwaway PostgreSQL cluster. It has no TCP port, and its socket is in a private temporary folder. The worker applies every migration, seeds the test logins and runs every scenario file again. The cluster is deleted afterwards.
+3. The fix goes to staging only if every scenario passes, no scenario file is removed and no file has fewer passing scenarios than the baseline. The staged summary and the commit message give the number of scenarios that passed.
+4. If the tests fail, Codex gets one repair round with the failing lines. If they still fail, the correction is marked failed with those lines and is not deployed. The full output is in `tests.log` and `baseline-tests.log` in the correction's state folder.
+
+To run the same suite by hand on any checkout: `python3 scripts/db_scenarios.py /path/to/checkout`.

@@ -34,7 +34,12 @@ final class GeminiLive
         return $models;
     }
 
-    public static function mint(string $key, string $model, string $instruction, array $tools, int $now, int $seconds = 900): string
+    /**
+     * Mints a one-use token locked to this setup. $durable adds context compression, so a call can run past Google's
+     * 15-minute audio limit, and session resumption, so a dropped connection continues with $resumeHandle.
+     */
+    public static function mint(string $key, string $model, string $instruction, array $tools, int $now, int $seconds = 900,
+        bool $durable = false, ?string $resumeHandle = null): string
     {
         $setup = [
             'model' => 'models/' . $model,
@@ -46,12 +51,18 @@ final class GeminiLive
                 'name' => $tool['name'], 'description' => $tool['description'], 'parameters' => GeminiProvider::schema($tool['schema']),
             ], $tools)]] : [],
         ];
+        $mask = 'model,generationConfig.responseModalities,inputAudioTranscription,outputAudioTranscription,systemInstruction,tools';
+        if ($durable) {
+            $setup['contextWindowCompression'] = ['slidingWindow' => (object)[]];
+            $setup['sessionResumption'] = $resumeHandle !== null ? ['handle' => $resumeHandle] : (object)[];
+            $mask .= ',contextWindowCompression,sessionResumption';
+        }
         // REST takes the WebSocket setup and field mask directly. The SDK calls these liveConnectConstraints.
         $res = self::request('POST', '/v1alpha/auth_tokens', $key, [
             'uses' => 1, 'newSessionExpireTime' => gmdate('Y-m-d\TH:i:s\Z', $now + 60),
             'expireTime' => gmdate('Y-m-d\TH:i:s\Z', $now + $seconds),
             'bidiGenerateContentSetup' => $setup,
-            'fieldMask' => 'model,generationConfig.responseModalities,inputAudioTranscription,outputAudioTranscription,systemInstruction,tools',
+            'fieldMask' => $mask,
         ]);
         $token = $res['name'] ?? '';
         if (!is_string($token) || !str_starts_with($token, 'auth_tokens/') || str_contains($token, $key)) {

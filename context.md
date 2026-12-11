@@ -707,6 +707,11 @@ The developer staging branch is `develop`. Production releases use `build/erp-v1
   `docs/CORRECTION-FLOW.md` for configuration and the staging adapter contract.
 - A completed Talk tool card stays visible even if Gemini interrupts the turn after the ERP returned the card.
 - The report recorder uses the configured Gemini Live model in a separate session without ERP tools (migration 023).
+- Database tests are compulsory for every correction (11 Dec 2026). The worker runs all `backend/tests/*_scenarios.php`
+  on a fresh throwaway PostgreSQL cluster (`scripts/db_scenarios.py`): first on the untouched staging release as a
+  baseline, then on Codex's fix. Nothing reaches staging unless every scenario passes and no scenario is removed.
+  A failing fix gets one repair round, then the correction is marked failed and not deployed. Corrections 1 to 5
+  went to staging without database tests because the Codex sandbox cannot reach a database.
 
 ## X. Purchase workflow walkthrough
 
@@ -764,8 +769,64 @@ The developer staging branch is `develop`. Production releases use `build/erp-v1
 
 ## AB. Supplier phone confirmation in Live Talk
 
-- Talk routes the completed phone answer to the ERP. The supplier draft holds the captured digits for
-  on-screen review. A Yes or **Use this number** confirms the field and advances to the next question.
-- A No returns to the phone question. The ERP checks the current question and retains separate approval
-  for creating the supplier. Dictated digits are masked in model history, including spelled-out digits.
+- A dictated phone number waits on the supplier card for review. A Yes or **Use this number** confirms the
+  field and advances to the next question. A No returns to the phone question. Creating the supplier keeps its
+  own approval. Dictated digits are masked in model history, including spelled-out digits.
+- Since AC, the model sends the dictated number with `draft_vendor` (checked against the user's words) and the
+  browser applies the user's yes or no to that card from the glossary. The `purchase_phone` pattern route is gone.
 
+
+## AC. Agent foundation: metadata, truthful ERP state and full-system reads (11 Dec 2026)
+
+Built after an audit of the agent and Live Talk. Root causes found: three places decided what the user meant
+(browser patterns, PHP patterns and the model) and raced; the model never saw the true ERP state, so it said "done"
+when nothing changed; spoken values were dropped silently when the transcript did not match letter for letter;
+there was no metadata layer, only hand-written tool schemas over 1,200 lines of workflow code; Live Talk had no
+resumption or compression; tests ran against scripted replies only. See `docs/AGENT-METADATA.md`.
+
+- **Metadata** in `backend/src/Ai/Metadata/`: `workflows.json` (18 tools: fields, formats, questions, roles,
+  approval phrases, steps), `entities.json` (58 readable datasets: 14 summaries and 44 screens) and `glossary.json`
+  (English, Tamil and Tanglish words). `Meta.php` generates tool schemas, questions, value checks, roles and
+  phrases from them. `php backend/scripts/meta_check.php` checks an edit; `Agent_scenarios.php` runs it with the
+  database tests, so the correction worker's compulsory gate checks metadata too.
+- **One brain.** Free-text intent patterns were removed from `Agent::message`, `PurchaseConversation::input`,
+  `LiveVoice::tool` (`purchase_skip`, `purchase_intent`, `purchase_phone` and the read-to-order override) and the
+  browser. The code still applies, without the model, only answers to what the screen shows: approval words on the
+  current card, the card's answer box and buttons, and skipping the optional question on screen. The built-in test
+  model learned the common commands so tests and keyless chat behave like a real model.
+- **Truthful state** (`AgentState`): the open draft, captured and skipped fields, the question with its format, the
+  approval with its confirm phrase, the arrival follow-up, `last_saved` and the owner's rules for the step. It goes
+  into every chat turn and every Live tool reply and ERP update; private values show only as `entered`. Chat history
+  keeps what each card asked or approved instead of "[showed card]". ERP news reaches Gemini as `[ERP update] …`;
+  the browser never answers a tool call with a placeholder.
+- **Heard values**: a private value must appear in the user's last three messages; spoken digits, Tamil and
+  Tanglish digit words and spelled codes count. A value not heard comes back as `not_heard` with a line to say,
+  and the card shows "Not heard: …". Codes are normalised (`33 abcde 1234 f1z5` → `33ABCDE1234F1Z5`), and a wrong
+  format explains itself.
+- **Full-system reads**: `read_data` reaches every catalogued screen (purchase, lorries, claims, stock, milling,
+  sales, vouchers, bank, ledgers, reports, GST, TDS) through the screen's own API route as the signed-in user
+  (`Router::call`, `Response::capture`, `Request::with`), read-only or rolled back, so the screen's role and money
+  rules apply. Results are compacted to fit a model turn.
+- **Rules** apply as context for every role, not only the owner, and no longer change how answers are parsed or
+  make Live take a detour.
+- **Multi-step chat**: up to 6 tool steps per message. Migration 033 puts Gemini Flash before Flash-Lite for agent
+  chat when the free preset is untouched; the preset button does the same.
+- **Live Talk**: sessions start with context compression and session resumption (up to 60 minutes); a dropped
+  connection resumes up to three times with Google's handle; a model that refuses the durable setup falls back to a
+  plain 15-minute session. Approval words come from the glossary in the session reply.
+- **Eval**: `backend/tests/eval/agent_utterances.json` holds 32 real sentences (English, Tamil, Tanglish) with the
+  expected first tool call; `php backend/scripts/agent_eval.php` scores the configured model (rolled back).
+- **ERP actions beyond purchase** through one tool, `draft_erp_action` (`RouteActions`, `workflows.json` →
+  `actions`): customer receipt, expense payment, sales order, repack, milling output and claim follow-up. Names are
+  matched word by word to ledgers, items, running batches or open claims; anything missing is asked for; the card
+  saves through the screen's own POST route as the user, so the screen's roles and checks apply. A refused action
+  keeps its card for a retry. 19 tools in all.
+- **One arrival follow-up** for Chat and Live Talk (`PurchaseConversation::followUp`), kept in the conversation:
+  quality review (money roles), then production or storage and its date. Live Talk's own copy
+  (`ai_live_sessions.arrival_follow_up`, now unused) and its separate wording and rules were removed.
+- **Correction worker**: Codex runs corrections at reasoning effort `xhigh` (was `none`), with 40 minutes per draft
+  and the lease renewed after the draft.
+- Codex's `35c648b` (dictated phone confirmation) was merged and rebuilt on this design.
+- Tests: 130 database scenarios (11 in `Agent_scenarios.php`, Live resumption and fallback in J), browser checks
+  for chat, Live skips, Tamil approval, resumption and the phone review against the real ERP. Not yet verified: a
+  real Gemini Live call and the eval against a real model on staging.

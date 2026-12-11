@@ -1,0 +1,95 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Ai;
+
+/**
+ * The truth about a conversation's ERP work, given to the model on every chat turn and with every Live Talk tool
+ * reply: the open draft, its captured and skipped fields, the question or approval on screen, the next follow-up,
+ * the last saved record and the owner's rules for the current step. The model may only claim what this shows.
+ */
+final class AgentState
+{
+    public static function snapshot(int $cid): array
+    {
+        $state = PurchaseConversation::state($cid);
+        $tool = $state['active'] ?? null;
+        $draft = $tool ? ($state[$tool] ?? []) : [];
+        $out = ['workflow' => null];
+        if ($tool === Meta::ACTION_TOOL && ($card = PurchaseConversation::currentCard($cid)) && isset($card['token'])) {
+            $action = (string)Agent::tokenAction($card['token']);
+            $out['workflow'] = ['tool' => $tool, 'name' => $card['workflow'] ?? $action, 'action' => $action];
+            $out['approval'] = ['title' => $card['title'] ?? '', 'lines' => self::lines($card['lines'] ?? []), 'confirm_phrase' => Meta::phrase($action),
+                'how' => 'The user taps Yes or No, or says yes, no or the confirm phrase. Never confirm for them.'];
+        } elseif ($tool && Meta::workflow($tool)) {
+            $w = Meta::workflow($tool);
+            $out['workflow'] = ['tool' => $tool, 'name' => $w['label']];
+            $captured = [];
+            foreach ($draft['fields'] ?? [] as $key => $value) {
+                $f = $w['fields'][$key] ?? null;
+                if (!$f || !empty($f['internal']) || $value === null || $value === '' || is_array($value)) continue;
+                $captured[$f['label']] = !empty($f['private']) ? 'entered' : $value;
+            }
+            if ($captured) $out['captured'] = $captured;
+            if ($skipped = array_map(fn($k) => Meta::label($tool, $k), $draft['skip'] ?? [])) $out['skipped'] = $skipped;
+            $card = PurchaseConversation::currentCard($cid);
+            if (($card['type'] ?? null) === 'purchase_question') {
+                $field = (string)($card['field'] ?? '');
+                $f = Meta::field($tool, $field);
+                $out['question'] = array_filter(['field' => $field, 'label' => $card['reply_label'] ?? $field, 'text' => $card['text'] ?? '',
+                    'choices' => $card['choices'] ?? [], 'can_skip' => (bool)($card['skip'] ?? false), 'format' => $f['format'] ?? null],
+                    fn($v) => $v !== null && $v !== []);
+            } elseif (($card['type'] ?? null) === 'confirm' && isset($card['token'])) {
+                // Private values (GSTIN, PAN, phone, address…) stay on the owner's screen; the model only learns they were entered.
+                $private = array_map(fn($f) => $f['label'], array_filter($w['fields'], fn($f) => !empty($f['private'])));
+                $lines = self::lines($card['lines'] ?? []);
+                foreach ($lines as $label => $value) {
+                    if (in_array($label, $private, true) && !in_array($value, ['Skipped', '—', ''], true)) $lines[$label] = 'entered';
+                }
+                $out['approval'] = ['title' => $card['title'] ?? '', 'lines' => $lines,
+                    'confirm_phrase' => Meta::phrase((string)Agent::tokenAction($card['token'])),
+                    'how' => 'The user taps Yes or No, or says yes, no or the confirm phrase. Never confirm for them.'];
+            }
+        }
+        if ($follow = $state['arrival_question'] ?? null) {
+            $out['follow_up'] = array_filter(['lorry_id' => $follow['load_id'] ?? null, 'step' => $follow['step'] ?? null,
+                'question' => $follow['card']['text'] ?? null, 'choices' => $follow['card']['choices'] ?? null], fn($v) => $v !== null);
+        }
+        if ($saved = $state['last_saved'] ?? null) $out['last_saved'] = $saved;
+        $stage = $tool ? Meta::stage($tool) : (isset($state['arrival_question']) ? 'planning' : null);
+        if ($stage && ($rules = PurchaseRules::forStage($stage))) $out['rules'] = ['step' => $stage, 'apply' => $rules];
+        return $out;
+    }
+
+    /** Plain words for cards, so the conversation history keeps what each one asked, showed or saved. */
+    public static function describeCards(array $cards): string
+    {
+        $out = [];
+        foreach ($cards as $c) {
+            $out[] = match ($c['type'] ?? '') {
+                'purchase_question' => '[ERP question] ' . ($c['text'] ?? '') . (!empty($c['choices']) ? ' Choices: ' . implode(', ', array_slice($c['choices'], 0, 8)) . '.' : '')
+                    . (!empty($c['skip']) ? ' The user may skip it.' : ''),
+                'confirm' => '[ERP approval card] ' . ($c['title'] ?? '') . ' ' . self::lineText($c['lines'] ?? []),
+                'checklist' => '[ERP saved] ' . ($c['title'] ?? 'Checklist'),
+                'lorry' => '[ERP lorry] ' . trim(($c['load']['vehicle_no'] ?? '') . ' Ref ' . ($c['load']['ref_no'] ?? '') . ' · ' . ($c['load']['status'] ?? '')),
+                'table' => '[ERP table] ' . ($c['title'] ?? '') . ' · ' . count($c['rows'] ?? []) . ' rows',
+                'notice' => '[ERP notice] ' . ($c['text'] ?? ''),
+                'deal' => '[ERP deal] Ref ' . ($c['po']['ref_no'] ?? ''),
+                default => '[ERP ' . ($c['type'] ?? 'card') . ']',
+            };
+        }
+        return implode("\n", array_filter($out));
+    }
+
+    private static function lines(array $lines): array
+    {
+        $out = [];
+        foreach (array_slice($lines, 0, 16) as $line) if (is_array($line) && count($line) >= 2) $out[(string)$line[0]] = (string)$line[1];
+        return $out;
+    }
+
+    private static function lineText(array $lines): string
+    {
+        return implode('; ', array_map(fn($k, $v) => "$k: $v", array_keys(self::lines($lines)), self::lines($lines)));
+    }
+}

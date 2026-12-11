@@ -1,0 +1,105 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Ai;
+
+use App\Core\Auth;
+
+/**
+ * Scores the chat model on what people really say (tests/eval/agent_utterances.json): for each sentence and ERP
+ * state, the first tool call the agent makes must be the expected tool with the expected values.
+ */
+final class AgentEval
+{
+    public static function load(?string $path = null): array
+    {
+        $path ??= APP_ROOT . '/tests/eval/agent_utterances.json';
+        return json_decode((string)file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
+    }
+
+    /** @return string[] cases that no longer fit the metadata (renamed tool, field or dataset) */
+    public static function validate(array $set): array
+    {
+        $problems = [];
+        $schemas = array_column(Meta::tools(), 'schema', 'name');
+        $seen = [];
+        foreach ($set['states'] ?? [] as $key => $state) {
+            $tool = $state['workflow']['tool'] ?? null;
+            if ($tool !== null && !Meta::workflow($tool)) $problems[] = "states.$key: unknown workflow $tool.";
+            if ($tool !== null && isset($state['question']['field']) && !isset(Meta::workflow($tool)['fields'][$state['question']['field']])
+                && !in_array($state['question']['field'], ['rate', 'quantity'], true)) {
+                $problems[] = "states.$key: $tool has no field {$state['question']['field']}.";
+            }
+        }
+        foreach ($set['cases'] ?? [] as $i => $case) {
+            $at = 'cases.' . ($case['id'] ?? $i);
+            if (empty($case['id']) || isset($seen[$case['id']])) $problems[] = "$at: needs a unique id.";
+            $seen[$case['id'] ?? ''] = true;
+            if (!isset($set['states'][$case['state'] ?? ''])) $problems[] = "$at: unknown state.";
+            if (!is_string($case['say'] ?? null) || trim($case['say']) === '') $problems[] = "$at: say is required.";
+            foreach ((array)($case['expect']['tool'] ?? []) as $tool) {
+                if (!isset($schemas[$tool])) { $problems[] = "$at: unknown tool $tool."; continue; }
+                foreach ($case['expect']['args'] ?? [] as $arg => $value) {
+                    if (!isset($schemas[$tool]['properties'][$arg])) $problems[] = "$at: $tool has no argument $arg.";
+                    if ($arg === 'dataset') foreach ((array)$value as $d) if (!isset(Meta::datasets()[$d])) $problems[] = "$at: unknown dataset $d.";
+                }
+            }
+            if (!($case['expect']['tool'] ?? null)) $problems[] = "$at: expect.tool is required.";
+            foreach ($case['never'] ?? [] as $tool) if (!isset($schemas[$tool])) $problems[] = "$at: unknown tool $tool in never.";
+        }
+        return $problems;
+    }
+
+    /** One model turn per case with its ERP state. Calls are made as the signed-in user; wrap in a transaction to discard their logs. */
+    public static function run(array $set, ?string $only = null): array
+    {
+        $results = [];
+        foreach ($set['cases'] as $case) {
+            if ($only !== null && $case['id'] !== $only) continue;
+            $system = [
+                ['text' => Agent::systemPrompt(), 'cache' => true],
+                ['text' => 'Today: ' . date('l, j M Y, g:i A') . '. User role: ' . Auth::user()['role'] . ".\nERP state: "
+                    . json_encode($set['states'][$case['state']], JSON_UNESCAPED_UNICODE), 'cache' => false],
+            ];
+            try {
+                $res = ModelRouter::call('agent_chat', ['system' => $system, 'messages' => [['role' => 'user', 'parts' => [['text' => $case['say']]]]],
+                    'tools' => Agent::tools()], [], null, Auth::id());
+                $results[] = ['id' => $case['id'], 'lang' => $case['lang'] ?? '', 'model' => $res['model']['label'] ?? '?'] + self::score($case, $res['tool_calls'] ?? []);
+            } catch (\Throwable $e) {
+                $results[] = ['id' => $case['id'], 'lang' => $case['lang'] ?? '', 'model' => '?', 'pass' => false, 'got' => 'error', 'why' => $e->getMessage()];
+            }
+        }
+        $passed = count(array_filter($results, fn($r) => $r['pass']));
+        return ['results' => $results, 'passed' => $passed, 'failed' => count($results) - $passed];
+    }
+
+    public static function score(array $case, array $calls): array
+    {
+        $first = $calls[0] ?? null;
+        $got = $first ? $first['name'] . ' ' . json_encode($first['args'] ?? [], JSON_UNESCAPED_UNICODE) : 'no tool call';
+        foreach ($calls as $call) {
+            if (in_array($call['name'], $case['never'] ?? [], true)) return ['pass' => false, 'got' => $got, 'why' => "called {$call['name']}"];
+        }
+        if (!$first || !in_array($first['name'], (array)$case['expect']['tool'], true)) {
+            return ['pass' => false, 'got' => $got, 'why' => 'expected ' . implode(' or ', (array)$case['expect']['tool'])];
+        }
+        $args = $first['args'] ?? [];
+        foreach ($case['expect']['args'] ?? [] as $key => $want) {
+            $have = $key === 'dataset' || !isset($args['filters'][$key]) ? ($args[$key] ?? null) : $args['filters'][$key];
+            if (!self::matches($key, $want, $have)) return ['pass' => false, 'got' => $got, 'why' => "$key should be " . json_encode($want, JSON_UNESCAPED_UNICODE)];
+        }
+        return ['pass' => true, 'got' => $got, 'why' => ''];
+    }
+
+    private static function matches(string $key, mixed $want, mixed $have): bool
+    {
+        if ($have === null) return false;
+        if ($key === 'skip') {
+            $have = is_array($have) ? $have : array_map('trim', explode(',', (string)$have));
+            return !array_diff((array)$want, $have);
+        }
+        if (is_array($want)) return in_array($have, $want, true);
+        if (is_int($want) || is_float($want)) return is_numeric($have) && abs((float)$have - $want) <= max(0.001, abs($want) * 0.0001);
+        return str_contains(mb_strtolower(Meta::code((string)$have)), mb_strtolower(Meta::code((string)$want)));
+    }
+}

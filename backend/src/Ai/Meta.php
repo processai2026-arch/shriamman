@@ -1,0 +1,550 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Ai;
+
+use App\Core\HttpError;
+use App\Core\Router;
+use App\Domain\Claims;
+use App\Domain\PurchaseDeliverySchedule;
+
+/**
+ * The agent's metadata in src/Ai/Metadata: workflows (tools, fields, questions, formats, approval phrases, roles),
+ * the read catalogue and the word list. Tool schemas, questions, value checks and the approval words used by
+ * Chat, Live Talk and the screens all come from these files. check() validates an edit.
+ */
+final class Meta
+{
+    private const FILES = ['workflows', 'entities', 'glossary'];
+    private const KINDS = ['conversation', 'action', 'utility', 'read'];
+    private const TYPES = ['string', 'number', 'integer', 'delivery_plans', 'integer_list'];
+    private const ROLES = ['owner', 'manager', 'accountant', 'mill', 'store', 'sales', 'super_admin'];
+    private const EXECUTORS = ['purchase_assistant', 'agent'];
+    private const PARAM_TYPES = ['integer', 'string', 'date', 'month'];
+    private const ACTION_FIELD_TYPES = ['string', 'number', 'integer', 'date'];
+    /** The one tool for the ERP actions in workflows.json "actions". */
+    public const ACTION_TOOL = 'draft_erp_action';
+
+    private static ?array $data = null;
+
+    public static function all(): array
+    {
+        if (self::$data !== null) return self::$data;
+        $data = [];
+        foreach (self::FILES as $file) {
+            $raw = file_get_contents(__DIR__ . "/Metadata/$file.json");
+            if ($raw === false) throw new \RuntimeException("Agent metadata file $file.json is missing.");
+            $data[$file] = json_decode($raw, true, flags: JSON_THROW_ON_ERROR);
+        }
+        $data['version'] = substr(sha1(json_encode($data, JSON_THROW_ON_ERROR)), 0, 12);
+        return self::$data = $data;
+    }
+
+    /** Tests and the checker use this after changing a file. */
+    public static function reload(): void
+    {
+        self::$data = null;
+    }
+
+    public static function version(): string
+    {
+        return self::all()['version'];
+    }
+
+    public static function workflows(): array
+    {
+        return self::all()['workflows']['workflows'];
+    }
+
+    public static function workflow(string $tool): ?array
+    {
+        return self::workflows()[$tool] ?? null;
+    }
+
+    public static function field(string $tool, string $field): ?array
+    {
+        return self::workflow($tool)['fields'][$field] ?? null;
+    }
+
+    public static function glossary(): array
+    {
+        return self::all()['glossary'];
+    }
+
+    public static function datasets(): array
+    {
+        return self::all()['entities']['datasets'];
+    }
+
+    // ── Actions, phrases and roles ───────────────────────────────────────────
+
+    /** ERP actions behind draft_erp_action (receipts, expenses, sales orders, repacking, milling output, claim follow-ups). */
+    public static function actions(): array
+    {
+        return self::all()['workflows']['actions'] ?? [];
+    }
+
+    public static function isRouteAction(string $action): bool
+    {
+        return isset(self::actions()[$action]);
+    }
+
+    /** Confirm-card action for a workflow tool, or null for read and utility tools. */
+    public static function action(string $tool): ?string
+    {
+        return self::workflow($tool)['action'] ?? null;
+    }
+
+    public static function toolFor(string $action): ?string
+    {
+        if (self::isRouteAction($action)) return self::ACTION_TOOL;
+        foreach (self::workflows() as $tool => $w) if (($w['action'] ?? null) === $action) return $tool;
+        return null;
+    }
+
+    public static function isConversation(string $tool): bool
+    {
+        return (self::workflow($tool)['kind'] ?? null) === 'conversation';
+    }
+
+    /** A single-card purchase action handled by PurchaseAssistant. */
+    public static function isAssistant(string $tool): bool
+    {
+        return (self::workflow($tool)['executor'] ?? null) === 'purchase_assistant';
+    }
+
+    /** Tools whose confirmation runs through the purchase workflow state: conversations and assistant actions. */
+    public static function isWorkflowTool(string $tool): bool
+    {
+        return self::isConversation($tool) || self::isAssistant($tool) || $tool === self::ACTION_TOOL;
+    }
+
+    /** A tool whose approval is one card, not a conversation of questions. */
+    public static function isSingleCard(string $tool): bool
+    {
+        return self::isAssistant($tool) || $tool === self::ACTION_TOOL;
+    }
+
+    public static function isWorkflowAction(string $action): bool
+    {
+        $tool = self::toolFor($action);
+        return $tool !== null && self::isWorkflowTool($tool);
+    }
+
+    public static function isAssistantAction(string $action): bool
+    {
+        $tool = self::toolFor($action);
+        return $tool !== null && self::isAssistant($tool);
+    }
+
+    public static function phrase(string $action): ?string
+    {
+        if (self::isRouteAction($action)) return self::actions()[$action]['approval_phrase'];
+        $tool = self::toolFor($action);
+        return $tool ? (self::workflow($tool)['approval_phrase'] ?? null) : null;
+    }
+
+    /** @return string[] every approval phrase */
+    public static function phrases(): array
+    {
+        return [...array_values(array_filter(array_map(fn($w) => $w['approval_phrase'] ?? null, self::workflows()))),
+            ...array_column(self::actions(), 'approval_phrase')];
+    }
+
+    /** Roles besides owner and super_admin that may confirm an action. Null when the action is unknown. */
+    public static function roles(string $action): ?array
+    {
+        if (self::isRouteAction($action)) return self::actions()[$action]['roles'];
+        $tool = self::toolFor($action);
+        return $tool ? (self::workflow($tool)['roles'] ?? null) : null;
+    }
+
+    public static function stage(string $tool): ?string
+    {
+        if ($tool === 'read_data') return 'reporting';
+        return self::workflow($tool)['stage'] ?? null;
+    }
+
+    // ── Fields, questions and checks ─────────────────────────────────────────
+
+    public static function label(string $tool, string $field): string
+    {
+        return self::field($tool, $field)['label'] ?? ucfirst(str_replace('_', ' ', $field));
+    }
+
+    /** @return string[] fields the user may skip */
+    public static function optional(string $tool): array
+    {
+        return array_keys(array_filter(self::workflow($tool)['fields'] ?? [], fn($f) => !empty($f['optional'])));
+    }
+
+    /** The question for a field, with {placeholders} filled in. */
+    public static function ask(string $tool, string $field, array $vars = [], ?string $variant = null): string
+    {
+        $f = self::field($tool, $field);
+        $ask = ($variant ? ($f["ask_$variant"] ?? null) : null) ?? $f['ask'] ?? throw new \LogicException("No question for $tool.$field in workflows.json.");
+        return preg_replace_callback('/\{(\w+)\}/', fn($m) => (string)($vars[$m[1]] ?? $m[0]), $ask);
+    }
+
+    /** Uppercase letters and digits only, for codes the user may spell out. */
+    public static function code(string $value): string
+    {
+        return strtoupper(preg_replace('/[^\p{L}\p{N}]/u', '', $value));
+    }
+
+    /** Null when the value fits the field's format, otherwise what to ask the user. */
+    public static function problem(string $tool, string $field, mixed $value): ?string
+    {
+        $f = self::field($tool, $field);
+        if (!$f || $value === null || $value === '') return null;
+        if (isset($f['enum']) && !in_array($value, $f['enum'], true)) {
+            return 'Choose ' . implode(', ', $f['enum']) . ' for ' . mb_strtolower($f['label']) . '.';
+        }
+        $subject = !empty($f['code']) ? self::code((string)$value) : trim((string)$value);
+        if (isset($f['pattern']) && is_scalar($value) && !preg_match('/' . $f['pattern'] . '/uD', $subject)) {
+            return "That does not look like a valid {$f['label']}." . (isset($f['format']) ? ' ' . strtok($f['format'], '.') . '.' : '');
+        }
+        if (is_numeric($value) && ((isset($f['min']) && $value < $f['min']) || (isset($f['max']) && $value > $f['max']))) {
+            return "Enter a {$f['label']} between " . ($f['min'] ?? 0) . ' and ' . ($f['max'] ?? '…') . '.';
+        }
+        return null;
+    }
+
+    // ── Tool schemas for the model ───────────────────────────────────────────
+
+    /** Every agent tool, in metadata order: workflows and actions, then the two read tools. */
+    public static function tools(?string $kind = null, ?string $executor = null): array
+    {
+        $out = [];
+        foreach (self::workflows() as $name => $w) {
+            if ($kind !== null && $w['kind'] !== $kind) continue;
+            if ($executor !== null && ($w['executor'] ?? null) !== $executor) continue;
+            $out[] = self::tool($name);
+        }
+        if ($kind === null && $executor === null) {
+            if (self::actions()) $out[] = self::actionTool();
+            $out[] = RecordFinder::tool();
+            $out[] = self::readTool();
+        }
+        return $out;
+    }
+
+    public static function tool(string $name): array
+    {
+        $w = self::workflow($name) ?? throw new HttpError("Unknown agent tool $name.", 422);
+        $props = [];
+        foreach ($w['fields'] as $key => $f) $props[$key] = self::property($name, $key, $f);
+        $description = $w['description'];
+        if ($w['kind'] === 'conversation') {
+            if ($optional = self::optional($name)) {
+                $props['skip'] = ['type' => 'array', 'items' => ['type' => 'string', 'enum' => $optional],
+                    'description' => 'Optional fields the user explicitly asked to skip in this turn.'];
+            }
+            $props['start_new'] = ['type' => 'string', 'enum' => ['yes'],
+                'description' => 'yes only when the user explicitly starts another record instead of continuing the current draft.'];
+            $description .= ' Send only values the user stated; never guess a value.';
+        }
+        $schema = ['type' => 'object', 'properties' => $props];
+        if (!empty($w['required'])) $schema['required'] = $w['required'];
+        return ['name' => $name, 'description' => $description, 'schema' => $schema];
+    }
+
+    private static function property(string $tool, string $key, array $f): array
+    {
+        $text = trim(($f['description'] ?? $f['label']) . (isset($f['format']) ? ' Format: ' . $f['format'] : ''));
+        if (!empty($f['optional'])) $text .= ' Optional: the user may skip it.';
+        foreach ($f['when'] ?? [] as $other => $value) $text .= " Only when $other is $value.";
+        $p = match ($f['type']) {
+            'delivery_plans' => PurchaseDeliverySchedule::planListSchema(),
+            'integer_list' => ['type' => 'array', 'items' => ['type' => 'integer']],
+            default => ['type' => $f['type']],
+        };
+        if (isset($f['enum'])) $p['enum'] = $f['enum'];
+        $p['description'] = isset($p['description']) ? $p['description'] . ' ' . $text : $text;
+        return $p;
+    }
+
+    /** draft_erp_action: one tool, an action enum and every action's fields, each saying which actions use it. */
+    public static function actionTool(): array
+    {
+        $props = [];
+        $catalogue = [];
+        foreach (self::actions() as $action => $a) {
+            $required = array_keys(array_filter($a['fields'], fn($f) => !empty($f['required'])));
+            $catalogue[] = "$action: {$a['description']} Needs " . implode(', ', $required)
+                . (isset($a['any_of']) ? ' and one of ' . implode('/', $a['any_of'][0]) : '') . '.';
+            foreach ($a['fields'] as $key => $f) {
+                if (!isset($props[$key])) {
+                    $props[$key] = ['type' => $f['type'] === 'date' ? 'string' : $f['type'],
+                        'description' => $f['description'] . ($f['type'] === 'date' ? ' Format YYYY-MM-DD.' : ''), 'used_by' => []];
+                }
+                $props[$key]['used_by'][] = $action;
+            }
+        }
+        foreach ($props as $key => $p) {
+            $props[$key] = ['type' => $p['type'], 'description' => $p['description'] . ' For ' . implode(', ', $p['used_by']) . '.'];
+        }
+        return ['name' => self::ACTION_TOOL,
+            'description' => 'Prepare an ERP entry outside purchase for the user to approve on a card. Send the action and the values the user stated; names are matched by the ERP. Actions: ' . implode(' ', $catalogue),
+            'schema' => ['type' => 'object', 'properties' => ['action' => ['type' => 'string', 'enum' => array_keys(self::actions())]] + $props,
+                'required' => ['action']]];
+    }
+
+    /** read_data: the builtin datasets and every catalogued screen the signed-in user may read. */
+    public static function readTool(): array
+    {
+        $catalogue = [];
+        $used = [];
+        foreach (self::datasets() as $key => $d) {
+            $params = $d['params'] ?? [];
+            $used = [...$used, ...$params];
+            $catalogue[] = "$key: {$d['description']}" . ($params ? ' [' . implode(', ', $params) . ']' : '')
+                . (isset($d['kinds']) ? ' kind: ' . implode('|', $d['kinds']) . '.' : '');
+        }
+        $filters = [];
+        foreach (array_unique($used) as $param) {
+            $def = self::all()['entities']['params'][$param];
+            $filters[$param] = ['type' => $def['type'] === 'integer' ? 'integer' : 'string', 'description' => $def['description']];
+        }
+        return ['name' => 'read_data',
+            'description' => 'Read ERP data as the signed-in user, with the same access as the screens. Use find_records to find a record by name first, then read it by id. Datasets: ' . implode(' ', $catalogue),
+            'schema' => ['type' => 'object', 'properties' => [
+                'dataset' => ['type' => 'string', 'enum' => array_keys(self::datasets())],
+                'filters' => ['type' => 'object', 'properties' => $filters, 'description' => 'Only the parameters listed for the dataset.'],
+            ], 'required' => ['dataset']]];
+    }
+
+    // ── Word list ────────────────────────────────────────────────────────────
+
+    /** "yes" or "no" for an approval word in any supported language, otherwise the trimmed lower-case words. */
+    public static function approval(string $words): string
+    {
+        $words = mb_strtolower(trim(rtrim(trim(preg_replace('/\s+/u', ' ', $words)), '.!?,')));
+        $g = self::glossary()['approval'];
+        if (in_array($words, $g['yes'], true)) return 'yes';
+        if (in_array($words, $g['no'], true)) return 'no';
+        return $words;
+    }
+
+    /** True when the whole reply only says to skip. */
+    public static function isSkip(string $words): bool
+    {
+        $words = mb_strtolower(trim($words, " \t\r\n.!?,"));
+        return in_array($words, self::glossary()['skip'], true) || self::approval($words) === 'no';
+    }
+
+    /** Regex alternation for a list of words, longest first. */
+    public static function alternation(array $words): string
+    {
+        usort($words, fn($a, $b) => mb_strlen($b) <=> mb_strlen($a));
+        return implode('|', array_map(fn($w) => str_replace(' ', '\s+', preg_quote(mb_strtolower($w), '/')), $words));
+    }
+
+    /** Words for a glossary entry such as ['delivery', 'theni']. */
+    public static function words(string ...$path): array
+    {
+        $node = self::glossary();
+        foreach ($path as $key) $node = $node[$key] ?? [];
+        return array_values($node);
+    }
+
+    /** The field a user names, by label or synonym. */
+    public static function namedField(string $tool, string $words, ?array $among = null): ?string
+    {
+        $words = mb_strtolower(trim($words));
+        foreach (self::workflow($tool)['fields'] ?? [] as $key => $f) {
+            if ($among !== null && !in_array($key, $among, true)) continue;
+            $names = [mb_strtolower($f['label']), str_replace('_', ' ', $key), ...array_map('mb_strtolower', array_is_list($f['synonyms'] ?? []) ? ($f['synonyms'] ?? []) : [])];
+            if (preg_match('/(?<![\p{L}\p{N}])(?:' . self::alternation($names) . ')(?![\p{L}\p{N}])/u', $words)) return $key;
+        }
+        return null;
+    }
+
+    /** Spoken digits and tens in English, Tamil and Tanglish written as numerals: "nine eight double four" → "9 8 44". */
+    public static function spoken(string $text): string
+    {
+        $g = self::glossary();
+        $digit = [];
+        foreach ($g['spoken_digits'] as $n => $words) foreach ($words as $w) $digit[mb_strtolower($w)] = (string)$n;
+        $tens = [];
+        foreach ($g['spoken_tens'] as $n => $words) foreach ($words as $w) $tens[mb_strtolower($w)] = (int)$n;
+        $tokens = preg_split('/\s+/u', mb_strtolower(trim($text))) ?: [];
+        $out = [];
+        for ($i = 0; $i < count($tokens); $i++) {
+            $t = trim($tokens[$i], '.,!?');
+            $next = trim($tokens[$i + 1] ?? '', '.,!?');
+            if (($t === 'double' || $t === 'triple') && isset($digit[$next])) {
+                $out[] = str_repeat($digit[$next], $t === 'double' ? 2 : 3);
+                $i++;
+            } elseif (isset($tens[$t]) && $tens[$t] >= 20 && isset($digit[$next]) && $digit[$next] !== '0') {
+                $out[] = (string)($tens[$t] + (int)$digit[$next]);
+                $i++;
+            } elseif (isset($tens[$t])) {
+                $out[] = (string)$tens[$t];
+            } else {
+                $out[] = $digit[$t] ?? $tokens[$i];
+            }
+        }
+        return implode(' ', $out);
+    }
+
+    /** Whether a value appears in what the user said, allowing spoken digits and spelled-out codes. */
+    public static function heard(string $value, string $words): bool
+    {
+        $value = self::code($value);
+        if ($value === '') return true;
+        return str_contains(self::code($words), $value) || str_contains(self::code(self::spoken($words)), $value);
+    }
+
+    // ── Checks for an edit ───────────────────────────────────────────────────
+
+    /** @return string[] problems in the metadata files; empty when they are consistent with the code. */
+    public static function check(): array
+    {
+        try {
+            self::reload();
+            return self::problems(self::all());
+        } catch (\Throwable $e) {
+            return ['Metadata files could not be read: ' . $e->getMessage()];
+        }
+    }
+
+    /** @return string[] problems in a metadata set (the files, or an edited copy in a test) */
+    public static function problems(array $all): array
+    {
+        $problems = [];
+        $phrases = [];
+        $actions = [];
+        foreach ($all['workflows']['workflows'] ?? [] as $tool => $w) {
+            $at = "workflows.$tool";
+            if (!preg_match('/^[a-z][a-z_]{2,40}$/', $tool)) $problems[] = "$at: tool names use lower case and underscores.";
+            if (!in_array($w['kind'] ?? null, self::KINDS, true)) { $problems[] = "$at: kind must be one of " . implode(', ', self::KINDS) . '.'; continue; }
+            foreach (['label', 'description'] as $key) if (!is_string($w[$key] ?? null) || trim($w[$key]) === '') $problems[] = "$at: $key is required.";
+            if (!is_array($w['fields'] ?? null) || !$w['fields']) $problems[] = "$at: fields are required.";
+            if (isset($w['stage']) && !in_array($w['stage'], PurchaseRules::STAGES, true)) $problems[] = "$at: unknown stage {$w['stage']}.";
+            if (in_array($w['kind'], ['conversation', 'action'], true)) {
+                $action = $w['action'] ?? '';
+                if (!$action) $problems[] = "$at: action is required.";
+                elseif (isset($actions[$action])) $problems[] = "$at: action $action is also used by {$actions[$action]}.";
+                $actions[$action] = $tool;
+                $roles = $w['roles'] ?? null;
+                if (!is_array($roles) || !$roles || array_diff($roles, self::ROLES)) $problems[] = "$at: roles must list known roles.";
+                if ($w['kind'] === 'action' && !in_array($w['executor'] ?? null, self::EXECUTORS, true)) $problems[] = "$at: executor must be purchase_assistant or agent.";
+                $phrase = $w['approval_phrase'] ?? null;
+                if ($w['kind'] === 'conversation' || ($w['executor'] ?? null) === 'purchase_assistant') {
+                    if (!is_string($phrase) || $phrase !== mb_strtolower($phrase) || !str_starts_with($phrase, 'confirm ')) {
+                        $problems[] = "$at: approval_phrase must be lower case and start with confirm.";
+                    } elseif (isset($phrases[$phrase])) {
+                        $problems[] = "$at: approval phrase \"$phrase\" is also used by {$phrases[$phrase]}.";
+                    } else {
+                        $phrases[$phrase] = $tool;
+                    }
+                }
+            }
+            foreach ($w['required'] ?? [] as $req) if (!isset($w['fields'][$req])) $problems[] = "$at: required field $req is not defined.";
+            foreach ($w['fields'] ?? [] as $key => $f) {
+                $fa = "$at.fields.$key";
+                if (!preg_match('/^[a-z][a-z_]*$/', (string)$key)) $problems[] = "$fa: field names use lower case and underscores.";
+                if (!in_array($f['type'] ?? null, self::TYPES, true)) $problems[] = "$fa: type must be one of " . implode(', ', self::TYPES) . '.';
+                if (!is_string($f['label'] ?? null) || $f['label'] === '') $problems[] = "$fa: label is required.";
+                if (isset($f['enum']) && (!is_array($f['enum']) || !$f['enum'] || array_filter($f['enum'], fn($v) => !is_string($v) || $v === ''))) {
+                    $problems[] = "$fa: enum must list text values.";
+                }
+                if (isset($f['pattern']) && @preg_match('/' . $f['pattern'] . '/', '') === false) $problems[] = "$fa: pattern is not a valid regular expression.";
+                if (isset($f['pattern']) && !isset($f['format'])) $problems[] = "$fa: a field with a pattern needs a format the user can follow.";
+                if (isset($f['ask']) && (!is_string($f['ask']) || !str_ends_with(trim($f['ask']), '?') && !str_ends_with(trim($f['ask']), '.'))) {
+                    $problems[] = "$fa: ask must be a full question or instruction.";
+                }
+                if (!empty($f['optional']) && $w['kind'] === 'conversation' && !isset($f['ask'])) $problems[] = "$fa: an optional conversation field needs an ask.";
+                foreach ($f['when'] ?? [] as $other => $value) {
+                    $target = $w['fields'][$other] ?? null;
+                    if (!$target) $problems[] = "$fa: when refers to unknown field $other.";
+                    elseif (isset($target['enum']) && !in_array($value, $target['enum'], true)) $problems[] = "$fa: when value $value is not allowed for $other.";
+                }
+                if (isset($f['synonyms']) && !is_array($f['synonyms'])) $problems[] = "$fa: synonyms must be a list or a map of lists.";
+            }
+        }
+        $actionsAll = $all['workflows']['actions'] ?? [];
+        $routerForActions = Router::app();
+        foreach ($actionsAll as $action => $a) {
+            $at = "workflows.actions.$action";
+            if (isset($actions[$action])) $problems[] = "$at: action $action is also used by {$actions[$action]}.";
+            foreach (['label', 'title', 'description', 'done'] as $key) if (!is_string($a[$key] ?? null) || trim($a[$key]) === '') $problems[] = "$at: $key is required.";
+            $phrase = $a['approval_phrase'] ?? null;
+            if (!is_string($phrase) || $phrase !== mb_strtolower($phrase) || !str_starts_with($phrase, 'confirm ')) $problems[] = "$at: approval_phrase must be lower case and start with confirm.";
+            elseif (isset($phrases[$phrase])) $problems[] = "$at: approval phrase \"$phrase\" is also used by {$phrases[$phrase]}.";
+            else $phrases[$phrase] = $action;
+            $roles = $a['roles'] ?? null;
+            if (!is_array($roles) || !$roles || array_diff($roles, self::ROLES)) $problems[] = "$at: roles must list known roles.";
+            if (!preg_match('#^(POST|PUT) (/[a-z0-9/{}_-]+)$#', (string)($a['route'] ?? ''), $route)) { $problems[] = "$at: route must be POST or PUT and a path."; continue; }
+            $sample = preg_replace('/\{\w+\}/', '1', $route[2]);
+            $routeRoles = $routerForActions->roles($route[1], $sample);
+            if ($routeRoles === false) $problems[] = "$at: {$a['route']} is not an API route.";
+            elseif (is_array($routeRoles) && is_array($roles) && array_diff($roles, $routeRoles, ['owner', 'super_admin'])) {
+                $problems[] = "$at: roles " . implode(', ', array_diff($roles, $routeRoles)) . ' cannot use ' . $a['route'] . '.';
+            }
+            $fields = $a['fields'] ?? [];
+            if (!$fields) $problems[] = "$at: fields are required.";
+            foreach ($fields as $key => $f) {
+                if (!in_array($f['type'] ?? null, self::ACTION_FIELD_TYPES, true)) $problems[] = "$at.fields.$key: type must be one of " . implode(', ', self::ACTION_FIELD_TYPES) . '.';
+                foreach (['label', 'description'] as $k) if (!is_string($f[$k] ?? null) || $f[$k] === '') $problems[] = "$at.fields.$key: $k is required.";
+                $resolve = $f['resolve'] ?? null;
+                if ($resolve !== null && !(is_array($resolve) && count($resolve) === 1 && in_array(array_key_first($resolve), ['ledger', 'item', 'milling_batch', 'claim'], true))) {
+                    $problems[] = "$at.fields.$key: resolve must be one of ledger, item, milling_batch or claim.";
+                }
+            }
+            preg_match_all('/\{(\w+)\}/', json_encode($a['body'] ?? null) . ' ' . $route[2], $used);
+            foreach (array_unique($used[1]) as $name) if (!isset($fields[$name])) $problems[] = "$at: {{$name}} is not a field.";
+            preg_match_all('/\{(\w+)\}/', $route[2], $inPath);
+            foreach ($inPath[1] as $name) if (empty($fields[$name]['required'])) $problems[] = "$at: path value {$name} must be required.";
+            foreach ($a['any_of'] ?? [] as $group) foreach ($group as $name) if (!isset($fields[$name])) $problems[] = "$at: any_of names unknown field $name.";
+        }
+
+        // Lists that the domain code also enforces must match.
+        $wf = $all['workflows']['workflows'] ?? [];
+        if (($wf['draft_arrival_quality']['fields']['reason']['enum'] ?? null) !== array_keys(Claims::QUALITY)) {
+            $problems[] = 'workflows.draft_arrival_quality.fields.reason.enum must match the quality claim types in Claims::QUALITY.';
+        }
+        foreach (['purchase_step' => 'stage', 'draft_purchase_rule' => 'stage'] as $tool => $field) {
+            if (($wf[$tool]['fields'][$field]['enum'] ?? null) !== PurchaseRules::STAGES) $problems[] = "workflows.$tool.fields.$field.enum must match PurchaseRules::STAGES.";
+        }
+        if (($wf['draft_purchase_rule']['fields']['category']['enum'] ?? null) !== PurchaseRules::CATEGORIES) {
+            $problems[] = 'workflows.draft_purchase_rule.fields.category.enum must match PurchaseRules::CATEGORIES.';
+        }
+
+        $params = $all['entities']['params'] ?? [];
+        foreach ($params as $key => $p) if (!in_array($p['type'] ?? null, self::PARAM_TYPES, true)) $problems[] = "entities.params.$key: unknown type.";
+        $router = Router::app();
+        foreach ($all['entities']['datasets'] ?? [] as $key => $d) {
+            $at = "entities.datasets.$key";
+            foreach (['label', 'description'] as $k) if (!is_string($d[$k] ?? null) || $d[$k] === '') $problems[] = "$at: $k is required.";
+            foreach ($d['params'] ?? [] as $p) if (!isset($params[$p])) $problems[] = "$at: parameter $p is not defined in entities.params.";
+            if (!empty($d['builtin'])) {
+                if (!in_array($key, DataSets::BUILTIN, true)) $problems[] = "$at: builtin dataset has no code in DataSets.";
+                continue;
+            }
+            $route = $d['route'] ?? '';
+            if (!str_starts_with($route, '/')) { $problems[] = "$at: route is required."; continue; }
+            if (str_contains($route, '{id}') && !in_array('id', $d['params'] ?? [], true)) $problems[] = "$at: a route with {id} needs the id parameter.";
+            if (str_contains($route, '{kind}') && (empty($d['kinds']) || !in_array('kind', $d['params'] ?? [], true))) $problems[] = "$at: a route with {kind} needs kinds and the kind parameter.";
+            $sample = str_replace(['{id}', '{kind}'], ['1', $d['kinds'][0] ?? 'x'], $route);
+            if (!$router->has('GET', $sample)) $problems[] = "$at: GET $route is not an API route.";
+        }
+        foreach (array_diff(DataSets::BUILTIN, array_keys(array_filter($all['entities']['datasets'] ?? [], fn($d) => !empty($d['builtin'])))) as $missing) {
+            $problems[] = "entities.datasets.$missing: DataSets has code for it but it is not catalogued.";
+        }
+
+        $g = $all['glossary'] ?? [];
+        if (empty($g['approval']['yes']) || empty($g['approval']['no'])) $problems[] = 'glossary.approval needs yes and no words.';
+        elseif (array_intersect($g['approval']['yes'], $g['approval']['no'])) $problems[] = 'glossary.approval: a word cannot mean both yes and no.';
+        $qtyUnits = $wf['draft_purchase_order']['fields']['qty_unit']['enum'] ?? [];
+        $rateUnits = $wf['draft_purchase_order']['fields']['rate_unit']['enum'] ?? [];
+        if (array_diff(array_keys($g['units']['quantity'] ?? []), $qtyUnits)) $problems[] = 'glossary.units.quantity keys must be quantity units used in workflows.';
+        if (array_diff(array_keys($g['units']['rate'] ?? []), $rateUnits)) $problems[] = 'glossary.units.rate keys must be rate units used in workflows.';
+        if (array_keys($g['spoken_digits'] ?? []) !== range(0, 9)) $problems[] = 'glossary.spoken_digits needs the digits 0 to 9 in order.';
+        foreach (['delivery' => ['theni', 'spot'], 'payment_terms' => ['credit', 'advance', 'against_lr', 'cad']] as $group => $keys) {
+            if (array_diff($keys, array_keys($g[$group] ?? []))) $problems[] = "glossary.$group needs " . implode(', ', $keys) . '.';
+        }
+        return $problems;
+    }
+}

@@ -9,7 +9,6 @@ use App\Core\Auth;
 use App\Core\DB;
 use App\Core\HttpError;
 use App\Core\V;
-use App\Domain\LoadEvidence;
 
 final class LiveVoice
 {
@@ -22,6 +21,11 @@ final class LiveVoice
         . 'Do not offer or prepare ledger posting from an upload or checklist update. A document-linking approval only attaches documents. '
         . 'Ask the next ERP arrival question as written in the user’s language. Review quality before planning, and ask for the production or storage review date. '
         . 'For an ERP arrival follow-up, use planned_on=unknown only if the user explicitly says the date is undecided.';
+    private const UPDATE_INSTRUCTION = 'Text that starts with [ERP update] comes from the ERP, not from the user: it is never the user’s answer or approval. '
+        . 'Tell the user what it says in one or two short sentences, then ask the next question it gives. Every tool reply has erp_state: '
+        . 'only erp_state.last_saved or an [ERP update] can say a record was saved, and only erp_state.question is the question on screen.';
+    /** A dropped Live call can resume with Google's handle within this time of starting. */
+    private const RESUME_SECONDS = 7200;
 
     public static function enabled(): bool
     {
@@ -103,6 +107,8 @@ final class LiveVoice
 
     public static function start(array $in): array
     {
+        $handle = V::str($in, 'resume_handle', false, 4000);
+        if ($handle !== null) return self::resume($in, $handle);
         $purpose = V::oneOf($in, 'purpose', ['talk', 'correction'], 'talk');
         $correction = $purpose === 'correction';
         if ($correction && !Auth::is('owner')) throw new HttpError('Ask the owner to record a correction.', 403);
@@ -125,12 +131,11 @@ final class LiveVoice
         $now = time();
         $token = null;
         $error = null;
+        $instruction = $correction ? self::CORRECTION_INSTRUCTION : self::instruction($mode, $cid);
+        $durable = false;
         foreach ($keys as $key) {
             try {
-                $instruction = $correction ? self::CORRECTION_INSTRUCTION
-                    : Agent::liveInstruction($mode, $cid ? PurchaseConversation::hint($cid) : '') . "\n" . self::EVIDENCE_INSTRUCTION;
-                $token = GeminiLive::mint($key, $m['model_id'], $instruction,
-                    $correction ? [] : Agent::liveTools(), $now, $seconds);
+                [$token, $durable] = self::mint($key, $m['model_id'], $instruction, $correction ? [] : Agent::liveTools(), $now, $seconds, !$correction);
                 break;
             } catch (HttpError $e) {
                 $error = $e;
@@ -138,7 +143,7 @@ final class LiveVoice
         }
         if (!$token) throw $error ?? new HttpError('Check the Gemini connection in AI settings.', 502);
 
-        return DB::tx(function () use ($sessionId, $cid, $uid, $m, $mode, $now, $token, $purpose, $correction, $seconds) {
+        return DB::tx(function () use ($sessionId, $cid, $uid, $m, $mode, $now, $token, $purpose, $correction, $seconds, $durable) {
             if ($cid && !$correction) {
                 if (!DB::exec("UPDATE ai_conversations SET channel = 'voice', updated_at = now() WHERE id = ? AND user_id = ? AND NOT archived", [$cid, $uid])) {
                     throw new HttpError('Open a chat before starting Live voice.', 404);
@@ -152,7 +157,66 @@ final class LiveVoice
                 'prices' => $prices, 'purpose' => $purpose, 'expires_at' => date('c', $now + $seconds)], false);
             Audit::log('live_start', 'ai_conversation', $cid, null, ['model_id' => (int)$m['id'], 'approval_mode' => $mode, 'purpose' => $purpose], 'agent');
             return ['token' => $token, 'model' => 'models/' . $m['model_id'], 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL,
-                'workflow_card' => $correction ? null : PurchaseConversation::currentCard($cid)];
+                'workflow_card' => $correction ? null : PurchaseConversation::currentCard($cid),
+                'approval_words' => Meta::glossary()['approval'], 'meta_version' => Meta::version()] + ($durable ? ['durable' => true] : []);
+        });
+    }
+
+    private static function instruction(string $mode, ?int $cid): string
+    {
+        $state = $cid ? AgentState::snapshot($cid) : null;
+        return Agent::liveInstruction($mode, $state && $state !== ['workflow' => null]
+                ? 'ERP state at the start of this call: ' . json_encode((new Masker($cid))->maskDeep($state, true), JSON_UNESCAPED_UNICODE) : '')
+            . "\n" . self::EVIDENCE_INSTRUCTION . "\n" . self::UPDATE_INSTRUCTION;
+    }
+
+    /**
+     * A durable session first; if Google rejects compression or resumption for this model, a plain one.
+     * @return array{0: string, 1: bool} the token and whether the session is durable
+     */
+    private static function mint(string $key, string $model, string $instruction, array $tools, int $now, int $seconds, bool $durable, ?string $handle = null): array
+    {
+        if (!$durable) return [GeminiLive::mint($key, $model, $instruction, $tools, $now, $seconds), false];
+        try {
+            return [GeminiLive::mint($key, $model, $instruction, $tools, $now, $seconds, true, $handle), true];
+        } catch (HttpError $e) {
+            if ($handle !== null) throw $e;
+            error_log('[live voice] durable session setup refused; starting a 15-minute session');
+            return [GeminiLive::mint($key, $model, $instruction, $tools, $now, $seconds), false];
+        }
+    }
+
+    /** Continue a dropped Talk call with Google's resumption handle: same session, conversation, tools and history. */
+    private static function resume(array $in, string $handle): array
+    {
+        if (!self::sessionId($in)) throw new HttpError('Start a Live voice session first.', 422);
+        if (!self::enabled()) throw new HttpError('Live voice is off. Ask the owner to turn it on in Settings under AI assistant.', 422);
+        if (Wallet::state()['available_inr'] <= 0) throw new HttpError('The AI wallet is empty. Top up to continue Live voice.', 402);
+        $m = ModelRouter::liveModel() ?? throw new HttpError('Choose a Gemini Live voice model in Settings under AI assistant.', 422);
+        $keys = ModelRouter::keys($m) ?: throw new HttpError('Connect the Gemini key for the selected Live voice model in AI settings.', 422);
+        return DB::tx(function () use ($in, $handle, $m, $keys) {
+            $s = self::activeTalk($in, true);
+            if ((int)$s['model_id'] !== (int)$m['id']) throw new HttpError('The Live voice model changed. Start a new session.', 409);
+            if (time() - strtotime($s['started_at']) > self::RESUME_SECONDS) throw new HttpError('This Live voice session is too old to resume. Start a new session.', 410);
+            $cid = (int)$s['conversation_id'];
+            $mode = (string)(DB::value('SELECT approval_mode FROM ai_conversations WHERE id = ?', [$cid]) ?? 'manual');
+            $now = time();
+            $token = null;
+            $error = null;
+            foreach ($keys as $key) {
+                try {
+                    [$token] = self::mint($key, $m['model_id'], self::instruction($mode, $cid), Agent::liveTools(), $now, 900, true, $handle);
+                    break;
+                } catch (HttpError $e) {
+                    $error = $e;
+                }
+            }
+            if (!$token) throw $error ?? new HttpError('Check the Gemini connection in AI settings.', 502);
+            DB::exec('UPDATE ai_live_sessions SET expires_at = ? WHERE id = ?', [date('c', $now + 900), $s['id']]);
+            Audit::log('live_resume', 'ai_conversation', $cid, null, null, 'agent');
+            return ['token' => $token, 'model' => 'models/' . $m['model_id'], 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL,
+                'workflow_card' => PurchaseConversation::currentCard($cid), 'approval_words' => Meta::glossary()['approval'],
+                'meta_version' => Meta::version(), 'resumed' => true, 'durable' => true];
         });
     }
 
@@ -205,8 +269,7 @@ final class LiveVoice
                     AND (?::boolean OR d.doc_type <> 'supplier_payment_voucher')
                 ORDER BY (d.parent_id IS NOT NULL), COALESCE(d.parent_id, d.id), d.page_no LIMIT 60",
                 [DB::arr($ids), DB::arr($ids), Auth::id(), Auth::seesMoney() ? 'true' : 'false']);
-            $state = self::arrivalState($s);
-            return ['documents' => $documents, 'arrival_load_id' => $state['load_id'] ?? null];
+            return ['documents' => $documents, 'arrival_load_id' => PurchaseConversation::state($cid)['arrival_question']['load_id'] ?? null];
         });
     }
 
@@ -220,19 +283,20 @@ final class LiveVoice
     {
         $id = self::eventId($in, 'id');
         $name = V::str($in, 'name', true, 60);
-        $skip = $name === 'purchase_skip';
-        $intent = $name === 'purchase_intent';
-        $phone = $name === 'purchase_phone';
-        $typed = $name === 'purchase_answer' || $skip || $intent || $phone;
+        // purchase_answer is the card's own answer box or button; every other call is the model's tool call.
+        $typed = $name === 'purchase_answer';
         $schema = $typed ? ['type' => 'object', 'properties' => []]
             : (array_column(Agent::liveTools(), 'schema', 'name')[$name] ?? throw new HttpError('Ask for an available agent action.', 422));
         $args = $in['args'] ?? [];
+        if (is_array($args) && is_string($args['skip'] ?? null) && ($schema['properties']['skip']['type'] ?? null) === 'array') {
+            $args['skip'] = array_values(array_filter(array_map('trim', explode(',', $args['skip']))));
+        }
         if (strlen(json_encode($args, JSON_THROW_ON_ERROR)) > 32000 || !self::matches($args, $schema)) {
             throw new HttpError('Ask again with the details needed for this action.', 422);
         }
         $words = V::str($in, 'user_words', false, 4000) ?? '';
         $stepId = V::str($in, 'question_step', false, 24);
-        return DB::tx(function () use ($in, $id, $name, $args, $words, $typed, $skip, $intent, $phone, $stepId) {
+        return DB::tx(function () use ($in, $id, $name, $args, $words, $typed, $stepId) {
             $s = self::activeTalk($in);
             $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
             if (isset($calls[$id])) {
@@ -245,53 +309,33 @@ final class LiveVoice
             PurchaseConversation::lock($cid);
             if ($typed) PurchaseConversation::assertStep($cid, $stepId);
             $masker = new Masker($cid);
-            $arrival = self::arrivalState($s);
-            $explicitSkip = PurchaseConversation::skipInput($cid, $words);
-            $newOrder = PurchaseConversation::newOrderInput($words);
-            $phoneInput = PurchaseConversation::phoneInput($cid, $words, $phone || !$typed);
-            $spokenInput = match (true) {
-                $skip => $explicitSkip,
-                $intent => $newOrder,
-                $phone => $phoneInput ?? throw new HttpError('I couldn’t read one complete phone number. Say the digits again or enter the number on the card.', 422),
-                $typed => $phoneInput ?? self::arrivalAnswer($arrival, $words) ?? PurchaseConversation::input($cid, $words),
-                $phoneInput !== null && in_array($name, ['draft_vendor', 'read_data', 'find_records'], true) => $phoneInput,
-                $newOrder !== null && in_array($name, ['draft_purchase_order', 'read_data', 'find_records'], true) => $newOrder,
-                $explicitSkip && $explicitSkip[0] === $name => $explicitSkip,
-                default => [$name, $masker->unmaskDeep($args)],
-            };
-            [$tool, $fields] = $spokenInput ?? throw new HttpError('Answer the current question or say the details aloud.', 422);
-            $actionName = PurchaseConversation::ACTIONS[$tool] ?? null;
-            $step = $tool === 'purchase_step' ? (string)($fields['stage'] ?? '') : PurchaseRules::stageFor($tool);
-            $lastRuleStep = array_values(array_filter(array_column(array_reverse($calls), 'rule_stage')))[0] ?? null;
-            $rules = !$typed && !$newOrder && !$phoneInput && $actionName && $step && $step !== $lastRuleStep ? PurchaseRules::forStage($step) : [];
-            if ($rules) {
-                [$result, $card, $action] = [['rules' => $rules,
-                    'question' => 'Apply these enabled rules for the current step, then retry the proposed action with the verified details.'], null, false];
-            } else {
-                [$result, $card, $action] = $tool === 'draft_purchase_plan' && (int)($fields['load_id'] ?? 0) === ($arrival['load_id'] ?? null)
-                    ? self::arrivalPlan($s, $arrival, $fields, $words)
-                    : Agent::runTool($tool, $fields, $cid, 'voice', $words);
-            }
+            [$tool, $fields] = $typed
+                ? (PurchaseConversation::input($cid, $words) ?? throw new HttpError('Answer the current question or say the details aloud.', 422))
+                : [$name, $masker->unmaskDeep($args)];
+            $workflow = Meta::isWorkflowTool($tool);
+            $step = $tool === 'purchase_step' ? (string)($fields['stage'] ?? '') : Meta::stage($tool);
+            [$result, $card, $action] = Agent::runTool($tool, $fields, $cid, 'voice', $words);
             if ($action) $result['confirmation_required'] = true;
-            if ($newOrder && $tool === $newOrder[0]) {
-                $result['draft_updated'] = true;
-                $result['record_saved'] = false;
-                if ($stageRules = PurchaseRules::forStage('order')) $result['rules'] = $stageRules;
-            }
-            if ($explicitSkip && $card && !$rules && $tool === $explicitSkip[0]) {
-                $result['draft_updated'] = true;
+            if ($workflow && $card) {
+                $result['draft_updated'] = !$action;
                 $result['record_saved'] = false;
             }
-            $phrase = $action && $actionName ? PurchaseConversation::PHRASES[$actionName] : null;
+            // The owner's rules for a step travel with the first reply in that step.
+            $lastRuleStep = array_values(array_filter(array_column(array_reverse($calls), 'rule_stage')))[0] ?? null;
+            if ($step && $step !== $lastRuleStep && ($rules = PurchaseRules::forStage($step))) $result['rules'] = $rules;
+            $phrase = $action && $workflow && isset($card['token']) ? Meta::phrase((string)Agent::tokenAction($card['token'])) : null;
             if ($phrase !== null) $result['voice_confirmation'] = $phrase;
+            $result['erp_state'] = AgentState::snapshot($cid);
             $response = ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $card,
-                'voice_confirmation' => $phrase, 'sequence' => count($calls) + 1, 'workflow' => $actionName !== null && !$rules];
-            $privateReply = $phoneInput && PurchaseConversation::phoneNumber($words) !== null ? PurchaseConversation::VENDOR_PHONE_REPLY_MASK : null;
+                'voice_confirmation' => $phrase, 'sequence' => count($calls) + 1, 'workflow' => $workflow];
+            // Dictated phone digits and postal details are kept out of the saved model history.
+            $latest = (string)array_slice(explode("\n", trim($words)), -1)[0];
+            $privateReply = $tool === 'draft_vendor' && PurchaseConversation::phoneNumber($latest) !== null ? PurchaseConversation::VENDOR_PHONE_REPLY_MASK : null;
             if ($typed && $tool === 'draft_vendor' && (isset($fields['address']) || isset($fields['state_name']))) {
                 $privateReply = PurchaseConversation::VENDOR_POSTAL_REPLY_MASK;
             }
             $calls[$id] = ['name' => $name, 'args' => $args, 'response' => $response, 'rule_stage' => $step, 'tool' => $tool]
-                + ($typed || $privateReply ? ['answer' => $words, 'private_answer' => $privateReply] : []);
+                + ($typed || $privateReply ? ['answer' => $typed ? $words : $latest, 'private_answer' => $privateReply] : []);
             DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
             return $response;
         });
@@ -319,106 +363,24 @@ final class LiveVoice
             $saved = Agent::execute($proposal['card']['token'], ['decline' => $words === 'no']);
             $response = ['text' => $saved['text'], 'card' => $saved['card'] ?? null,
                 'destination' => $saved['destination'] ?? null, 'declined' => $saved['declined'] ?? false, 'resume_purchase' => $saved['resume_purchase'] ?? false];
-            $arrival = self::arrivalState($s);
             if (!isset($calls[$id]['confirmed'])) {
-                $action = DB::value('SELECT action FROM ai_confirm_tokens WHERE token = ?', [$proposal['card']['token']]);
-                $load = $saved['card']['load'] ?? null;
-                if (!$response['declined'] && $action === 'record_lorry_arrival') {
-                    $arrival = $load && $load['status'] !== 'posted' && $load['theni_kg'] !== null
-                        ? ['load_id' => (int)$load['id']] : [];
-                    self::saveArrivalState($s, $arrival);
-                }
                 $calls[$id]['confirmed'] = true;
                 DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
             }
-            if ($followUp = self::arrivalQuestion($arrival)) $response['follow_up'] = $followUp;
+            // One follow-up for Chat and Live Talk, kept in the conversation (quality, then production or storage and its date).
+            if ($next = PurchaseConversation::followUp((int)$s['conversation_id'])) {
+                $response['follow_up'] = ['load_id' => $next['load_id'], 'stage' => $next['stage'], 'card' => $next['card']];
+            }
+            $response['erp_state'] = (new Masker((int)$s['conversation_id']))->maskDeep(AgentState::snapshot((int)$s['conversation_id']), true);
             return $response;
         });
     }
 
-    private static function arrivalState(array $session): array
-    {
-        $local = json_decode($session['arrival_follow_up'] ?? 'null', true, flags: JSON_THROW_ON_ERROR) ?? [];
-        $shared = PurchaseConversation::state((int)$session['conversation_id'])['arrival_question'] ?? [];
-        return (isset($shared['load_id']) && $shared['load_id'] !== ($local['load_id'] ?? null)) ? $shared : ($local + $shared);
-    }
-
-    private static function saveArrivalState(array $session, array $arrival): void
-    {
-        DB::exec('UPDATE ai_live_sessions SET arrival_follow_up = ? WHERE id = ?', [json_encode($arrival, JSON_THROW_ON_ERROR), $session['id']]);
-    }
-
-    private static function arrivalQuestion(array $arrival): ?array
-    {
-        $id = $arrival['load_id'] ?? null;
-        if (!$id) return null;
-        $load = DB::one("SELECT id, quality_checked_at FROM loads WHERE id = ? AND status NOT IN ('posted','rejected')", [$id]);
-        if (!$load) return null;
-        if (!LoadEvidence::qualityRecorded($load)) {
-            $card = Auth::seesMoney()
-                ? self::arrivalCard('Quality', 'Was there a quality dispute with this lorry? If there was, describe the issue.', ['No dispute'])
-                : ['type' => 'notice', 'text' => 'Ask the owner or accounts to record the arrival quality review.'];
-            return ['load_id' => $id, 'stage' => 'evidence', 'card' => $card];
-        }
-        if (DB::value('SELECT 1 FROM purchase_load_plans WHERE load_id = ?', [$id])) return null;
-        $card = isset($arrival['disposition'])
-            ? self::arrivalDateCard($arrival['disposition'])
-            : self::arrivalCard('Material plan', 'Is this load going into production or storage?', ['Production', 'Storage']);
-        return ['load_id' => $id, 'stage' => 'planning', 'card' => $card];
-    }
-
-    private static function arrivalCard(string $label, string $question, array $choices): array
-    {
-        return ['type' => 'purchase_question', 'field' => $label, 'text' => $question, 'choices' => $choices];
-    }
-
-    private static function arrivalDateCard(string $disposition): array
-    {
-        return self::arrivalCard('Plan date', $disposition === 'production'
-            ? 'On what date should this load go into production?'
-            : 'When should we review this load in storage?', ['Date undecided']);
-    }
-
-    private static function arrivalAnswer(array $arrival, string $words): ?array
-    {
-        $next = self::arrivalQuestion($arrival);
-        if (!$next || $next['card']['type'] !== 'purchase_question') return null;
-        $id = $next['load_id'];
-        [$label, $answer] = array_pad(explode(':', $words, 2), 2, '');
-        $answer = trim($answer);
-        if (trim($label) !== $next['card']['field']) return null;
-        return match (trim($label)) {
-            'Quality' => in_array(Agent::approvalWords($answer), ['no', 'no dispute'], true)
-                ? ['draft_arrival_quality', ['load_id' => $id, 'outcome' => 'no_dispute']] : null,
-            'Material plan' => ['draft_purchase_plan', ['load_id' => $id, 'disposition' => strtolower($answer)]],
-            'Plan date' => ['draft_purchase_plan', ['load_id' => $id, 'disposition' => $arrival['disposition'],
-                'planned_on' => strtolower($answer) === 'date undecided' ? 'unknown' : $answer]],
-            default => null,
-        };
-    }
-
-    private static function arrivalPlan(array $session, array $arrival, array $fields, string $words): array
-    {
-        $next = self::arrivalQuestion($arrival);
-        if (($next['stage'] ?? null) === 'evidence') throw new HttpError($next['card']['text'], 409);
-        $disposition = V::oneOf($fields, 'disposition', ['production', 'storage'])
-            ?? throw new HttpError('Choose production or storage for this load.', 422);
-        if (empty($fields['planned_on'])) {
-            $arrival['disposition'] = $disposition;
-            self::saveArrivalState($session, $arrival);
-            PurchaseConversation::activate((int)$session['conversation_id'], 'draft_purchase_plan', null);
-            $card = self::arrivalDateCard($disposition);
-            return [['question' => $card['text'], 'load_id' => $arrival['load_id'], 'disposition' => $disposition], $card, false];
-        }
-        if ($fields['planned_on'] === 'unknown') unset($fields['planned_on']);
-        return Agent::runTool('draft_purchase_plan', $fields, (int)$session['conversation_id'], 'voice', $words);
-    }
-
-    private static function activeTalk(array $in): array
+    private static function activeTalk(array $in, bool $resuming = false): array
     {
         $s = self::lock($in);
         if ($s['purpose'] === 'correction') throw new HttpError('A correction recording only captures speech.', 403);
-        if ($s['archived'] || $s['ended_at'] || strtotime($s['expires_at']) <= time() || !self::enabled()) {
+        if ($s['archived'] || $s['ended_at'] || (!$resuming && strtotime($s['expires_at']) <= time()) || !self::enabled()) {
             throw new HttpError('Live voice has ended. Start a new session or use chat.', 410);
         }
         if ($s['user_role'] !== Auth::user()['role']) throw new HttpError('Your access changed. Start a new Live voice session.', 403);

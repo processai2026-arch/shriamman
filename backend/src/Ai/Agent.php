@@ -19,7 +19,7 @@ use App\Domain\Stock;
  */
 final class Agent
 {
-    private const MAX_HOPS = 3;
+    private const MAX_HOPS = 6;
     private const HISTORY_TURNS = 16;
     private const COMPACT_AT = 0.7;          // of the routed model's window
     private const SOFT_BUDGET_TOKENS = 24000; // keep calls cheap even on 1M-token models
@@ -44,9 +44,13 @@ How the mill works:
 Rules:
 - Names, GSTIN, phone and bank numbers reach you as codes like PARTY_07; use the codes as given, never guess real names.
 - Never invent a figure. Every rupee or kg you state must come from a tool result.
-- To find a named ERP record, call find_records. Use read_data for summaries and balances. To create or change anything, call the matching action tool; it only prepares a
-  card that the owner confirms. A question, a filled field and a skipped field only update a draft. Only an ERP
-  confirmation receipt can say a record was saved. If a tool returns an error, report the error and the next available step.
+- To find a named ERP record, call find_records, then read_data with its id. read_data reaches every screen the user may
+  open: purchase, lorries, claims, stock, milling, sales, vouchers, bank, ledgers and reports. Work in steps: look up what
+  you need, then answer or propose. To create or change anything, call the matching action tool; it only prepares a card
+  that the owner confirms. A question, a filled field and a skipped field only update a draft.
+- The "ERP state" block is the truth about the current draft, question, approval and last saved record. Only last_saved
+  can say a record was saved. Never say something is done, saved or skipped unless the ERP state or a tool result shows it.
+- If a tool returns an error or not_heard, tell the user plainly and ask again for that value.
 - Ask only for what is missing. If a tool result already answers the question, reply in one or two sentences.
 TXT;
 
@@ -57,13 +61,19 @@ For an arrival or receipt, use draft_lorry_arrival, never draft_purchase_order o
 If the ERP returns a question, ask that question in the user's language. Review the ERP's returned details before approval. A proposal is never a save.
 TXT;
 
+    /** The stable, cached part of every chat turn: who the agent is, how the mill works and the purchase rules of conduct. */
+    public static function systemPrompt(): string
+    {
+        return self::SYSTEM . "\n\n" . self::PURCHASE_INSTRUCTION . "\n\n" . PurchaseAssistant::INSTRUCTIONS;
+    }
+
     public static function liveInstruction(string $approvalMode, string $pending = ''): string
     {
-        return self::SYSTEM . "\n\n" . self::PURCHASE_INSTRUCTION . "\n\n" . PurchaseAssistant::INSTRUCTIONS
+        return self::systemPrompt()
             . "\n\nLive voice: Speak briefly and say numbers clearly. Match the user's language and script in Tamil, English or Tanglish."
             . " Party and broker names may be provided in full and should be spoken as given. Never read privacy codes or private identifiers aloud."
             . " For a complete draft with a voice_confirmation, read back the ERP review and ask for Yes or No as a separate reply. The user may also say the displayed confirmation phrase. The app handles the reply. Never call a tool to confirm or decline. Wait for the ERP confirmation result."
-            . " For supplier phone, only ask the user to confirm when the ERP returns phone_confirmation_pending. Wait for the ERP to report draft_field_confirmed before moving past Phone. Do not read the number aloud."
+            . " When the user dictates the supplier phone, send it with draft_vendor; the ERP shows it on the card for the user to confirm. Ask for confirmation only when the ERP returns phone_confirmation_pending; the app applies the user's yes or no. Move past Phone only after the ERP reports draft_field_confirmed. Do not read the number aloud."
             . " After a supplier is saved, use draft_purchase_order to resume an existing pending deal. After recording an arrival, ask for receipt documents, quality and the material plan."
             . " In $approvalMode approval mode, other actions still require screen confirmation."
             . " Today is " . date('Y-m-d') . ($pending ? ". $pending" : '.');
@@ -74,27 +84,10 @@ TXT;
         return self::tools();
     }
 
+    /** Generated from the metadata files: deterministic order and wording, part of the cached prefix. */
     public static function tools(): array
     {
-        // Deterministic order and wording: part of the cached prefix.
-        return [...PurchaseConversation::tools(), ...PurchaseAssistant::tools(), RecordFinder::tool(),
-            ['name' => 'decide_exception', 'description' => 'Prepare the owner\'s decision on a claim. Yes recovers the stated amount, No waives it, and Alter records the negotiated recovery amount.',
-             'schema' => ['type' => 'object', 'properties' => [
-                 'exception_id' => ['type' => 'integer'], 'decision' => ['type' => 'string', 'enum' => ['yes', 'no', 'alter']],
-                 'amount' => ['type' => 'number', 'description' => 'New amount for alter, in rupees'], 'note' => ['type' => 'string']],
-                 'required' => ['exception_id', 'decision']]],
-            ['name' => 'find_lorry', 'description' => 'Open a lorry by its number: documents read, cross-check results and what needs the owner.',
-             'schema' => ['type' => 'object', 'properties' => ['vehicle_no' => ['type' => 'string']], 'required' => ['vehicle_no']]],
-            ['name' => 'post_lorry', 'description' => 'Prepare posting an accepted lorry into the books (purchase voucher, stock in, TDS, freight once).',
-             'schema' => ['type' => 'object', 'properties' => ['load_id' => ['type' => 'integer']], 'required' => ['load_id']]],
-            ['name' => 'read_data', 'description' => 'Read business data. Use purchase_checklist for progress, clearance and tasks, optionally with filters.ref_no. Use purchase_insights for seasonal planning and historical stock exceptions, optionally with filters.month (YYYY-MM). Other datasets include needs_you, open_deals, deal (filters.ref_no), stock, party_balances, lorries_recent, unit_cost, buyer_dues, sales_recent, bank_open, books_summary and monthly_review.',
-             'schema' => ['type' => 'object', 'properties' => [
-                 'dataset' => ['type' => 'string', 'enum' => ['bank_open', 'books_summary', 'buyer_dues', 'deal', 'lorries_recent', 'monthly_review', 'needs_you', 'open_deals', 'party_balances', 'purchase_checklist', 'purchase_insights', 'sales_recent', 'stock', 'unit_cost']],
-                 'filters' => ['type' => 'object', 'properties' => ['ref_no' => ['type' => 'integer'], 'name' => ['type' => 'string'], 'month' => ['type' => 'string']]]],
-                 'required' => ['dataset']]],
-            ['name' => 'start_milling', 'description' => 'Prepare starting a milling batch from raw stock.',
-             'schema' => ['type' => 'object', 'properties' => ['input_kg' => ['type' => 'number'], 'item' => ['type' => 'string']], 'required' => ['input_kg']]],
-        ];
+        return Meta::tools();
     }
 
     public static function message(?int $conversationId, string $text, array $attachmentIds = [], ?string $screen = null, ?string $questionStep = null): array
@@ -120,35 +113,25 @@ TXT;
 
         $steps = [];
         $cards = [];
-        $skip = PurchaseConversation::skipInput($cid, $text);
-        $phone = PurchaseConversation::phoneInput($cid, $text, false);
-        $newOrder = $attachmentIds ? null : PurchaseConversation::newOrderInput($text);
-        $input = $phone ?? $skip ?? $newOrder ?? PurchaseConversation::input($cid, $text);
-        $step = PurchaseRules::stageFor($input[0] ?? (PurchaseConversation::state($cid)['active'] ?? null));
-        $rules = $step ? PurchaseRules::forStage($step) : [];
-        $direct = self::purchaseReply($cid, $text, $phone ?? $skip ?? $newOrder ?? ($rules ? null : $input));
+        // Only replies to what the screen shows are handled without the model: an approval word on the current card,
+        // a card's own answer box or button, or skipping the question on screen. Everything else is the model's turn.
+        $direct = self::purchaseReply($cid, $text, PurchaseConversation::skipInput($cid, $text) ?? PurchaseConversation::input($cid, $text));
         if ($direct !== null) {
             [$reply, $card, $destination] = $direct + [2 => null];
             return self::reply($cid, $reply, $masker, $card ? [$card] : [], [], null, 0.0, (int)$conv['tokens_in_context']) + ($destination ? ['destination' => $destination] : []);
         }
-        if (!$attachmentIds && preg_match('/^(?:please\s+)?(?:find|look up|search for)\s+(?:the\s+)?(supplier|vendor|broker|customer)\s+(.+?)[.!?]?$/iuD', trim($text), $match)) {
-            $kind = match (mb_strtolower($match[1])) { 'supplier', 'vendor' => 'suppliers', 'broker' => 'brokers', 'customer' => 'customers' };
-            $data = RecordFinder::search(['kind' => $kind, 'query' => $match[2]]);
-            $steps[] = ['kind' => 'tool', 'label' => 'Searched ERP records'];
-            return self::reply($cid, '', $masker, [$data['card']], $steps, null, 0.0, (int)$conv['tokens_in_context']);
-        }
         self::compactIfNeeded($conv, $steps);
-        $history = self::history($cid, (int)($conv['compacted_upto'] ?? 0));
+        $history = self::history($cid, (int)($conv['compacted_upto'] ?? 0), $masker);
         $documents = PurchaseAssistant::attachments($cid);
+        $state = AgentState::snapshot($cid);
         $system = [
-            ['text' => self::SYSTEM . "\n\n" . self::PURCHASE_INSTRUCTION . "\n\n" . PurchaseAssistant::INSTRUCTIONS, 'cache' => true],
+            ['text' => self::systemPrompt(), 'cache' => true],
             ['text' => 'Today: ' . date('l, j M Y, g:i A') . '. User role: ' . Auth::user()['role'] . ($screen ? ". Screen open: $screen" : '') . '.'
-                . "\n" . PurchaseConversation::hint($cid)
-                . ($rules ? "\nEnabled rules for this purchase step: " . json_encode($masker->maskDeep($rules), JSON_UNESCAPED_UNICODE)
-                    . "\nAsk any required question from these rules before proposing a change." : '')
+                . "\nERP state: " . json_encode($masker->maskDeep($state), JSON_UNESCAPED_UNICODE)
                 . ($documents ? "\nDocument status for files in this conversation: " . json_encode($masker->maskDeep($documents), JSON_UNESCAPED_UNICODE) : '')
                 . ($conv['pinned_memory'] ? "\n\nEarlier in this chat (summary):\n" . $conv['pinned_memory'] : ''), 'cache' => false],
         ];
+        $words = self::recentWords($cid);
         $messages = $history;
         $reply = '';
         $model = null;
@@ -169,14 +152,14 @@ TXT;
             foreach ($res['tool_calls'] as $call) {
                 $args = $masker->unmaskDeep($call['args'] ?? []);
                 try {
-                    [$result, $card, $isAction] = self::runTool($call['name'], $args, $cid, 'agent', $text);
+                    [$result, $card, $isAction] = self::runTool($call['name'], $args, $cid, 'agent', $words);
                 } catch (HttpError $e) {
                     [$result, $card, $isAction] = [['error' => $e->getMessage()], ['type' => 'notice', 'tone' => 'warn', 'text' => $e->getMessage()], false];
                 }
                 $steps[] = ['kind' => 'tool', 'label' => self::stepLabel($call['name'], $args)];
                 if ($card) $cards[] = $card;
                 if ($isAction) $stop = true;
-                if (isset(PurchaseConversation::ACTIONS[$call['name']]) && $card) {
+                if (Meta::isWorkflowTool($call['name']) && $card) {
                     $purchaseReply = true;
                     break;
                 }
@@ -201,12 +184,12 @@ TXT;
     private static function purchaseReply(int $cid, string $text, ?array $input): ?array
     {
         $words = self::approvalWords($text);
-        if (in_array($words, ['yes', 'no', ...PurchaseConversation::PHRASES], true)) {
+        if (in_array($words, ['yes', 'no', ...Meta::phrases()], true)) {
             $state = PurchaseConversation::state($cid);
             $tool = $state['active'] ?? null;
             $token = $state[$tool]['token'] ?? null;
             if ($token && $token === (PurchaseConversation::currentCard($cid)['token'] ?? null) && (in_array($words, ['yes', 'no'], true)
-                || $words === PurchaseConversation::PHRASES[PurchaseConversation::ACTIONS[$tool]])) {
+                || $words === Meta::phrase((string)self::tokenAction($token)))) {
                 try {
                     $result = self::execute($token, ['decline' => $words === 'no']);
                     return [$result['text'], $result['card'] ?? null, $result['destination'] ?? null];
@@ -224,14 +207,24 @@ TXT;
         }
     }
 
+    /** "yes" or "no" for an approval word in English, Tamil or Tanglish (glossary.json), otherwise the words. */
     public static function approvalWords(string $words): string
     {
-        $words = strtolower(trim(rtrim(trim(preg_replace('/\s+/u', ' ', $words)), '.!?,')));
-        return match ($words) {
-            'ஆம்', 'ஆமாம்', 'ஆமா', 'aam', 'aama', 'aamaa', 'aamam', 'aamaam' => 'yes',
-            'இல்லை', 'இல்ல', 'வேண்டாம்', 'வேணாம்', 'illai', 'illa', 'vendam', 'vendaam', 'venam', 'venaam' => 'no',
-            default => $words,
-        };
+        return Meta::approval($words);
+    }
+
+    /** The action a confirm card's token will run. */
+    public static function tokenAction(string $token): ?string
+    {
+        $action = DB::value('SELECT action FROM ai_confirm_tokens WHERE token = ?', [$token]);
+        return $action === null ? null : (string)$action;
+    }
+
+    /** The user's last few messages: a value spoken or typed one turn earlier still counts as stated. */
+    public static function recentWords(int $cid): string
+    {
+        $rows = DB::all("SELECT content FROM ai_messages WHERE conversation_id = ? AND role = 'user' ORDER BY id DESC LIMIT 3", [$cid]);
+        return implode("\n", array_reverse(array_column($rows, 'content')));
     }
 
     private static function reply(int $cid, string $reply, Masker $masker, array $cards, array $steps, ?array $model, float $charge, int $tokens): array
@@ -249,15 +242,23 @@ TXT;
     /** @return array{0: array, 1: ?array, 2: bool} result for the model, card for the user, is-action */
     public static function runTool(string $name, array $a, int $cid, string $source = 'agent', string $words = ''): array
     {
-        $action = PurchaseConversation::ACTIONS[$name] ?? $name;
-        if (isset(self::ACTION_ROLES[$action]) && !self::allowed($action)) {
+        $action = $name === Meta::ACTION_TOOL ? (string)($a['action'] ?? '') : (Meta::action($name) ?? $name);
+        if (Meta::roles($action) !== null && !self::allowed($action)) {
             throw new HttpError('Your role cannot do this. Ask the owner or the accountant.', 403);
         }
+        if ($name === Meta::ACTION_TOOL) {
+            return DB::tx(function () use ($a, $cid) {
+                PurchaseConversation::lock($cid);
+                $proposal = RouteActions::propose($a, $cid);
+                PurchaseConversation::activate($cid, Meta::ACTION_TOOL, $proposal[1]['token'] ?? null, $proposal[1]);
+                return $proposal;
+            });
+        }
         if ($name === 'purchase_step') return [['rules' => PurchaseRules::forStage((string)($a['stage'] ?? ''))], null, false];
-        if (isset(PurchaseAssistant::TO_ACTION[$name])) {
+        if (Meta::isAssistant($name)) {
             return DB::tx(function () use ($name, $a, $cid, $source) {
                 PurchaseConversation::lock($cid);
-                $question = $name === 'draft_purchase_plan' && $source !== 'voice' ? PurchaseConversation::planningQuestion($cid, $a) : null;
+                $question = $name === 'draft_purchase_plan' ? PurchaseConversation::planningQuestion($cid, $a) : null;
                 if (($a['planned_on'] ?? null) === 'unknown') unset($a['planned_on']);
                 $proposal = $question ? [$question['result'], $question['card'], false] : self::preparePurchaseAction($name, $a, $cid);
                 if (isset($proposal[1]['token'])) $proposal[1]['workflow'] = 'Purchase workflow';
@@ -265,7 +266,7 @@ TXT;
                 return $proposal;
             });
         }
-        if (isset(PurchaseConversation::ACTIONS[$name])) {
+        if (Meta::isConversation($name)) {
             return PurchaseConversation::prepare($name, $a, $cid, $source, $words);
         }
         switch ($name) {
@@ -291,6 +292,8 @@ TXT;
                         ['type' => 'lorry', 'load' => self::lorryCard($l)], false];
 
             case 'start_milling':
+                $kg = V::num($a, 'input_kg', false, 1) ?? throw new HttpError('How many kg of raw stock should go into milling?', 422);
+                $a['input_kg'] = $kg;
                 $item = DB::one("SELECT id, name FROM stock_items WHERE kind = 'raw' AND (? = '' OR name ILIKE '%' || ? || '%') ORDER BY id LIMIT 1", [(string)($a['item'] ?? ''), (string)($a['item'] ?? '')]);
                 if (!$item) throw new HttpError('No raw stock item found');
                 $token = self::mint('start_milling', ['input_item_id' => (int)$item['id'], 'input_kg' => (float)$a['input_kg']], $cid);
@@ -359,21 +362,14 @@ TXT;
         };
     }
 
-    /** Who may confirm each card: the same roles as the screen that does the same thing (owner and super_admin always). */
-    private const ACTION_ROLES = [
-        'create_vendor' => ['manager', 'accountant'],
-        'record_lorry_arrival' => ['manager', 'accountant', 'mill', 'store'],
-        'create_purchase_order' => ['manager', 'accountant'],
-        'revise_purchase_order' => ['manager', 'accountant'],
-        ...PurchaseAssistant::ACTIONS,
-        'start_milling' => ['manager', 'mill'],
-    ];
     /** Fields a card's edit may never change: they say which record the card is about. */
     private const LOCKED = ['load_id', 'exception_id', 'po_id', 'id'];
 
+    /** Who may confirm each card: the roles in workflows.json, the same as the screen that does it (owner and super_admin always). */
     private static function allowed(string $action): bool
     {
-        return isset(self::ACTION_ROLES[$action]) && Auth::is(...self::ACTION_ROLES[$action]);
+        $roles = Meta::roles($action);
+        return $roles !== null && Auth::is(...$roles);
     }
 
     public static function mint(string $action, array $payload, ?int $cid, string $risk = 'normal'): string
@@ -389,7 +385,7 @@ TXT;
     public static function execute(string $token, array $edits = []): array
     {
         $t = DB::one('SELECT * FROM ai_confirm_tokens WHERE token = ?', [$token]) ?? throw new HttpError('This card has expired. Ask again.', 410);
-        if (isset(PurchaseConversation::PHRASES[$t['action']])) {
+        if (Meta::isWorkflowAction($t['action'])) {
             return self::executePurchase($token, $t, ($edits['decline'] ?? false) === true);
         }
         if ((int)$t['user_id'] !== Auth::id()) throw new HttpError('This card belongs to another user', 403);
@@ -440,14 +436,16 @@ TXT;
                     throw new HttpError('This card has already been decided.', 409);
                 }
                 $state = PurchaseConversation::state($cid);
-                $tool = array_search($t['action'], PurchaseConversation::ACTIONS, true);
+                $tool = Meta::toolFor($t['action']);
                 if (($state['active'] ?? null) !== $tool || ($state[$tool]['token'] ?? null) !== $token) {
                     throw new HttpError('Review the latest draft before confirming.', 409);
                 }
                 $payload = json_decode($t['payload'], true, flags: JSON_THROW_ON_ERROR);
                 if ($decline) $result = ['text' => 'Declined. You can ask to change the draft.', 'declined' => true];
-                elseif (isset(PurchaseAssistant::ACTIONS[$t['action']])) $result = PurchaseAssistant::execute($t['action'], $payload);
+                elseif (Meta::isRouteAction($t['action'])) $result = RouteActions::execute($t['action'], $payload);
+                elseif (Meta::isAssistantAction($t['action'])) $result = PurchaseAssistant::execute($t['action'], $payload);
                 else $result = PurchaseConversation::apply($t['action'], $payload);
+                $result['action'] = $t['action'];
                 PurchaseConversation::resolved($cid, $state, $tool, $result, $decline);
                 if (!$decline && $tool === 'draft_vendor' && (PurchaseConversation::state($cid)['active'] ?? null) === 'draft_purchase_order') {
                     [, $next] = self::runTool('draft_purchase_order', [], $cid);
@@ -490,13 +488,16 @@ TXT;
         };
     }
 
-    private static function history(int $cid, int $after): array
+    private static function history(int $cid, int $after, Masker $masker): array
     {
         $rows = DB::all('SELECT role, masked_content, cards FROM ai_messages WHERE conversation_id = ? AND id > ? AND role IN (\'user\',\'assistant\') ORDER BY id DESC LIMIT ' . self::HISTORY_TURNS, [$cid, $after]);
         $out = [];
         foreach (array_reverse($rows) as $r) {
             $txt = (string)($r['masked_content'] ?? '');
-            if ($txt === '' && $r['cards']) $txt = '[showed ' . implode(', ', array_column(json_decode($r['cards'], true) ?: [], 'type')) . ' card]';
+            // The model sees what each card said, not only that a card was shown.
+            if ($r['cards'] && ($shown = AgentState::describeCards(json_decode($r['cards'], true) ?: []))) {
+                $txt = trim($txt . "\n" . $masker->mask($shown));
+            }
             if ($txt === '') continue;
             $out[] = ['role' => $r['role'], 'parts' => [['text' => $txt]]];
         }

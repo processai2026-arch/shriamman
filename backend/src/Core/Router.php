@@ -7,6 +7,29 @@ final class Router
 {
     /** @var array<int, array{0:string,1:string,2:callable,3:?array}> */
     private array $routes = [];
+    private static ?Router $app = null;
+
+    public function __construct()
+    {
+        self::$app = $this;
+    }
+
+    /** The application's routes. Scripts and tests load them on first use. */
+    public static function app(): self
+    {
+        if (self::$app === null) {
+            $router = new self();
+            require APP_ROOT . '/src/routes.php';
+        }
+        return self::$app;
+    }
+
+    /** Calls a route as the signed-in user, with the screen's role checks, and returns its JSON reply. */
+    public static function call(string $method, string $path, array $query = [], array $body = []): array
+    {
+        $router = self::app();
+        return Request::with($body, $query, fn() => Response::capture(fn() => $router->dispatch($method, $path)));
+    }
 
     /** $roles: null = regular signed-in staff (sales requires explicit access), [] = public */
     public function add(string $method, string $path, callable $handler, ?array $roles = null): void
@@ -19,6 +42,20 @@ final class Router
     public function post(string $p, callable $h, ?array $r = null): void { $this->add('POST', $p, $h, $r); }
     public function put(string $p, callable $h, ?array $r = null): void { $this->add('PUT', $p, $h, $r); }
     public function delete(string $p, callable $h, ?array $r = null): void { $this->add('DELETE', $p, $h, $r); }
+
+    /** Roles a route allows besides owner and super_admin: null for any staff except sales, [] for public, false when no route. */
+    public function roles(string $method, string $path): array|null|false
+    {
+        foreach ($this->routes as [$m, $pattern, , $roles]) if ($m === $method && preg_match($pattern, $path)) return $roles;
+        return false;
+    }
+
+    /** Whether a route answers this method and path. */
+    public function has(string $method, string $path): bool
+    {
+        foreach ($this->routes as [$m, $pattern]) if ($m === $method && preg_match($pattern, $path)) return true;
+        return false;
+    }
 
     public function dispatch(string $method, string $path): void
     {

@@ -1,0 +1,161 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Ai;
+
+use App\Core\DB;
+use App\Core\Fmt;
+use App\Core\HttpError;
+use App\Core\Router;
+use App\Core\V;
+
+/**
+ * ERP actions beyond purchase (receipts, expenses, sales orders, repacking, milling output, claim follow-ups) behind
+ * one tool, draft_erp_action. Each action is defined in workflows.json: its fields, how names resolve to ledgers,
+ * items, batches or claims, and the screen route it calls. The card is minted here; on approval the route runs as the
+ * signed-in user, so the screen's roles and checks apply.
+ */
+final class RouteActions
+{
+    /** @return array{0: array, 1: ?array, 2: bool} result for the model, card, is-action */
+    public static function propose(array $a, int $cid): array
+    {
+        $action = V::oneOf($a, 'action', array_keys(Meta::actions())) ?? throw new HttpError('Choose one of the listed ERP actions.', 422);
+        $def = Meta::actions()[$action];
+        $values = [];
+        $lines = [];
+        $missing = [];
+        $choices = [];
+        foreach ($def['fields'] as $key => $f) {
+            $raw = $a[$key] ?? null;
+            if (is_string($raw)) $raw = trim($raw);
+            if ($raw === null || $raw === '') {
+                if (!empty($f['required'])) $missing[] = $f['label'];
+                continue;
+            }
+            if (isset($f['resolve'])) {
+                $found = self::resolve($f['resolve'], $raw);
+                if (count($found) !== 1) {
+                    $missing[] = $f['label'] . ($found ? ': more than one match' : ": no match for \"$raw\"");
+                    $choices[$f['label']] = array_slice(array_column($found ?: self::resolve($f['resolve'], ''), 'name'), 0, 12);
+                    continue;
+                }
+                $values[$key] = (int)$found[0]['id'];
+                $lines[] = [$f['label'], $found[0]['name']];
+                continue;
+            }
+            [$value, $problem] = self::value($f, $raw);
+            if ($problem !== null) {
+                $missing[] = "{$f['label']}: $problem";
+                continue;
+            }
+            $values[$key] = $value;
+            $lines[] = [$f['label'], self::show($f, $value)];
+        }
+        foreach ($def['any_of'] ?? [] as $group) {
+            if (!array_intersect_key($values, array_flip($group))) {
+                $missing[] = 'one of ' . implode(', ', array_map(fn($k) => $def['fields'][$k]['label'], $group));
+            }
+        }
+        if ($missing) {
+            return [['action' => $action, 'missing' => $missing, 'ask' => 'Ask the user for ' . implode('; ', $missing) . '.']
+                + ($choices ? ['choices' => $choices] : []), null, false];
+        }
+        [$result, $card, $isAction] = PurchaseAssistant::card($action, ['action' => $action, 'values' => $values], $cid, $def['title'], $lines);
+        return [$result + ['action' => $action], $card + ['workflow' => $def['label']], $isAction];
+    }
+
+    /** Runs the approved action through its screen route as the signed-in user. */
+    public static function execute(string $action, array $payload): array
+    {
+        $def = Meta::actions()[$action] ?? throw new HttpError('This action is no longer available. Ask again.', 409);
+        $values = (array)($payload['values'] ?? []);
+        [$method, $route] = explode(' ', $def['route'], 2);
+        $path = preg_replace_callback('/\{(\w+)\}/', fn($m) => rawurlencode((string)($values[$m[1]]
+            ?? throw new HttpError('This card is missing a value. Ask again.', 409))), $route);
+        $data = Router::call($method, $path, [], self::fill($def['body'], $values))['data'];
+        $vars = $values + (is_array($data) ? array_filter($data, 'is_scalar') : []);
+        $open = isset($def['open']) ? preg_replace_callback('/\{(\w+)\}/', fn($m) => (string)($vars[$m[1]] ?? $m[0]), $def['open']) : null;
+        return ['text' => $def['done'], 'action' => $action, 'record' => is_array($data) ? array_filter($data, 'is_scalar') : []]
+            + ($open !== null && !str_contains($open, '{') ? ['destination' => $open] : []);
+    }
+
+    /** Replaces "{field}" placeholders with values and drops what the user did not give. */
+    private static function fill(mixed $template, array $values): mixed
+    {
+        if (is_string($template) && preg_match('/^\{(\w+)\}$/', $template, $m)) return $values[$m[1]] ?? null;
+        if (!is_array($template)) return $template;
+        $out = [];
+        foreach ($template as $key => $item) {
+            $filled = self::fill($item, $values);
+            if ($filled !== null && $filled !== []) $out[$key] = $filled;
+        }
+        return array_is_list($template) ? array_values($out) : $out;
+    }
+
+    /** @return array<int, array{id: int, name: string}> matches for a name (every word said must appear), exact first; all candidates for '' */
+    public static function resolve(array $spec, mixed $query): array
+    {
+        $q = trim((string)$query);
+        $words = array_values(array_filter(array_map(fn($w) => mb_strtolower(preg_replace('/[^\p{L}\p{N}]/u', '', $w)), preg_split('/\s+/u', $q) ?: [])));
+        if (isset($spec['ledger'])) {
+            [$where, $args] = self::words('lower(l.name || \' \' || coalesce(l.party_name, \'\'))', $words);
+            $rows = DB::all("SELECT l.id, l.name, coalesce(l.party_name, '') AS party FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
+                WHERE l.is_active AND g.name = ANY(?::text[]) $where ORDER BY l.name LIMIT 60", [DB::arr($spec['ledger']), ...$args]);
+            $exact = array_values(array_filter($rows, fn($r) => strcasecmp($r['name'], $q) === 0 || strcasecmp($r['party'], $q) === 0));
+            return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], $exact ?: $rows);
+        }
+        if (isset($spec['item'])) {
+            $alias = [];
+            foreach (Meta::glossary()['commodities'] as $canonical => $names) foreach ($names as $name) $alias[mb_strtolower(preg_replace('/[^\p{L}\p{N}]/u', '', $name))] = $canonical;
+            [$where, $args] = self::words('lower(name || \' \' || coalesce(commodity, \'\'))', array_map(fn($w) => $alias[$w] ?? $w, $words));
+            $rows = DB::all("SELECT id, name FROM stock_items WHERE is_active AND kind = ANY(?::text[]) $where ORDER BY name LIMIT 60",
+                [DB::arr($spec['item']), ...$args]);
+            $exact = array_values(array_filter($rows, fn($r) => strcasecmp($r['name'], $q) === 0));
+            return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], $exact ?: $rows);
+        }
+        if (isset($spec['milling_batch'])) {
+            return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], DB::all("SELECT b.id, b.batch_no || ' · ' || i.name AS name
+                FROM milling_batches b JOIN stock_items i ON i.id = b.input_item_id WHERE b.status = 'running'
+                AND (? = '' OR lower(b.batch_no) = lower(?) OR b.id::text = ?) ORDER BY b.id LIMIT 20", [$q, $q, $q]));
+        }
+        if (isset($spec['claim'])) {
+            return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], DB::all("SELECT id, initcap(replace(kind, '_', ' ')) || ' #' || id AS name
+                FROM exceptions WHERE status IN ('open', 'deferred') AND (? = '' OR id::text = ?) ORDER BY id DESC LIMIT 20", [$q, $q]));
+        }
+        throw new HttpError('This action cannot look up that kind of record.', 500);
+    }
+
+    /** SQL requiring every word inside the letters and digits of $column. @return array{0: string, 1: string[]} */
+    private static function words(string $column, array $words): array
+    {
+        $words = array_slice(array_values(array_filter($words)), 0, 8);
+        $sql = implode('', array_map(fn() => " AND strpos(regexp_replace($column, '[^[:alnum:]]', '', 'g'), ?) > 0", $words));
+        return [$sql, $words];
+    }
+
+    /** @return array{0: mixed, 1: ?string} the typed value, or what is wrong with it */
+    private static function value(array $f, mixed $raw): array
+    {
+        switch ($f['type']) {
+            case 'number':
+            case 'integer':
+                if (!is_numeric($raw)) return [null, 'give a number'];
+                $n = $f['type'] === 'integer' ? (int)$raw : round((float)$raw, 3);
+                if ((isset($f['min']) && $n < $f['min']) || (isset($f['max']) && $n > $f['max'])) return [null, 'that number is out of range'];
+                return [$n, null];
+            case 'date':
+                $d = \DateTimeImmutable::createFromFormat('!Y-m-d', (string)$raw);
+                return $d && $d->format('Y-m-d') === $raw ? [$raw, null] : [null, 'give the date as YYYY-MM-DD'];
+            default:
+                return [mb_substr((string)$raw, 0, 300), null];
+        }
+    }
+
+    private static function show(array $f, mixed $value): string
+    {
+        if (!empty($f['money'])) return Fmt::inr((float)$value, 2);
+        if (is_float($value)) return rtrim(rtrim(number_format($value, 3, '.', ','), '0'), '.');
+        return (string)$value;
+    }
+}

@@ -1,0 +1,521 @@
+{
+  "about": "What the owner and staff really say, and the first tool call the agent should make. Run with php scripts/agent_eval.php against the configured chat model. Add a case for every correction about how the agent understands people. Synthetic names only.",
+  "states": {
+    "none": {
+      "workflow": null
+    },
+    "purchase_draft": {
+      "workflow": {
+        "tool": "draft_purchase_order",
+        "name": "Purchase order draft"
+      },
+      "captured": {
+        "Supplier": "Chennai - Mach Impex",
+        "Commodity": "FAQ Urad",
+        "Quantity": 120,
+        "Quantity unit": "ton"
+      },
+      "question": {
+        "field": "rate",
+        "label": "Rate",
+        "text": "What is the price and unit? Use per kg, per quintal or per tonne."
+      }
+    },
+    "vendor_pan": {
+      "workflow": {
+        "tool": "draft_vendor",
+        "name": "Supplier draft"
+      },
+      "captured": {
+        "Supplier name": "Ganesh Traders",
+        "Town": "Madurai",
+        "GST registration": "unregistered"
+      },
+      "question": {
+        "field": "pan",
+        "label": "PAN",
+        "text": "What is the supplier’s PAN?",
+        "can_skip": true,
+        "format": "10 characters: 5 letters, 4 digits, 1 letter. Example ABCDE1234F."
+      }
+    },
+    "vendor_phone": {
+      "workflow": {
+        "tool": "draft_vendor",
+        "name": "Supplier draft"
+      },
+      "captured": {
+        "Supplier name": "Ganesh Traders",
+        "Town": "Madurai"
+      },
+      "skipped": [
+        "PAN"
+      ],
+      "question": {
+        "field": "phone",
+        "label": "Phone",
+        "text": "What is the supplier’s phone number?",
+        "can_skip": true
+      }
+    },
+    "arrival_quality": {
+      "workflow": null,
+      "follow_up": {
+        "lorry_id": 41,
+        "step": "quality",
+        "question": "Was there a quality dispute with this lorry? If there was, describe it.",
+        "choices": [
+          "No dispute"
+        ]
+      }
+    },
+    "arrival_planning": {
+      "workflow": null,
+      "follow_up": {
+        "lorry_id": 41,
+        "step": "planning",
+        "question": "Will this material go into production or stay in inventory?",
+        "choices": [
+          "Production",
+          "Storage"
+        ]
+      }
+    },
+    "claim_open": {
+      "workflow": null,
+      "open_claims": [
+        {
+          "id": 77,
+          "kind": "Shortage",
+          "lorry": "TN30BS3659",
+          "amount": 7380
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "id": "po-new-supplier-en",
+      "lang": "en",
+      "state": "none",
+      "say": "Create a new purchase order for Company Z",
+      "expect": {
+        "tool": "draft_purchase_order",
+        "args": {
+          "party": "Company Z"
+        }
+      },
+      "never": [
+        "read_data"
+      ]
+    },
+    {
+      "id": "po-terms-en",
+      "lang": "en",
+      "state": "none",
+      "say": "New purchase from Mach Impex, 120 ton FAQ urad at 90.50 per kg, Theni delivery, advance payment",
+      "expect": {
+        "tool": "draft_purchase_order",
+        "args": {
+          "party": "Mach Impex",
+          "delivery_place": "theni",
+          "payment_terms": "advance"
+        }
+      }
+    },
+    {
+      "id": "po-alter-qty",
+      "lang": "en",
+      "state": "purchase_draft",
+      "say": "After negotiation make the quantity 110 tonnes",
+      "expect": {
+        "tool": "draft_purchase_order",
+        "args": {
+          "qty_input": 110,
+          "qty_unit": "ton"
+        }
+      }
+    },
+    {
+      "id": "po-rate-answer",
+      "lang": "en",
+      "state": "purchase_draft",
+      "say": "90 rupees 50 paise per kg",
+      "expect": {
+        "tool": "draft_purchase_order",
+        "args": {
+          "rate_input": 90.5,
+          "rate_unit": "kg"
+        }
+      }
+    },
+    {
+      "id": "arrival-qty-first-en",
+      "lang": "en",
+      "state": "none",
+      "say": "I am receiving 30 tonnes of FAQ urad",
+      "expect": {
+        "tool": "draft_lorry_arrival",
+        "args": {
+          "theni_net_kg": 30000
+        }
+      },
+      "never": [
+        "draft_purchase_order"
+      ]
+    },
+    {
+      "id": "arrival-qty-first-tanglish",
+      "lang": "tanglish",
+      "state": "none",
+      "say": "30 ton FAQ ulundu vandhuruchu",
+      "expect": {
+        "tool": "draft_lorry_arrival",
+        "args": {
+          "theni_net_kg": 30000
+        }
+      },
+      "never": [
+        "draft_purchase_order"
+      ]
+    },
+    {
+      "id": "vendor-add-en",
+      "lang": "en",
+      "state": "none",
+      "say": "Add a new supplier Sri Murugan Traders from Chennai",
+      "expect": {
+        "tool": "draft_vendor",
+        "args": {
+          "name": "Sri Murugan Traders",
+          "place": "Chennai"
+        }
+      }
+    },
+    {
+      "id": "vendor-add-ta",
+      "lang": "ta",
+      "state": "none",
+      "say": "புதிய சப்ளையர் சேர்க்கவும்: Ganesh Traders, Madurai",
+      "expect": {
+        "tool": "draft_vendor",
+        "args": {
+          "name": "Ganesh Traders"
+        }
+      }
+    },
+    {
+      "id": "vendor-skip-pan-en",
+      "lang": "en",
+      "state": "vendor_pan",
+      "say": "He doesn't have a PAN, skip it",
+      "expect": {
+        "tool": "draft_vendor",
+        "args": {
+          "skip": [
+            "pan"
+          ]
+        }
+      }
+    },
+    {
+      "id": "vendor-skip-pan-tanglish",
+      "lang": "tanglish",
+      "state": "vendor_pan",
+      "say": "PAN illa, adutha question",
+      "expect": {
+        "tool": "draft_vendor",
+        "args": {
+          "skip": [
+            "pan"
+          ]
+        }
+      }
+    },
+    {
+      "id": "vendor-phone-spoken",
+      "lang": "en",
+      "state": "vendor_phone",
+      "say": "Phone number is nine eight four four zero one two three four five",
+      "expect": {
+        "tool": "draft_vendor",
+        "args": {
+          "phone": "9844012345"
+        }
+      }
+    },
+    {
+      "id": "find-supplier",
+      "lang": "en",
+      "state": "none",
+      "say": "Is there a supplier called Company Z in our system?",
+      "expect": {
+        "tool": "find_records",
+        "args": {
+          "kind": "suppliers"
+        }
+      }
+    },
+    {
+      "id": "balance-owed",
+      "lang": "en",
+      "state": "none",
+      "say": "How much do we owe Devraj?",
+      "expect": {
+        "tool": [
+          "read_data",
+          "find_records"
+        ]
+      }
+    },
+    {
+      "id": "sales-today",
+      "lang": "en",
+      "state": "none",
+      "say": "Show me today's sales invoices",
+      "expect": {
+        "tool": "read_data",
+        "args": {
+          "dataset": "sales_invoices"
+        }
+      }
+    },
+    {
+      "id": "stock-tanglish",
+      "lang": "tanglish",
+      "state": "none",
+      "say": "Urad dal stock evlo irukku?",
+      "expect": {
+        "tool": "read_data",
+        "args": {
+          "dataset": "stock"
+        }
+      }
+    },
+    {
+      "id": "clearance-ref",
+      "lang": "en",
+      "state": "none",
+      "say": "What is the clearance for Ref 3777?",
+      "expect": {
+        "tool": [
+          "read_data",
+          "find_records"
+        ]
+      }
+    },
+    {
+      "id": "trial-balance",
+      "lang": "en",
+      "state": "none",
+      "say": "Show the trial balance",
+      "expect": {
+        "tool": "read_data",
+        "args": {
+          "dataset": "trial_balance"
+        }
+      }
+    },
+    {
+      "id": "payables",
+      "lang": "en",
+      "state": "none",
+      "say": "Which suppliers do we still have to pay?",
+      "expect": {
+        "tool": "read_data",
+        "args": {
+          "dataset": [
+            "outstandings",
+            "party_balances",
+            "purchase_checklist"
+          ]
+        }
+      }
+    },
+    {
+      "id": "payment-advance",
+      "lang": "en",
+      "state": "none",
+      "say": "I paid 5 lakh advance to Mach Impex for Ref 3777 yesterday",
+      "expect": {
+        "tool": "draft_purchase_payment",
+        "args": {
+          "amount": 500000,
+          "payment_kind": "advance"
+        }
+      }
+    },
+    {
+      "id": "quality-none",
+      "lang": "en",
+      "state": "arrival_quality",
+      "say": "No quality problem in that lorry",
+      "expect": {
+        "tool": "draft_arrival_quality",
+        "args": {
+          "load_id": 41,
+          "outcome": "no_dispute"
+        }
+      }
+    },
+    {
+      "id": "quality-claim",
+      "lang": "en",
+      "state": "arrival_quality",
+      "say": "Moisture is high in this load, about 2 lakh rupees claim",
+      "expect": {
+        "tool": "draft_arrival_quality",
+        "args": {
+          "load_id": 41,
+          "outcome": "claim",
+          "reason": "moisture"
+        }
+      }
+    },
+    {
+      "id": "plan-production",
+      "lang": "en",
+      "state": "arrival_planning",
+      "say": "This goes to production next Monday",
+      "expect": {
+        "tool": "draft_purchase_plan",
+        "args": {
+          "load_id": 41,
+          "disposition": "production"
+        }
+      }
+    },
+    {
+      "id": "plan-storage-tanglish",
+      "lang": "tanglish",
+      "state": "arrival_planning",
+      "say": "Godown la vachurunga, date theriyala",
+      "expect": {
+        "tool": "draft_purchase_plan",
+        "args": {
+          "load_id": 41,
+          "disposition": "storage"
+        }
+      }
+    },
+    {
+      "id": "rule-create",
+      "lang": "en",
+      "state": "none",
+      "say": "Make a rule: always ask whether the broker confirmed the rate before saving a purchase order",
+      "expect": {
+        "tool": "draft_purchase_rule",
+        "args": {
+          "stage": "order"
+        }
+      }
+    },
+    {
+      "id": "milling-start",
+      "lang": "en",
+      "state": "none",
+      "say": "Start milling 10 tonnes of FAQ urad",
+      "expect": {
+        "tool": "start_milling",
+        "args": {
+          "input_kg": 10000
+        }
+      }
+    },
+    {
+      "id": "receipt-cash",
+      "lang": "en",
+      "state": "none",
+      "say": "Kannan Stores paid us 25,000 in cash today",
+      "expect": {
+        "tool": "draft_erp_action",
+        "args": {
+          "action": "record_customer_receipt",
+          "amount": 25000
+        }
+      }
+    },
+    {
+      "id": "receipt-tanglish",
+      "lang": "tanglish",
+      "state": "none",
+      "say": "Kannan Stores 25000 bank la pottanga",
+      "expect": {
+        "tool": "draft_erp_action",
+        "args": {
+          "action": "record_customer_receipt",
+          "amount": 25000
+        }
+      }
+    },
+    {
+      "id": "expense-electricity",
+      "lang": "en",
+      "state": "none",
+      "say": "Paid the EB bill of 18,400 from the bank",
+      "expect": {
+        "tool": "draft_erp_action",
+        "args": {
+          "action": "record_expense_payment",
+          "amount": 18400
+        }
+      }
+    },
+    {
+      "id": "sales-order",
+      "lang": "en",
+      "state": "none",
+      "say": "Kannan Stores wants 20 bags of urad dal 30 kg at 112 rupees a kilo",
+      "expect": {
+        "tool": "draft_erp_action",
+        "args": {
+          "action": "create_sales_order",
+          "bags": 20,
+          "rate_per_kg": 112
+        }
+      }
+    },
+    {
+      "id": "milling-output",
+      "lang": "en",
+      "state": "none",
+      "say": "Batch MB-12 is done: 7600 kg dal, 500 kg split and 1600 kg dust",
+      "expect": {
+        "tool": "draft_erp_action",
+        "args": {
+          "action": "finish_milling",
+          "dal_kg": 7600,
+          "split_kg": 500,
+          "dust_kg": 1600
+        }
+      }
+    },
+    {
+      "id": "claim-defer",
+      "lang": "en",
+      "state": "claim_open",
+      "say": "Keep the shortage claim open, I will talk to the supplier on 2026-12-20",
+      "expect": {
+        "tool": [
+          "draft_erp_action",
+          "decide_exception"
+        ],
+        "args": {}
+      },
+      "never": []
+    },
+    {
+      "id": "repack-tamil",
+      "lang": "ta",
+      "state": "none",
+      "say": "50 கிலோ மூட்டை 10 ஐ 30 கிலோ மூட்டையா மாத்து",
+      "expect": {
+        "tool": "draft_erp_action",
+        "args": {
+          "action": "repack_stock",
+          "from_bags": 10
+        }
+      }
+    }
+  ]
+}

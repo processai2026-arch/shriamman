@@ -98,10 +98,11 @@ A posted lorry is cancelled only as a whole (purchase, TDS, freight, stock, Debi
 |---|---|
 | Model routing | `ai_routes` maps each task (`agent_chat`, `ocr_document`, `voice_transcribe`, `extract_entities`, `bank_categorise`, `compact`, `digest`, `voice_live`) to an ordered list of models. `ModelRouter` tries them in order, retries Google once on 500–504, rests a model after 429 or timeouts, and falls back to built-in test replies. No model names are hard-coded. |
 | Providers | Gemini (free and paid), Groq, Anthropic, OpenAI-compatible, scripted. Keys encrypted, set in Settings → AI assistant. |
-| Tools | `Agent::tools()`: read data sets, find lorry, decide exception, draft purchase order, post lorry and more. Every change is a confirmation card (`ai_confirm_tokens`); nothing is saved without a tap. |
+| Tools and metadata | Generated from `backend/src/Ai/Metadata/*.json` (`docs/AGENT-METADATA.md`): 18 tools with typed, described fields; `read_data` reads every catalogued screen through its own route as the user; one word list for English, Tamil and Tanglish. Every change is a confirmation card (`ai_confirm_tokens`); nothing is saved without a tap or the spoken approval. |
+| ERP state | `AgentState`: the open draft, question, approval, follow-up, last saved record and step rules, sent with every chat turn and Live tool reply. The model may only claim what it shows. |
 | Privacy | `Masker` swaps GSTIN, phone, bank and ID numbers for codes before the AI sees them. `DocumentPrivacy`: Paid AI only / Any connected AI / Off for reading documents; bank pages need the owner's approval in paid mode. |
 | Documents | Upload, share, camera, email: photos and PDFs up to 15 MB, audio up to 100 MB. OCR splits PDFs into pages, classifies each, extracts fields; calls and register photos become draft deals. |
-| Live voice | Talk button: server mints a one-use Gemini ephemeral token locked to the model (`gemini-4-live` suggested), audio, transcription, instruction and tools; browser streams PCM over one WebSocket; tool calls go back to our API. Off by default, 15-minute sessions. |
+| Live voice | Talk button: server mints a one-use Gemini ephemeral token locked to the model (`gemini-4-live` suggested), audio, transcription, instruction, tools, context compression and session resumption; browser streams PCM over one WebSocket; tool calls go back to our API. Off by default; calls up to 60 minutes, resumed after a dropped connection. |
 | Wallet | Prepaid in rupees; every paid call is charged; low alert at ₹200; top-up manual (Kynetropo) or Razorpay payment link (signed callback and webhook, credited once). |
 | Languages | Replies in the user's language and script: Tamil, English, Tanglish. |
 

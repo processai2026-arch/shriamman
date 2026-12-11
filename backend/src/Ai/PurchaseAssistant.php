@@ -19,89 +19,19 @@ use App\Domain\Settlement;
 
 final class PurchaseAssistant
 {
-    public const ACTIONS = [
-        'record_purchase_payment' => ['manager', 'accountant'],
-        'save_purchase_plan' => ['manager', 'accountant', 'mill', 'store'],
-        'review_arrival_quality' => ['manager', 'accountant'],
-        'send_supplier_claim' => ['owner'],
-        'create_purchase_rule' => ['owner'],
-        'waive_load_evidence' => ['owner'],
-        'assign_load_documents' => ['manager', 'accountant', 'mill', 'store'],
-        'post_lorry' => ['manager', 'accountant'],
-        'decide_exception' => ['manager', 'accountant'],
-    ];
-
-    public const PHRASES = [
-        'record_purchase_payment' => 'confirm payment',
-        'save_purchase_plan' => 'confirm material plan',
-        'review_arrival_quality' => 'confirm quality review',
-        'send_supplier_claim' => 'confirm send claim',
-        'create_purchase_rule' => 'confirm purchase rule',
-        'waive_load_evidence' => 'confirm evidence waiver',
-        'assign_load_documents' => 'confirm lorry documents',
-        'post_lorry' => 'confirm lorry posting',
-        'decide_exception' => 'confirm claim decision',
-    ];
-
-    public const TO_ACTION = [
-        'draft_purchase_payment' => 'record_purchase_payment',
-        'draft_purchase_plan' => 'save_purchase_plan',
-        'draft_arrival_quality' => 'review_arrival_quality',
-        'draft_supplier_claim_email' => 'send_supplier_claim',
-        'draft_purchase_rule' => 'create_purchase_rule',
-        'draft_evidence_waiver' => 'waive_load_evidence',
-        'draft_attach_lorry_documents' => 'assign_load_documents',
-        'post_lorry' => 'post_lorry',
-        'decide_exception' => 'decide_exception',
-    ];
-
     public const INSTRUCTIONS = <<<'TXT'
-For purchase work, first identify the current step and call purchase_step once when the step changes to read any matching instructions. Follow those instructions within your permissions. Use database lookups and ask one short question when more information is needed. An explicit user confirmation is required for action cards. For lorry evidence, read the lorry checklist with find_lorry. Show the existing checks and counts, distinguish unreadable from missing, and explain any hold. If a document is unlinked, ask which lorry before proposing to attach it. Ask whether a received load has a quality dispute, and whether it is planned for production or storage. Use the actual load ID from the ERP. Ask for the date or when to check the plan. A plan never moves stock. Keep a shortage or quality dispute open while the owner negotiates. For a quality claim, tell the owner when approval will send the report and ask them to check the recipient displayed on the card. Use email_report=download_only if the owner wants to keep the report for download without emailing it. When given a supplier payment voucher, ask which purchase it belongs to using the supplier and amount, show the existing balance, separate advance and final payments, and ask for the source ledger, date and reference if unknown. When asking whether cash cutting applies, use cash_discount_decision=stop for an explicit No or do not ask again, and use skip only if the user says it is for this payment only. Never infer this decision from another question. Record only a payment the user says was made. The ERP does not transfer funds. For pending purchase tasks use purchase_checklist, and for seasonal demand, overpayments and historical stock discrepancies use purchase_insights.
+For purchase work, follow the owner's rules listed in the ERP state for the current step, within your permissions. Use database lookups and ask one short question when more information is needed. An explicit user confirmation is required for action cards. For lorry evidence, read the lorry checklist with find_lorry. Show the existing checks and counts, distinguish unreadable from missing, and explain any hold. If a document is unlinked, ask which lorry before proposing to attach it. Ask whether a received load has a quality dispute, and whether it is planned for production or storage. Use the actual load ID from the ERP. Ask for the date or when to check the plan. A plan never moves stock. Keep a shortage or quality dispute open while the owner negotiates. For a quality claim, tell the owner when approval will send the report and ask them to check the recipient displayed on the card. Use email_report=download_only if the owner wants to keep the report for download without emailing it. When given a supplier payment voucher, ask which purchase it belongs to using the supplier and amount, show the existing balance, separate advance and final payments, and ask for the source ledger, date and reference if unknown. When asking whether cash cutting applies, use cash_discount_decision=stop for an explicit No or do not ask again, and use skip only if the user says it is for this payment only. Never infer this decision from another question. Record only a payment the user says was made. The ERP does not transfer funds. For pending purchase tasks use purchase_checklist, and for seasonal demand, overpayments and historical stock discrepancies use purchase_insights.
 TXT;
 
+    /** The purchase step tool and the single-card purchase actions, generated from Metadata/workflows.json. */
     public static function tools(): array
     {
-        $s = ['type' => 'string'];
-        $i = ['type' => 'integer'];
-        $n = ['type' => 'number'];
-        $choice = fn(array $values) => ['type' => 'string', 'enum' => $values];
-        return [
-            self::tool('purchase_step', 'Read owner rules for the current purchase step. Call it once on entering a purchase step.', ['stage' => $choice(PurchaseRules::STAGES)], ['stage']),
-            self::tool('draft_purchase_payment', 'Find an open purchase by vendor/ref and amount, or prepare confirmation for a payment already made. Include the transaction date and voucher or bank reference. Ask whether advance or final.', [
-                'vendor' => $s, 'ref_no' => $i, 'amount' => $n, 'bank_ledger_id' => $i, 'voucher_date' => $s, 'document_id' => $i,
-                'payment_reference' => $s, 'payment_kind' => $choice(['advance','final']), 'override_reason' => $s,
-                'cash_discount_decision' => $choice(['apply','skip','stop']), 'cash_discount_basis' => $n,
-            ]),
-            self::tool('draft_purchase_plan', 'Propose a material plan for a received lorry. Ask if moving to production or holding, and when to move or review. Date may be explicitly unknown.', [
-                'load_id' => $i, 'disposition' => $choice(['production','storage']), 'planned_on' => $s, 'notes' => $s,
-            ], ['load_id','disposition']),
-            self::tool('draft_arrival_quality', 'Propose recording no quality dispute, or raise one with the actual type and source/description in note and an estimated amount. The claim does not book a deduction.', [
-                'load_id' => $i, 'outcome' => $choice(['no_dispute','claim']), 'reason' => $choice(array_keys(Claims::QUALITY)),
-                'note' => $s, 'amount' => $n, 'basis' => $choice(['amount','weight']), 'kg' => $n, 'rate' => $n,
-                'email_report' => $choice(['send_after_confirmation','download_only']),
-            ], ['load_id','outcome']),
-            self::tool('draft_supplier_claim_email', 'Show a saved supplier letter and propose emailing it after the owner approves.', ['claim_id' => $i], ['claim_id']),
-            self::tool('draft_purchase_rule', 'Prepare an owner-requested purchase rule for confirmation. It can guide questions, approvals or tasks in its own stage.', [
-                'stage' => $choice(PurchaseRules::STAGES), 'category' => $choice(PurchaseRules::CATEGORIES), 'instruction' => $s,
-            ], ['stage','category','instruction']),
-            self::tool('draft_evidence_waiver', 'Prepare an owner-requested waiver of a missing item explicitly marked can_waive. Ask the owner for the reason.', [
-                'load_id' => $i, 'kind' => $choice(['gps_photo','mill_voucher','rc']), 'reason' => $s,
-            ], ['load_id','kind','reason']),
-            self::tool('draft_attach_lorry_documents', 'Propose linking unassigned documents from the current conversation to one identified lorry.', [
-                'load_id' => $i, 'document_ids' => ['type' => 'array', 'items' => $i],
-            ], ['load_id','document_ids']),
-        ];
-    }
-
-    private static function tool(string $name, string $description, array $props, array $required = []): array
-    {
-        return ['name' => $name, 'description' => $description,
-            'schema' => ['type' => 'object', 'properties' => $props, 'required' => $required]];
+        return [...Meta::tools('utility'), ...Meta::tools('action', 'purchase_assistant')];
     }
 
     public static function propose(string $name, array $a, int $cid): array
     {
-        $action = self::TO_ACTION[$name] ?? throw new HttpError('Unknown purchase action.', 422);
+        $action = Meta::isAssistant($name) ? Meta::action($name) : throw new HttpError('Unknown purchase action.', 422);
         if ($action === 'record_purchase_payment') return self::payment($a, $cid);
         if ($action === 'create_purchase_rule') {
             $fields = PurchaseRules::fields($a);

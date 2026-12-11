@@ -1,0 +1,311 @@
+<?php
+declare(strict_types=1);
+
+// Kynetropo Agent foundation: metadata, its checker, speech, ERP state, card history and full-system reads.
+// Synthetic data only; everything rolls back.
+
+use App\Ai\Agent;
+use App\Ai\AgentEval;
+use App\Ai\AgentState;
+use App\Ai\DataSets;
+use App\Ai\EntityReader;
+use App\Ai\Meta;
+use App\Ai\PurchaseConversation;
+use App\Ai\PurchaseRules;
+use App\Core\Auth;
+use App\Core\DB;
+use App\Core\HttpError;
+use App\Core\Router;
+use App\Domain\Ledgers;
+
+require __DIR__ . '/../src/bootstrap.php';
+
+function check(bool $ok, string $reason): void
+{
+    if (!$ok) throw new RuntimeException($reason);
+}
+
+function refusal(callable $run, int $status, string $words = ''): void
+{
+    try {
+        $run();
+    } catch (HttpError $e) {
+        check($e->status === $status && str_contains($e->getMessage(), $words), "Expected $status '$words', got {$e->status} {$e->getMessage()}");
+        return;
+    }
+    throw new RuntimeException("Expected refusal $status '$words'");
+}
+
+function conversation(): int
+{
+    return DB::insert('ai_conversations', ['user_id' => Auth::id(), 'title' => 'Synthetic agent check', 'approval_mode' => 'manual']);
+}
+
+Auth::actAs('owner');
+$pdo = DB::pdo();
+$pdo->beginTransaction();
+$failures = 0;
+$scenario = function (string $name, callable $run) use (&$failures): void {
+    DB::exec('SAVEPOINT agent_scenario');
+    try {
+        $run();
+        echo "PASS $name\n";
+    } catch (Throwable $e) {
+        $failures++;
+        echo "FAIL $name. {$e->getMessage()}\n";
+    } finally {
+        DB::exec('ROLLBACK TO SAVEPOINT agent_scenario');
+        DB::exec('RELEASE SAVEPOINT agent_scenario');
+        Auth::actAs('owner');
+    }
+};
+
+try {
+    $scenario('1. The metadata files are consistent with the code and generate every agent tool', function () {
+        $problems = Meta::check();
+        check($problems === [], 'Metadata problems: ' . implode(' | ', $problems));
+        $tools = Agent::tools();
+        $names = array_column($tools, 'name');
+        check(count($names) === count(array_unique($names)) && in_array('read_data', $names, true) && in_array('find_records', $names, true),
+            'Tool names are duplicated or a read tool is missing.');
+        check(count($tools) <= 20, 'More than 20 tools are exposed to the model at once.');
+        foreach (Meta::workflows() as $tool => $w) {
+            foreach (Meta::tool($tool)['schema']['properties'] as $field => $p) {
+                check(trim((string)($p['description'] ?? '')) !== '', "$tool.$field has no description for the model.");
+            }
+            // Every catalogued tool reaches its handler: a call with no values asks, refuses or reads, but is never unknown.
+            try {
+                Agent::runTool($tool, [], conversation(), 'agent', '');
+            } catch (HttpError $e) {
+                check(!str_contains($e->getMessage(), 'Unknown'), "$tool has no handler: {$e->getMessage()}");
+            } catch (TypeError|ValueError) {
+            }
+        }
+        check(Meta::roles('send_supplier_claim') === ['owner'] && in_array('mill', Meta::roles('record_lorry_arrival'), true)
+            && Meta::phrase('create_vendor') === 'confirm vendor' && Meta::toolFor('post_lorry') === 'post_lorry', 'Actions, roles or phrases changed.');
+        $pan = Meta::tool('draft_vendor')['schema']['properties']['pan']['description'];
+        check(str_contains($pan, '5 letters, 4 digits, 1 letter') && str_contains($pan, 'Optional'), 'The PAN format and optionality do not reach the model.');
+        check(Meta::tool('draft_vendor')['schema']['properties']['skip']['items']['enum'] === Meta::optional('draft_vendor'), 'Skip is not limited to optional fields.');
+    });
+
+    $scenario('2. The checker catches a broken metadata edit before it can ship', function () {
+        $all = Meta::all();
+        $broken = $all;
+        $wf = &$broken['workflows']['workflows'];
+        $wf['draft_vendor']['approval_phrase'] = 'confirm purchase order';
+        $wf['draft_vendor']['fields']['gstin']['pattern'] = '([A-Z';
+        $wf['draft_vendor']['fields']['gstin']['when'] = ['gst_status' => 'maybe'];
+        $wf['draft_vendor']['fields']['pan']['type'] = 'text';
+        $wf['draft_purchase_plan']['required'][] = 'missing_field';
+        $wf['draft_arrival_quality']['fields']['reason']['enum'][] = 'invented';
+        $wf['post_lorry']['roles'] = ['boss'];
+        unset($wf);
+        $broken['entities']['datasets']['invented_screen'] = ['label' => 'Invented', 'description' => 'Not a route.', 'route' => '/invented/{id}'];
+        $broken['entities']['datasets']['vouchers']['params'][] = 'unknown_param';
+        $broken['glossary']['approval']['no'][] = 'yes';
+        $broken['workflows']['actions']['record_customer_receipt']['roles'][] = 'mill';
+        $broken['workflows']['actions']['record_expense_payment']['body']['narration'] = '{invented_field}';
+        $broken['workflows']['actions']['repack_stock']['route'] = 'POST /invented/route';
+        $text = implode("\n", Meta::problems($broken));
+        foreach (['also used by', 'not a valid regular expression', 'when value maybe', 'type must be one of', 'required field missing_field',
+            'Claims::QUALITY', 'roles must list known roles', 'needs the id parameter', 'is not an API route', 'unknown_param is not defined',
+            'both yes and no', 'roles mill cannot use POST /vouchers/receipt', '{invented_field} is not a field',
+            'POST /invented/route is not an API route'] as $expected) {
+            check(str_contains($text, $expected), "The checker missed: $expected");
+        }
+        check(Meta::problems($all) === [], 'The checker flagged the unedited files.');
+    });
+
+    $scenario('3. Spoken digits, spelled codes and Tamil approval words are understood from the glossary', function () {
+        check(Meta::spoken('nine eight double four twenty one') === '9 8 44 21', 'Spoken digits were not written as numbers.');
+        check(Meta::heard('9844012345', 'it is nine eight four four zero one two three four five'), 'A spoken phone number was not heard.');
+        check(Meta::heard('ABCDE1234F', 'pan is a b c d e one two three four f'), 'A spelled PAN was not heard.');
+        check(Meta::heard('33ABCDE1234F1Z5', 'GST 33 ABCDE 1234 F1Z5'), 'A GSTIN said in groups was not heard.');
+        check(!Meta::heard('ABCDE1234F', 'I will send the PAN later'), 'A value the user never said was treated as heard.');
+        check(Meta::approval('ஆம்') === 'yes' && Meta::approval('Vendam.') === 'no' && Meta::approval('confirm vendor') === 'confirm vendor', 'Approval words changed.');
+        check(Meta::isSkip('skip pannunga') && Meta::isSkip('இல்லை') && !Meta::isSkip('skip the pan'), 'Skip words are wrong.');
+    });
+
+    $scenario('4. A spelled or spoken GSTIN is kept and normalised; a value never said is reported, not silently dropped', function () {
+        $cid = conversation();
+        $name = 'Spoken Fixture ' . bin2hex(random_bytes(3));
+        $first = Agent::runTool('draft_vendor', ['name' => $name, 'place' => 'Fixture Town', 'gst_status' => 'registered',
+            'gstin' => '33 abcde 1234 f1z5'], $cid, 'voice', "Add $name from Fixture Town, registered, GST three three a b c d e one two three four f one z five");
+        check($first[1]['field'] === 'pan' && !isset($first[0]['not_heard']), 'A spoken GSTIN was dropped: ' . json_encode($first[0]));
+        $invented = Agent::runTool('draft_vendor', ['pan' => 'ZZZZZ9999Z'], $cid, 'voice', 'I will send the PAN later.');
+        check($invented[1]['field'] === 'pan' && $invented[0]['not_heard'] === ['PAN'] && str_contains($invented[0]['say'], 'did not catch')
+            && str_contains($invented[1]['note'], 'PAN'), 'A PAN the user never said was not reported.');
+        $bad = Agent::runTool('draft_vendor', ['pan' => 'ABC12'], $cid, 'agent', 'PAN ABC12');
+        check($bad[1]['field'] === 'pan' && str_contains($bad[1]['text'], '5 letters, 4 digits, 1 letter'), 'An invalid PAN did not explain the format.');
+        $state = PurchaseConversation::state($cid);
+        check($state['draft_vendor']['fields']['gstin'] === '33ABCDE1234F1Z5' || Meta::code($state['draft_vendor']['fields']['gstin']) === '33ABCDE1234F1Z5', 'GSTIN was not captured.');
+    });
+
+    $scenario('5. The ERP state tells the model the question, approval, last saved record and rules, and hides private values', function () {
+        PurchaseRules::save(['stage' => 'order', 'category' => 'approval', 'instruction' => 'Read the supplier name back before approval.']);
+        $cid = conversation();
+        $name = 'State Fixture ' . bin2hex(random_bytes(3));
+        check(AgentState::snapshot($cid) === ['workflow' => null], 'A new conversation should have no draft.');
+        Agent::runTool('draft_vendor', ['name' => $name, 'place' => 'Fixture Town', 'gst_status' => 'unregistered'], $cid, 'agent', "Add $name, Fixture Town, unregistered");
+        $asked = AgentState::snapshot($cid);
+        check($asked['workflow']['tool'] === 'draft_vendor' && $asked['question']['field'] === 'pan' && $asked['question']['can_skip']
+            && str_contains($asked['question']['format'], '5 letters') && $asked['captured']['Supplier name'] === $name
+            && $asked['rules']['apply'][0]['instruction'] === 'Read the supplier name back before approval.', 'The question state is incomplete: ' . json_encode($asked));
+        Agent::runTool('draft_vendor', ['phone' => '9876543210', 'skip' => ['pan', 'email', 'address', 'state_name', 'opening_balance']], $cid, 'agent',
+            'Phone 9876543210, skip PAN, email, address, state and opening balance');
+        $ready = AgentState::snapshot($cid);
+        check(isset($ready['approval']) && $ready['approval']['confirm_phrase'] === 'confirm vendor' && $ready['approval']['lines']['Phone'] === 'entered'
+            && !str_contains(json_encode($ready), '9876543210') && $ready['skipped'] === ['PAN', 'Email', 'Postal address', 'State', 'Opening balance'],
+            'The approval state is wrong or leaks a phone number: ' . json_encode($ready));
+        $token = PurchaseConversation::currentCard($cid)['token'];
+        Agent::execute($token);
+        $saved = AgentState::snapshot($cid);
+        check($saved['workflow'] === null && $saved['last_saved']['action'] === 'create_vendor' && $saved['last_saved']['saved'] === true
+            && str_contains($saved['last_saved']['text'], 'Supplier saved'), 'The last saved record is missing from the state.');
+        Auth::actAs('accountant');
+        check(PurchaseRules::forStage('order') !== [], 'Staff did not get the owner’s rules.');
+    });
+
+    $scenario('6. Conversation history keeps what each card asked, showed or approved', function () {
+        $text = AgentState::describeCards([
+            ['type' => 'purchase_question', 'text' => 'What is the supplier’s PAN?', 'choices' => [], 'skip' => true],
+            ['type' => 'confirm', 'title' => 'Save purchase order?', 'lines' => [['Supplier', 'PARTY_01'], ['Order quantity', '120 t']]],
+            ['type' => 'table', 'title' => 'Open deals', 'rows' => [[1], [2]]],
+        ]);
+        check(str_contains($text, '[ERP question] What is the supplier’s PAN? The user may skip it.')
+            && str_contains($text, '[ERP approval card] Save purchase order? Supplier: PARTY_01; Order quantity: 120 t')
+            && str_contains($text, '[ERP table] Open deals · 2 rows'), 'Card summaries are missing from history: ' . $text);
+    });
+
+    $scenario('7. The agent reads any catalogued screen with that screen’s role and money rules', function () {
+        $supplier = Ledgers::create(['name' => 'Reader Town - Reader Fixture ' . bin2hex(random_bytes(3)), 'group' => 'Sundry Creditors']);
+        $vouchers = DataSets::read('vouchers', ['from' => date('Y-m-01'), 'to' => date('Y-m-d')]);
+        check(isset($vouchers['result']['rows']) && $vouchers['card']['type'] === 'table' && $vouchers['result']['link'] === '/vouchers', 'Vouchers were not read.');
+        $ledgers = DataSets::read('ledgers', ['group' => 'Sundry Creditors', 'q' => 'Reader Fixture']);
+        check(in_array((int)$supplier['id'], array_map('intval', array_column($ledgers['result']['rows'], 'id')), true), 'A new supplier ledger was not found.');
+        $statement = DataSets::read('ledger_statement', ['id' => $supplier['id']]);
+        check(isset($statement['result']['record']) && $statement['result']['link'] === '/ledgers/' . $supplier['id'], 'The ledger statement was not read.');
+        refusal(fn() => DataSets::read('ledger_statement', []), 422, 'find_records');
+        refusal(fn() => DataSets::read('sales_invoices', ['from' => '15-11-2026']), 422, 'YYYY-MM-DD');
+        refusal(fn() => DataSets::read('register', ['kind' => 'expenses']), 422, 'purchase or sales');
+        refusal(fn() => DataSets::read('invented', []), 422, 'Unknown dataset');
+        Auth::actAs('mill');
+        refusal(fn() => DataSets::read('vouchers', []), 403);
+        refusal(fn() => DataSets::read('sales_invoices', []), 403);
+        $stock = DataSets::read('stock_items', []);
+        check(isset($stock['result']['rows']), 'Mill could not read the stock item master.');
+    });
+
+    $scenario('8. Every catalogued screen answers the agent without ending the request or changing data', function () {
+        $before = DB::one('SELECT (SELECT count(*) FROM vouchers) v, (SELECT count(*) FROM purchase_orders) p, (SELECT count(*) FROM audit_log) a');
+        $ids = ['purchase_order' => 'purchase_orders', 'purchase_clearance' => 'purchase_orders', 'purchase_verification' => 'purchase_orders',
+            'purchase_settlement' => 'purchase_orders', 'purchase_delivery_schedule' => 'purchase_orders', 'lorry' => 'loads',
+            'lorry_material_report' => 'loads', 'lorry_plan' => 'loads', 'claim_history' => 'exceptions', 'ledger_statement' => 'ledgers',
+            'stock_item' => 'stock_items', 'stock_item_ledger' => 'stock_items', 'milling_batch' => 'milling_batches', 'voucher' => 'vouchers',
+            'sales_order' => 'sales_orders'];
+        foreach (Meta::datasets() as $key => $d) {
+            if (!empty($d['builtin'])) continue;
+            $filters = [];
+            if (isset($d['kinds'])) $filters['kind'] = $d['kinds'][0];
+            if (in_array('id', $d['params'] ?? [], true)) $filters['id'] = (int)(DB::value('SELECT min(id) FROM ' . $ids[$key]) ?? 999999999);
+            try {
+                $read = EntityReader::read($key, $filters);
+                check(isset($read['result']['rows']) || array_key_exists('record', $read['result']), "$key returned no rows or record.");
+                check(strlen(json_encode($read['result'])) <= 16000, "$key is too large for a model turn.");
+            } catch (HttpError $e) {
+                check(in_array($e->status, [404, 409, 422], true), "$key failed: {$e->status} {$e->getMessage()}");
+            }
+        }
+        $after = DB::one('SELECT (SELECT count(*) FROM vouchers) v, (SELECT count(*) FROM purchase_orders) p, (SELECT count(*) FROM audit_log) a');
+        check($before === $after, 'Reading a screen changed data.');
+        check(Router::call('GET', '/health')['data']['ok'] === true, 'An internal route call did not return the route reply.');
+    });
+
+    $scenario('9. Chat answers the card on screen directly and hands free text to the model', function () {
+        $cid = conversation();
+        $name = 'Chat Fixture ' . bin2hex(random_bytes(3));
+        $started = Agent::message($cid, "Create supplier $name");
+        check($started['model'] !== null && $started['workflow_card']['workflow'] === 'Supplier draft', 'Free text did not go to the model.');
+        $town = Agent::message($cid, 'Town: Fixture Town');
+        check($town['model'] === null && $town['workflow_card']['field'] === 'gst_status', 'The card answer was not applied directly.');
+        Agent::message($cid, 'GST registration: unregistered');
+        $skipped = Agent::message($cid, 'Skip the PAN');
+        check($skipped['model'] === null && $skipped['workflow_card']['field'] === 'phone' && $skipped['workflow_card']['skipped'] === ['PAN'],
+            'Skipping the question on screen did not advance the draft.');
+    });
+    $scenario('11. ERP actions beyond purchase: resolve names, ask for what is missing, save only on approval through the screen route', function () {
+        $tag = bin2hex(random_bytes(3));
+        $customer = Ledgers::create(['name' => "Action Town - Action Buyer $tag", 'group' => 'Sundry Debtors']);
+        Ledgers::create(['name' => "Twin Town - Twin Buyer A $tag", 'group' => 'Sundry Debtors']);
+        Ledgers::create(['name' => "Twin Town - Twin Buyer B $tag", 'group' => 'Sundry Debtors']);
+        $bank = Ledgers::create(['name' => "Fixture Bank $tag", 'group' => 'Bank Accounts']);
+        $expense = Ledgers::create(['name' => "Electricity Fixture $tag", 'group' => 'Indirect Expenses']);
+        $cid = conversation();
+        $tool = Meta::ACTION_TOOL;
+        [$partial] = Agent::runTool($tool, ['action' => 'record_customer_receipt', 'customer' => "Action Buyer $tag"], $cid);
+        check(in_array('Amount', $partial['missing'], true) && in_array('Received into', $partial['missing'], true) && str_contains($partial['ask'], 'Amount'),
+            'Missing receipt values were not asked for.');
+        [$twins] = Agent::runTool($tool, ['action' => 'record_customer_receipt', 'customer' => "Twin Buyer $tag", 'amount' => 10, 'received_into' => "Fixture Bank $tag"], $cid);
+        check(count($twins['choices']['Customer']) === 2, 'Two matching customers did not give a choice.');
+        [$result, $card, $isAction] = Agent::runTool($tool, ['action' => 'record_customer_receipt', 'customer' => "Action Buyer $tag",
+            'amount' => 1500, 'received_into' => "Fixture Bank $tag", 'note' => 'Synthetic receipt'], $cid);
+        check($isAction && $card['workflow'] === 'Customer receipt' && array_column($card['lines'], 1, 0)['Amount'] === '₹1,500.00'
+            && !DB::value("SELECT count(*) FROM vouchers WHERE party_ledger_id = ?", [$customer['id']]), 'The receipt card is wrong or saved early.');
+        $state = AgentState::snapshot($cid);
+        check($state['approval']['confirm_phrase'] === 'confirm receipt' && $state['workflow']['action'] === 'record_customer_receipt', 'The state lacks the receipt approval.');
+        $saved = Agent::message($cid, 'Confirm receipt');
+        $voucher = DB::one("SELECT v.id FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id WHERE v.party_ledger_id = ? AND t.base_type = 'Receipt'", [$customer['id']]);
+        check($voucher && $saved['destination'] === '/vouchers/' . $voucher['id']
+            && (float)DB::value('SELECT amount FROM voucher_entries WHERE voucher_id = ? AND ledger_id = ?', [$voucher['id'], $bank['id']]) === 1500.0,
+            'The spoken confirm phrase did not post the receipt through its route.');
+        check(AgentState::snapshot($cid)['last_saved']['action'] === 'record_customer_receipt', 'The receipt is not the last saved record.');
+
+        [, $paid] = Agent::runTool($tool, ['action' => 'record_expense_payment', 'expense' => "Electricity Fixture $tag", 'amount' => 900,
+            'paid_from' => "Fixture Bank $tag", 'note' => 'Synthetic EB bill'], $cid);
+        $expenseVoucher = Agent::execute($paid['token']);
+        $entries = DB::all('SELECT ledger_id, amount FROM voucher_entries WHERE voucher_id = ? ORDER BY amount DESC', [$expenseVoucher['record']['voucher_id']]);
+        check(array_map(fn($e) => [(int)$e['ledger_id'], (float)$e['amount']], $entries) === [[(int)$expense['id'], 900.0], [(int)$bank['id'], -900.0]],
+            'The expense was not booked as a payment from the bank.');
+
+        $item = DB::insert('stock_items', ['name' => "Action Dal 30 kg $tag", 'kind' => 'finished', 'commodity' => 'urad dal',
+            'unit_id' => DB::value("SELECT id FROM units WHERE symbol = 'Bag'"), 'pack_kg' => 30, 'gst_rate' => 5]);
+        [, $order] = Agent::runTool($tool, ['action' => 'create_sales_order', 'customer' => "Action Buyer $tag", 'item' => "action dal 30kg $tag",
+            'bags' => 10, 'rate_per_kg' => 112.5], $cid);
+        $placed = Agent::execute($order['token']);
+        check(DB::value('SELECT status FROM sales_orders WHERE id = ?', [$placed['record']['id']]) === 'draft'
+            && (float)DB::value('SELECT kg FROM sales_order_lines WHERE order_id = ?', [$placed['record']['id']]) === 300.0, 'The sales order was not saved as a draft of 10 bags.');
+
+        [, $repack] = Agent::runTool($tool, ['action' => 'repack_stock', 'from_item' => "Action Dal 30 kg $tag", 'from_bags' => 5, 'to_item' => "Action Dal 30 kg $tag"], $cid);
+        try {
+            Agent::execute($repack['token']);
+            throw new RuntimeException('A repack without stock was accepted.');
+        } catch (HttpError $e) {
+            check($e->status >= 400 && $e->status < 500, 'The route refusal was not passed on.');
+        }
+        check(!DB::value('SELECT used_at FROM ai_confirm_tokens WHERE token = ?', [$repack['token']]), 'A refused action used up its card.');
+
+        Auth::actAs('mill');
+        refusal(fn() => Agent::runTool($tool, ['action' => 'record_customer_receipt', 'customer' => 'x', 'amount' => 1, 'received_into' => 'x'], conversation()), 403, 'role');
+    });
+
+    $scenario('10. The real-sentence eval fits the metadata and scores the first tool call', function () {
+        $set = AgentEval::load();
+        check(AgentEval::validate($set) === [], 'Eval cases do not fit the metadata: ' . implode(' | ', AgentEval::validate($set)));
+        check(count($set['cases']) >= 20 && count(array_unique(array_column($set['cases'], 'lang'))) >= 3, 'The eval needs English, Tamil and Tanglish cases.');
+        $broken = $set;
+        $broken['cases'][] = ['id' => 'renamed', 'state' => 'none', 'say' => 'x', 'expect' => ['tool' => 'draft_vendor', 'args' => ['vendor_name' => 'x']]];
+        check(str_contains(implode(' ', AgentEval::validate($broken)), 'draft_vendor has no argument vendor_name'), 'A case using a renamed field was not caught.');
+        $case = ['expect' => ['tool' => 'draft_vendor', 'args' => ['skip' => ['pan'], 'phone' => '9844012345']], 'never' => ['read_data']];
+        check(AgentEval::score($case, [['name' => 'draft_vendor', 'args' => ['skip' => ['pan', 'email'], 'phone' => '98440 12345']]])['pass'], 'A matching call was scored as a failure.');
+        check(!AgentEval::score($case, [['name' => 'draft_vendor', 'args' => ['skip' => 'email']]])['pass'], 'A wrong skip was scored as a pass.');
+        check(!AgentEval::score($case, [['name' => 'read_data', 'args' => []]])['pass'], 'A forbidden tool was scored as a pass.');
+        $run = AgentEval::run($set, 'po-new-supplier-en');
+        check(count($run['results']) === 1 && $run['results'][0]['pass'], 'The eval could not run a case through the configured model: ' . json_encode($run['results']));
+    });
+} catch (Throwable $e) {
+    $failures++;
+    echo "FAIL scenario setup — {$e->getMessage()}\n";
+} finally {
+    if ($pdo->inTransaction()) $pdo->rollBack();
+}
+exit($failures ? 1 : 0);

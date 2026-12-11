@@ -19,8 +19,13 @@ use App\Domain\OwnerReports;
 /** Fixed, bound SQL the agent may read (no model-written SQL). Each returns compact rows + a card. */
 final class DataSets
 {
+    /** Datasets computed here. Every other catalogued dataset reads its screen's API route (EntityReader). */
+    public const BUILTIN = ['needs_you', 'open_deals', 'deal', 'stock', 'party_balances', 'lorries_recent', 'unit_cost', 'buyer_dues',
+        'sales_recent', 'bank_open', 'books_summary', 'monthly_review', 'purchase_checklist', 'purchase_insights'];
+
     public static function read(string $set, array $f): array
     {
+        if (!in_array($set, self::BUILTIN, true)) return EntityReader::read($set, $f);
         $money = Auth::seesMoney();
         return match ($set) {
             'needs_you' => $money ? self::needsYou() : (function () { $m = self::needsYouFor(); return ['result' => $m, 'card' => ['type' => 'needs_you', 'items' => $m['items'], 'accepted_silently' => $m['accepted_silently_7d']]]; })(),

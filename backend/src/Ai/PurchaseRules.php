@@ -14,18 +14,10 @@ final class PurchaseRules
     public const STAGES = ['order', 'arrival', 'evidence', 'payment', 'planning', 'reporting'];
     public const CATEGORIES = ['approval', 'question', 'task'];
 
+    /** The purchase step of an agent tool, from Metadata/workflows.json. */
     public static function stageFor(?string $tool): ?string
     {
-        return match ($tool) {
-            'draft_purchase_order', 'draft_vendor', 'draft_purchase_revision' => 'order',
-            'draft_lorry_arrival' => 'arrival',
-            'find_lorry', 'draft_arrival_quality', 'draft_supplier_claim_email', 'draft_evidence_waiver',
-            'draft_attach_lorry_documents', 'post_lorry', 'decide_exception' => 'evidence',
-            'draft_purchase_payment' => 'payment',
-            'draft_purchase_plan' => 'planning',
-            'read_data' => 'reporting',
-            default => null,
-        };
+        return $tool === null ? null : Meta::stage($tool);
     }
 
     public static function all(): array
@@ -60,9 +52,10 @@ final class PurchaseRules
         });
     }
 
+    /** The owner's enabled rules for a step. They guide the agent for everyone who uses it; only the owner manages them. */
     public static function forStage(string $stage): array
     {
-        if (!Auth::is('owner') || !in_array($stage, self::STAGES, true)) return [];
+        if (!in_array($stage, self::STAGES, true)) return [];
         return DB::all('SELECT category, instruction FROM agent_purchase_rules WHERE stage = ? AND enabled ORDER BY id', [$stage]);
     }
 

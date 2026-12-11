@@ -45,13 +45,13 @@ use App\Domain\Stock;
 use App\Domain\StockCounts;
 use App\Domain\TallyIO;
 
-const OWNER = ['owner'];
-const MONEY = ['manager', 'accountant'];
-const PURCHASE_ROLES = ['manager', 'accountant', 'mill', 'store'];
-const ACCOUNT_ROLES = ['manager', 'accountant', 'mill', 'store', 'sales'];
-const SALES_ROLES = ['sales', 'manager', 'accountant'];
-const ORDER_ROLES = ['sales', 'store', 'manager', 'accountant'];
-const DISPATCH_ROLES = ['store', 'manager', 'accountant'];
+defined('OWNER') || define('OWNER', ['owner']);
+defined('MONEY') || define('MONEY', ['manager', 'accountant']);
+defined('PURCHASE_ROLES') || define('PURCHASE_ROLES', ['manager', 'accountant', 'mill', 'store']);
+defined('ACCOUNT_ROLES') || define('ACCOUNT_ROLES', ['manager', 'accountant', 'mill', 'store', 'sales']);
+defined('SALES_ROLES') || define('SALES_ROLES', ['sales', 'manager', 'accountant']);
+defined('ORDER_ROLES') || define('ORDER_ROLES', ['sales', 'store', 'manager', 'accountant']);
+defined('DISPATCH_ROLES') || define('DISPATCH_ROLES', ['store', 'manager', 'accountant']);
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
 $router->get('/health', function () {
@@ -643,7 +643,7 @@ $router->post('/ai/providers/{key}/test', fn($p) => Response::json(ModelRouter::
 $router->put('/ai/preset', function () {
     $preset = V::oneOf(Request::body(), 'preset', ['free', 'quality']);
     $chains = $preset === 'free' ? [
-        'agent_chat' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'], 'extract_entities' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'],
+        'agent_chat' => ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'openai/gpt-oss-120b'], 'extract_entities' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'],
         'ocr_document' => ['gemini-3.5-flash', 'gemini-3.5-flash-lite'], 'voice_transcribe' => ['gemini-3.5-flash', 'gemini-3.5-flash-lite'],
         'digest' => ['gemini-3.5-flash-lite', 'openai/gpt-oss-120b'], 'bank_categorise' => ['gemini-3.5-flash-lite', 'openai/gpt-oss-120b'], 'compact' => ['gemini-3.5-flash-lite', 'openai/gpt-oss-120b'],
     ] : [
