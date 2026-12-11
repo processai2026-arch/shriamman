@@ -24,7 +24,7 @@ type Session = { token: string; model: string; conversation_id: number; ws_url: 
 type VoiceProposal = { id: string; phrase: string }
 type ToolReply = { result: Record<string, unknown>; card?: Card; voice_confirmation: string | null; sequence: number; workflow: boolean }
 type ArrivalFollowUp = { load_id: number; stage: 'evidence' | 'planning'; card: Card }
-type ApprovalResult = { text: string; card?: Card | null; declined?: boolean; resume_purchase?: boolean; follow_up?: ArrivalFollowUp }
+type ApprovalResult = { text: string; destination?: string | null; card?: Card | null; declined?: boolean; resume_purchase?: boolean; follow_up?: ArrivalFollowUp }
 type EvidenceReply = {
   documents: { id: number; parent_id: number | null; type: string; status: string; load_id: number | null; match_status: string | null }[]
   arrival_load_id: number | null
@@ -109,6 +109,7 @@ export class VoiceSession {
   constructor(private readonly events: {
     state: (state: VoiceState) => void
     done: (id?: number, error?: string, transcript?: string) => void
+    savedRecord?: (destination?: string | null) => void
     userTurn?: (text: string, state: VoiceState, conversationId?: number) => void
   }, private readonly purpose: 'talk' | 'correction' = 'talk') {}
 
@@ -519,6 +520,7 @@ export class VoiceSession {
     if (result.card) cards.push({ id, card: result.card })
     if (this.proposal?.id === id) this.proposal = undefined
     this.update({ cards, confirmation: this.proposal?.phrase ?? undefined, confirmationMessage: result.text, followUp: result.follow_up })
+    if (!result.declined) this.events.savedRecord?.(result.destination)
     if (!this.stopping) {
       const followUp = result.resume_purchase ? ' Continue the pending purchase by calling draft_purchase_order with no new terms.' : ''
       const question = result.follow_up ? ` Next ERP question for load ${result.follow_up.load_id}: ${result.follow_up.card.text}` : ''

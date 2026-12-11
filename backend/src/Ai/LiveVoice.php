@@ -288,7 +288,7 @@ final class LiveVoice
             }
             $saved = Agent::execute($proposal['card']['token'], ['decline' => $words === 'no']);
             $response = ['text' => $saved['text'], 'card' => $saved['card'] ?? null,
-                'declined' => $saved['declined'] ?? false, 'resume_purchase' => $saved['resume_purchase'] ?? false];
+                'destination' => $saved['destination'] ?? null, 'declined' => $saved['declined'] ?? false, 'resume_purchase' => $saved['resume_purchase'] ?? false];
             $arrival = self::arrivalState($s);
             if (!isset($calls[$id]['confirmed'])) {
                 $action = DB::value('SELECT action FROM ai_confirm_tokens WHERE token = ?', [$proposal['card']['token']]);

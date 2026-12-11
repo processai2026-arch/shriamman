@@ -148,6 +148,7 @@ try {
         check($approved['message']['cards'][0]['type'] === 'checklist', 'Typed Yes did not return a checklist');
         $saved = Agent::execute($changed['token'], ['qty_kg' => 1, 'party_ledger_id' => 1]);
         $po = $saved['po'];
+        check($approved['destination'] === '/purchase/deals/' . $po['id'], 'Typed approval did not return the saved deal page');
         check((float)$po['qty_kg'] === 110000.0 && (float)$po['rate_per_kg'] === 90.5 && $po['rate_unit'] === 'qtl', 'Saved quantity or explicit price unit differs from review');
         check($po['delivery_from'] === '2026-12-12' && $po['delivery_to'] === '2026-12-15' && $po['spot_location'] === 'Fixture camp'
             && str_contains($po['note'], '50000 before loading') && (float)$po['cd_percent'] === 2.0, 'Agreement terms were dropped');
@@ -268,6 +269,7 @@ try {
             'Quantity-first confirmation did not match the eligible order and weight.');
         $loadsBefore = (int)DB::value('SELECT count(*) FROM loads');
         $selected = Agent::execute($first['token']);
+        check(!isset($selected['destination']), 'Order selection navigated before a lorry was saved');
         check($selected['card']['field'] === 'vehicle_no' && (int)DB::value('SELECT count(*) FROM loads') === $loadsBefore,
             'Order selection did not keep the receipt pending registration.');
         tool($cid, 'draft_lorry_arrival', ['vehicle_no' => 'ZZ99PX1001']);

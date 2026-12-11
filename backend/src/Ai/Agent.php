@@ -116,8 +116,8 @@ TXT;
         $rules = $step ? PurchaseRules::forStage($step) : [];
         $direct = self::purchaseReply($cid, $text, $rules ? null : $input);
         if ($direct !== null) {
-            [$reply, $card] = $direct;
-            return self::reply($cid, $reply, $masker, $card ? [$card] : [], [], null, 0.0, (int)$conv['tokens_in_context']);
+            [$reply, $card, $destination] = $direct + [2 => null];
+            return self::reply($cid, $reply, $masker, $card ? [$card] : [], [], null, 0.0, (int)$conv['tokens_in_context']) + ($destination ? ['destination' => $destination] : []);
         }
         self::compactIfNeeded($conv, $steps);
         $history = self::history($cid, (int)($conv['compacted_upto'] ?? 0));
@@ -193,7 +193,7 @@ TXT;
                 || $words === PurchaseConversation::PHRASES[PurchaseConversation::ACTIONS[$tool]])) {
                 try {
                     $result = self::execute($token, ['decline' => $words === 'no']);
-                    return [$result['text'], $result['card'] ?? null];
+                    return [$result['text'], $result['card'] ?? null, $result['destination'] ?? null];
                 } catch (HttpError $e) {
                     return [$e->getMessage(), null];
                 }
@@ -432,7 +432,11 @@ TXT;
                     $result['card'] = $next;
                     $result['resume_purchase'] = true;
                 }
-                if (!$decline) $result = PurchaseConversation::advanceArrivalQuestions($cid, $t['action'], $payload, $result);
+                if (!$decline) {
+                    $destination = self::purchaseDestination($t['action'], $payload, $result);
+                    if ($destination !== null) $result['destination'] = $destination;
+                    $result = PurchaseConversation::advanceArrivalQuestions($cid, $t['action'], $payload, $result);
+                }
                 DB::exec('UPDATE ai_confirm_tokens SET used_at = now(), result = ? WHERE token = ?',
                     [json_encode($result, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE), $token]);
                 $masker = new Masker($cid);
@@ -445,6 +449,22 @@ TXT;
             if ($message = DB::friendly($e)) throw new HttpError($message, 422);
             throw $e;
         }
+    }
+
+    private static function purchaseDestination(string $action, array $payload, array $result): ?string
+    {
+        return match ($action) {
+            'create_vendor' => '/purchase/suppliers/' . $result['vendor_id'],
+            'create_purchase_order', 'revise_purchase_order' => '/purchase/deals/' . $result['po']['id'],
+            'record_lorry_arrival' => isset($result['card']['load']['id'])
+                ? '/purchase/lorries/' . $result['card']['load']['id'] : null,
+            'save_purchase_plan', 'review_arrival_quality', 'waive_load_evidence', 'assign_load_documents', 'post_lorry'
+                => '/purchase/lorries/' . $payload['load_id'],
+            'record_purchase_payment' => '/vouchers/' . $result['voucher_id'],
+            'create_purchase_rule' => '/settings/purchase-rules',
+            'send_supplier_claim', 'decide_exception' => '/needs-you?claim=' . ($payload['claim_id'] ?? $payload['exception_id']),
+            default => null,
+        };
     }
 
     private static function history(int $cid, int $after): array

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Link, useLocation } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
+import { refreshAfterAgentSave } from '@/lib/useApi'
 import {
   Sparkles, Plus, Maximize2, Minimize2, X, Mic, ArrowUp, ChevronRight, ChevronDown, ThumbsUp, ThumbsDown, Copy, Volume2,
   FileText, CalendarClock, ShieldCheck, ShieldOff, Wrench, Database, Shuffle, Archive, Check, Layers, Square, Menu, Search,
@@ -137,6 +138,12 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
   const correction = useCorrectionFlow()
   const reportCorrection = correction?.report
   const location = useLocation()
+  const navigate = useNavigate()
+  const showSavedRecord = useCallback((destination?: string | null) => {
+    if (!destination) return
+    if (destination !== window.location.pathname + window.location.search) navigate(destination)
+    refreshAfterAgentSave()
+  }, [navigate])
   const [view, setView] = useState<View>('chat')
   const [menu, setMenu] = useState(false)
   const [speaking, setSpeaking] = useState<number | null>(null)
@@ -251,10 +258,11 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
       setMsgs((m) => [...m, { id: r.message.id, at: new Date().toISOString(), role: 'assistant', content: r.message.content, cards: r.message.cards, steps: r.message.steps, model: r.model?.label, charge: r.charge_inr }])
       if (r.context?.window) setCtx({ tokens: r.context.tokens, window: r.context.window })
       if (r.wallet) setWallet(r.wallet.available_inr)
+      showSavedRecord(r.destination)
     } catch (e: any) {
       setMsgs((m) => [...m, { role: 'assistant', content: e.message, cards: [{ type: 'notice', tone: 'warn', text: e.status === 402 ? 'The AI wallet is empty. Top up to continue with paid models.' : 'That did not go through. Try again in a moment.' }] }])
     } finally { setPending(null) }
-  }, [text, files, pending, cid, location.pathname, loadConvs, msgs, reportCorrection])
+  }, [text, files, pending, cid, location.pathname, loadConvs, msgs, reportCorrection, showSavedRecord])
 
   // The shell can receive a question before this panel has loaded or restored the saved chat.
   useEffect(() => {
@@ -272,20 +280,24 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
         if (voiceRef.current?.approvalResult(token, r)) return
         setMsgs((m) => [...m, { role: 'assistant', content: r.text, cards: r.card ? [r.card] : r.load ? [{ type: 'lorry', load: r.load }] : [] }])
         if (r.declined) toast('Declined')
-        else toast.success('Done')
+        else {
+          showSavedRecord(r.destination)
+          toast.success('Done')
+        }
       } finally { setPending(null) }
     },
     decide: async (id, decision, amount) => {
       try {
         await api(`/exceptions/${id}/decide`, { body: { decision, alter: decision === 'alter' ? { amount } : null } })
         setApprovalCount((c) => (c ? c - 1 : c))
+        showSavedRecord(`/needs-you?claim=${id}`)
       } catch (e: any) { toast.error(e.message); throw e }
     },
     ask: (t) => {
       if (voiceRef.current) voiceRef.current.answer(t)
       else void send(t)
     },
-  }), [send])
+  }), [send, showSavedRecord])
 
   const setMode = async (mode: 'manual' | 'auto') => {
     setApproval(mode)
@@ -318,7 +330,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
     setVoiceError('')
     setView('chat')
     setMenu(false)
-    const session = new VoiceSession({ state: setVoice, userTurn: (spoken, state, conversationId) => {
+    const session = new VoiceSession({ state: setVoice, savedRecord: showSavedRecord, userTurn: (spoken, state, conversationId) => {
       const issue = correctionText(spoken, true)
       if (!correction) return
       if (issue !== null) {

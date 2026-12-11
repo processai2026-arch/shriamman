@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from './api'
 
+const AGENT_RECORD_CHANGED = 'amman-agent-record-changed'
+
+export function refreshAfterAgentSave() {
+  window.dispatchEvent(new Event(AGENT_RECORD_CHANGED))
+}
+
 /** GET a path; reload() re-fetches. `path` null = do nothing. */
 export function useApi<T = any>(path: string | null) {
   const [data, setData] = useState<T | null>(null)
@@ -20,6 +26,14 @@ export function useApi<T = any>(path: string | null) {
       if (n === seq.current) setLoading(false)
     }
   }, [path])
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    const refresh = () => { void load() }
+    refresh()
+    window.addEventListener(AGENT_RECORD_CHANGED, refresh)
+    return () => {
+      window.removeEventListener(AGENT_RECORD_CHANGED, refresh)
+      ++seq.current
+    }
+  }, [load])
   return { data, error, loading, reload: load, setData }
 }

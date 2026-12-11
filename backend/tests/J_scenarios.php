@@ -242,6 +242,7 @@ try {
         $ledger = DB::one('SELECT id, pan, email, phone FROM ledgers WHERE name = ?', [$ledgerName]);
         verify($ledger && $ledger['pan'] === 'ZZZZZ9000Z' && $ledger['phone'] === '6000000000'
             && $ledger['email'] === 'supplier@example.test', 'Vendor details did not persist');
+        verify($saved['destination'] === '/purchase/suppliers/' . $ledger['id'], 'Talk did not return the saved supplier page');
         $duplicate = LiveVoice::tool($session + ['id' => 'v3'] + $vendor);
         verify($duplicate['voice_confirmation'] === null && str_contains($duplicate['card']['text'], 'existing supplier ledger'), 'Duplicate supplier could be approved.');
         $itemName = "Invented Talk Urad $party";
