@@ -127,6 +127,7 @@ TXT;
         $system = [
             ['text' => self::systemPrompt(), 'cache' => true],
             ['text' => 'Today: ' . date('l, j M Y, g:i A') . '. User role: ' . Auth::user()['role'] . ($screen ? ". Screen open: $screen" : '') . '.'
+                . ' Reply in the language and script of the latest user message, not of earlier ones.'
                 . "\nERP state: " . json_encode($masker->maskDeep($state), JSON_UNESCAPED_UNICODE)
                 . ($documents ? "\nDocument status for files in this conversation: " . json_encode($masker->maskDeep($documents), JSON_UNESCAPED_UNICODE) : '')
                 . ($conv['pinned_memory'] ? "\n\nEarlier in this chat (summary):\n" . $conv['pinned_memory'] : ''), 'cache' => false],

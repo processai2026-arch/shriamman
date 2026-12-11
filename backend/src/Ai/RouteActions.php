@@ -35,9 +35,15 @@ final class RouteActions
             }
             if (isset($f['resolve'])) {
                 $found = self::resolve($f['resolve'], $raw);
-                if (count($found) !== 1) {
-                    $missing[] = $f['label'] . ($found ? ': more than one match' : ": no match for \"$raw\"");
-                    $choices[$f['label']] = array_slice(array_column($found ?: self::resolve($f['resolve'], ''), 'name'), 0, 12);
+                if (count($found) > 1) {
+                    $missing[] = "{$f['label']}: more than one match";
+                    $choices[$f['label']] = array_slice(array_column($found, 'name'), 0, 12);
+                    continue;
+                }
+                if (!$found) {
+                    // No near match: say so plainly; a list of unrelated names only confuses.
+                    $customer = in_array('Sundry Debtors', $f['resolve']['ledger'] ?? [], true);
+                    $missing[] = "{$f['label']}: \"$raw\" is not in the master" . ($customer ? '; ask whether to add it with create_customer' : '; ask for the exact name');
                     continue;
                 }
                 $values[$key] = (int)$found[0]['id'];

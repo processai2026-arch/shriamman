@@ -247,6 +247,8 @@ try {
             'Missing receipt values were not asked for.');
         [$twins] = Agent::runTool($tool, ['action' => 'record_customer_receipt', 'customer' => "Twin Buyer $tag", 'amount' => 10, 'received_into' => "Fixture Bank $tag"], $cid);
         check(count($twins['choices']['Customer']) === 2, 'Two matching customers did not give a choice.');
+        [$unknown] = Agent::runTool($tool, ['action' => 'record_customer_receipt', 'customer' => "Nobody Buyer $tag", 'amount' => 10, 'received_into' => "Fixture Bank $tag"], $cid);
+        check(!isset($unknown['choices']) && str_contains(implode(' ', $unknown['missing']), 'create_customer'), 'An unknown customer listed other customers instead of offering a new one.');
         [$result, $card, $isAction] = Agent::runTool($tool, ['action' => 'record_customer_receipt', 'customer' => "Action Buyer $tag",
             'amount' => 1500, 'received_into' => "Fixture Bank $tag", 'note' => 'Synthetic receipt'], $cid);
         check($isAction && $card['workflow'] === 'Customer receipt' && array_column($card['lines'], 1, 0)['Amount'] === '₹1,500.00'
