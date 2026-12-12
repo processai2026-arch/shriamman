@@ -142,18 +142,33 @@ try {
     scenario('Real supplier papers: a Bill of Supply is the final bill, the freight voucher can be waived, and a declaration finds its lorry', function () use ($make, $add, $quality) {
         [$id, $docs] = $make(true);
         $declaration = $docs['declaration_194c'];
+        // The RC writes the owner the other way round ("A MANIKANDAN" against "MANIKANDAN.A" on the declaration).
+        $docs['rc']['owner_name'] = 'OWNER. SYNTHETIC';
         $add($id, array_diff_key($docs, array_flip(['tax_invoice', 'mill_voucher', 'declaration_194c'])));
         // The 194C declaration lists the transporter's lorries; read without a lorry, it attaches to the one being checked.
         $loose = DB::insert('documents', ['load_id' => null, 'doc_type' => 'declaration_194c', 'fields' => $declaration, 'confidence' => 0.97,
             'status' => 'read', 'mime' => 'application/pdf', 'file_path' => 'test/declaration.pdf', 'sha256' => bin2hex(random_bytes(32)), 'uploaded_by' => Auth::id()]);
         verify(App\Ai\Documents::matchRead($loose) === $id, 'The declaration did not find the lorry it lists.');
-        // Urad is nil-GST: the original Bill of Supply fills the final invoice slot.
-        document($id, 'bill_of_supply', $docs['tax_invoice']);
+        // Urad is nil-GST: the Bill of Supply fills the final invoice slot. A printed bill does not say "Original", so the
+        // owner confirms that on the lorry page.
+        $bill = document($id, 'bill_of_supply', array_diff_key($docs['tax_invoice'], ['is_original' => true]));
+        verify(itemStatus(Loads::crossCheck($id), 'tax_invoice') === 'review', 'An unmarked Bill of Supply was taken as the original without a check.');
+        LoadEvidence::change($id, ['action' => 'review', 'kind' => 'tax_invoice', 'document_id' => $bill, 'fields' => $docs['tax_invoice']]);
         $read = Loads::crossCheck($id);
-        verify(itemStatus($read, 'tax_invoice') === 'verified' && itemStatus($read, 'declaration_194c') === 'verified',
-            'The original Bill of Supply or the matched declaration was not accepted: ' . json_encode(array_column($read['evidence']['items'], 'status', 'kind')));
+        verify(itemStatus($read, 'tax_invoice') === 'verified' && itemStatus($read, 'declaration_194c') === 'verified' && itemStatus($read, 'rc') === 'verified',
+            'The confirmed Bill of Supply, the declaration or the RC owner (names in another order) was not accepted: '
+            . json_encode(array_column($read['evidence']['items'], 'status', 'kind')));
         verify(itemStatus($read, 'mill_voucher') === 'missing', 'The freight voucher was not required for this lorry.');
         LoadEvidence::change($id, ['action' => 'waive', 'kind' => 'mill_voucher', 'reason' => 'Freight paid to the driver in cash; no voucher written.']);
+        // An unconfirmed deal term blocks posting; the agent confirms the terms on the owner's word.
+        $poId = (int)DB::value('SELECT po_id FROM loads WHERE id = ?', [$id]);
+        DB::exec("UPDATE po_checklist SET status = 'pending' WHERE po_id = ? AND key = (SELECT key FROM po_checklist WHERE po_id = ? ORDER BY key LIMIT 1)", [$poId, $poId]);
+        verify(App\Domain\Purchase::checklistBlocks($poId) !== [], 'The fixture has no deal term to confirm.');
+        $cid = DB::insert('ai_conversations', ['user_id' => Auth::id(), 'title' => 'Deal terms check', 'approval_mode' => 'manual']);
+        [, $terms] = Agent::runTool('draft_erp_action', ['action' => 'confirm_deal_terms', 'order_ref' => (string)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$poId])], $cid);
+        verify(!empty($terms['token']), 'The agent did not prepare the deal terms card.');
+        Agent::execute($terms['token']);
+        verify(App\Domain\Purchase::checklistBlocks($poId) === [], 'The agent did not confirm the deal terms.');
         $quality($id);
         $posted = Loads::crossCheck($id);
         verify(itemStatus($posted, 'mill_voucher') === 'waived' && $posted['evidence']['stage'] === 'posted' && $posted['bill_no'] === $docs['tax_invoice']['bill_no'],

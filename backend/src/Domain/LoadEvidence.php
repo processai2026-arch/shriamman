@@ -127,7 +127,8 @@ final class LoadEvidence
     {
         if (!in_array($doc['mime'], ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'], true) || $doc['status'] === 'reading') return false;
         if (($doc['upload_category'] ?? null) === 'rc') return $kind === 'rc';
-        return $doc['doc_type'] === $kind || in_array($doc['doc_type'], ['unknown', 'other'], true);
+        return $doc['doc_type'] === $kind || ($kind === 'tax_invoice' && $doc['doc_type'] === 'bill_of_supply')
+            || in_array($doc['doc_type'], ['unknown', 'other'], true);
     }
 
     private static function rows(int $id): array
@@ -688,7 +689,10 @@ final class LoadEvidence
     {
         $name = mb_strtolower((string)$value);
         $name = preg_replace('/\b(?:orid|urad|ulundu?|black\s+(?:matpe|gram))\b/u', 'urad', $name);
-        return trim(preg_replace('/[^\pL\pN]+/u', ' ', $name));
+        // Word order does not matter: "A MANIKANDAN" on the RC is "MANIKANDAN.A" on the declaration.
+        $words = preg_split('/[^\pL\pN]+/u', $name, -1, PREG_SPLIT_NO_EMPTY);
+        sort($words);
+        return implode(' ', $words);
     }
 
     private static function differs(float $a, float $b, float $tolerance, int $precision = 3): bool

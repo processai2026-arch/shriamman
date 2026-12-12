@@ -1774,6 +1774,31 @@
           "description": "Steps, questions to ask, approvals and what to save, as the owner described them. Leave out if they did not say."
         }
       }
+    },
+    "confirm_deal_terms": {
+      "label": "Deal terms confirmation",
+      "title": "Confirm the deal terms for this order?",
+      "approval_phrase": "confirm terms",
+      "roles": [
+        "manager",
+        "accountant"
+      ],
+      "route": "POST /purchase/deals/{order_ref}/checklist/confirm",
+      "description": "Mark every open deal term on a purchase order's checklist as confirmed: delivery place, cash discount, weight shortage, quality dispute, advance, lorry freight, TDS, rate, broker and lorry documents. A lorry cannot post until they are confirmed. Use when the user asks to confirm the deal terms or the lorry is blocked by them.",
+      "body": {},
+      "done": "Deal terms confirmed. The lorry posts once its documents and claims are cleared.",
+      "open": "/purchase/deals/{order_ref}",
+      "fields": {
+        "order_ref": {
+          "type": "string",
+          "label": "Purchase order",
+          "required": true,
+          "resolve": {
+            "purchase_order": "open"
+          },
+          "description": "Purchase Ref number, e.g. 3787, or the supplier's name."
+        }
+      }
     }
   }
 }

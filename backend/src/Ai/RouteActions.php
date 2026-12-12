@@ -148,6 +148,12 @@ final class RouteActions
                 WHERE v.status = 'active' AND ? <> '' AND (lower(v.voucher_no) = lower(?) OR right(lower(v.voucher_no), length(?) + 1) IN ('/' || lower(?), '-' || lower(?)))
                 ORDER BY v.id DESC LIMIT 20", [$number, $number, $number, $number, $number]));
         }
+        if (isset($spec['purchase_order'])) {
+            $ref = preg_replace('/\D+/', '', $q);
+            return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], DB::all("SELECT p.id, 'Ref ' || p.ref_no || ' · ' || l.name AS name
+                FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id WHERE p.status IN ('open', 'draft')
+                AND (? = '' OR p.ref_no::text = ? OR strpos(lower(l.name), lower(?)) > 0) ORDER BY p.id DESC LIMIT 20", [$q, $ref === '' ? '-' : $ref, $q]));
+        }
         if (isset($spec['claim'])) {
             return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], DB::all("SELECT id, initcap(replace(kind, '_', ' ')) || ' #' || id AS name
                 FROM exceptions WHERE status IN ('open', 'deferred') AND (? = '' OR id::text = ?) ORDER BY id DESC LIMIT 20", [$q, $q]));

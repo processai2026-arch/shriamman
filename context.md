@@ -1234,4 +1234,20 @@ quality, plan, three upload batches with real AI reading (Gemini 3.8 Flash, paid
   person's review on the lorry page. A GPS photo of another lorry (TN 33 BP 9930) is rightly not attached
   automatically.
 - 141 database scenarios pass (new: real supplier papers end to end).
+- Second and third runs (after `364eee5` on staging):
+  - The second run lost its AI calls after the first photo. It was most likely Google's per-minute limit on the new Cloud
+    project after back-to-back runs; the key tested fine afterwards. The third run paced the photos 4 s apart.
+  - Third run: the Bill of Supply was read right (MI/1502/2026-27, 2026-11-28) and the declaration attached itself. The
+    freight voucher and GPS waivers and both claims worked. The GPS photo sheet could not be read at all (waived).
+- Then fixed (`LoadEvidence`, `RouteActions`, metadata):
+  - Verify on the final invoice refused a Bill of Supply (`canReviewDocument` compared doc types). It now accepts it,
+    so the owner can confirm an unmarked printed bill is the original.
+  - Party names compare without word order (RC "A MANIKANDAN" = declaration "MANIKANDAN.A").
+  - Posting also needs the order's deal terms confirmed (`po_checklist`: delivery place, cash discount, shortage,
+    quality, advance, freight, TDS, rate, broker, documents). New metadata action `confirm_deal_terms` (Ref lookup
+    resolver `purchase_order`) calls `POST /purchase/deals/{id}/checklist/confirm` after the card.
+  - Still flagged but not blocking: the declaration's transporter against the LR's Sakthi Transport (a commission
+    agent), and the Theni slip's "DHALL".
+- 141 database scenarios pass (the real-papers scenario now covers Verify on an unmarked Bill of Supply, reversed
+  names and confirming terms through the agent).
 

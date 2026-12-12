@@ -533,8 +533,8 @@ final class Meta
                 if (isset($f['pattern']) && (@preg_match('/' . $f['pattern'] . '/', '') === false || !isset($f['format']))) $problems[] = "$at.fields.$key: a pattern must be valid and have a format.";
                 foreach (['label', 'description'] as $k) if (!is_string($f[$k] ?? null) || $f[$k] === '') $problems[] = "$at.fields.$key: $k is required.";
                 $resolve = $f['resolve'] ?? null;
-                if ($resolve !== null && !(is_array($resolve) && count($resolve) === 1 && in_array(array_key_first($resolve), ['ledger', 'item', 'milling_batch', 'claim', 'sales_order', 'voucher'], true))) {
-                    $problems[] = "$at.fields.$key: resolve must be one of ledger, item, milling_batch, claim, sales_order or voucher.";
+                if ($resolve !== null && !(is_array($resolve) && count($resolve) === 1 && in_array(array_key_first($resolve), ['ledger', 'item', 'milling_batch', 'claim', 'sales_order', 'voucher', 'purchase_order'], true))) {
+                    $problems[] = "$at.fields.$key: resolve must be one of ledger, item, milling_batch, claim, sales_order, voucher or purchase_order.";
                 }
             }
             preg_match_all('/\{(\w+)\}/', json_encode($a['body'] ?? null) . ' ' . $route[2] . ' ' . ($a['unique_ledger'] ?? ''), $used);
