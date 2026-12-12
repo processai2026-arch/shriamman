@@ -14,4 +14,7 @@ final class Rules
     }
 
     public static function num(string $key, float $default = 0): float { return (float)self::get($key, $default); }
+
+    /** Reads the rules again on the next get, after a change in this request. */
+    public static function forget(): void { self::$all = null; }
 }

@@ -171,19 +171,25 @@ final class LiveVoice
     }
 
     /**
-     * A durable session first; if Google rejects compression or resumption for this model, a plain one.
+     * A durable session in the owner's chosen voice first. If Google refuses part of that setup for this model, the
+     * session starts without resumption, then in Google's default voice, so Talk still works.
      * @return array{0: string, 1: bool} the token and whether the session is durable
      */
     private static function mint(string $key, string $model, string $instruction, array $tools, int $now, int $seconds, bool $durable, ?string $handle = null): array
     {
-        if (!$durable) return [GeminiLive::mint($key, $model, $instruction, $tools, $now, $seconds), false];
-        try {
-            return [GeminiLive::mint($key, $model, $instruction, $tools, $now, $seconds, true, $handle), true];
-        } catch (HttpError $e) {
-            if ($handle !== null) throw $e;
-            error_log('[live voice] durable session setup refused; starting a 15-minute session');
-            return [GeminiLive::mint($key, $model, $instruction, $tools, $now, $seconds), false];
+        $voice = Meta::liveVoice();
+        $attempts = $handle !== null ? [[true, $voice]] : ($durable ? [[true, $voice], [false, $voice]] : [[false, $voice]]);
+        if ($voice !== null) $attempts[] = [$handle !== null, null];
+        $error = null;
+        foreach ($attempts as $i => [$keep, $chosen]) {
+            try {
+                return [GeminiLive::mint($key, $model, $instruction, $tools, $now, $seconds, $keep, $handle, $chosen), $keep];
+            } catch (HttpError $e) {
+                $error = $e;
+                if ($i + 1 < count($attempts)) error_log('[live voice] Google refused a session setup; trying a simpler one');
+            }
         }
+        throw $error;
     }
 
     /** Continue a dropped Talk call with Google's resumption handle: same session, conversation, tools and history. */

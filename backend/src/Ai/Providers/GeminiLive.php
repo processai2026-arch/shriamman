@@ -39,7 +39,7 @@ final class GeminiLive
      * 15-minute audio limit, and session resumption, so a dropped connection continues with $resumeHandle.
      */
     public static function mint(string $key, string $model, string $instruction, array $tools, int $now, int $seconds = 900,
-        bool $durable = false, ?string $resumeHandle = null): string
+        bool $durable = false, ?string $resumeHandle = null, ?string $voice = null): string
     {
         $setup = [
             'model' => 'models/' . $model,
@@ -52,6 +52,10 @@ final class GeminiLive
             ], $tools)]] : [],
         ];
         $mask = 'model,generationConfig.responseModalities,inputAudioTranscription,outputAudioTranscription,systemInstruction,tools';
+        if ($voice !== null) {
+            $setup['generationConfig']['speechConfig'] = ['voiceConfig' => ['prebuiltVoiceConfig' => ['voiceName' => $voice]]];
+            $mask .= ',generationConfig.speechConfig';
+        }
         if ($durable) {
             $setup['contextWindowCompression'] = ['slidingWindow' => (object)[]];
             $setup['sessionResumption'] = $resumeHandle !== null ? ['handle' => $resumeHandle] : (object)[];

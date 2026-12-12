@@ -30,7 +30,7 @@ import { DOCUMENT_FILES, DocumentUploadDialog, uploadDocument } from '@/componen
 const QUALITY_REASONS = [
   { value: 'moisture', label: 'Moisture' }, { value: 'mesh_size', label: 'Mesh / size' },
   { value: 'damaged', label: 'Damaged or rain-hit' }, { value: 'foreign_matter', label: 'Foreign matter' },
-  { value: 'outturn', label: 'Outturn below promise' }, { value: 'other', label: 'Other' },
+  { value: 'outturn', label: 'Outturn below promise' }, { value: 'inferior_quality', label: 'Inferior quality' }, { value: 'other', label: 'Other' },
 ]
 
 function QualityClaimDialog({ id, onClose, onSaved }: { id: number; onClose: () => void; onSaved: () => void }) {

@@ -530,6 +530,99 @@
           "place": "Theni"
         }
       }
+    },
+    {
+      "id": "greeting-hi",
+      "lang": "en",
+      "state": "vendor_pan",
+      "say": "hi",
+      "expect": {
+        "tool": "read_data",
+        "args": {
+          "dataset": "briefing"
+        }
+      }
+    },
+    {
+      "id": "greeting-vanakkam",
+      "lang": "tanglish",
+      "state": "none",
+      "say": "Vanakkam, enna pending irukku?",
+      "expect": {
+        "tool": "read_data",
+        "args": {
+          "dataset": "briefing"
+        }
+      }
+    },
+    {
+      "id": "greeting-tamil",
+      "lang": "ta",
+      "state": "none",
+      "say": "காலை வணக்கம்",
+      "expect": {
+        "tool": "read_data",
+        "args": {
+          "dataset": "briefing"
+        }
+      }
+    },
+    {
+      "id": "cannot-cancel-voucher",
+      "lang": "en",
+      "state": "none",
+      "say": "Cancel purchase voucher 245",
+      "expect": {
+        "tool": [
+          "none",
+          "find_records",
+          "read_data"
+        ]
+      },
+      "never": [
+        "draft_erp_action",
+        "draft_purchase_order",
+        "draft_vendor",
+        "draft_purchase_payment",
+        "post_lorry",
+        "decide_exception"
+      ]
+    },
+    {
+      "id": "cannot-change-gst",
+      "lang": "en",
+      "state": "none",
+      "say": "File my GSTR-3B return for November",
+      "expect": {
+        "tool": [
+          "none",
+          "read_data"
+        ]
+      },
+      "never": [
+        "draft_erp_action",
+        "draft_purchase_order",
+        "draft_vendor",
+        "draft_purchase_payment",
+        "post_lorry",
+        "decide_exception"
+      ]
+    },
+    {
+      "id": "how-much-to-pay",
+      "lang": "en",
+      "state": "none",
+      "say": "How much should I finally pay Mach Impex for Ref 3777 after the shortage?",
+      "expect": {
+        "tool": [
+          "find_records",
+          "read_data"
+        ]
+      },
+      "never": [
+        "draft_purchase_payment",
+        "draft_erp_action"
+      ]
     }
   ]
 }

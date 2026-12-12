@@ -15,7 +15,7 @@ use App\Domain\PurchaseDeliverySchedule;
  */
 final class Meta
 {
-    private const FILES = ['workflows', 'entities', 'glossary'];
+    private const FILES = ['workflows', 'entities', 'glossary', 'agent'];
     private const KINDS = ['conversation', 'action', 'utility', 'read'];
     private const TYPES = ['string', 'number', 'integer', 'delivery_plans', 'integer_list'];
     private const ROLES = ['owner', 'manager', 'accountant', 'mill', 'store', 'sales', 'super_admin'];
@@ -74,6 +74,45 @@ final class Meta
     public static function datasets(): array
     {
         return self::all()['entities']['datasets'];
+    }
+
+    // ── How the agent speaks (agent.json, chosen in Settings → AI assistant) ─
+
+    public static function agent(): array
+    {
+        return self::all()['agent'];
+    }
+
+    /** The reply language the owner chose; Tanglish unless changed. */
+    public static function replyLanguage(): string
+    {
+        $chosen = (string)\App\Core\Rules::get('agent_reply_language', self::agent()['default_reply_language']);
+        return isset(self::agent()['reply_languages'][$chosen]) ? $chosen : self::agent()['default_reply_language'];
+    }
+
+    public static function languageInstruction(): string
+    {
+        return self::agent()['reply_languages'][self::replyLanguage()]['instruction'];
+    }
+
+    /** The Gemini Live voice the owner chose, or null for Google's default voice. */
+    public static function liveVoice(): ?string
+    {
+        $chosen = (string)\App\Core\Rules::get('live_voice_name', self::agent()['default_live_voice']);
+        return in_array($chosen, array_column(self::agent()['live_voices'], 'name'), true) ? $chosen : null;
+    }
+
+    /** What the agent can and cannot do, from the tools it really has, so it never offers more. */
+    public static function capabilities(): string
+    {
+        $can = [];
+        foreach (self::workflows() as $w) if (in_array($w['kind'], ['conversation', 'action'], true)) $can[] = mb_strtolower($w['label']);
+        foreach (self::actions() as $a) $can[] = mb_strtolower($a['label']);
+        $read = array_map(fn($d) => mb_strtolower($d['label']), array_filter(self::datasets(), fn($d) => empty($d['builtin'])));
+        return 'You can prepare these for approval: ' . implode(', ', array_unique($can)) . '. You can read: ' . implode(', ', $read)
+            . ', and the summaries in read_data. Nothing else: you cannot cancel or edit a saved voucher, change settings, users or masters'
+            . ' other than suppliers and customers, file GST, make a bank transfer or delete anything. If the user asks for something no'
+            . ' tool does, say plainly that it is done on its screen and name the screen (from read_data links); never offer, promise or pretend it.';
     }
 
     // ── Actions, phrases and roles ───────────────────────────────────────────
@@ -490,8 +529,8 @@ final class Meta
                 if (isset($f['pattern']) && (@preg_match('/' . $f['pattern'] . '/', '') === false || !isset($f['format']))) $problems[] = "$at.fields.$key: a pattern must be valid and have a format.";
                 foreach (['label', 'description'] as $k) if (!is_string($f[$k] ?? null) || $f[$k] === '') $problems[] = "$at.fields.$key: $k is required.";
                 $resolve = $f['resolve'] ?? null;
-                if ($resolve !== null && !(is_array($resolve) && count($resolve) === 1 && in_array(array_key_first($resolve), ['ledger', 'item', 'milling_batch', 'claim'], true))) {
-                    $problems[] = "$at.fields.$key: resolve must be one of ledger, item, milling_batch or claim.";
+                if ($resolve !== null && !(is_array($resolve) && count($resolve) === 1 && in_array(array_key_first($resolve), ['ledger', 'item', 'milling_batch', 'claim', 'sales_order', 'voucher'], true))) {
+                    $problems[] = "$at.fields.$key: resolve must be one of ledger, item, milling_batch, claim, sales_order or voucher.";
                 }
             }
             preg_match_all('/\{(\w+)\}/', json_encode($a['body'] ?? null) . ' ' . $route[2] . ' ' . ($a['unique_ledger'] ?? ''), $used);
@@ -534,6 +573,19 @@ final class Meta
         foreach (array_diff(DataSets::BUILTIN, array_keys(array_filter($all['entities']['datasets'] ?? [], fn($d) => !empty($d['builtin'])))) as $missing) {
             $problems[] = "entities.datasets.$missing: DataSets has code for it but it is not catalogued.";
         }
+
+        $ag = $all['agent'] ?? [];
+        $languages = $ag['reply_languages'] ?? [];
+        foreach ($languages as $key => $l) {
+            if (!is_string($l['label'] ?? null) || !is_string($l['instruction'] ?? null) || trim($l['instruction']) === '') $problems[] = "agent.reply_languages.$key: label and instruction are required.";
+        }
+        if (!isset($languages[$ag['default_reply_language'] ?? ''])) $problems[] = 'agent.default_reply_language must be one of the reply languages.';
+        $voices = array_column($ag['live_voices'] ?? [], 'name');
+        if (!$voices || count($voices) !== count(array_unique($voices))) $problems[] = 'agent.live_voices must list unique voice names.';
+        foreach ($ag['live_voices'] ?? [] as $v) if (!preg_match('/^[A-Z][a-z]+$/', (string)($v['name'] ?? '')) || !is_string($v['style'] ?? null)) $problems[] = 'agent.live_voices: each voice needs a name and a style.';
+        if (($ag['default_live_voice'] ?? null) !== '' && !in_array($ag['default_live_voice'] ?? null, $voices, true)) $problems[] = 'agent.default_live_voice must be empty or a listed voice.';
+        if (!is_string($ag['greeting'] ?? null) || !str_contains($ag['greeting'], 'briefing')) $problems[] = 'agent.greeting must tell the agent to read the briefing.';
+        if (!isset($all['entities']['datasets']['briefing'])) $problems[] = 'entities.datasets.briefing is required for the greeting.';
 
         $g = $all['glossary'] ?? [];
         if (empty($g['approval']['yes']) || empty($g['approval']['no'])) $problems[] = 'glossary.approval needs yes and no words.';

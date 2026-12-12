@@ -136,6 +136,18 @@ final class RouteActions
                 FROM milling_batches b JOIN stock_items i ON i.id = b.input_item_id WHERE b.status = 'running'
                 AND (? = '' OR lower(b.batch_no) = lower(?) OR b.id::text = ?) ORDER BY b.id LIMIT 20", [$q, $q, $q]));
         }
+        if (isset($spec['sales_order'])) {
+            return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], DB::all("SELECT o.id, 'Order ' || o.order_no || ' · ' || l.name AS name
+                FROM sales_orders o JOIN ledgers l ON l.id = o.customer_ledger_id WHERE o.status = ?
+                AND (? = '' OR o.order_no::text = ? OR strpos(lower(l.name), lower(?)) > 0) ORDER BY o.id DESC LIMIT 20", [$spec['sales_order'], $q, $q, $q]));
+        }
+        if (isset($spec['voucher'])) {
+            $number = preg_replace('/^(?:voucher|invoice|bill|no\.?|number|#)\s*/i', '', $q);
+            return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], DB::all("SELECT v.id, t.name || ' ' || v.voucher_no || coalesce(' · ' || l.name, '') AS name
+                FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id LEFT JOIN ledgers l ON l.id = v.party_ledger_id
+                WHERE v.status = 'active' AND ? <> '' AND (lower(v.voucher_no) = lower(?) OR right(lower(v.voucher_no), length(?) + 1) IN ('/' || lower(?), '-' || lower(?)))
+                ORDER BY v.id DESC LIMIT 20", [$number, $number, $number, $number, $number]));
+        }
         if (isset($spec['claim'])) {
             return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], DB::all("SELECT id, initcap(replace(kind, '_', ' ')) || ' #' || id AS name
                 FROM exceptions WHERE status IN ('open', 'deferred') AND (? = '' OR id::text = ?) ORDER BY id DESC LIMIT 20", [$q, $q]));

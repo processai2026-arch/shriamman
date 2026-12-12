@@ -1,7 +1,14 @@
 import { useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useApi } from '@/lib/useApi'
-import { date, inr, kg } from '@/lib/format'
+import { date, inr, kg, words } from '@/lib/format'
+import { HBarList } from '@/components/charts'
+
+const TASK_KINDS: Record<string, string> = {
+  arrival: 'Arrivals expected', quality: 'Quality checks', claim: 'Supplier claims', planning: 'Material plans',
+  evidence: 'Lorry documents', payment: 'Balances to pay', overpayment: 'Overpayments', freight: 'Freight to recover',
+  discount: 'Cash cutting', terms: 'Order terms',
+}
 import { Loadable, Page, PageHeader, Pill, Section, Stat, Table, td, tdNum } from '@/components/page'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
@@ -32,6 +39,17 @@ export default function PurchaseChecklist() {
         <Stat label="Arrivals today" value={deals.reduce((sum, deal) => sum + deal.arrivals_today, 0)} />
         <Stat label="Lorries to verify" value={deals.reduce((sum, deal) => sum + deal.pending_loads, 0)} />
         <Stat label="Supplier balances to pay" value={inr(pending, 2)} />
+      </div>
+      <div className="grid gap-3 2xl:grid-cols-2">
+        <Section title="Pending work by type">
+          <HBarList empty="Nothing is pending" data={Object.entries(tasks.reduce<Record<string, number>>((count, task) => ({ ...count, [task.kind]: (count[task.kind] ?? 0) + 1 }), {}))
+            .sort((a, b) => b[1] - a[1]).map(([kind, n]) => ({ key: kind, label: TASK_KINDS[kind] ?? words(kind), value: n }))} />
+        </Section>
+        <Section title="Balance to pay by purchase">
+          <HBarList empty="No supplier balances to pay" format={(n) => inr(n, 0)} data={deals.filter((deal) => deal.balance_payable > 0)
+            .sort((a, b) => b.balance_payable - a.balance_payable).slice(0, 8)
+            .map((deal) => ({ key: String(deal.id), label: `Ref ${deal.ref_no} · ${deal.party}`, value: deal.balance_payable, to: `/purchase/deals/${deal.id}?tab=verification` }))} />
+        </Section>
       </div>
       <Section title="Tasks and reminders" flush>
         <Table head={['Purchase', 'Action', 'When']} empty={!tasks.length}>
@@ -87,6 +105,12 @@ function PurchaseInsights() {
     <Section title="Seasonal purchase planning" flush actions={<Input type="month" aria-label="Planning month"
       value={month || q.data?.month || ''} onChange={(e) => setSearch(e.target.value ? { month: e.target.value } : {}, { replace: true })} />}>
       <p className="px-4 py-3 text-sm text-muted-foreground">Estimates use recorded sales for the same month in up to three earlier years, current stock and the configured dal yield. Two prior seasons are needed for a purchase estimate.</p>
+      {(q.data?.season ?? []).some((row) => Number(row.raw_purchase_kg) > 0) && <div className="border-b px-4 pb-4">
+        <div className="mb-2 text-xs font-medium text-muted-foreground">Suggested raw purchase before this season</div>
+        <HBarList empty="No purchase is suggested" format={(n) => kg(n)} data={(q.data?.season ?? []).filter((row) => Number(row.raw_purchase_kg) > 0)
+          .sort((a, b) => Number(b.raw_purchase_kg) - Number(a.raw_purchase_kg))
+          .map((row) => ({ key: String(row.item_id), label: row.item, value: Number(row.raw_purchase_kg), hint: `average demand ${kg(row.demand_kg)}` }))} />
+      </div>}
       <Table head={['Item', 'Sales in prior seasons', 'Average demand', 'Finished on hand', 'Estimated raw purchase']} empty={!q.data?.season.length}>
         {q.data?.season.map((row) => <tr key={row.item_id}>
           <td className={td}>{row.item}</td>

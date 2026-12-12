@@ -2,6 +2,7 @@ import { Link } from 'react-router-dom'
 import { Section, Table, td, tdNum, Pill, Loadable } from '@/components/page'
 import { useApi } from '@/lib/useApi'
 import { inr, kg, words } from '@/lib/format'
+import { HBarList } from '@/components/charts'
 
 type Load = {
   id: number; vehicle_no: string; status: string; bill_no: string | null; bill_amount: number | null
@@ -34,6 +35,24 @@ export function PurchaseVerification({ dealId }: { dealId: number }) {
   return <Loadable loading={q.loading && !q.data} error={q.error}>{() => {
     const v = q.data
     if (!v) return null
+    // Every document's weight side by side, so a 30 t bill against a 30.5 t slip stands out.
+    const documentWeights = v.loads.flatMap((load) => [
+      ...(load.origin_net_kg == null ? [] : [{ key: `${load.id}-origin`, label: 'Dispatched', value: Number(load.origin_net_kg) }]),
+      ...(load.theni_net_kg == null ? [] : [{ key: `${load.id}-theni`, label: 'Received at Theni', value: Number(load.theni_net_kg) }]),
+      ...load.evidence.filter((doc) => doc.kg != null).map((doc) => ({ key: `${load.id}-${doc.label}`, label: doc.label, value: Number(doc.kg) })),
+    ].map((row) => ({ ...row, label: v.loads.length > 1 ? `${load.vehicle_no} · ${row.label}` : row.label, hint: `${load.vehicle_no} · ${row.label}`,
+      to: `/purchase/lorries/${load.id}` })))
+    const sum = (rows: Claim[], pick: (claim: Claim) => number | null) => rows.reduce((total, claim) => total + Number(pick(claim) ?? 0), 0)
+    const negotiating = sum(v.claims.filter((claim) => ['open', 'deferred'].includes(claim.status)), (claim) => claim.proposed)
+    const agreed = sum(v.claims.filter((claim) => ['yes', 'alter'].includes(claim.status) && !claim.voucher_id), (claim) => claim.amount)
+    const adjustments = [
+      { key: 'negotiating', label: 'In negotiation', hint: 'Claims still being negotiated with the supplier', value: negotiating },
+      { key: 'agreed', label: 'Agreed, to book', hint: 'Agreed with the supplier, Debit Note not yet booked', value: agreed },
+      { key: 'recovered', label: 'Debit Notes', hint: 'Recovered by Debit Note', value: Number(v.clearance.debit_notes ?? 0) },
+      { key: 'cash', label: 'Cash cutting', value: Number(v.clearance.cash_discount ?? 0) },
+      { key: 'tds', label: 'TDS', hint: 'TDS deducted', value: Number(v.clearance.tds ?? 0) },
+      { key: 'freight', label: 'Freight recovered', value: Number(v.clearance.freight_recovered ?? 0) },
+    ].filter((row) => row.value > 0)
     return <>
       <Section title="Purchase verification" actions={<Pill s={v.verification === 'verified' ? 'complete' : v.verification === 'cancelled' ? 'cancelled' : 'pending'}
         label={{ verified: 'Verified', unverified: 'Unverified', cancelled: 'Cancelled' }[v.verification]} />}>
@@ -61,6 +80,9 @@ export function PurchaseVerification({ dealId }: { dealId: number }) {
           </tr>)}
         </Table>
       </Section>
+      <Section title="Weights by slip and document">
+        <HBarList empty="No lorry weights yet" format={(n) => kg(n)} data={documentWeights} />
+      </Section>
       <Section title="Supplier claims" flush>
         <Table head={['Reason', 'Status', 'Proposed', 'Agreed', 'Booked']} empty={!v.claims.length}>
           {v.claims.map((claim) => <tr key={claim.id}>
@@ -73,6 +95,10 @@ export function PurchaseVerification({ dealId }: { dealId: number }) {
               : money(claim.booked)}</td>
           </tr>)}
         </Table>
+      </Section>
+      <Section title="Deductions and recoveries">
+        <p className="mb-3 text-sm">Still open to adjust with the supplier: <span className="font-semibold tabular-nums">{inr(negotiating + agreed, 2)}</span></p>
+        <HBarList empty="No deductions or recoveries yet" format={(n) => inr(n, 0)} data={adjustments} />
       </Section>
       <Section title="Clearance and purchase expenses">
         <dl className="max-w-lg space-y-2 text-sm">

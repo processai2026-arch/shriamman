@@ -29,8 +29,13 @@ final class ScriptedProvider implements Provider
     {
         $hasResult = (bool)array_filter($last['parts'], fn($p) => isset($p['tool_result']));
         if ($hasResult) {
-            // second hop: the agent builds cards from the tool result; just close the turn
-            return ['text' => '', 'tool_calls' => [], 'usage' => $usage];
+            // second hop: the agent builds cards from the tool result; close the turn, asking what to do after a briefing
+            $briefing = (bool)array_filter($last['parts'], fn($p) => ($p['tool_result']['name'] ?? '') === 'read_data'
+                && isset(json_decode((string)($p['tool_result']['content'] ?? ''), true)['pending']));
+            $ask = ['tanglish' => 'Pending work idhu. Edhai ippo pannalaam, illa vera edhavadhu venuma?',
+                'tamil' => 'நிலுவையில் உள்ள வேலைகள் இவை. எதை இப்போது செய்யலாம், அல்லது வேறு ஏதாவது வேண்டுமா?',
+                'english' => 'Here is what is pending. Which one shall we do now, or do you want something else?'];
+            return ['text' => $briefing ? ($ask[\App\Ai\Meta::replyLanguage()] ?? $ask['english']) : '', 'tool_calls' => [], 'usage' => $usage];
         }
         $t = mb_strtolower($text);
         $tools = array_column($req['tools'] ?? [], 'name');
@@ -48,6 +53,9 @@ final class ScriptedProvider implements Provider
         if (preg_match('/stock|இருப்பு/u', $t)) return $call('read_data', ['dataset' => 'stock']);
         if (preg_match('/owe|balance|payable|clearance|baki|பாக்கி/u', $t)) return $call('read_data', ['dataset' => 'party_balances', 'filters' => ['name' => self::party($text)]]);
         if (preg_match('/open (deal|order)s?|pending deal|open pos?/u', $t)) return $call('read_data', ['dataset' => 'open_deals']);
+        if (preg_match('/^\W*(hi+|hello|hey|vanakkam|good (morning|afternoon|evening)|வணக்கம்|காலை வணக்கம்)\b|what.*(pending|next|left)|enna pending|pending enna/u', $t)) {
+            return $call('read_data', ['dataset' => 'briefing']);
+        }
         if (preg_match('/need|pending|approve|morning|today|checklist|இன்று/u', $t)) return $call('read_data', ['dataset' => 'needs_you']);
         if (preg_match('/ref\s*#?\s*(\d{4})/i', $text, $m)) return $call('read_data', ['dataset' => 'deal', 'filters' => ['ref_no' => (int)$m[1]]]);
         if (!empty($req['fallback_notes'])) {

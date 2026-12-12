@@ -842,3 +842,47 @@ resumption or compression; tests ran against scripted replies only. See `docs/AG
 - After a live multi-turn check on staging: replies follow the language of the latest message, the step list names
   the ERP action, and `create_customer` lets the agent add a customer it could not find (Town - Name, Sundry Debtors,
   duplicate names refused).
+
+## AD. Reply language, Live voice, greeting brief and honest capabilities (12 Dec 2026)
+
+The owner asked for more agent settings, a greeting that lists pending work, no promises of features the ERP lacks,
+and the purchase walkthrough checked against the system again.
+- **Settings → AI assistant → How the agent speaks.** Reply language: Tanglish (default), Tamil, English, or same as the
+  user. Live Talk voice: Google's default or one of the 30 Gemini voices (searchable list with each voice's style).
+  Owner only, audited (`set_agent_preferences`), kept in the rules `agent_reply_language` and `live_voice_name`
+  (migration 034). The Rules page and `PUT /rules/{key}` no longer touch these keys. The language instruction goes into
+  Chat and Live Talk prompts. The voice is locked into the Live token (`generationConfig.speechConfig`). If Google
+  refuses a setup, Talk retries without resumption, then in the default voice.
+- **Greeting brief.** "hi", "vanakkam", "good morning" or "what is pending" makes the agent read `briefing`
+  (`Briefing.php`). The list shows, in order:
+  - unfinished work in this chat (draft and its next question, or a lorry follow-up);
+  - drafts left in the user's other chats (last 7 days);
+  - purchase tasks due today;
+  - decisions waiting;
+  - counts of the rest (upcoming tasks, unverified orders, sales orders to confirm or dispatch by role).
+
+  The agent then asks which one to do now, or whether the user wants something else. The built-in fallback does the
+  same without an AI key.
+- **Honest capabilities.** The prompt lists, from the metadata, every action the agent can prepare and every screen it
+  can read, and says what it cannot do (cancel or edit saved vouchers, settings, users, GST filing, bank transfers,
+  deletion). It names the screen instead.
+- **New agent actions** (metadata only): confirm a draft sales order (manager), record a customer visit, add a note to
+  a supplier claim, email a voucher.
+- **Purchase walkthrough gaps closed:**
+  - "Inferior quality" claim type;
+  - charts on the Purchase checklist (pending work by type, balance to pay by Ref, suggested raw purchase before the
+    season);
+  - charts on the order's Verification tab (weights by slip and document; deductions and recoveries, with the amount
+    still open to adjust);
+  - Needs-you quality claims now name the Ref, supplier and lorry;
+  - the agent suggests the final payment and deduction from the order's verification figures, without proposing a
+    payment until the owner decides.
+
+  All other walkthrough points were already covered (`docs/PURCHASE-WORKFLOW.md`).
+- **Checks:**
+  - 134 database scenarios pass (new: preferences, briefing, sales-order confirmation, Live voice in the token);
+  - metadata check OK (19 tools, 59 datasets);
+  - 39 eval sentences, including hi, vanakkam, Tamil good morning, two cannot-do requests and "how much should I pay";
+  - TypeScript and the Vite build are clean;
+  - browser check on a throwaway stack: settings save, checklist and verification charts, and hi giving the brief.
+

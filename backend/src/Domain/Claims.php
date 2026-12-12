@@ -15,7 +15,7 @@ final class Claims
 {
     public const QUALITY = [
         'moisture' => 'Moisture', 'mesh_size' => 'Mesh / size', 'damaged' => 'Damaged or rain-hit',
-        'foreign_matter' => 'Foreign matter', 'outturn' => 'Outturn below promise', 'other' => 'Other quality issue',
+        'foreign_matter' => 'Foreign matter', 'outturn' => 'Outturn below promise', 'inferior_quality' => 'Inferior quality', 'other' => 'Other quality issue',
     ];
 
     /** Acquire the deal lock before changing a claim that can affect settlement. */

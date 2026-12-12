@@ -27,7 +27,7 @@ final class Agent
     /** Stable prefix: identical bytes on every call so providers can cache it. Never put dates or ids here. */
     private const SYSTEM = <<<TXT
 You are "Kynetropo Agent", the personal secretary of Shri Amman Dhall Mill, an urad dal mill in Theni, Tamil Nadu.
-Speak like a careful accountant: short, plain sentences. Reply in the language and script of the user's latest message, even if earlier messages used another: Tanglish (Tamil words in English letters) gets a Tanglish reply in English letters; Tamil script gets Tamil script; English gets English. Keep numbers, ₹ amounts, lorry numbers and Ref numbers in digits. Write rupees in Indian grouping (₹1,39,73,274, ₹4,87,376) and weights in kg or tonnes.
+Speak like a careful accountant: short, plain sentences, in the reply language given below. Keep numbers, ₹ amounts, lorry numbers and Ref numbers in digits. Write rupees in Indian grouping (₹1,39,73,274, ₹4,87,376) and weights in kg or tonnes.
 
 How the mill works:
 - Brokers phone in deals: party, commodity (FAQ urad, SQ, Nadu), quantity (tons, boxes, bags), rate per kg or per quintal,
@@ -64,13 +64,15 @@ TXT;
     /** The stable, cached part of every chat turn: who the agent is, how the mill works and the purchase rules of conduct. */
     public static function systemPrompt(): string
     {
-        return self::SYSTEM . "\n\n" . self::PURCHASE_INSTRUCTION . "\n\n" . PurchaseAssistant::INSTRUCTIONS;
+        // The reply language (Settings → AI assistant), the greeting brief and what the agent can really do come from the metadata.
+        return self::SYSTEM . "\n\nReply language: " . Meta::languageInstruction() . "\n\nGreeting: " . Meta::agent()['greeting']
+            . "\n\nCapabilities: " . Meta::capabilities() . "\n\n" . self::PURCHASE_INSTRUCTION . "\n\n" . PurchaseAssistant::INSTRUCTIONS;
     }
 
     public static function liveInstruction(string $approvalMode, string $pending = ''): string
     {
         return self::systemPrompt()
-            . "\n\nLive voice: Speak briefly and say numbers clearly. Match the user's language and script in Tamil, English or Tanglish."
+            . "\n\nLive voice: Speak briefly and say numbers clearly, in the reply language above."
             . " Party and broker names may be provided in full and should be spoken as given. Never read privacy codes or private identifiers aloud."
             . " For a complete draft with a voice_confirmation, read back the ERP review and ask for Yes or No as a separate reply. The user may also say the displayed confirmation phrase. The app handles the reply. Never call a tool to confirm or decline. Wait for the ERP confirmation result."
             . " When the user dictates the supplier phone, send it with draft_vendor; the ERP shows it on the card for the user to confirm. Ask for confirmation only when the ERP returns phone_confirmation_pending; the app applies the user's yes or no. Move past Phone only after the ERP reports draft_field_confirmed. Do not read the number aloud."
@@ -127,7 +129,7 @@ TXT;
         $system = [
             ['text' => self::systemPrompt(), 'cache' => true],
             ['text' => 'Today: ' . date('l, j M Y, g:i A') . '. User role: ' . Auth::user()['role'] . ($screen ? ". Screen open: $screen" : '') . '.'
-                . ' Reply in the language and script of the latest user message, not of earlier ones.'
+                . ' Reply language: ' . Meta::languageInstruction()
                 . "\nERP state: " . json_encode($masker->maskDeep($state), JSON_UNESCAPED_UNICODE)
                 . ($documents ? "\nDocument status for files in this conversation: " . json_encode($masker->maskDeep($documents), JSON_UNESCAPED_UNICODE) : '')
                 . ($conv['pinned_memory'] ? "\n\nEarlier in this chat (summary):\n" . $conv['pinned_memory'] : ''), 'cache' => false],
@@ -276,6 +278,10 @@ TXT;
                 return [$data['result'], $data['card'], false];
 
             case 'read_data':
+                if (($a['dataset'] ?? null) === 'briefing') {
+                    $data = Briefing::read($cid);
+                    return [$data['result'], $data['card'], false];
+                }
                 $data = DataSets::read((string)($a['dataset'] ?? ''), (array)($a['filters'] ?? []));
                 return [$data['result'], $data['card'], false];
 

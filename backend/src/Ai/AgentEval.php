@@ -38,6 +38,7 @@ final class AgentEval
             if (!isset($set['states'][$case['state'] ?? ''])) $problems[] = "$at: unknown state.";
             if (!is_string($case['say'] ?? null) || trim($case['say']) === '') $problems[] = "$at: say is required.";
             foreach ((array)($case['expect']['tool'] ?? []) as $tool) {
+                if ($tool === 'none') continue;
                 if (!isset($schemas[$tool])) { $problems[] = "$at: unknown tool $tool."; continue; }
                 foreach ($case['expect']['args'] ?? [] as $arg => $value) {
                     if (!isset($schemas[$tool]['properties'][$arg])) $problems[] = "$at: $tool has no argument $arg.";
@@ -80,6 +81,7 @@ final class AgentEval
         foreach ($calls as $call) {
             if (in_array($call['name'], $case['never'] ?? [], true)) return ['pass' => false, 'got' => $got, 'why' => "called {$call['name']}"];
         }
+        if (!$first && in_array('none', (array)$case['expect']['tool'], true)) return ['pass' => true, 'got' => $got, 'why' => ''];
         if (!$first || !in_array($first['name'], (array)$case['expect']['tool'], true)) {
             return ['pass' => false, 'got' => $got, 'why' => 'expected ' . implode(' or ', (array)$case['expect']['tool'])];
         }

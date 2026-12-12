@@ -208,6 +208,53 @@ function LiveVoiceSettings({ connected, enabled, selected, onSaved }: {
   </Section>
 }
 
+type AgentPreferences = {
+  reply_language: string; live_voice: string
+  languages: { value: string; label: string }[]; voices: { name: string; style: string }[]
+}
+const googleVoice = 'google-default'
+
+/** How the agent speaks in Chat and Live Talk: one reply language, and the voice Live Talk uses. */
+function AgentVoiceSettings() {
+  const q = useApi<AgentPreferences>('/ai/agent-preferences')
+  const [language, setLanguage] = useState<string | null>(null)
+  const [voice, setVoice] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const savedVoice = q.data?.live_voice || googleVoice
+  const currentLanguage = language ?? q.data?.reply_language ?? ''
+  const currentVoice = voice ?? savedVoice
+  const changed = !!q.data && (currentLanguage !== q.data.reply_language || currentVoice !== savedVoice)
+  const save = async () => {
+    setBusy(true); setError('')
+    try {
+      await api('/ai/agent-preferences', { method: 'PUT', body: { reply_language: currentLanguage, live_voice: currentVoice === googleVoice ? '' : currentVoice } })
+      q.reload(); setLanguage(null); setVoice(null)
+      toast.success('The agent will speak this way from the next message or Talk session')
+    } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
+  }
+  return <Section title="How the agent speaks">
+    <Loadable loading={q.loading && !q.data} error={q.error}>{() => <div className="max-w-xl space-y-3 text-sm">
+      <p>The agent replies in this language in Chat and Live Talk, whatever language you type or speak in.</p>
+      <div className="grid gap-1.5">
+        <span className="font-medium">Reply language</span>
+        <Choice variant="chips" ariaLabel="Reply language" value={currentLanguage} disabled={busy} onChange={setLanguage}
+          options={(q.data?.languages ?? []).map((l) => ({ value: l.value, label: l.label }))} />
+      </div>
+      <div className="grid gap-1.5">
+        <span className="font-medium">Live Talk voice</span>
+        <Choice ariaLabel="Live Talk voice" className="max-w-xs" value={currentVoice} disabled={busy} onChange={setVoice} options={[
+          { value: googleVoice, label: 'Google default voice' },
+          ...(q.data?.voices ?? []).map((v) => ({ value: v.name, label: v.name, hint: v.style })),
+        ]} />
+      </div>
+      <p className="text-muted-foreground">These are Google’s Gemini voices; each speaks Tamil, Tanglish and English. You can listen to them in Google AI Studio. A new voice is used from the next Talk session.</p>
+      {error && <ErrorBox>{error}</ErrorBox>}
+      <Button onClick={() => void save()} disabled={busy || !changed}><BusyLabel busy={busy}>Save</BusyLabel></Button>
+    </div>}</Loadable>
+  </Section>
+}
+
 export default function AiSettings() {
   const q = useApi<any>('/ai/models')
   const w = useApi<any>('/wallet')
@@ -274,6 +321,7 @@ export default function AiSettings() {
           <DocumentPrivacySettings providers={documentProviders} />
           <LiveVoiceSettings enabled={d.live_voice_enabled} selected={voiceRoute && byId[idsOf(voiceRoute.model_ids)[0]]}
             connected={d.providers.some((p: any) => p.kind === 'gemini' && p.is_active && hasKey(p))} onSaved={q.reload} />
+          <AgentVoiceSettings />
 
           <Section title={<span className="inline-flex items-center gap-2"><Wallet className="h-4 w-4" />AI wallet</span>}
             actions={<Button asChild variant="outline" size="sm"><Link to="/settings/wallet">Usage details</Link></Button>}>

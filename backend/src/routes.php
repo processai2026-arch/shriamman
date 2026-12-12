@@ -550,6 +550,8 @@ $router->post('/agent/message', function () {
     Response::json(Agent::message(isset($in['conversation_id']) ? (int)$in['conversation_id'] : null, $text,
         array_map('intval', (array)($in['attachments'] ?? [])), $in['screen'] ?? null, V::str($in, 'question_step', false, 24)));
 });
+$router->get('/ai/agent-preferences', fn() => Response::json(\App\Ai\AgentPreferences::get()), OWNER);
+$router->put('/ai/agent-preferences', fn() => Response::json(\App\Ai\AgentPreferences::save(Request::body())), OWNER);
 $router->post('/agent/execute', function () {
     $in = Request::body();
     Response::json(Agent::execute(V::str($in, 'token', true, 64), (array)($in['edits'] ?? [])));
@@ -886,7 +888,7 @@ $router->get('/jobs', function () {
 $router->get('/rules', fn() => Response::json(DB::all("SELECT key, value, label, updated_at FROM rules WHERE key NOT IN ('document_ai_privacy', 'live_voice_enabled') ORDER BY key")), MONEY);
 $router->put('/rules/{key}', function ($p) {
     if ($p['key'] === 'document_ai_privacy') throw new HttpError('Change document reading in Settings under AI assistant.', 403);
-    if ($p['key'] === 'live_voice_enabled') throw new HttpError('Change Live voice in Settings under AI assistant.', 403);
+    if (in_array($p['key'], ['live_voice_enabled', 'agent_reply_language', 'live_voice_name'], true)) throw new HttpError('Change this in Settings under AI assistant.', 403);
     $v = Request::body()['value'] ?? throw new HttpError('value is required', 422);
     $before = DB::one('SELECT value FROM rules WHERE key = ?', [$p['key']]) ?? throw new HttpError('Unknown rule', 404);
     DB::exec('UPDATE rules SET value = ?, updated_by = ?, updated_at = now() WHERE key = ?', [json_encode($v), Auth::id(), $p['key']]);

@@ -300,6 +300,56 @@ try {
         refusal(fn() => Agent::runTool($tool, ['action' => 'record_customer_receipt', 'customer' => 'x', 'amount' => 1, 'received_into' => 'x'], conversation()), 403, 'role');
     });
 
+    $scenario('12. The owner chooses the reply language and Live voice; the agent follows them and staff cannot change them', function () {
+        $defaults = \App\Ai\AgentPreferences::get();
+        check($defaults['reply_language'] === 'tanglish' && $defaults['live_voice'] === '' && count($defaults['voices']) === 30, 'Defaults are not Tanglish and Google’s voice.');
+        check(str_contains(Agent::systemPrompt(), 'Always reply in Tanglish'), 'The Tanglish instruction is not in the prompt.');
+        $saved = \App\Ai\AgentPreferences::save(['reply_language' => 'tamil', 'live_voice' => 'Kore']);
+        check($saved['reply_language'] === 'tamil' && Meta::liveVoice() === 'Kore' && str_contains(Agent::systemPrompt(), 'Always reply in Tamil script')
+            && str_contains(Agent::liveInstruction('manual'), 'Always reply in Tamil script'), 'The saved language did not reach Chat and Live Talk.');
+        refusal(fn() => \App\Ai\AgentPreferences::save(['reply_language' => 'tamil', 'live_voice' => 'Robot']), 422, 'listed Live voices');
+        refusal(fn() => Router::call('PUT', '/rules/agent_reply_language', [], ['value' => 'english']), 403, 'AI assistant');
+        Auth::actAs('accountant');
+        refusal(fn() => \App\Ai\AgentPreferences::save(['reply_language' => 'english', 'live_voice' => '']), 403, 'owner');
+        Auth::actAs('owner');
+        \App\Ai\AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '']);
+        check(Meta::liveVoice() === null, 'Google’s default voice was not restored.');
+    });
+
+    $scenario('13. Saying hi gets the unfinished work and pending items, and the agent only offers what it can do', function () {
+        $cid = conversation();
+        $name = 'Brief Fixture ' . bin2hex(random_bytes(3));
+        Agent::runTool('draft_vendor', ['name' => $name, 'place' => 'Fixture Town', 'gst_status' => 'unregistered'], $cid, 'agent', "Add $name, Fixture Town, unregistered");
+        [$result, $card] = Agent::runTool('read_data', ['dataset' => 'briefing'], $cid);
+        $first = $result['pending'][0] ?? [];
+        check(($first['area'] ?? '') === 'Unfinished in this chat' && str_contains($first['item'], 'Supplier draft') && str_contains($first['item'], 'PAN')
+            && $card['title'] === "What's pending" && str_contains($result['next'], 'which one to do'), 'The briefing does not lead with the unfinished supplier draft.');
+        [$elsewhere] = Agent::runTool('read_data', ['dataset' => 'briefing'], conversation());
+        check(in_array('Unfinished in another chat', array_column($elsewhere['pending'], 'area'), true), 'A draft left in another chat was not mentioned.');
+        check(isset($elsewhere['counts']['decisions_waiting']) && isset($elsewhere['counts']['purchase_tasks_due']), 'The briefing lacks the pending counts.');
+        $hi = Agent::message($cid, 'hi');
+        check(str_contains(json_encode($hi, JSON_UNESCAPED_UNICODE), "What's pending") && str_contains(json_encode($hi), 'Edhai ippo pannalaam'),
+            'Without an AI model, hi did not show the pending list and ask what to do: ' . json_encode($hi));
+        $prompt = Agent::systemPrompt();
+        check(str_contains($prompt, 'call read_data with dataset briefing') && str_contains($prompt, 'customer receipt')
+            && str_contains($prompt, 'never offer, promise or pretend'), 'The greeting or the capability limits are missing from the prompt.');
+    });
+
+    $scenario('14. A draft sales order is confirmed through its screen route after approval', function () {
+        $tag = bin2hex(random_bytes(3));
+        Ledgers::create(['name' => "Order Town - Order Buyer $tag", 'group' => 'Sundry Debtors']);
+        DB::insert('stock_items', ['name' => "Order Dal 30 kg $tag", 'kind' => 'finished', 'commodity' => 'urad dal',
+            'unit_id' => DB::value("SELECT id FROM units WHERE symbol = 'Bag'"), 'pack_kg' => 30, 'gst_rate' => 5]);
+        $cid = conversation();
+        [, $order] = Agent::runTool(Meta::ACTION_TOOL, ['action' => 'create_sales_order', 'customer' => "Order Buyer $tag", 'item' => "Order Dal 30 kg $tag",
+            'bags' => 4, 'rate_per_kg' => 110], $cid);
+        $id = Agent::execute($order['token'])['record']['id'];
+        [, $confirm] = Agent::runTool(Meta::ACTION_TOOL, ['action' => 'confirm_sales_order', 'order' => "Order Buyer $tag"], $cid);
+        $done = Agent::execute($confirm['token']);
+        check(DB::value('SELECT status FROM sales_orders WHERE id = ?', [$id]) === 'confirmed' && $done['destination'] === "/sales/orders/$id",
+            'The order was not confirmed through its route.');
+    });
+
     $scenario('10. The real-sentence eval fits the metadata and scores the first tool call', function () {
         $set = AgentEval::load();
         check(AgentEval::validate($set) === [], 'Eval cases do not fit the metadata: ' . implode(' | ', AgentEval::validate($set)));

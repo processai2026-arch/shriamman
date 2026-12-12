@@ -46,7 +46,9 @@ const GROUPS: { title: string; sub: string; icon: any; fields: Field[] }[] = [
     { key: 'customer_followup_every_days', label: 'Days between customer follow-ups', help: 'The owner gets a reminder draft at most once per customer during this period.', kind: 'number', unit: 'days' },
   ] },
 ]
-const KNOWN = new Set(GROUPS.flatMap((g) => g.fields.map((f) => f.key)))
+// Rules set in Settings → AI assistant, not here.
+const KNOWN = new Set([...GROUPS.flatMap((g) => g.fields.map((f) => f.key)),
+  'live_voice_enabled', 'document_ai_privacy', 'agent_reply_language', 'live_voice_name'])
 
 const parse = (raw: string) => { try { return JSON.parse(raw) } catch { return raw } }
 /** Stored value to what the box shows. */

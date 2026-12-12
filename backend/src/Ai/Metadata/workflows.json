@@ -710,9 +710,10 @@
             "damaged",
             "foreign_matter",
             "outturn",
+            "inferior_quality",
             "other"
           ],
-          "description": "Type of quality problem."
+          "description": "Type of quality problem: moisture, mesh_size (small size), damaged, foreign_matter, outturn (below the promised yield), inferior_quality or other."
         },
         "note": {
           "type": "string",
@@ -1484,6 +1485,146 @@
           "label": "Note",
           "required": true,
           "description": "What is being negotiated."
+        }
+      }
+    },
+    "confirm_sales_order": {
+      "label": "Sales order confirmation",
+      "title": "Confirm this sales order for dispatch?",
+      "approval_phrase": "confirm order",
+      "roles": [
+        "manager"
+      ],
+      "route": "POST /sales/orders/{order}/confirm",
+      "description": "Confirm a draft sales order so the store can dispatch it.",
+      "body": {},
+      "done": "Sales order confirmed for dispatch.",
+      "open": "/sales/orders/{order}",
+      "fields": {
+        "order": {
+          "type": "string",
+          "label": "Sales order",
+          "required": true,
+          "resolve": {
+            "sales_order": "draft"
+          },
+          "description": "Draft order number or the customer's name."
+        }
+      }
+    },
+    "record_customer_visit": {
+      "label": "Customer visit",
+      "title": "Save this customer visit?",
+      "approval_phrase": "confirm visit",
+      "roles": [
+        "sales",
+        "manager",
+        "accountant"
+      ],
+      "route": "POST /sales/visits",
+      "description": "A sales visit or call to a customer, with what was discussed and when to follow up.",
+      "body": {
+        "customer_ledger_id": "{customer}",
+        "visit_date": "{date}",
+        "next_visit": "{next_visit}",
+        "note": "{note}"
+      },
+      "done": "Customer visit saved.",
+      "open": "/sales/customers",
+      "fields": {
+        "customer": {
+          "type": "string",
+          "label": "Customer",
+          "required": true,
+          "resolve": {
+            "ledger": [
+              "Sundry Debtors"
+            ]
+          },
+          "description": "Customer ledger name."
+        },
+        "note": {
+          "type": "string",
+          "label": "What was discussed",
+          "required": true,
+          "description": "Short note of the visit or call."
+        },
+        "date": {
+          "type": "date",
+          "label": "Visit date",
+          "description": "Date YYYY-MM-DD; leave out for today."
+        },
+        "next_visit": {
+          "type": "date",
+          "label": "Next follow-up",
+          "description": "Date YYYY-MM-DD to follow up, if said."
+        }
+      }
+    },
+    "add_claim_note": {
+      "label": "Claim note",
+      "title": "Add this note to the claim?",
+      "approval_phrase": "confirm note",
+      "roles": [
+        "manager",
+        "accountant"
+      ],
+      "route": "POST /exceptions/{claim}/note",
+      "description": "Record what the supplier said about a shortage or quality claim during negotiation.",
+      "body": {
+        "note": "{note}"
+      },
+      "done": "Note added to the claim history.",
+      "open": "/needs-you?claim={claim}",
+      "fields": {
+        "claim": {
+          "type": "integer",
+          "label": "Claim",
+          "required": true,
+          "resolve": {
+            "claim": "open"
+          },
+          "description": "Claim id from the ERP state or a tool result."
+        },
+        "note": {
+          "type": "string",
+          "label": "Note",
+          "required": true,
+          "description": "What the supplier said or agreed."
+        }
+      }
+    },
+    "email_voucher": {
+      "label": "Voucher email",
+      "title": "Email this voucher?",
+      "approval_phrase": "confirm email",
+      "roles": [
+        "manager",
+        "accountant"
+      ],
+      "route": "POST /vouchers/{voucher}/email",
+      "description": "Email an invoice, Debit Note, payment or receipt voucher to the party (or to an address the user gives).",
+      "body": {
+        "to": "{to}"
+      },
+      "done": "The voucher is in the email outbox.",
+      "open": "/vouchers/{voucher}",
+      "fields": {
+        "voucher": {
+          "type": "string",
+          "label": "Voucher",
+          "required": true,
+          "resolve": {
+            "voucher": "active"
+          },
+          "description": "Voucher or invoice number."
+        },
+        "to": {
+          "type": "string",
+          "label": "Send to",
+          "pattern": "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$",
+          "format": "An email address.",
+          "description": "Email address, only if the user gives one; otherwise the party's email is used."
         }
       }
     }

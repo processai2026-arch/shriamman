@@ -488,6 +488,21 @@ try {
         } finally { Auth::actAs('owner'); }
     });
 
+    $scenario('Live Talk speaks in the owner’s chosen voice and language', function () use ($selectModel, &$requests) {
+        $selectModel();
+        App\Ai\AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => 'Kore']);
+        try {
+            startVoice();
+            [, , $body] = end($requests);
+            $setup = $body['bidiGenerateContentSetup'];
+            verify(($setup['generationConfig']['speechConfig']['voiceConfig']['prebuiltVoiceConfig']['voiceName'] ?? null) === 'Kore'
+                && str_contains($body['fieldMask'], 'generationConfig.speechConfig'), 'The chosen voice was not locked into the session.');
+            verify(str_contains($setup['systemInstruction']['parts'][0]['text'], 'Always reply in Tanglish'), 'The Tanglish instruction did not reach Live Talk.');
+        } finally {
+            App\Ai\AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '']);
+        }
+    });
+
     $scenario('Live Talk outlasts the 15-minute limit, resumes a dropped connection and falls back to a plain session', function () use ($selectModel, &$requests, &$rejectDurable) {
         $selectModel();
         [$session, $started] = startVoice();

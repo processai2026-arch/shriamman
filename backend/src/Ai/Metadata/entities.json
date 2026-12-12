@@ -16,6 +16,7 @@
     "name": {"type": "string", "description": "Party name."}
   },
   "datasets": {
+    "briefing": {"builtin": true, "label": "What's pending", "description": "Read this first when the user greets you or asks what is pending or what to do next: unfinished drafts, lorry follow-ups, tasks due today, decisions waiting and counts of the rest."},
     "needs_you": {"builtin": true, "label": "Needs you", "description": "Decisions waiting for the owner: claims, lorries on hold, approvals."},
     "open_deals": {"builtin": true, "label": "Open deals", "description": "Open purchase orders with ordered and received weight. Does not prove whether a supplier exists; use find_records for that."},
     "deal": {"builtin": true, "label": "Deal", "description": "One purchase order with its clearance.", "params": ["ref_no"]},

@@ -1,0 +1,66 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Ai;
+
+use App\Core\Auth;
+use App\Core\DB;
+use App\Domain\PurchaseChecklist;
+
+/**
+ * What the agent tells someone who says hi: unfinished work first (an open draft or arrival follow-up in this chat,
+ * drafts left in their other recent chats), then purchase tasks due today, decisions waiting, and the rest, each
+ * with a link. Read as read_data dataset "briefing"; the agent then asks which one to do.
+ */
+final class Briefing
+{
+    public static function read(?int $cid): array
+    {
+        $rows = [];
+        $add = function (string $area, string $item, string $when, ?string $link = null) use (&$rows): void {
+            $rows[] = compact('area', 'item', 'when', 'link');
+        };
+        if ($cid) {
+            $state = AgentState::snapshot($cid);
+            if ($state['workflow'] !== null) {
+                $next = $state['question']['text'] ?? (isset($state['approval']) ? 'Waiting for your Yes on: ' . $state['approval']['title'] : 'In progress');
+                $add('Unfinished in this chat', $state['workflow']['name'] . ' · ' . $next, 'Now');
+            }
+            if (isset($state['follow_up']['question'])) {
+                $add('Unfinished in this chat', 'Lorry follow-up · ' . $state['follow_up']['question'], 'Now', '/purchase/lorries/' . $state['follow_up']['lorry_id']);
+            }
+        }
+        foreach (DB::all("SELECT id, title FROM ai_conversations WHERE user_id = ? AND NOT archived AND id IS DISTINCT FROM ?
+                AND updated_at > now() - interval '7 days' ORDER BY updated_at DESC LIMIT 10", [Auth::id(), $cid]) as $chat) {
+            $other = PurchaseConversation::state((int)$chat['id']);
+            $tool = $other['active'] ?? null;
+            if ($tool && ($w = Meta::workflow($tool))) $add('Unfinished in another chat', "{$w['label']} · chat \"{$chat['title']}\"", 'Open that chat');
+        }
+        $counts = [];
+        if (Auth::seesMoney()) {
+            $list = PurchaseChecklist::read();
+            $due = array_values(array_filter($list['tasks'], fn($t) => $t['due']));
+            foreach (array_slice($due, 0, 8) as $task) $add('Due today', "Ref {$task['ref_no']} · {$task['detail']}", 'Due', $task['link']);
+            $counts['purchase_tasks_due'] = count($due);
+            $counts['purchase_tasks_upcoming'] = count($list['tasks']) - count($due);
+            $counts['unverified_purchase_orders'] = count(array_filter($list['deals'], fn($d) => $d['verification'] === 'unverified'));
+        }
+        $needs = DataSets::needsYouFor();
+        foreach (array_slice($needs['items'], 0, 5) as $item) {
+            $add('Decision waiting', $item['text'], 'Needs you', isset($item['exception_id']) ? '/needs-you?claim=' . $item['exception_id'] : '/needs-you');
+        }
+        $counts['decisions_waiting'] = $needs['count'];
+        if (Auth::is('manager')) {
+            $counts['sales_orders_to_confirm'] = (int)DB::value("SELECT count(*) FROM sales_orders WHERE status = 'draft'");
+        }
+        if (Auth::is('store', 'manager')) {
+            $counts['sales_orders_to_dispatch'] = (int)DB::value("SELECT count(*) FROM sales_orders WHERE status IN ('confirmed', 'part_dispatched')");
+        }
+        $result = ['pending' => array_map(fn($r) => array_filter($r, fn($v) => $v !== null), $rows), 'counts' => $counts,
+            'next' => 'Tell the user the unfinished work first, then what is due today and the rest, then ask which one to do now or whether they want something else.'];
+        $card = ['type' => 'table', 'title' => $rows ? "What's pending" : 'Nothing pending right now', 'link' => '/purchase/checklist',
+            'columns' => ['Item', ''], 'rows' => array_map(fn($r) => [$r['item'], $r['area']], $rows),
+            'row_links' => array_map(fn($r) => $r['link'] ?? '', $rows)];
+        return ['result' => $result, 'card' => $card];
+    }
+}
