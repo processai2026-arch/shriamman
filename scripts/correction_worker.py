@@ -414,6 +414,48 @@ def staged_release(cfg, release):
     return isinstance(reported, str) and len(reported) >= 7 and release.startswith(reported)
 
 
+def is_ancestor(cwd, older, newer):
+    return subprocess.run(("git", *GIT_OPTIONS, "merge-base", "--is-ancestor", older, newer), cwd=cwd,
+                          env=clean_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def sync_base(cfg, history):
+    """Start the job from the app branch when it already holds what staging runs, so the deploy carries all committed work."""
+    if not cfg.app_branch:
+        return
+    try:
+        head = git(cfg.repo, "rev-parse", "--verify", f"refs/heads/{cfg.app_branch}^{{commit}}")
+    except subprocess.CalledProcessError:
+        print(f"The app branch {cfg.app_branch} was not found; building on the staging history.", flush=True)
+        return
+    staged = git(history, "rev-parse", STAGED_REF)
+    if head == staged:
+        return
+    git(history, "fetch", "--no-tags", "--quiet", str(cfg.repo), head)
+    if is_ancestor(history, staged, head):
+        git(history, "update-ref", STAGED_REF, head, staged)
+        print(f"Building on {cfg.app_branch} at {head[:7]}, which includes the staging release.", flush=True)
+    elif not is_ancestor(history, head, staged):
+        print(f"{cfg.app_branch} and the staging history have diverged; merge them so Codex builds on all the work.", flush=True)
+
+
+def sync_branch(cfg, history, release):
+    """Bring a staged commit into the app worktree when that is a fast-forward and the worktree has no uncommitted changes."""
+    if not cfg.app_branch or not cfg.app_worktree:
+        return " Merge it from the staging history into the app branch."
+    tree = cfg.app_worktree
+    try:
+        if git(tree, "rev-parse", "--abbrev-ref", "HEAD") != cfg.app_branch:
+            return f" Not added to {cfg.app_branch}: that folder is on another branch. Merge it by hand."
+        if git(tree, "status", "--porcelain"):
+            return f" Not added to {cfg.app_branch}: the folder has uncommitted changes. Merge it by hand."
+        git(tree, "fetch", "--no-tags", "--quiet", str(history), release)
+        git(tree, "merge", "--ff-only", "--quiet", release)
+        return f" Added to {cfg.app_branch}; push it to GitHub when ready."
+    except subprocess.CalledProcessError:
+        return f" Not added to {cfg.app_branch}: it moved on meanwhile. Merge it by hand."
+
+
 def record_staging(history, checkout, release):
     git(history, "fetch", "--no-tags", str(checkout), release)
     git(history, "update-ref", STAGED_REF, release)
@@ -510,6 +552,7 @@ def handle(cfg, root, history, report, spec):
     checkout = folder / "checkout"
     try:
         require_terminal(cfg)
+        sync_base(cfg, history)
         git(folder, "clone", "--no-local", "--single-branch", "--branch", "corrections-staging", str(history), str(checkout))
         git(checkout, "remote", "remove", "origin")
         base = git(checkout, "rev-parse", "HEAD")
@@ -545,6 +588,9 @@ def handle(cfg, root, history, report, spec):
             outcome = {"status": "staged", "summary": result["summary"][:1800 - len(checked)] + checked,
                        "staging_url": cfg.stage_url, "release_id": release}
             stage(cfg, history, folder, checkout, job, lease, outcome)
+            note = sync_branch(cfg, history, release)
+            print(f"Job {job}:{note}", flush=True)
+            outcome["summary"] = outcome["summary"][:1800 - len(note)] + note
     except AccountUsageLimit:
         raise
     except (OSError, WorkerError, ValueError, subprocess.SubprocessError) as error:
@@ -573,6 +619,8 @@ def main():
     parser.add_argument("--initial-context-home", type=Path, help="Codex home holding the initial shared conversation")
     parser.add_argument("--terminal-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--requirements", type=Path, help="Approved PDF or text requirements for Codex")
+    parser.add_argument("--app-branch", help="App branch to build on when it holds the staging release, and to add staged work to")
+    parser.add_argument("--app-worktree", type=Path, help="Checkout of --app-branch that receives staged work by fast-forward")
     parser.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/shriamman-corrections")
     cfg = parser.parse_args()
     if (cfg.context_home is None) != (cfg.initial_context_home is None):
@@ -581,6 +629,8 @@ def main():
         cfg.context_home = cfg.context_home.resolve(strict=True)
         cfg.initial_context_home = cfg.initial_context_home.resolve(strict=True)
     cfg.repo = cfg.repo.resolve(strict=True)
+    if cfg.app_worktree is not None:
+        cfg.app_worktree = cfg.app_worktree.resolve(strict=True)
     cfg.api_url = origin(cfg.api_url)
     cfg.stage_url = origin(cfg.stage_url, staging=True)
     cfg.token = os.getenv("CORRECTION_WORKER_TOKEN", "")
