@@ -263,7 +263,8 @@ TXT;
                 'system' => [['text' => $category === 'purchase_register' ? self::REGISTER_PROMPT : self::PROMPT, 'cache' => true]],
                 'messages' => [['role' => 'user', 'parts' => [
                     ['image' => ['mime' => $doc['mime'], 'b64' => base64_encode($contents)]],
-                    ['text' => 'Read this document.'],
+                    ['text' => 'Read this document. Today is ' . date('Y-m-d') . '; a two-digit year such as 26 means 20' . date('y')
+                        . ' unless the document says otherwise. Copy bill numbers and dates exactly as printed; never change a year.'],
                 ]]],
                 'json' => true,
                 'meta' => ['file_name' => (string)$doc['original_name'], 'sha256' => $doc['sha256']],
@@ -485,6 +486,13 @@ TXT;
 
     private static function matchLoad(array $f, string $type, ?int $dealHint): array
     {
+        if ($type === 'declaration_194c' && is_array($f['vehicles'] ?? null) && !isset($f['vehicle_no'])) {
+            $plates = array_values(array_filter(array_map(fn($p) => is_string($p) ? self::vehicle(['vehicle_no' => $p]) : null, $f['vehicles'])));
+            $loads = $plates ? DB::all('SELECT id, po_id FROM loads WHERE vehicle_no = ANY(?::text[]) AND status = ANY(?::text[])
+                AND (?::bigint IS NULL OR po_id = ?) ORDER BY id DESC', [DB::arr($plates), DB::arr(Loads::CHECKABLE), $dealHint, $dealHint]) : [];
+            if (count($loads) === 1) return [(int)$loads[0]['id'], null];
+            return [null, $loads ? 'The declaration lists more than one lorry being checked. Choose the lorry.' : 'No lorry on this declaration is being checked. Choose the lorry.'];
+        }
         $v = self::vehicle($f);
         if ($v === null) return [null, 'Lorry number was not read. Choose the existing lorry for this document.'];
         DB::value('SELECT pg_advisory_xact_lock(hashtext(?))', ["document-lorry:$v"]);

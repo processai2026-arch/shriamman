@@ -1211,3 +1211,27 @@ The owner asked that, after all lorry documents qualify, the agent ask whether t
   them is entered by hand at payment.
 - 140 database scenarios pass (the payment scenario now also checks the breakdown).
 
+## AP. Real supplier papers: what the first end-to-end run on Ref 3787 found and fixed (12 Dec 2026)
+
+The owner's 9 photos were run through the whole flow on staging inside a transaction that was rolled back: arrival,
+quality, plan, three upload batches with real AI reading (Gemini 3.8 Flash, paid key), waivers, claims, posting.
+- Worked: arrival straight to Ref 3787 (proforma 1633, spot confirmed). Quality and material plan saved. The proforma
+  rate ₹90.60 against ₹90.50 was flagged at once. The origin weighbridge (30,050 kg), lorry receipt and RC verified.
+  The 95 kg shortage became a claim of ₹8,597.50. GPS waiver and both claim decisions worked.
+- Blocked, now fixed:
+  1. Mach Impex's final bill is a Bill of Supply (nil-GST urad; see `docs/ARCHITECTURE.md` table). The evidence
+     checklist only took doc type `tax_invoice`, so the bill was ignored. An original Bill of Supply now fills the
+     final invoice slot. Copies still fail.
+  2. The freight voucher became required once the LR showed mill-paid freight on a spot lorry, and could not be waived.
+     The owner may now waive it with a reason (`canWaive` and the re-evaluation in `evaluate` agree). Freight is still
+     booked from the mill's freight payment in Voucher Entry.
+  3. The reader turned 28-Nov-26 into 2024 and the bill number into 2024-25. Each read now tells the model today's date
+     and to copy numbers and dates exactly. The date is in the message, so the cached prompt stays the same.
+  4. The 194C declaration lists the transporter's lorries, so it never matched a single lorry number. It now attaches
+     to the one lorry in its list that is being checked.
+- Not a bug, a test instruction: saying "30 tons" recorded 30,000 kg, so the Theni slip (29,955 kg) needed a manual
+  correction. Say the actual Theni weight at arrival. The Theni slip's "DHALL" and the handwritten bag count need a
+  person's review on the lorry page. A GPS photo of another lorry (TN 33 BP 9930) is rightly not attached
+  automatically.
+- 141 database scenarios pass (new: real supplier papers end to end).
+

@@ -139,6 +139,27 @@ try {
         refuses(fn() => Loads::post($id), 409, 'already posted');
     });
 
+    scenario('Real supplier papers: a Bill of Supply is the final bill, the freight voucher can be waived, and a declaration finds its lorry', function () use ($make, $add, $quality) {
+        [$id, $docs] = $make(true);
+        $declaration = $docs['declaration_194c'];
+        $add($id, array_diff_key($docs, array_flip(['tax_invoice', 'mill_voucher', 'declaration_194c'])));
+        // The 194C declaration lists the transporter's lorries; read without a lorry, it attaches to the one being checked.
+        $loose = DB::insert('documents', ['load_id' => null, 'doc_type' => 'declaration_194c', 'fields' => $declaration, 'confidence' => 0.97,
+            'status' => 'read', 'mime' => 'application/pdf', 'file_path' => 'test/declaration.pdf', 'sha256' => bin2hex(random_bytes(32)), 'uploaded_by' => Auth::id()]);
+        verify(App\Ai\Documents::matchRead($loose) === $id, 'The declaration did not find the lorry it lists.');
+        // Urad is nil-GST: the original Bill of Supply fills the final invoice slot.
+        document($id, 'bill_of_supply', $docs['tax_invoice']);
+        $read = Loads::crossCheck($id);
+        verify(itemStatus($read, 'tax_invoice') === 'verified' && itemStatus($read, 'declaration_194c') === 'verified',
+            'The original Bill of Supply or the matched declaration was not accepted: ' . json_encode(array_column($read['evidence']['items'], 'status', 'kind')));
+        verify(itemStatus($read, 'mill_voucher') === 'missing', 'The freight voucher was not required for this lorry.');
+        LoadEvidence::change($id, ['action' => 'waive', 'kind' => 'mill_voucher', 'reason' => 'Freight paid to the driver in cash; no voucher written.']);
+        $quality($id);
+        $posted = Loads::crossCheck($id);
+        verify(itemStatus($posted, 'mill_voucher') === 'waived' && $posted['evidence']['stage'] === 'posted' && $posted['bill_no'] === $docs['tax_invoice']['bill_no'],
+            'The lorry did not post on the Bill of Supply with the freight voucher waived: ' . json_encode($posted['posting_blocks'] ?? null));
+    });
+
     scenario('Once every document is verified and the lorry posts, the agent asks about the supplier payment', function () use ($make, $add, $quality) {
         [$id, $docs] = $make(true);
         $add($id, $docs);

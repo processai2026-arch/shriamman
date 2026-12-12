@@ -138,7 +138,7 @@ final class LoadEvidence
     private static function canWaive(string $kind, array $row): bool
     {
         return !$row['document_id'] && in_array($row['status'], ['missing', 'optional'], true)
-            && in_array($kind, self::WAIVABLE, true) && ($kind === 'gps_photo' || !$row['required']);
+            && in_array($kind, self::WAIVABLE, true) && (in_array($kind, ['gps_photo', 'mill_voucher'], true) || !$row['required']);
     }
 
     public static function summary(array $load): ?array
@@ -348,7 +348,9 @@ final class LoadEvidence
             WHERE d.load_id = ? AND d.evidence_superseded_at IS NULL ORDER BY d.id", [$id]), null, 'id');
         $sources = [];
         foreach ($docs as $doc) {
-            $kind = $doc['doc_type'];
+            // Urad is nil-GST: the supplier's final bill is a Bill of Supply. It fills the final invoice slot and, like a
+            // tax invoice, must be the original.
+            $kind = $doc['doc_type'] === 'bill_of_supply' ? 'tax_invoice' : $doc['doc_type'];
             if (!isset(self::LABELS[$kind])) continue;
             $fields = json_decode($doc['fields'] ?? 'null', true) ?: [];
             if ($kind === 'mill_voucher' && !empty($fields['purpose']) && !self::isFreightVoucher($fields)) continue;
@@ -577,7 +579,7 @@ final class LoadEvidence
         foreach (self::LABELS as $kind => $label) {
             $doc = $sources[$kind] ?? null;
             $previous = $rows[$kind] ?? [];
-            $waived = !empty($previous['waived_by']) && !$doc && ($kind === 'gps_photo' || !$required[$kind]);
+            $waived = !empty($previous['waived_by']) && !$doc && (in_array($kind, ['gps_photo', 'mill_voucher'], true) || !$required[$kind]);
             $why = [...($review[$kind] ?? []), ...($issues[$kind] ?? [])];
             $status = match (true) {
                 isset($review[$kind]) => 'review',
