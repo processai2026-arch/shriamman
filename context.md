@@ -1063,3 +1063,12 @@ queue.
   receives kind and title without the conversation). 40 eval sentences, including "note it down … create stock items".
   An offline worker check confirmed the capability prompt and commit title, with fixes unchanged.
 
+### Deployed to staging (12 Dec 2026)
+
+- `04a0804` on dallmill-test.kynetropo.com: database dump before migration 036, migration applied, health check passed.
+  The correction worker's staging history was advanced to `04a0804`.
+- On staging, the eval sentence "note it down … create stock items" gave Gemini 3.8 Flash's `request_capability` card
+  with the title, the request and the flow. A rolled-back request was queued as an Agent capability with its flow and
+  the "Noted for the developers" reply, and nothing was left in the queue.
+- To work the queue, open `amman-corrections <account>` in a terminal on this computer.
+
