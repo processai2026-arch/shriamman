@@ -1005,3 +1005,29 @@ left when the agent opens; and for the Diamond Fencing header.
   SHA.
 - From outside, `GET /api/search` answers 401 without a login, and the new header bundle is served. Production is
   unchanged.
+
+## AH. The screen follows the agent's work (12 Dec 2026)
+
+The owner asked that, while talking in the agent or from the page, the screen moves to whatever work the agent is
+doing.
+- Each tool reply in Chat and in Live Talk now carries `screen`, worked out by `Screens::follow`, in this order:
+  - the record the work landed on (a lorry card, a deal card, a single find_records match);
+  - else the card's or result's link;
+  - else the dataset's `link` in `entities.json` (the built-in summaries now have one);
+  - else the tool's `screen` in `workflows.json`. Every workflow and action has one, and `{load_id}`-style values are
+    filled from the tool's values, or fall back to the list screen.
+- The sidebar's role rules apply: a role is never sent to a screen it cannot open. The greeting brief and a step's
+  rules do not move the screen. The metadata check rejects a `screen` or dataset `link` that is not an ERP screen.
+- The browser follows during Live Talk (panel or dock) and in typed chat. It does not follow in three cases:
+  - **Follow** is switched off (the chip beside Manual/Auto and in the Talk bar, kept per browser);
+  - the user is on a `new` or `capture` form, so typing in progress is never lost;
+  - the user is already on that screen or on a record inside it.
+
+  An explicit "open X" (open_screen) and a saved record always move the screen.
+- Examples: "Ref 3760 status enna?" opens deal Ref 3760; needs-you questions open Needs you; checking or posting a
+  lorry opens that lorry; drafting a purchase opens Deals; an expense payment opens Expenses.
+- **Checks:**
+  - new Agent scenario 16 (open_screen refusals, follow targets by role, template fallback);
+  - 136 scenarios pass on a fresh database, with this PC's AI keys blanked;
+  - metadata check OK;
+  - in the browser, the chat question about Ref 3760 moved the page to the deal while the agent answered.

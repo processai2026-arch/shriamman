@@ -103,6 +103,62 @@ final class Screens
             ['type' => 'open_screen', 'path' => $path, 'label' => $label]];
     }
 
+    /** True when a path (or path template) belongs to an ERP screen. */
+    public static function isScreen(string $path): bool
+    {
+        return self::screenFor(parse_url(self::listPart($path), PHP_URL_PATH) ?: '/') !== null;
+    }
+
+    /** The path when the signed-in user may open its screen, otherwise null. */
+    public static function openable(?string $path): ?string
+    {
+        if (!is_string($path) || !preg_match('~^/[A-Za-z0-9/\-]*(\?[A-Za-z0-9_=&\-]*)?$~', $path)) return null;
+        $key = self::screenFor(parse_url($path, PHP_URL_PATH) ?: '/');
+        return $key !== null && self::allowed(self::LIST[$key][2]) ? $path : null;
+    }
+
+    /**
+     * The screen the agent's work is on, so the browser can follow along during Chat and Live Talk: the record a read
+     * or lookup landed on, else the screen named for the tool in workflows.json ({field} filled from the tool's values,
+     * else its list screen). Null when the work has no screen of its own (a greeting brief, a step's rules).
+     */
+    public static function follow(string $tool, array $args, array $result, ?array $card): ?string
+    {
+        if (in_array($tool, ['open_screen', 'purchase_step'], true) || ($tool === 'read_data' && ($args['dataset'] ?? null) === 'briefing')) return null;
+        $card ??= [];
+        $path = match (true) {
+            ($card['type'] ?? null) === 'lorry' && isset($card['load']['id']) => '/purchase/lorries/' . (int)$card['load']['id'],
+            ($card['type'] ?? null) === 'deal' && isset($card['po']['id']) => '/purchase/deals/' . (int)$card['po']['id'],
+            $tool === 'find_records' && count($result['records'] ?? []) === 1 => $result['records'][0]['link'] ?? null,
+            is_string($card['link'] ?? null) => $card['link'],
+            is_string($result['link'] ?? null) => $result['link'],
+            // A summary without a link of its own opens the screen named for it in entities.json.
+            $tool === 'read_data' => Meta::datasets()[(string)($args['dataset'] ?? '')]['link'] ?? null,
+            default => null,
+        };
+        if ($path !== null && str_contains($path, '{')) $path = self::listPart($path);
+        if ($path === null) {
+            $w = $tool === Meta::ACTION_TOOL
+                ? (Meta::actions()[(string)($result['action'] ?? $args['action'] ?? '')] ?? [])
+                : (Meta::workflow($tool) ?? []);
+            if (isset($w['screen'])) {
+                $values = $args + ($card['payload'] ?? []);
+                $path = preg_replace_callback('/\{([a-z_]+)\}/', fn($m) => is_scalar($values[$m[1]] ?? null) && (string)$values[$m[1]] !== ''
+                    ? rawurlencode((string)$values[$m[1]]) : '{' . $m[1] . '}', (string)$w['screen']);
+                $path = self::listPart($path);
+            }
+        }
+        return self::openable($path);
+    }
+
+    /** A path template cut before any value still missing: "/purchase/lorries/{load_id}" becomes "/purchase/lorries". */
+    private static function listPart(string $path): string
+    {
+        $cut = strcspn($path, '{');
+        if ($cut === strlen($path)) return $path;
+        return rtrim(preg_replace('~[/?][^/?]*$~', '', substr($path, 0, $cut)) ?: '/', '?=&') ?: '/';
+    }
+
     /** The screen whose name is exactly these words ("purchase checklist", "day book"), for the built-in test replies. */
     public static function named(string $words): ?string
     {

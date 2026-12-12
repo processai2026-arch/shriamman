@@ -29,7 +29,7 @@ type Session = {
   approval_words?: { yes: string[]; no: string[] }; durable?: boolean; resumed?: boolean
 }
 type VoiceProposal = { id: string; phrase: string; token: string }
-type ToolReply = { result: Record<string, unknown>; card?: Card; voice_confirmation: string | null; sequence: number; workflow: boolean }
+type ToolReply = { result: Record<string, unknown>; card?: Card; voice_confirmation: string | null; sequence: number; workflow: boolean; screen?: string | null }
 type ArrivalFollowUp = { load_id: number; stage: 'evidence' | 'planning'; card: Card }
 type ApprovalResult = {
   text: string; destination?: string | null; card?: Card | null; declined?: boolean; resume_purchase?: boolean; follow_up?: ArrivalFollowUp
@@ -145,6 +145,8 @@ export class VoiceSession {
     savedRecord?: (destination?: string | null) => void
     /** The agent asked to show a screen or record (open_screen). */
     navigate?: (path: string) => void
+    /** The screen the agent's current work is on, to follow along. */
+    follow?: (path: string) => void
     userTurn?: (text: string, state: VoiceState, conversationId?: number) => void
   }, private readonly purpose: 'talk' | 'correction' = 'talk') {}
 
@@ -582,6 +584,7 @@ export class VoiceSession {
             note: 'The ERP is saving the user’s reply to the approval on screen. An [ERP update] with the result follows.' } }
         }
         const reply = await post<ToolReply>('tool', this.body({ id, name, args: args ?? {}, user_words: this.recentWords() }))
+        if (reply.screen && reply.card?.type !== 'open_screen') this.events.follow?.(reply.screen)
         this.showTool(id, reply)
         response = reply.result
       } catch (e) {

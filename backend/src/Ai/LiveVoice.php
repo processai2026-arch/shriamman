@@ -336,7 +336,9 @@ final class LiveVoice
             if ($phrase !== null) $result['voice_confirmation'] = $phrase;
             $result['erp_state'] = AgentState::snapshot($cid);
             $response = ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $card,
-                'voice_confirmation' => $phrase, 'sequence' => count($calls) + 1, 'workflow' => $workflow];
+                'voice_confirmation' => $phrase, 'sequence' => count($calls) + 1, 'workflow' => $workflow,
+                // The screen this work belongs to; the browser moves there while the user talks.
+                'screen' => Screens::follow($tool, $fields, $result, $card)];
             // Dictated phone digits and postal details are kept out of the saved model history.
             $latest = (string)array_slice(explode("\n", trim($words)), -1)[0];
             $privateReply = $tool === 'draft_vendor' && PurchaseConversation::phoneNumber($latest) !== null ? PurchaseConversation::VENDOR_PHONE_REPLY_MASK : null;

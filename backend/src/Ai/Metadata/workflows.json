@@ -2,6 +2,7 @@
   "about": "Kynetropo Agent workflows and actions. One entry per agent tool. Tool schemas, questions, formats, approval phrases and roles are generated from this file. Run backend/scripts/meta_check.php after editing.",
   "workflows": {
     "draft_vendor": {
+      "screen": "/purchase/suppliers",
       "kind": "conversation",
       "label": "Supplier draft",
       "action": "create_vendor",
@@ -160,6 +161,7 @@
       }
     },
     "draft_purchase_order": {
+      "screen": "/purchase/deals",
       "kind": "conversation",
       "label": "Purchase order draft",
       "action": "create_purchase_order",
@@ -373,6 +375,7 @@
       }
     },
     "draft_purchase_revision": {
+      "screen": "/purchase/deals",
       "kind": "conversation",
       "label": "Purchase revision",
       "action": "revise_purchase_order",
@@ -436,6 +439,7 @@
       }
     },
     "draft_lorry_arrival": {
+      "screen": "/purchase/lorries",
       "kind": "conversation",
       "label": "Lorry arrival draft",
       "action": "record_lorry_arrival",
@@ -541,6 +545,7 @@
       }
     },
     "draft_purchase_payment": {
+      "screen": "/purchase/payments",
       "kind": "action",
       "label": "Supplier payment",
       "action": "record_purchase_payment",
@@ -622,6 +627,7 @@
       }
     },
     "draft_purchase_plan": {
+      "screen": "/purchase/lorries/{load_id}",
       "kind": "action",
       "label": "Material plan",
       "action": "save_purchase_plan",
@@ -670,6 +676,7 @@
       }
     },
     "draft_arrival_quality": {
+      "screen": "/purchase/lorries/{load_id}",
       "kind": "action",
       "label": "Arrival quality",
       "action": "review_arrival_quality",
@@ -759,6 +766,7 @@
       }
     },
     "draft_supplier_claim_email": {
+      "screen": "/needs-you?claim={claim_id}",
       "kind": "action",
       "label": "Supplier claim email",
       "action": "send_supplier_claim",
@@ -781,6 +789,7 @@
       }
     },
     "draft_purchase_rule": {
+      "screen": "/settings/purchase-rules",
       "kind": "action",
       "label": "Purchase rule",
       "action": "create_purchase_rule",
@@ -828,6 +837,7 @@
       }
     },
     "draft_evidence_waiver": {
+      "screen": "/purchase/lorries/{load_id}",
       "kind": "action",
       "label": "Evidence waiver",
       "action": "waive_load_evidence",
@@ -867,6 +877,7 @@
       }
     },
     "draft_attach_lorry_documents": {
+      "screen": "/purchase/lorries/{load_id}",
       "kind": "action",
       "label": "Link lorry documents",
       "action": "assign_load_documents",
@@ -898,6 +909,7 @@
       }
     },
     "decide_exception": {
+      "screen": "/needs-you?claim={exception_id}",
       "kind": "action",
       "label": "Claim decision",
       "action": "decide_exception",
@@ -943,6 +955,7 @@
       }
     },
     "post_lorry": {
+      "screen": "/purchase/lorries/{load_id}",
       "kind": "action",
       "label": "Lorry posting",
       "action": "post_lorry",
@@ -966,6 +979,7 @@
       }
     },
     "start_milling": {
+      "screen": "/milling",
       "kind": "action",
       "label": "Milling batch",
       "action": "start_milling",
@@ -1012,6 +1026,7 @@
   "actions_about": "draft_erp_action: one generic tool for these actions. Each one calls the screen's own POST route as the user after the card is approved. body is the route's JSON with {field} placeholders; route path placeholders come from fields too.",
   "actions": {
     "create_customer": {
+      "screen": "/sales/customers",
       "label": "New customer",
       "title": "Create this customer ledger?",
       "approval_phrase": "confirm customer",
@@ -1073,6 +1088,7 @@
       }
     },
     "record_customer_receipt": {
+      "screen": "/sales/receipts",
       "label": "Customer receipt",
       "title": "Record this receipt?",
       "approval_phrase": "confirm receipt",
@@ -1142,6 +1158,7 @@
       }
     },
     "record_expense_payment": {
+      "screen": "/accounts/expenses",
       "label": "Expense payment",
       "title": "Record this expense?",
       "approval_phrase": "confirm expense",
@@ -1214,6 +1231,7 @@
       }
     },
     "create_sales_order": {
+      "screen": "/sales/orders",
       "label": "Sales order",
       "title": "Save this sales order?",
       "approval_phrase": "confirm sales order",
@@ -1315,6 +1333,7 @@
       }
     },
     "repack_stock": {
+      "screen": "/production/repack",
       "label": "Repack",
       "title": "Repack this stock?",
       "approval_phrase": "confirm repack",
@@ -1369,6 +1388,7 @@
       }
     },
     "finish_milling": {
+      "screen": "/milling",
       "label": "Milling output",
       "title": "Close this milling batch?",
       "approval_phrase": "confirm milling output",
@@ -1449,6 +1469,7 @@
       }
     },
     "defer_claim": {
+      "screen": "/needs-you",
       "label": "Claim follow-up",
       "title": "Keep this claim open until the follow-up date?",
       "approval_phrase": "confirm follow up",
@@ -1489,6 +1510,7 @@
       }
     },
     "confirm_sales_order": {
+      "screen": "/sales/orders",
       "label": "Sales order confirmation",
       "title": "Confirm this sales order for dispatch?",
       "approval_phrase": "confirm order",
@@ -1513,6 +1535,7 @@
       }
     },
     "record_customer_visit": {
+      "screen": "/sales/visits",
       "label": "Customer visit",
       "title": "Save this customer visit?",
       "approval_phrase": "confirm visit",
@@ -1562,6 +1585,7 @@
       }
     },
     "add_claim_note": {
+      "screen": "/needs-you",
       "label": "Claim note",
       "title": "Add this note to the claim?",
       "approval_phrase": "confirm note",
@@ -1595,6 +1619,7 @@
       }
     },
     "email_voucher": {
+      "screen": "/vouchers",
       "label": "Voucher email",
       "title": "Email this voucher?",
       "approval_phrase": "confirm email",

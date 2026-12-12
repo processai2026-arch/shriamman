@@ -5,7 +5,7 @@ import {
   Sparkles, Plus, Maximize2, Minimize2, X, Mic, ArrowUp, ChevronRight, ChevronDown, ThumbsUp, ThumbsDown, Copy, Volume2,
   FileText, CalendarClock, ShieldCheck, ShieldOff, Wrench, Database, Shuffle, Archive, Check, Layers, Square, Menu, Search,
   SquarePen, FolderOpen, Zap, MoreHorizontal, Bot, Wallet, ShoppingCart, Truck, BookOpen, Factory, Boxes, Landmark, BellRing, Users, Calculator,
-  PanelRightOpen, AudioLines,
+  PanelRightOpen, AudioLines, ScreenShare,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, fileUrl } from '@/lib/api'
@@ -160,6 +160,29 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
     // On a phone the panel covers the page: during Live voice it steps aside to the small voice dock.
     if (window.innerWidth < 768 && voiceRef.current) shell.current.onClose()
   }, [navigate])
+  /** Follow the agent's work to its screen (the switch is kept in this browser). An explicit "open X" always moves. */
+  const [followScreens, setFollowScreens] = useState(() => localStorage.getItem('amman_ai_follow') !== '0')
+  const followRef = useRef(followScreens)
+  followRef.current = followScreens
+  useEffect(() => { localStorage.setItem('amman_ai_follow', followScreens ? '1' : '0') }, [followScreens])
+  const follow = useCallback((path: string) => {
+    if (!followRef.current) return
+    const here = window.location.pathname
+    // Never pull the user out of a form they are filling in.
+    if (/\/(new|capture)(\/|$)/.test(here)) return
+    const target = path.split('?')[0]
+    // Already on this list's record, or on the very screen: stay.
+    if (here === target && !path.includes('?')) return
+    if (!path.includes('?') && here.startsWith(target + '/') && target !== '/') return
+    goTo(path)
+  }, [goTo])
+  const followChip = (
+    <button type="button" onClick={() => setFollowScreens((f) => !f)} aria-pressed={followScreens}
+      title={followScreens ? 'Follow: the screen moves to whatever the agent is working on. Click to stay on this screen.' : 'Follow is off: the screen stays where you are. Click to follow the agent.'}
+      className={cn('inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium', followScreens ? 'border-primary/30 bg-primary/10 text-primary' : 'text-muted-foreground hover:bg-muted')}>
+      <ScreenShare className="h-3.5 w-3.5" />Follow
+    </button>
+  )
   const [showEarlier, setShowEarlier] = useState(false)
   const captionsRef = useRef<HTMLDivElement>(null)
   const [view, setView] = useState<View>('chat')
@@ -288,6 +311,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
       showSavedRecord(r.destination)
       const opened = (r.message.cards as Card[] | undefined)?.filter((card) => card.type === 'open_screen').at(-1)
       if (opened && typeof opened.path === 'string') goTo(opened.path)
+      else if (typeof r.screen === 'string' && !r.destination) follow(r.screen)
     } catch (e: any) {
       setMsgs((m) => [...m, { role: 'assistant', content: e.message, cards: [{ type: 'notice', tone: 'warn', text: e.status === 402 ? 'The AI wallet is empty. Top up to continue with paid models.' : 'That did not go through. Try again in a moment.' }] }])
       if (questionStep && cid && e.status === 409) {
@@ -295,7 +319,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
         if (current) setChatWorkflow(current.workflow_card)
       }
     } finally { setPending(null) }
-  }, [text, files, pending, cid, location.pathname, loadConvs, msgs, reportCorrection, showSavedRecord, goTo])
+  }, [text, files, pending, cid, location.pathname, loadConvs, msgs, reportCorrection, showSavedRecord, goTo, follow])
 
   // The shell can receive a question before this panel has loaded or restored the saved chat.
   useEffect(() => {
@@ -371,7 +395,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
     setVoiceError('')
     setView('chat')
     setMenu(false)
-    const session = new VoiceSession({ state: setVoice, savedRecord: showSavedRecord, navigate: goTo, userTurn: (spoken, state, conversationId) => {
+    const session = new VoiceSession({ state: setVoice, savedRecord: showSavedRecord, navigate: goTo, follow, userTurn: (spoken, state, conversationId) => {
       const issue = correctionText(spoken, true)
       if (!correction) return
       if (issue !== null) {
@@ -637,6 +661,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                 <Plus className="h-4 w-4" />Attach evidence
               </Button>}
               {voice.evidence?.retry && <Button size="sm" variant="outline" onClick={() => voiceRef.current?.retryEvidence()}>Retry evidence</Button>}
+              {followChip}
               {correction && <Button size="sm" variant="ghost" onClick={reportLiveProblem}>Report a problem</Button>}
               <div className="flex-1" />
               {stopButton}
@@ -665,6 +690,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                 className={cn('inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium', approval === 'auto' ? 'border-amber-300 bg-amber-50 text-amber-700' : 'text-muted-foreground hover:bg-muted')}>
                 {approval === 'auto' ? <ShieldOff className="h-3.5 w-3.5" /> : <ShieldCheck className="h-3.5 w-3.5" />}{approval === 'auto' ? 'Auto' : 'Manual'}
               </button>
+              {followChip}
               <div className="flex-1" />
               <button className={cn('grid h-8 w-8 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground', listening && 'bg-destructive/10 text-destructive')} title={listening ? 'Stop and send' : 'Record a voice note'} aria-label={listening ? 'Stop and send voice note' : 'Record a voice note'} onClick={() => void toggleMic()} disabled={micStarting || (!listening && !!pending)}><Mic className="h-4 w-4" /></button>
               <Button size="sm" variant="outline" className="h-8 rounded-full" onClick={talk} disabled={!!pending || listening || micStarting || loadingConv}>Talk</Button>

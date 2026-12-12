@@ -599,6 +599,15 @@ final class Meta
         foreach (['delivery' => ['theni', 'spot'], 'payment_terms' => ['credit', 'advance', 'against_lr', 'cad']] as $group => $keys) {
             if (array_diff($keys, array_keys($g[$group] ?? []))) $problems[] = "glossary.$group needs " . implode(', ', $keys) . '.';
         }
+        foreach ($all['entities']['datasets'] ?? [] as $key => $d) {
+            if (isset($d['link']) && !Screens::isScreen((string)$d['link'])) $problems[] = "entities.datasets.$key: link {$d['link']} is not an ERP screen.";
+        }
+        // The screen each tool's work belongs to: the browser follows it during Chat and Live Talk.
+        foreach (['workflows' => $wf, 'actions' => $all['workflows']['actions'] ?? []] as $part => $entries) {
+            foreach ($entries as $name => $w) {
+                if (isset($w['screen']) && !Screens::isScreen((string)$w['screen'])) $problems[] = "$part.$name: screen {$w['screen']} is not an ERP screen.";
+            }
+        }
         return $problems;
     }
 }

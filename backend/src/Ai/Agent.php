@@ -139,6 +139,7 @@ TXT;
         $reply = '';
         $model = null;
         $charge = 0.0;
+        $screen = null;
 
         for ($hop = 0; $hop < self::MAX_HOPS; $hop++) {
             $res = ModelRouter::call('agent_chat', ['system' => $system, 'messages' => $messages, 'tools' => self::tools()], [], $cid, $uid);
@@ -161,6 +162,8 @@ TXT;
                 }
                 $steps[] = ['kind' => 'tool', 'label' => self::stepLabel($call['name'], $args)];
                 if ($card) $cards[] = $card;
+                // The browser follows the work to its screen; the last tool that has one wins.
+                $screen = (isset($result['error']) ? null : Screens::follow($call['name'], $args, (array)$result, $card)) ?? $screen;
                 if ($isAction) $stop = true;
                 if (Meta::isWorkflowTool($call['name']) && $card) {
                     $purchaseReply = true;
@@ -181,7 +184,8 @@ TXT;
             }
         }
 
-        return self::reply($cid, $reply, $masker, $cards, $steps, $model, $charge, (int)(strlen(json_encode($messages)) / 4));
+        return self::reply($cid, $reply, $masker, $cards, $steps, $model, $charge, (int)(strlen(json_encode($messages)) / 4))
+            + ($screen ? ['screen' => $screen] : []);
     }
 
     private static function purchaseReply(int $cid, string $text, ?array $input): ?array

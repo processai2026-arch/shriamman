@@ -385,6 +385,29 @@ try {
         $run = AgentEval::run($set, 'po-new-supplier-en');
         check(count($run['results']) === 1 && $run['results'][0]['pass'], 'The eval could not run a case through the configured model: ' . json_encode($run['results']));
     });
+    $scenario('16. The agent opens screens and the browser follows its work, within each role\'s screens', function () {
+        $cid = conversation();
+        [, $card] = Agent::runTool('open_screen', ['screen' => 'purchase_checklist'], $cid, 'agent', '');
+        check(($card['type'] ?? null) === 'open_screen' && $card['path'] === '/purchase/checklist', 'open_screen did not return the checklist.');
+        foreach (['https://example.com/', '/nowhere/1', '/purchase/deals/1"><x'] as $bad) {
+            try { App\Ai\Screens::open(['link' => $bad]); check(false, "The link $bad was opened."); } catch (HttpError $e) { check($e->status === 422, "Wrong refusal for $bad."); }
+        }
+        $load = (int)DB::value('SELECT id FROM loads ORDER BY id LIMIT 1');
+        $follow = function (string $tool, array $args) use ($cid) {
+            [$result, $card] = Agent::runTool($tool, $args, $cid, 'agent', '');
+            return App\Ai\Screens::follow($tool, $args, (array)$result, $card);
+        };
+        check($follow('read_data', ['dataset' => 'needs_you']) === '/needs-you', 'Needs you did not follow to its screen.');
+        check($follow('read_data', ['dataset' => 'lorry', 'filters' => ['id' => $load]]) === "/purchase/lorries/$load", 'A lorry read did not open the lorry.');
+        check($follow('post_lorry', ['load_id' => $load]) === "/purchase/lorries/$load", 'Posting did not follow to the lorry.');
+        check($follow('draft_purchase_order', ['party' => 'Fixture Follow', 'start_new' => 'yes']) === '/purchase/deals', 'A purchase draft did not follow to Deals.');
+        check($follow('read_data', ['dataset' => 'briefing']) === null, 'The greeting brief moved the screen.');
+        check(App\Ai\Screens::follow('decide_exception', [], [], null) === '/needs-you', 'A screen template without its value did not fall back to the list.');
+        Auth::actAs('mill');
+        try { Agent::runTool('open_screen', ['screen' => 'day_book'], $cid, 'agent', ''); check(false, 'Mill opened the Day Book.'); } catch (HttpError $e) { check($e->status === 403, 'Wrong refusal for mill.'); }
+        check(App\Ai\Screens::follow('read_data', ['dataset' => 'books_summary'], [], null) === null, 'Mill was sent to a money screen.');
+        check(App\Ai\Screens::follow('read_data', ['dataset' => 'stock'], [], null) === '/stock', 'Mill did not follow to stock.');
+    });
 } catch (Throwable $e) {
     $failures++;
     echo "FAIL scenario setup — {$e->getMessage()}\n";
