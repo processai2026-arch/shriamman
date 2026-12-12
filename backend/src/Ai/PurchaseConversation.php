@@ -124,16 +124,29 @@ final class PurchaseConversation
      * with a stable step id, so an answer to an older question is refused.
      * @return array{load_id: int, stage: string, step: string, card: array}|null
      */
+    /** Internal tool for a follow-up answer that needs no ERP card ("Later" on the payment question). */
+    public const FOLLOW_UP_TOOL = 'arrival_follow_up';
+
     public static function followUp(int $cid): ?array
     {
         $state = self::state($cid);
         $follow = $state['arrival_question'] ?? null;
         $id = (int)($follow['load_id'] ?? 0);
-        $load = $id ? DB::one("SELECT id, quality_checked_at FROM loads WHERE id = ? AND status NOT IN ('posted','rejected')", [$id]) : null;
+        $load = $id ? DB::one("SELECT ld.id, ld.status, ld.quality_checked_at, ld.vehicle_no, ld.po_id, p.ref_no, s.name AS party
+            FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id JOIN ledgers s ON s.id = p.party_ledger_id
+            WHERE ld.id = ? AND ld.status <> 'rejected'", [$id]) : null;
+        $posted = ($load['status'] ?? null) === 'posted';
         $next = null;
-        if ($load && Auth::seesMoney() && !\App\Domain\LoadEvidence::qualityRecorded($load)) {
+        if ($load && !$posted && Auth::seesMoney() && !\App\Domain\LoadEvidence::qualityRecorded($load)) {
             $next = ['quality', 'Quality', Meta::ask('draft_arrival_quality', 'outcome'), ['No dispute'], 'Arrival quality'];
-        } elseif ($load && !\App\Domain\PurchaseChecklist::plan($id)) {
+        } elseif ($load && $posted && !in_array($id, $state['payments_offered'] ?? [], true) && Auth::seesMoney()
+            && ($balance = (float)(\App\Domain\PurchaseChecklist::read('', (int)$load['po_id'])['deals'][0]['balance_payable'] ?? 0)) > 0) {
+            // Every document is verified and the purchase is booked: offer to record the supplier payment.
+            $pay = Meta::agent()['payment_follow_up'];
+            $text = strtr($pay['question'], ['{vehicle}' => $load['vehicle_no'], '{party}' => $load['party'], '{ref}' => $load['ref_no']])
+                . strtr($pay['balance'], ['{amount}' => \App\Core\Fmt::inr($balance, 2)]);
+            $next = ['payment', 'Payment', $text, $pay['choices'], 'Supplier payment'];
+        } elseif ($load && !$posted && !\App\Domain\PurchaseChecklist::plan($id)) {
             $next = isset($follow['disposition'])
                 ? ['planning', 'Plan date', Meta::ask('draft_purchase_plan', 'planned_on', [], $follow['disposition'] === 'storage' ? 'storage' : null), ['Date undecided'], 'Material plan']
                 : ['planning', 'Material plan', Meta::ask('draft_purchase_plan', 'disposition'), ['Production', 'Storage'], 'Material plan'];
@@ -155,7 +168,26 @@ final class PurchaseConversation
             $state['arrival_question'] = ['load_id' => $id, 'step' => $step, 'card' => $card] + array_intersect_key($follow ?? [], ['disposition' => true]);
             self::save($cid, $state);
         }
-        return ['load_id' => $id, 'stage' => $step === 'quality' ? 'evidence' : 'planning', 'step' => $step, 'card' => $card];
+        return ['load_id' => $id, 'stage' => match ($step) { 'quality' => 'evidence', 'payment' => 'payment', default => 'planning' },
+            'step' => $step, 'card' => $card, 'party' => $load['party'], 'ref_no' => (int)$load['ref_no']];
+    }
+
+    /** The payment question was answered for this lorry: never ask it again in this chat, and close the follow-up. */
+    private static function paymentOffered(int $cid, int $loadId): void
+    {
+        $state = self::state($cid);
+        $state['payments_offered'] = array_values(array_unique([...($state['payments_offered'] ?? []), $loadId]));
+        unset($state['arrival_question']);
+        self::save($cid, $state);
+    }
+
+    /** "Later" on the payment question: stop asking for this lorry; the checklist keeps the balance to pay. */
+    public static function paymentLater(int $cid): string
+    {
+        $next = self::followUp($cid);
+        if (($next['step'] ?? null) !== 'payment') return 'There is no payment question open.';
+        self::paymentOffered($cid, $next['load_id']);
+        return strtr(Meta::agent()['payment_follow_up']['later'], ['{ref}' => $next['ref_no']]);
     }
 
     /** Starts the follow-up for a lorry, or records the production or storage choice that leads to the date question. */
@@ -174,9 +206,14 @@ final class PurchaseConversation
     {
         $load = $result['card']['load'] ?? null;
         $id = (int)($payload['load_id'] ?? $load['id'] ?? 0);
-        if (!$id || !in_array($action, ['record_lorry_arrival', 'review_arrival_quality', 'save_purchase_plan'], true)) return $result;
+        $posting = ['assign_load_documents', 'waive_load_evidence', 'post_lorry', 'review_arrival_quality'];
+        if (!$id || !in_array($action, ['record_lorry_arrival', 'save_purchase_plan', ...$posting], true)) return $result;
         if ($action === 'record_lorry_arrival') {
             if (!$load || in_array($load['status'], ['posted', 'rejected'], true)) return $result;
+            self::setFollowUp($cid, ['load_id' => $id]);
+        }
+        // The last verified document posts the lorry: then ask about the supplier payment.
+        if (in_array($action, $posting, true) && DB::value('SELECT status FROM loads WHERE id = ?', [$id]) === 'posted') {
             self::setFollowUp($cid, ['load_id' => $id]);
         }
         $next = self::followUp($cid);
@@ -1078,6 +1115,14 @@ final class PurchaseConversation
             if ($labelled || !$tool) {
                 $answer = mb_strtolower(trim($labelled ? $value : $words), 'UTF-8');
                 $load = $next['load_id'];
+                if ($next['step'] === 'payment') {
+                    $choices = array_map(fn($c) => mb_strtolower($c, 'UTF-8'), Meta::agent()['payment_follow_up']['choices']);
+                    if ($answer === $choices[0] || Meta::approval($answer) === 'yes') {
+                        self::paymentOffered($cid, $load);
+                        return ['draft_purchase_payment', ['vendor' => $next['party'], 'ref_no' => $next['ref_no']]];
+                    }
+                    if ($answer === $choices[1] || Meta::approval($answer) === 'no') return [self::FOLLOW_UP_TOOL, ['load_id' => $load]];
+                }
                 if ($next['step'] === 'quality' && (Meta::approval($answer) === 'no' || preg_match('/^no (?:quality )?dispute[.!]?$/u', $answer))) {
                     return ['draft_arrival_quality', ['load_id' => $load, 'outcome' => 'no_dispute']];
                 }

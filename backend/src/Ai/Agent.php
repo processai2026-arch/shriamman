@@ -207,7 +207,13 @@ TXT;
         }
         if (!$input) return null;
         try {
-            [, $card] = self::runTool($input[0], $input[1], $cid, 'agent', $text);
+            [$result, $card] = self::runTool($input[0], $input[1], $cid, 'agent', $text);
+            // A tapped answer that opens a draft still missing values (a payment amount, say): say what is needed.
+            if (!$card && !empty($result['missing']) && is_array($result['missing'])) {
+                $ref = isset($result['deal']['ref_no']) ? " for Ref {$result['deal']['ref_no']}" : '';
+                return ["To continue$ref, tell me: " . implode(', ', $result['missing']) . '.', null];
+            }
+            if (!$card && isset($result['text']) && is_string($result['text'])) return [$result['text'], null];
             return ['', $card];
         } catch (HttpError $e) {
             return [$e->getMessage(), null];
@@ -249,6 +255,7 @@ TXT;
     /** @return array{0: array, 1: ?array, 2: bool} result for the model, card for the user, is-action */
     public static function runTool(string $name, array $a, int $cid, string $source = 'agent', string $words = ''): array
     {
+        if ($name === PurchaseConversation::FOLLOW_UP_TOOL) return self::followUpReply($cid);
         $action = $name === Meta::ACTION_TOOL ? (string)($a['action'] ?? '') : (Meta::action($name) ?? $name);
         if (Meta::roles($action) !== null && !self::allowed($action)) {
             throw new HttpError('Your role cannot do this. Ask the owner or the accountant.', 403);
@@ -318,6 +325,13 @@ TXT;
                     'button' => 'Start batch'], true];
         }
         throw new HttpError("Unknown tool $name");
+    }
+
+    /** "Later" on the payment follow-up: a notice, no ERP card. */
+    private static function followUpReply(int $cid): array
+    {
+        $text = PurchaseConversation::paymentLater($cid);
+        return [['text' => $text], ['type' => 'notice', 'text' => $text], false];
     }
 
     private static function preparePurchaseAction(string $name, array $a, int $cid): array

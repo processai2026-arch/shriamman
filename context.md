@@ -1146,3 +1146,21 @@ The owner asked to deploy everything, and for Codex to deploy everything after i
   was saved (30 kg bag, HSN 0713, 5% GST) and opened its page, and nothing was left behind.
 - To pick up the worker sync, close the queue terminal and open `amman-corrections <account>` again.
 
+## AN. Ask about the payment once every document is verified (12 Dec 2026)
+
+The owner asked that, after all lorry documents qualify, the agent ask whether to record the payment.
+- Complete evidence posts the lorry automatically (`Loads::crossCheck`). After the agent attaches documents, waives
+  one, reviews quality or posts the lorry and the lorry ends up posted, the arrival follow-up gets a Payment step. It
+  asks "All documents for lorry … are verified and the purchase is booked. Shall I record the payment to … for Ref …
+  now? Balance to pay: ₹…", with Record payment or Later. The wording is in `agent.json` → `payment_follow_up`, checked
+  by the metadata check.
+- Record payment opens `draft_purchase_payment` with the supplier and Ref, and the chat says what else is needed (amount,
+  account, date). Later answers with a note that the balance stays on the purchase checklist. Either answer is
+  remembered per lorry in the chat (`payments_offered`), so the question is asked once. It is asked only to roles that
+  see money, and only while there is a balance to pay.
+- A direct (tapped) answer whose draft still lacks values now replies with what is needed instead of nothing.
+- The lorry screen: when the open lorry turns posted (Post button or the last document upload), a popup offers "Record
+  payment", which hands it to the agent.
+- Checks: 140 database scenarios pass (new: question after auto-post, Later closes it for good, Record payment asks for
+  the payment details for that Ref). TypeScript is clean.
+

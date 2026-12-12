@@ -139,6 +139,40 @@ try {
         refuses(fn() => Loads::post($id), 409, 'already posted');
     });
 
+    scenario('Once every document is verified and the lorry posts, the agent asks about the supplier payment', function () use ($make, $add, $quality) {
+        [$id, $docs] = $make(true);
+        $add($id, $docs);
+        $quality($id);
+        $load = Loads::crossCheck($id);
+        verify($load['evidence']['stage'] === 'posted', 'The complete lorry did not post.');
+        $chat = fn() => DB::insert('ai_conversations', ['user_id' => Auth::id(), 'title' => 'Payment follow-up check', 'approval_mode' => 'manual']);
+        $attached = fn(int $cid) => App\Ai\PurchaseConversation::advanceArrivalQuestions($cid, 'assign_load_documents', ['load_id' => $id],
+            ['text' => 'Documents attached and the lorry checklist updated.', 'card' => ['type' => 'lorry', 'load' => Agent::lorryCard($load)]]);
+
+        $cid = $chat();
+        $asked = $attached($cid);
+        $card = $asked['follow_up']['card'] ?? [];
+        verify(($card['field'] ?? null) === 'Payment' && $card['choices'] === ['Record payment', 'Later'] && str_contains($asked['text'], $load['vehicle_no'])
+            && str_contains($card['text'], "Ref {$load['ref_no']}") && str_contains($card['text'], 'Balance to pay'),
+            'Posting did not ask about the payment: ' . json_encode($asked['follow_up'] ?? null));
+        $later = App\Ai\PurchaseConversation::input($cid, 'Payment: Later');
+        [$said, $notice] = Agent::runTool($later[0], $later[1], $cid);
+        verify(str_contains($said['text'], 'stays on the purchase checklist') && $notice['type'] === 'notice'
+            && App\Ai\PurchaseConversation::followUp($cid) === null, '"Later" did not close the payment question.');
+        verify(!isset($attached($cid)['follow_up']), 'The payment question came back after "Later".');
+
+        $cid = $chat();
+        $attached($cid);
+        $record = App\Ai\PurchaseConversation::input($cid, 'Payment: Record payment');
+        verify($record[0] === 'draft_purchase_payment' && $record[1]['ref_no'] === (int)$load['ref_no'] && $record[1]['vendor'] !== '',
+            '"Record payment" did not open the payment draft for this order: ' . json_encode($record));
+        $cid = $chat();
+        $attached($cid);
+        $reply = json_encode(Agent::message($cid, 'Payment: Record payment'), JSON_UNESCAPED_UNICODE);
+        verify(str_contains($reply, "Ref {$load['ref_no']}") && stripos($reply, 'amount') !== false && App\Ai\PurchaseConversation::followUp($cid) === null,
+            'Tapping "Record payment" did not ask for the payment details: ' . mb_substr($reply, 0, 400));
+    });
+
     scenario('Freight follows the physical lorry’s confirmed terms in both directions', function () use ($make, $add, $quality, $party) {
         foreach (['spot' => 'theni', 'theni' => 'spot'] as $default => $actual) {
             [$id, $docs, $po] = $make(true, true, $actual, $default);

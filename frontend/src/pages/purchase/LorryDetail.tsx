@@ -1,7 +1,7 @@
 import { Gavel, History } from 'lucide-react'
 import { RecordTabs, ActivityTab, useTab } from '@/components/record'
 import { MaterialPlan } from '@/components/purchase/MaterialPlan'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import { FileText, Upload, RefreshCw, BookCheck, Truck, User, ReceiptText, Package, ShieldCheck, Sparkles, Scale, TrendingDown, IndianRupee } from 'lucide-react'
@@ -159,6 +159,20 @@ export default function LorryDetail() {
   const { id } = useParams()
   const { seesMoney, isOwner } = useAuth()
   const q = useApi<any>(`/purchase/lorries/${id}`)
+  // When the last document is verified the lorry posts itself (or the owner posts it): offer to record the payment.
+  const wasPosted = useRef<boolean | null>(null)
+  useEffect(() => {
+    const l = q.data
+    if (!l) return
+    const posted = l.status === 'posted'
+    if (wasPosted.current === false && posted && seesMoney) {
+      toast.success('All documents are verified and the purchase is booked', {
+        description: `Record the payment to ${l.party} for Ref ${l.ref_no} now?`, duration: 20_000,
+        action: { label: 'Record payment', onClick: () => askAI(`Record the payment to ${l.party} for Ref ${l.ref_no}`) },
+      })
+    }
+    wasPosted.current = posted
+  }, [q.data, seesMoney])
   const [tab, setTab] = useTab('documents', ['documents', 'checks', 'decisions', 'plan', 'details', 'activity'] as const)
   const [busy, setBusy] = useState<string | null>(null)
   const [doc, setDoc] = useState<any | null>(null)

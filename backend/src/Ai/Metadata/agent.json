@@ -142,5 +142,14 @@
     }
   ],
   "default_live_voice": "",
-  "greeting": "When the user greets you (hi, hello, vanakkam, good morning) or asks what is pending, what to do next or what is left, call read_data with dataset briefing first. Then say, in a few short lines: unfinished work first (an open draft and its next question, or an arrival follow-up), then what is due today, then the other pending items, each with its Ref or name. End by asking which one to do now, or whether they want something else."
+  "greeting": "When the user greets you (hi, hello, vanakkam, good morning) or asks what is pending, what to do next or what is left, call read_data with dataset briefing first. Then say, in a few short lines: unfinished work first (an open draft and its next question, or an arrival follow-up), then what is due today, then the other pending items, each with its Ref or name. End by asking which one to do now, or whether they want something else.",
+  "payment_follow_up": {
+    "question": "All documents for lorry {vehicle} are verified and the purchase is booked. Shall I record the payment to {party} for Ref {ref} now?",
+    "balance": " Balance to pay: {amount}.",
+    "choices": [
+      "Record payment",
+      "Later"
+    ],
+    "later": "Okay, not now. The payment for Ref {ref} stays on the purchase checklist under balances to pay."
+  }
 }
