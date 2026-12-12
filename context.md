@@ -1251,7 +1251,7 @@ quality, plan, three upload batches with real AI reading (Gemini 3.8 Flash, paid
 - 141 database scenarios pass (the real-papers scenario now covers Verify on an unmarked Bill of Supply, reversed
   names and confirming terms through the agent).
 
-## AI. Nebula orb and rainbow talk box (12 Dec 2026)
+## AQ. Nebula orb and rainbow talk box (12 Dec 2026)
 
 The owner picked from a design page of 6 orbs and 4 edge lights (local only, `_notes/orb-designs.html`): orb 2
 **Nebula** and talk box A **Rainbow light**.
