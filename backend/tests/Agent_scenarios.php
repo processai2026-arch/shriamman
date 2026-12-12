@@ -442,6 +442,46 @@ try {
         }
     });
 
+    $scenario('18. A new stock item is saved through Items only after approval', function () {
+        $cid = conversation();
+        $tag = bin2hex(random_bytes(3));
+        $action = ['action' => 'create_stock_item'];
+        [$missing, $card] = Agent::runTool(Meta::ACTION_TOOL, $action, $cid);
+        check($card === null && $missing['missing'] === ['Item name (as in Tally)', 'Kind', 'Commodity'],
+            'The stock item draft did not ask for the required details in screen order.');
+
+        $name = "Fixture Urad Dal 30 kg $tag";
+        $item = $action + ['item_name' => $name, 'kind' => 'finished', 'commodity' => 'Urad', 'grade' => 'FAQ',
+            'brand' => 'Fixture', 'pack_kg' => 30, 'hsn' => '0713', 'gst_rate' => '5'];
+        [$invalid, $card] = Agent::runTool(Meta::ACTION_TOOL, ['kind' => 'unknown', 'pack_kg' => -1, 'gst_rate' => '7'] + $item, $cid);
+        check($card === null && count($invalid['missing']) === 3, 'Invalid kind, bag size or GST reached approval.');
+        [$result, $card, $ready] = Agent::runTool(Meta::ACTION_TOOL, $item, $cid);
+        check($ready && $card['type'] === 'confirm' && array_column($card['lines'], 1) === [$name, 'finished', 'Urad', 'FAQ', 'Fixture', '30', '0713', '5']
+            && AgentState::snapshot($cid)['approval']['confirm_phrase'] === 'confirm stock item'
+            && App\Ai\Screens::follow(Meta::ACTION_TOOL, $item, $result, $card) === '/inventory/items'
+            && !DB::value('SELECT id FROM stock_items WHERE name = ?', [$name]), 'The item card is incomplete or saved early.');
+        $saved = Agent::message($cid, 'Confirm stock item');
+        $row = DB::one('SELECT i.*, u.symbol AS unit, a.symbol AS alt_unit FROM stock_items i JOIN units u ON u.id = i.unit_id
+            JOIN units a ON a.id = i.alt_unit_id WHERE i.name = ?', [$name]);
+        check($row && $saved['destination'] === '/inventory/items/' . $row['id'] && $row['kind'] === 'finished' && $row['commodity'] === 'Urad'
+            && $row['grade'] === 'FAQ' && $row['brand'] === 'Fixture' && (float)$row['pack_kg'] === 30.0 && $row['hsn'] === '0713'
+            && (float)$row['gst_rate'] === 5.0 && $row['unit'] === 'Bag' && $row['alt_unit'] === 'kgs'
+            && !DB::value('SELECT 1 FROM stock_moves WHERE item_id = ?', [$row['id']]), 'The approved item did not match the Items screen.');
+
+        $loose = $action + ['item_name' => "Fixture Loose Urad $tag", 'kind' => 'raw', 'commodity' => 'Urad'];
+        [, $card] = Agent::runTool(Meta::ACTION_TOOL, $loose, $cid);
+        Agent::execute($card['token'], ['decline' => true]);
+        check(!DB::value('SELECT id FROM stock_items WHERE name = ?', [$loose['item_name']]), 'Declining created the item.');
+        [, $card] = Agent::runTool(Meta::ACTION_TOOL, $loose, $cid);
+        Agent::execute($card['token']);
+        check((bool)DB::value('SELECT 1 FROM stock_items WHERE name = ? AND pack_kg IS NULL AND grade IS NULL AND brand IS NULL AND hsn IS NULL AND gst_rate = 0',
+            [$loose['item_name']]), 'Skipped fields did not produce loose stock with the route defaults.');
+
+        check(Meta::roles('create_stock_item') === ['manager'], 'Stock item access differs from the screen.');
+        Auth::actAs('accountant');
+        refusal(fn() => Agent::runTool(Meta::ACTION_TOOL, $item, conversation()), 403, 'role');
+    });
+
     $scenario('10. The real-sentence eval fits the metadata and scores the first tool call', function () {
         $set = AgentEval::load();
         check(AgentEval::validate($set) === [], 'Eval cases do not fit the metadata: ' . implode(' | ', AgentEval::validate($set)));

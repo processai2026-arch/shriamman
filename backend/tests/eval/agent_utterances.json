@@ -532,6 +532,36 @@
       }
     },
     {
+      "id": "stock-item-create",
+      "lang": "en",
+      "state": "none",
+      "say": "Agent cannot add new stock items, so I want the ability to create stock items directly.",
+      "expect": {
+        "tool": "draft_erp_action",
+        "args": {
+          "action": "create_stock_item"
+        }
+      }
+    },
+    {
+      "id": "stock-item-create-tanglish",
+      "lang": "tanglish",
+      "state": "none",
+      "say": "Pudhu stock item add pannunga. Tally name Fixture Urad Dal, finished dal, commodity Urad, 30 kg bag, HSN 0713, GST 5%.",
+      "expect": {
+        "tool": "draft_erp_action",
+        "args": {
+          "action": "create_stock_item",
+          "item_name": "Fixture Urad Dal",
+          "kind": "finished",
+          "commodity": "Urad",
+          "pack_kg": 30,
+          "hsn": "0713",
+          "gst_rate": "5"
+        }
+      }
+    },
+    {
       "id": "greeting-hi",
       "lang": "en",
       "state": "vendor_pan",
