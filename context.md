@@ -886,3 +886,13 @@ and the purchase walkthrough checked against the system again.
   - TypeScript and the Vite build are clean;
   - browser check on a throwaway stack: settings save, checklist and verification charts, and hi giving the brief.
 
+### Deployed to staging (12 Dec 2026)
+
+- `ba4fa8a` on dallmill-test.kynetropo.com: database dump before migration 034, migration applied, health check
+  passed. The correction worker's staging history was advanced to `ba4fa8a`. Production is unchanged on `9ba9e08`.
+- `php scripts/agent_eval.php` on staging with the free Gemini key: 39 of 39 sentences pass on Gemini 3.5 Flash-Lite.
+  17 passed in the full run. The other 22 hit the free tier's per-minute limit and were re-run one by one, 12 s apart.
+- A rolled-back live chat on staging: "hi" got a Tanglish summary (other-chat drafts, today's due tasks by Ref,
+  decisions waiting, unverified count) ending "Idhula edhu ippo seiyanum, illaina vera edhavathu venuma?". "Can you
+  cancel voucher 245?" got a plain no and the Vouchers screen.
+
