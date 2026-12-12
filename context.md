@@ -1137,3 +1137,12 @@ The owner asked to deploy everything, and for Codex to deploy everything after i
   fast-forward, a dirty folder (left alone), diverged (nothing forced) and another branch (left alone).
 - A queue terminal that is already open runs the old worker until it is closed and opened again.
 
+### Deployed to staging (12 Dec 2026)
+
+- `f7375dc` on dallmill-test.kynetropo.com: database dump taken (no migrations), health check passed. It holds Codex's
+  stock-item capability, the popups and the worker sync. The correction worker's staging history was advanced to
+  `f7375dc`.
+- A rolled-back check on staging after the merge: the create-stock-item card showed every value, the approved item
+  was saved (30 kg bag, HSN 0713, 5% GST) and opened its page, and nothing was left behind.
+- To pick up the worker sync, close the queue terminal and open `amman-corrections <account>` again.
+
