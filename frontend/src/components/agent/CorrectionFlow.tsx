@@ -32,8 +32,9 @@ type Correction = {
 }
 
 /**
- * Tell the owner once when a correction or capability request finishes, including one that finished while they were
- * away. The first visit on a browser only remembers the current state.
+ * Tell the owner once about each step of a correction or capability request: Codex started, it is on staging, or it was
+ * not deployed (with the reason), including one that finished while they were away. The first visit on a browser only
+ * remembers the current state.
  */
 function announce(list: Correction[], userId: number, open: () => void) {
   const key = `amman.corrections.seen.${userId}`
@@ -45,8 +46,10 @@ function announce(list: Correction[], userId: number, open: () => void) {
     if (!seen || seen[row.id] === row.status) continue
     const name = row.kind === 'capability' && row.title ? row.title : 'Your correction'
     const options = { id: `correction-${row.id}`, duration: 20_000, description: row.summary?.slice(0, 180) ?? undefined, action: { label: 'Open', onClick: open } }
-    if (row.status === 'staged') toast.success(`${name} is ready on staging`, options)
-    else if (row.status === 'failed') toast.error(`${name} needs attention`, options)
+    // Every outcome is announced: started, changed and deployed, or not deployed with the reason. Questions open their own dialog.
+    if (row.status === 'working') toast(`Codex is working on ${name.charAt(0).toLowerCase() + name.slice(1)}`, { ...options, description: 'You will see here when it is on staging or if it could not be done.', duration: 8_000 })
+    else if (row.status === 'staged') toast.success(`${name} is ready on staging`, options)
+    else if (row.status === 'failed') toast.error(`${name} was not deployed`, { ...options, description: row.summary?.slice(0, 220) ?? 'Open Corrections for the reason, or retry it.' })
   }
   try { localStorage.setItem(key, JSON.stringify(next)) } catch { /* Private mode: announce again next time. */ }
 }
