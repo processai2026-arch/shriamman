@@ -170,7 +170,7 @@ try {
             'contextWindowCompression', 'sessionResumption'], 'Session constraints are not all locked');
         verify(isset($setup['contextWindowCompression']['slidingWindow']) && is_object($setup['sessionResumption']), 'The session cannot outlast 15 minutes or resume');
         verify($response === ['token' => $token, 'model' => "models/$model", 'conversation_id' => (int)$cid,
-            'ws_url' => GeminiLive::WS_URL, 'workflow_card' => null, 'approval_words' => App\Ai\Meta::glossary()['approval'],
+            'ws_url' => GeminiLive::WS_URL, 'workflow_card' => null, 'approval_words' => App\Ai\Meta::glossary()['approval'], 'skip_words' => App\Ai\Meta::glossary()['skip'], 'unknown_words' => App\Ai\Meta::glossary()['unknown'],
             'meta_version' => App\Ai\Meta::version(), 'durable' => true], 'Unexpected token response fields');
         verify(!str_contains(json_encode($response), $key), 'API key leaked to the browser');
         verify(DB::value('SELECT channel FROM ai_conversations WHERE id = ?', [$cid]) === 'voice', 'Existing chat was not marked as voice');
@@ -507,6 +507,8 @@ try {
         $selectModel();
         [$session, $started] = startVoice();
         verify($started['approval_words'] === App\Ai\Meta::glossary()['approval'], 'Approval words did not come from the glossary.');
+        verify($started['skip_words'] === App\Ai\Meta::glossary()['skip'] && $started['unknown_words'] === App\Ai\Meta::glossary()['unknown'],
+            'Skip and "don\'t know" words did not come from the glossary.');
         $resumed = LiveVoice::start($session + ['resume_handle' => 'invented-resume-handle']);
         [, , $body] = end($requests);
         verify($resumed['resumed'] === true && $resumed['conversation_id'] === $session['conversation_id']

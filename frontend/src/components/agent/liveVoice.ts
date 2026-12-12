@@ -1,6 +1,7 @@
 import { api, ApiError } from '@/lib/api'
 import { uploadDocument, type Attachment } from '@/components/DocumentUploadDialog'
 import type { Card } from './Cards'
+import { normalWords, spokenCardAnswer } from './spokenAnswer'
 
 const FIFTEEN_MINUTES = 15 * 60 * 1000
 const SIXTY_MINUTES = 60 * 60 * 1000
@@ -26,7 +27,7 @@ type LiveMessage = {
 }
 type Session = {
   token: string; model: string; conversation_id: number; ws_url: string; workflow_card?: Card | null
-  approval_words?: { yes: string[]; no: string[] }; durable?: boolean; resumed?: boolean
+  approval_words?: { yes: string[]; no: string[] }; skip_words?: string[]; unknown_words?: string[]; durable?: boolean; resumed?: boolean
 }
 type VoiceProposal = { id: string; phrase: string; token: string }
 type ToolReply = { result: Record<string, unknown>; card?: Card; voice_confirmation: string | null; sequence: number; workflow: boolean; screen?: string | null }
@@ -64,9 +65,13 @@ export type VoiceState = {
 // Approval words come from the server's glossary (English, Tamil, Tanglish) when the session starts.
 let approvalLists: { yes: string[]; no: string[] } = { yes: ['yes'], no: ['no'] }
 
+// Skip and "don't know" words come from the same glossary.
+let skipList: string[] = ['skip']
+let unknownList: string[] = ['unknown']
+
 /** "yes" or "no" for an approval word, otherwise the normalised words. Only an approval is decided here; the model reads everything else. */
 function approvalWords(text: string) {
-  const words = text.trim().replace(/[.!?,]+$/, '').trim().toLowerCase().replace(/\s+/g, ' ')
+  const words = normalWords(text)
   if (approvalLists.yes.includes(words)) return 'yes'
   if (approvalLists.no.includes(words)) return 'no'
   return words
@@ -170,6 +175,8 @@ export class VoiceSession {
       this.conversationId = session.conversation_id
       this.durable = !!session.durable
       if (session.approval_words) approvalLists = session.approval_words
+      if (session.skip_words) skipList = session.skip_words.map(normalWords)
+      if (session.unknown_words) unknownList = session.unknown_words.map(normalWords)
       if (this.stopping) return
       this.update({ conversationId: this.conversationId, workflowCard: session.workflow_card ?? undefined })
       await context.audioWorklet.addModule(`${import.meta.env.BASE_URL}live-voice-audio.js`)
@@ -533,6 +540,13 @@ export class VoiceSession {
         this.track(this.answerQuestion(`Phone: ${said === 'yes' ? 'Use this number' : 'Enter a different number'}`, card.step_id, true))
         return
       }
+    }
+    // "Skip" or "don't know" to the question on screen is applied like tapping it; the model then hears an [ERP update].
+    const answer = this.purpose === 'talk' && !this.state.answering && !this.confirming
+      ? spokenCardAnswer(line.text, card, { skip: skipList, unknown: unknownList }) : null
+    if (answer) {
+      this.track(this.answerQuestion(answer, card?.step_id, true))
+      return
     }
     this.events.userTurn?.(line.text, this.state, this.conversationId)
   }

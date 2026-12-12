@@ -482,6 +482,23 @@ try {
         refusal(fn() => Agent::runTool(Meta::ACTION_TOOL, $item, conversation()), 403, 'role');
     });
 
+    $scenario('19. Spoken "don\'t know" and "none" are taken as said; a real date is not mistaken for unknown', function () {
+        check(Meta::says('unknown', 'Illa, athu exact-a theriyala. Naan varumbothu solren.') && Meta::says('unknown', 'தெரியல')
+            && Meta::says('none', 'No cash cutting percent.') && !Meta::says('unknown', 'next week Monday'), 'The glossary phrases are not recognised.');
+        $notHeard = function (array $a, string $words): array {
+            [$result] = PurchaseConversation::prepare('draft_purchase_order', $a, conversation(), 'voice', $words);
+            return $result['not_heard'] ?? [];
+        };
+        check($notHeard(['eta' => 'unknown'], 'Illa, athu exact-a theriyala. Naan varumbothu solren.') === [], 'Tanglish "theriyala" was not taken as an unknown date.');
+        check($notHeard(['eta' => 'unknown'], "I don't have the date") === [], '"I don\'t have" was not taken as an unknown date.');
+        check($notHeard(['cd_percent' => 0], 'No cash cutting percent.') === [], '"No cash cutting" was not taken as 0%.');
+        check($notHeard(['eta' => 'unknown'], 'next week Monday') !== [], 'A real date was taken as unknown.');
+        check($notHeard(['cd_percent' => 0], 'cash cutting is three percent') !== [], 'A stated rate was taken as none.');
+        $live = (new ReflectionClassConstant(App\Ai\LiveVoice::class, 'UPDATE_INSTRUCTION'))->getValue();
+        check(str_contains($live, 'never say you are confirming with or waiting for the ERP') && str_contains($live, 'Only a tool call changes the draft'),
+            'Live Talk is not told to stop claiming what the ERP did not do.');
+    });
+
     $scenario('10. The real-sentence eval fits the metadata and scores the first tool call', function () {
         $set = AgentEval::load();
         check(AgentEval::validate($set) === [], 'Eval cases do not fit the metadata: ' . implode(' | ', AgentEval::validate($set)));

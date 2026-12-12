@@ -24,7 +24,11 @@ final class LiveVoice
         . 'For an ERP arrival follow-up, use planned_on=unknown only if the user explicitly says the date is undecided.';
     private const UPDATE_INSTRUCTION = 'Text that starts with [ERP update] comes from the ERP, not from the user: it is never the user’s answer or approval. '
         . 'Tell the user what it says in one or two short sentences, then ask the next question it gives. Every tool reply has erp_state: '
-        . 'only erp_state.last_saved or an [ERP update] can say a record was saved, and only erp_state.question is the question on screen.';
+        . 'only erp_state.last_saved or an [ERP update] can say a record was saved, and only erp_state.question is the question on screen. '
+        . 'Only a tool call changes the draft: to use an answer, including skip, "don\'t know" or none, call the workflow tool in the same turn. '
+        . 'Never say you selected, filled, skipped or confirmed anything, and never say you are confirming with or waiting for the ERP, '
+        . 'unless the tool reply or an [ERP update] shows it. If a tool reply has say or not_heard, tell the user that and ask again. '
+        . 'A confirmation exists only when erp_state.approval is present; otherwise ask erp_state.question.';
     /** A dropped Live call can resume with Google's handle within this time of starting. */
     private const RESUME_SECONDS = 7200;
 
@@ -161,7 +165,7 @@ final class LiveVoice
             Audit::log('live_start', 'ai_conversation', $cid, null, ['model_id' => (int)$m['id'], 'approval_mode' => $mode, 'purpose' => $purpose], 'agent');
             return ['token' => $token, 'model' => 'models/' . $m['model_id'], 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL,
                 'workflow_card' => $correction ? null : PurchaseConversation::currentCard($cid),
-                'approval_words' => Meta::glossary()['approval'], 'meta_version' => Meta::version()] + ($durable ? ['durable' => true] : []);
+                'approval_words' => Meta::glossary()['approval'], 'skip_words' => Meta::glossary()['skip'], 'unknown_words' => Meta::glossary()['unknown'], 'meta_version' => Meta::version()] + ($durable ? ['durable' => true] : []);
         });
     }
 
@@ -224,7 +228,7 @@ final class LiveVoice
             DB::exec('UPDATE ai_live_sessions SET expires_at = ? WHERE id = ?', [date('c', $now + 900), $s['id']]);
             Audit::log('live_resume', 'ai_conversation', $cid, null, null, 'agent');
             return ['token' => $token, 'model' => 'models/' . $m['model_id'], 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL,
-                'workflow_card' => PurchaseConversation::currentCard($cid), 'approval_words' => Meta::glossary()['approval'],
+                'workflow_card' => PurchaseConversation::currentCard($cid), 'approval_words' => Meta::glossary()['approval'], 'skip_words' => Meta::glossary()['skip'], 'unknown_words' => Meta::glossary()['unknown'],
                 'meta_version' => Meta::version(), 'resumed' => true, 'durable' => true];
         });
     }

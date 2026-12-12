@@ -428,11 +428,12 @@ final class PurchaseConversation
             if (!isset($provided[$field])) continue;
             $value = preg_quote((string)$provided[$field], '/');
             if (!preg_match('/(?<![\d.,])' . $value . '\s*(?:' . $unit . ')(?!\w)/iu', $spoken)
+                && !((float)$provided[$field] == 0.0 && Meta::says('none', $words))
                 && !($question === $field && (self::answer($field, $words, false, 'draft_purchase_order')[$field] ?? null) == $provided[$field])) {
                 unset($provided[$field]);
             }
         }
-        if (($provided['eta'] ?? null) === 'unknown' && !preg_match('/\b(?:unknown|not sure|undecided|no date|don.t know)\b|தெரியவில்லை/iu', $words)) {
+        if (($provided['eta'] ?? null) === 'unknown' && !Meta::says('unknown', $words)) {
             unset($provided['eta']);
         }
         return $provided;

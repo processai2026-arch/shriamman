@@ -78,6 +78,17 @@ final class Meta
 
     // ── How the agent speaks (agent.json, chosen in Settings → AI assistant) ─
 
+    /** True when the words contain one of the glossary phrases in $list ("unknown", "none", "skip"), as whole words. */
+    public static function says(string $list, string $words): bool
+    {
+        $text = ' ' . preg_replace('/[^\pL\pN\pM\']+/u', ' ', mb_strtolower($words)) . ' ';
+        foreach (self::glossary()[$list] ?? [] as $phrase) {
+            $p = trim(preg_replace('/[^\pL\pN\pM\']+/u', ' ', mb_strtolower((string)$phrase)));
+            if ($p !== '' && str_contains($text, " $p ")) return true;
+        }
+        return false;
+    }
+
     public static function agent(): array
     {
         return self::all()['agent'];
@@ -578,6 +589,9 @@ final class Meta
             $problems[] = "entities.datasets.$missing: DataSets has code for it but it is not catalogued.";
         }
 
+        foreach (['unknown', 'none'] as $list) {
+            if (!is_array($all['glossary'][$list] ?? null) || !$all['glossary'][$list]) $problems[] = "glossary.$list must list words for \"$list\".";
+        }
         $ag = $all['agent'] ?? [];
         $languages = $ag['reply_languages'] ?? [];
         foreach ($languages as $key => $l) {

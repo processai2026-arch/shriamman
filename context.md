@@ -1264,3 +1264,35 @@ The owner picked from a design page of 6 orbs and 4 edge lights (local only, `_n
   gradient). It glows brighter with the voice. It wraps the floating talk box and the captions box in the panel.
 - Frontend only. tsc and the build are clean, and it was checked in the browser.
 - Not deployed: the owner said merge and push only.
+
+## AR. Live Talk: spoken skip, "don't know" and claims the ERP did not make (12 Dec 2026)
+
+The owner's Live Talk order (chat 63) stalled. Spoken "skip" did nothing, and the agent said it was confirming with the
+ERP and then waited. Root causes from that session's log:
+1. The ERP refused correct answers. The agent sent `eta: "unknown"` for "I don't have" and "athu exact-a theriyala",
+   and `cd_percent: 0` for "No cash cutting percent". `spokenPurchaseTerms` accepted "unknown" only for a fixed English
+   pattern plus one Tamil word, and 0 only when "0 %" or "0 percent" was said. Both answers came back as "I did not
+   catch ...".
+2. The model then narrated success with no tool result: "unknown nu select panren" and "Ungal confirmation update
+   aagiruthu, konjam irunga". No confirm card existed; the draft was still at the ETA question.
+3. Spoken skip depends on the model calling the tool with that field. Tapped skips ("Advance terms: skip") always
+   worked.
+
+Fixes:
+- `glossary.json` gets `unknown` and `none` (English, Tamil, Tanglish: theriyala, therila, தெரியல, kedayathu, இல்லை …),
+  checked by the metadata check. `Meta::says()` matches whole phrases. "unknown" and a 0% cash cutting are now taken
+  when said in the user's own words; "next week Monday" or "three percent" still are not.
+- Live Talk (`spokenAnswer.ts`, `liveVoice.ts`): a whole reply that is a skip word on a skippable question card, or a
+  "don't know" phrase on a card offering unknown or undecided, is sent like tapping the card (`answerQuestion`, as for
+  approval words and the phone yes/no). The model then hears an [ERP update]. Longer sentences, required questions
+  and approval cards still go to the model. The session carries `skip_words` and `unknown_words` from the glossary.
+- The Live [ERP update] rule now says that only a tool call changes the draft. The model must never say it selected,
+  skipped or confirmed anything, or that it is confirming with or waiting for the ERP, unless a tool reply or update
+  shows it. A confirmation exists only with `erp_state.approval`.
+- Checks: 142 database scenarios pass (new: spoken unknown and none accepted, a real date and a stated rate not
+  mistaken, the stricter Live rule, the session word lists). A direct test of `spokenCardAnswer` with the glossary
+  passed 11 of 11.
+- Fourth real-papers run (Ref 3787): the final bill was read and filled (MI/1502/2026-27, ₹27,22,530), waivers and
+  `confirm all deal terms` worked, and posting waited only on one open "other" exception to decide in Needs you.
+  The test order Ref 3787 and the two test chats were then deleted at the owner's word.
+
