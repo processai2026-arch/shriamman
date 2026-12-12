@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { refreshAfterAgentSave } from '@/lib/useApi'
 import {
-  Sparkles, Plus, Maximize2, Minimize2, X, Mic, ArrowUp, ChevronRight, ChevronDown, ThumbsUp, ThumbsDown, Copy, Volume2,
+  Plus, Maximize2, Minimize2, X, Mic, ArrowUp, ChevronRight, ChevronDown, ThumbsUp, ThumbsDown, Copy, Volume2,
   FileText, CalendarClock, ShieldCheck, ShieldOff, Wrench, Database, Shuffle, Archive, Check, Layers, Square, Menu, Search,
   SquarePen, FolderOpen, Zap, MoreHorizontal, Bot, Wallet, ShoppingCart, Truck, BookOpen, Factory, Boxes, Landmark, BellRing, Users, Calculator,
   PanelRightOpen, AudioLines, ScreenShare,
@@ -21,6 +21,7 @@ import { AgentCard, WorkflowCard, type Card, type CardActions } from './Cards'
 import { VoiceSession, type VoiceState } from './liveVoice'
 import { correctionText, useCorrectionFlow } from './CorrectionFlow'
 import { MOOD_TEXT, VoiceOrb, VoiceRim, orbMood } from './VoiceOrb'
+import { AgentMark } from './AgentMark'
 
 type Step = { kind: string; label: string }
 type Msg = { id?: number; at?: string; role: 'user' | 'assistant'; content: string; cards?: Card[]; steps?: Step[]; feedback?: number | null; files?: string[]; model?: string; charge?: number }
@@ -545,7 +546,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
         {/* header */}
         <div className="flex h-14 shrink-0 items-center gap-1.5 border-b px-2.5">
           <button className={cn('rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground', full && 'md:hidden')} title="Menu" aria-label="Open agent menu" onClick={() => setMenu(true)}><Menu className="h-4 w-4" /></button>
-          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-gradient-to-br from-sky to-sky-dark text-white"><Sparkles className="h-4 w-4" /></span>
+          <AgentMark size={32} />
           <div className="min-w-0 flex-1 leading-tight">
             <div className="truncate text-sm font-semibold">{view === 'chat' ? (current?.title ?? 'Kynetropo Agent') : VIEW_TITLE[view]}</div>
             <div className="truncate text-[11px] text-muted-foreground">{view === 'chat' && current ? 'Kynetropo Agent' : 'Personal Secretary'}</div>
@@ -731,7 +732,7 @@ function AgentNav({ view, convs, cid, approvals, wallet, ctx, compacting, onView
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-14 shrink-0 items-center gap-2 border-b px-3">
-        <span className="grid h-8 w-8 place-items-center rounded-lg bg-gradient-to-br from-sky to-sky-dark text-white"><Sparkles className="h-4 w-4" /></span>
+        <AgentMark size={32} />
         <span className="text-sm font-semibold">Kynetropo Agent</span>
       </div>
       <nav aria-label="Agent" className="space-y-0.5 p-2">

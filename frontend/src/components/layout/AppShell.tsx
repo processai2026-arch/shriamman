@@ -8,6 +8,7 @@ import { WorkspaceTabs } from './WorkspaceTabs'
 import { ShortcutsDialog } from './ShortcutsDialog'
 import { useInstallApp } from '@/lib/installApp'
 import { VoiceOrb } from '@/components/agent/VoiceOrb'
+import { MillLogo } from './MillLogo'
 import { ChangePassword } from './ChangePassword'
 import { useAuth } from '@/contexts/Auth'
 import { api } from '@/lib/api'
@@ -68,11 +69,8 @@ function AppSidebar({ needs }: { needs: number | null }) {
     <Sidebar collapsible="icon" className="border-r-sidebar-border group-data-[collapsible=icon]:overflow-hidden">
       <button type="button" onClick={toggleSidebar} aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
         className="flex h-14 w-full shrink-0 items-center gap-2.5 px-3 text-left transition-colors hover:bg-sidebar-accent group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-1">
-        <span aria-hidden className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-primary text-[13px] font-bold tracking-tight text-primary-foreground">SA</span>
-        <span className="flex min-w-0 flex-col leading-tight group-data-[collapsible=icon]:hidden">
-          <span className="truncate text-base font-bold tracking-tight text-sidebar-foreground">Shri Amman Dhall Mill</span>
-          <span className="mt-0.5 truncate text-xs font-medium text-primary">Theni · FY 2026-27</span>
-        </span>
+        <MillLogo size={36} />
+        <span className="min-w-0 truncate text-base font-bold leading-tight tracking-tight text-sidebar-foreground group-data-[collapsible=icon]:hidden">Shri Amman Dhall Mill</span>
       </button>
 
       <SidebarContent className="eco-noscrollbar group-data-[collapsible=icon]:!overflow-y-auto">

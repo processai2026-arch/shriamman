@@ -1053,3 +1053,19 @@ The owner picked from a design page of 6 orbs and 4 edge lights (local only, `_n
   gradient). It glows brighter with the voice. It wraps the floating talk box and the captions box in the panel.
 - Frontend only. tsc and the build are clean, and it was checked in the browser.
 - Not deployed: the owner said merge and push only.
+
+## AJ. Shining Ask bar, agent badge and the Three grains logo (12 Dec 2026)
+
+- **Ask bar:** the floating "Ask Kynetropo Agent…" box now has a soft rainbow light running round it all the time
+  (`VoiceRim` with `vo-rim-soft`: slower and dimmer than the talk box).
+- **Agent badge:** new `AgentMark` replaces the plain blue star in the Ask bar, the agent panel's title bar and the
+  agent menu. It is a glossy dark badge with Nebula colours turning behind a glowing white star, and a sheen sweeps
+  across it every few seconds. The top bar's agent button and the "Ask AI" page buttons keep the plain star.
+- **Sidebar:** the "Theni · FY 2026-27" line is gone; only the mill's name shows.
+- **Logo:** the owner picked logo 3, **Three grains**, from 8 options (local page `_notes/logo-options.html`). It shows
+  three split pulses (two gold, one green) in a blue-framed white square.
+  - New `MillLogo` (inline SVG) replaces the "SA" square in the sidebar, on the login card and in the login
+    showcase.
+  - The browser tab icon stays Kynetropo.
+- Frontend only. tsc and the build are clean. The sidebar logo, Ask bar light and badge were checked in the browser.
+- Not deployed: the owner said merge and push only.
