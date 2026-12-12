@@ -1031,3 +1031,8 @@ doing.
   - 136 scenarios pass on a fresh database, with this PC's AI keys blanked;
   - metadata check OK;
   - in the browser, the chat question about Ref 3760 moved the page to the deal while the agent answered.
+
+### Deployed to staging (12 Dec 2026, 13:07 IST)
+
+- `c1b4a8c` went to dallmill-test.kynetropo.com after a fetch showed no newer pushes. The server dumped `amman_test`
+  first. There were no new migrations, and the health check passed with the full SHA. Production is unchanged.
