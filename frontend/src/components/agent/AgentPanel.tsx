@@ -20,7 +20,7 @@ import { ActivityLoader, activityPlan, type Activity } from './ActivityLoader'
 import { AgentCard, WorkflowCard, type Card, type CardActions } from './Cards'
 import { VoiceSession, type VoiceState } from './liveVoice'
 import { correctionText, useCorrectionFlow } from './CorrectionFlow'
-import { MOOD_TEXT, VoiceOrb, VoiceRim, orbMood } from './VoiceOrb'
+import { MOOD_TEXT, VoiceOrb, VoiceRim, orbMood, setLiveLevels } from './VoiceOrb'
 import { AgentMark } from './AgentMark'
 
 type Step = { kind: string; label: string }
@@ -235,6 +235,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   useEffect(() => () => voiceRef.current?.stop(), [])
   const talking = !!voice
   useEffect(() => { onTalking?.(talking); if (talking) setShowEarlier(false) }, [talking]) // eslint-disable-line react-hooks/exhaustive-deps
+  // Share the voice levels with the header's Talk orb, which lives outside this panel.
+  useEffect(() => { setLiveLevels(voice?.level ?? 0, voice?.speaking ?? 0) }, [voice?.level, voice?.speaking])
   useEffect(() => { captionsRef.current?.scrollTo({ top: captionsRef.current.scrollHeight }) }, [voice?.user, voice?.assistant])
 
   const openConv = async (id: number) => {

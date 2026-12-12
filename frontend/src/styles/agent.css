@@ -84,7 +84,7 @@
 .grid > * { min-width: 0; }
 
 /* ── Live Talk orb "Nebula" (VoiceOrb.tsx). --mic and --voice are 0..1, eased every frame; --s is the orb's size. ── */
-.vo-orb { --mic: 0; --voice: 0; --s: 180px; --lv: max(var(--mic), var(--voice));
+.vo-orb { --mic: 0; --voice: 0; --s: 180px; --lv: max(var(--mic), var(--voice)); --sat: 1;
   position: relative; display: grid; place-items: center; flex-shrink: 0; border-radius: 9999px; isolation: isolate; }
 .vo-orb > span, .vo-ball > span { position: absolute; border-radius: 9999px; pointer-events: none; }
 .vo-clickable { cursor: pointer; transition: transform .2s ease; }
@@ -92,11 +92,19 @@
 .vo-clickable:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 3px; }
 .vo-halo { inset: 2%; z-index: -1; filter: blur(calc(var(--s) * .09));
   background: conic-gradient(from 0deg, #22d3ee, #a855f7, #ec4899, #6366f1, #22d3ee);
-  opacity: calc(.35 + var(--lv) * .6); scale: calc(.92 + var(--mic) * .25 + var(--voice) * .4); animation: vo-spin 9s linear infinite; }
+  opacity: calc(.5 + var(--mic) * .4 + var(--voice) * .5); scale: calc(.95 + var(--mic) * .3 + var(--voice) * .6); animation: vo-spin 9s linear infinite; }
 .vo-ball { inset: 9%; overflow: hidden; background: radial-gradient(circle at 50% 45%, #141a3a 0%, #070814 75%);
   box-shadow: inset 0 0 0 1px rgba(255,255,255,.22), inset 0 calc(var(--s) * -.08) calc(var(--s) * .17) rgba(130,90,255,.45),
-    inset 0 calc(var(--s) * .06) calc(var(--s) * .11) rgba(255,255,255,.08);
-  scale: calc(1 + var(--mic) * .07 + var(--voice) * .11); transition: filter .6s ease; }
+    inset 0 calc(var(--s) * .06) calc(var(--s) * .11) rgba(255,255,255,.08),
+    0 0 calc(var(--s) * (.1 + var(--mic) * .2 + var(--voice) * .4)) rgba(168,85,247, calc(.3 + var(--mic) * .3 + var(--voice) * .6));
+  scale: calc(1 + var(--mic) * .07 + var(--voice) * .11);
+  filter: saturate(var(--sat)) brightness(calc(1 + var(--mic) * .25 + var(--voice) * .6)); transition: filter .6s ease; }
+/* A light that glints across the ball every few seconds, and keeps sweeping while the agent talks. */
+.vo-glint { inset: 0; border-radius: 9999px; mix-blend-mode: screen;
+  background: linear-gradient(115deg, transparent 30%, rgba(255,255,255,.75) 48%, rgba(186,230,253,.4) 54%, transparent 68%);
+  transform: translateX(-130%); animation: vo-glint 4.5s ease-in-out infinite; }
+.vo-speaking .vo-glint { animation-duration: 1.6s; }
+@keyframes vo-glint { 0%, 60% { transform: translateX(-130%); } 90%, 100% { transform: translateX(130%); } }
 .vo-blob { inset: -10%; filter: blur(calc(var(--s) * .055)); mix-blend-mode: screen; scale: calc(1 + var(--lv) * .35); }
 .vo-blob-a { background: radial-gradient(circle at 30% 40%, #22d3ee 0, transparent 38%); animation: vo-spin 5s linear infinite; }
 .vo-blob-b { background: radial-gradient(circle at 70% 58%, #e879f9 0, transparent 40%); animation: vo-spin 7s linear infinite reverse; }
@@ -109,7 +117,7 @@
 .vo-speaking .vo-blob-a { animation-duration: 3s; }
 .vo-speaking .vo-blob-b { animation-duration: 4.2s; }
 .vo-speaking .vo-blob-c { animation-duration: 6s; }
-.vo-connecting .vo-ball, .vo-saving .vo-ball { filter: saturate(.35); }
+.vo-connecting, .vo-saving { --sat: .35; }
 .vo-connecting .vo-ball, .vo-saving .vo-ball, .vo-idle .vo-ball { animation: vo-breathe 2.4s ease-in-out infinite; }
 .vo-connecting .vo-halo, .vo-saving .vo-halo { opacity: .25; }
 @keyframes vo-spin { to { rotate: 360deg; } }
@@ -124,7 +132,7 @@
 .vo-rim::after { content: ''; position: absolute; inset: 0; border-radius: inherit; background: var(--vo-grad); z-index: -1; pointer-events: none;
   filter: blur(calc(10px + var(--lv) * 10px)); opacity: calc(.35 + var(--lv) * .6); }
 @media (prefers-reduced-motion: reduce) {
-  .vo-halo, .vo-blob, .vo-ball, .vo-rim { animation: none !important; }
+  .vo-halo, .vo-blob, .vo-ball, .vo-rim, .vo-glint { animation: none !important; }
 }
 
 /* Soft rainbow light round the Ask bar even when nobody is talking: slower and dimmer than the talk box. */

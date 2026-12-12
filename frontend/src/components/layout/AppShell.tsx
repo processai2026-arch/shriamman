@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
-import { Sparkles, LogOut, Bell, KeyRound, ChevronDown, Maximize2, Minimize2, Settings, MonitorDown, Headset } from 'lucide-react'
+import { Sparkles, LogOut, Bell, KeyRound, ChevronDown, Maximize2, Minimize2, Settings, MonitorDown, Headset, Keyboard } from 'lucide-react'
 import { TOP, MODULES, KEYS, allowedItem, bestMatch, type Item } from './nav'
 import { GlobalSearch } from './GlobalSearch'
 import { WorkspaceTabs } from './WorkspaceTabs'
@@ -201,7 +201,7 @@ function TopNavbar({ notes, aiOpen, onToggleAi, talking, onTalk }: {
           <div className="sm:hidden"><GlobalSearch compact /></div>
           {agent && tip(talking ? 'Live voice is on' : 'Talk to Kynetropo Agent (Alt V)',
             <span className="grid h-9 w-9 place-items-center">
-              <VoiceOrb size={30} mood={talking ? 'listening' : 'idle'} onClick={onTalk} label={talking ? 'Live voice is on' : 'Talk to Kynetropo Agent'} />
+              <VoiceOrb size={30} mood={talking ? 'listening' : 'idle'} follow={talking} onClick={onTalk} label={talking ? 'Live voice is on' : 'Talk to Kynetropo Agent'} />
             </span>)}
           {agent && tip(aiOpen ? 'Close Kynetropo Agent (Alt J)' : 'Kynetropo Agent (Alt J)',
             <button type="button" onClick={onToggleAi} aria-label="Kynetropo Agent" aria-pressed={aiOpen} className={cn(iconBtn, aiOpen && 'bg-primary/10 text-primary')}>
@@ -238,10 +238,10 @@ function TopNavbar({ notes, aiOpen, onToggleAi, talking, onTalk }: {
               </ul>
             </PopoverContent>
           </Popover>
-          <button type="button" title="Keyboard shortcuts (F1)" onClick={() => setKeysOpen(true)}
-            className="hidden shrink-0 rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-muted sm:block">
-            <kbd className="font-semibold">F1</kbd> <span className="hidden md:inline">Shortcuts</span>
-          </button>
+          {tip('Keyboard shortcuts (F1)',
+            <button type="button" onClick={() => setKeysOpen(true)} aria-label="Keyboard shortcuts" className={cn(iconBtn, 'hidden sm:grid')}>
+              <Keyboard className="h-5 w-5" />
+            </button>)}
           {seesMoney && tip('Settings',
             <Link to="/settings" aria-label="Settings" className={cn(iconBtn, 'hidden sm:grid', pathname.startsWith('/settings') && 'bg-primary/10 text-primary')}>
               <Settings className="h-5 w-5" />

@@ -1069,3 +1069,18 @@ The owner picked from a design page of 6 orbs and 4 edge lights (local only, `_n
   - The browser tab icon stays Kynetropo.
 - Frontend only. tsc and the build are clean. The sidebar logo, Ask bar light and badge were checked in the browser.
 - Not deployed: the owner said merge and push only.
+
+## AK. Orb shine, header orb follows the voice, F1 as an icon (12 Dec 2026)
+
+- **Cross-check:** voice levels reached the orbs in the panel and the floating talk box, but the header's Talk orb got
+  none, so it could not glow with speech. Now the panel shares the levels (`setLiveLevels` in `VoiceOrb.tsx`). The
+  header orb reads them each frame (`follow`, on while a talk runs) and switches to the speaking look by itself.
+  Checked in the browser: with the agent talking, the header orb's `--voice` reached 0.9 and it took the speaking class;
+  then it faded back.
+- **Shine:**
+  - Every orb has a light that glints across it every few seconds. While the agent talks it sweeps fast.
+  - The outer glow and the brightness rise with your voice and rise much more with the agent's voice ("super shine").
+  - Connecting and saving still dim the colours.
+- **Top bar:** the "F1 Shortcuts" text is now a keyboard icon. Its tooltip says "Keyboard shortcuts (F1)", and F1 still
+  opens the list.
+- Frontend only. tsc and the build are clean.
