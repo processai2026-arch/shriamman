@@ -1087,6 +1087,90 @@
         }
       }
     },
+    "create_stock_item": {
+      "screen": "/inventory/items",
+      "label": "Create stock item",
+      "title": "Create this stock item?",
+      "approval_phrase": "confirm stock item",
+      "roles": [
+        "manager"
+      ],
+      "route": "POST /masters/items",
+      "description": "Add a new stock item directly in Items. This creates an item only, without editing existing items or posting opening stock. Call even if details are missing. Ask for the Tally item name, kind and commodity in order, then offer optional grade, brand, bag size, HSN and GST. Resend all supplied values for review. Omitted bag size means loose and omitted GST means 0%.",
+      "body": {
+        "name": "{item_name}",
+        "kind": "{kind}",
+        "commodity": "{commodity}",
+        "grade": "{grade}",
+        "brand": "{brand}",
+        "pack_kg": "{pack_kg}",
+        "hsn": "{hsn}",
+        "gst_rate": "{gst_rate}"
+      },
+      "done": "Stock item created.",
+      "open": "/inventory/items/{id}",
+      "fields": {
+        "item_name": {
+          "type": "string",
+          "label": "Item name (as in Tally)",
+          "required": true,
+          "pattern": "^.{1,120}$",
+          "format": "An item name of up to 120 characters.",
+          "description": "Exact name for the new item as in Tally, including any pack size or brand in the name."
+        },
+        "kind": {
+          "type": "string",
+          "label": "Kind",
+          "required": true,
+          "pattern": "^(raw|finished|byproduct|packing|trading)$",
+          "format": "Raw, finished dal, by-product, packing or trading.",
+          "description": "Use raw for raw material, finished for finished dal, byproduct for a by-product, packing for packing material or trading for traded goods."
+        },
+        "commodity": {
+          "type": "string",
+          "label": "Commodity",
+          "required": true,
+          "pattern": "^.{1,40}$",
+          "format": "A commodity of up to 40 characters.",
+          "description": "Commodity, for example Urad, Toor or Moong."
+        },
+        "grade": {
+          "type": "string",
+          "label": "Grade",
+          "pattern": "^.{1,40}$",
+          "format": "A grade of up to 40 characters.",
+          "description": "Optional grade, for example FAQ, SQ or Nadu."
+        },
+        "brand": {
+          "type": "string",
+          "label": "Brand",
+          "pattern": "^.{1,40}$",
+          "format": "A brand of up to 40 characters.",
+          "description": "Optional brand printed on the bag."
+        },
+        "pack_kg": {
+          "type": "number",
+          "label": "Bag size (kg)",
+          "min": 0,
+          "max": 99999.999,
+          "description": "Optional weight in kg per bag. Omit for loose stock."
+        },
+        "hsn": {
+          "type": "string",
+          "label": "HSN",
+          "pattern": "^.{1,10}$",
+          "format": "An HSN code of up to 10 characters.",
+          "description": "Optional HSN code. Keep leading zeros, for example 0713."
+        },
+        "gst_rate": {
+          "type": "string",
+          "label": "GST %",
+          "pattern": "^(0|5|12|18)$",
+          "format": "0%, 5%, 12% or 18%.",
+          "description": "Optional GST percentage. Send 0, 5, 12 or 18 without the percent sign."
+        }
+      }
+    },
     "record_customer_receipt": {
       "screen": "/sales/receipts",
       "label": "Customer receipt",
@@ -1676,7 +1760,7 @@
           "type": "string",
           "label": "Capability",
           "required": true,
-          "description": "Short name of what the agent should be able to do, in English, e.g. Create stock items."
+          "description": "Short English name for the missing capability."
         },
         "asked": {
           "type": "string",
