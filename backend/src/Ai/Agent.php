@@ -211,7 +211,9 @@ TXT;
             // A tapped answer that opens a draft still missing values (a payment amount, say): say what is needed.
             if (!$card && !empty($result['missing']) && is_array($result['missing'])) {
                 $ref = isset($result['deal']['ref_no']) ? " for Ref {$result['deal']['ref_no']}" : '';
-                return ["To continue$ref, tell me: " . implode(', ', $result['missing']) . '.', null];
+                $made = isset($result['balance']['lines']) ? implode(', ', array_map(fn($l) => "{$l[0]} {$l[1]}", $result['balance']['lines'])) . '. '
+                    . ($result['balance']['open'] ? 'Not settled yet: ' . implode('; ', array_map(fn($l) => "{$l[0]} {$l[1]}", $result['balance']['open'])) . '. ' : '') : '';
+                return [$made . "To continue$ref, tell me: " . implode(', ', $result['missing']) . '.', null];
             }
             if (!$card && isset($result['text']) && is_string($result['text'])) return [$result['text'], null];
             return ['', $card];

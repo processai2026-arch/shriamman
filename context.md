@@ -1189,3 +1189,25 @@ The owner asked that, after all lorry documents qualify, the agent ask whether t
   The transporter's bank page (Aadhaar and account number) and a duplicate were left out. Nothing from these documents
   is in the repository.
 
+## AO. Clean sweep on staging, and the balance breakdown at payment (12 Dec 2026)
+
+- At the owner's word ("delete all records in purchase module, let's start clean sweep") the staging transactions were
+  cleared, after a fresh dump (`backups/pre-clean-sweep-20261212T113416.dump`). Removed:
+  - all 52 vouchers, with their entries, stock movements and sales lines;
+  - 3 milling batches, 12 purchase orders and 9 lorries, with their checks and evidence;
+  - 19 claims, TDS entries, freight bookings and delivery plans;
+  - the bank statement, 12 documents and 31 notifications;
+  - the transporter registry (Sakthi Transport, its 194C declaration and 8 vehicles), so uploads are checked fresh.
+
+  Kept: ledgers, items, users, settings, AI keys, the wallet and chats. Vouchers were deleted newest first, because
+  undoing history in reverse never takes stock below zero (`stock_never_negative` refused the other orders). The
+  delivery-plan guard trigger was switched off inside the transaction only.
+- Test order recreated through the agent: Ref 3787 (the Ref counter continues), with the same Mach Impex terms as 3786.
+- Payment: `Settlement::breakdown()` lists bills booked less TDS, freight recovered, claim Debit Notes, cash cutting and
+  payments, the balance to pay, and what is not settled yet (freight to recover, open claims, expected cash cutting).
+  It is shown in the payment question after the documents, in the reply that asks for the payment details, in the
+  `missing` result the model reads, and on the payment card. TDS is booked when the bill posts; freight follows the
+  order's delivery terms; claims are recovered by Debit Notes; cash cutting is asked on an immediate payment. None of
+  them is entered by hand at payment.
+- 140 database scenarios pass (the payment scenario now also checks the breakdown).
+

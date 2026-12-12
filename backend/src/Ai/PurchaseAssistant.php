@@ -145,7 +145,10 @@ TXT;
             'Bank or cash ledger' => $accountId, 'Advance or final payment' => $kind] as $label => $value) {
             if ($value === null) $missing[] = $label;
         }
-        if ($missing) return [['missing' => $missing, 'deal' => $deal, 'payment_ledgers' => $accountId ? [] : PurchasePayment::accounts()], null, false];
+        // Bills less TDS, freight, claims, cash cutting and payments: the agent tells the owner this before asking the amount.
+        $balance = Settlement::breakdown((int)$deal['id']);
+        if ($missing) return [['missing' => $missing, 'deal' => $deal, 'balance' => $balance,
+            'payment_ledgers' => $accountId ? [] : PurchasePayment::accounts()], null, false];
         $account = PurchasePayment::account($accountId);
         if ($kind === 'final' && !$deal['settlement_approved']) return [['missing' => ['Owner approval of the settlement'], 'deal' => $deal], null, false];
         $review = Settlement::paymentReview((int)$deal['id'], $a + ['date' => $date]);
@@ -164,7 +167,7 @@ TXT;
             'cash_discount_basis' => $cut['basis'], 'expected_cash_cutting' => $cut['amount']];
         $lines = [['Supplier', $deal['party']], ['Purchase Ref', (string)$deal['ref_no']], ['Paid from', $account['name']],
             ['Date', $date], ['Reference', $reference], ['Payment', Fmt::inr($amount, 2) . ' · ' . ucfirst($kind)],
-            ['Current booked balance', Fmt::inr((float)$deal['balance'], 2)]];
+            ...$balance['lines'], ...array_map(fn($l) => ['Not settled yet · ' . $l[0], $l[1]], $balance['open'])];
         if ($cut['amount'] > 0) {
             $lines[] = ['Amount cleared', Fmt::inr($applied, 2)];
             $lines[] = ['Cash cutting', Fmt::inr($cut['amount'], 2) . ' at ' . $cut['percent'] . '%'];

@@ -247,6 +247,30 @@ final class Settlement
         return max(0.0, round(max($value, $values['billed']) - $values['paid'] - $values['cash_discount'] - $values['tds'], 2));
     }
 
+    /**
+     * How the balance to pay is made up (bills less TDS, freight recovered, claim Debit Notes, cash cutting and payments)
+     * and what is still open (freight to recover, open claims, expected cash cutting). Shown before a supplier payment.
+     */
+    public static function breakdown(int $poId): array
+    {
+        $v = self::bookValues(Purchase::get($poId));
+        $lines = [['Bills booked', Fmt::inr((float)$v['billed'], 2)]];
+        foreach (['tds' => 'Less TDS', 'freight_recovered' => 'Less freight recovered', 'debit_notes' => 'Less claims recovered (Debit Notes)',
+            'cash_discount' => 'Less cash cutting', 'paid' => 'Less paid so far'] as $key => $label) {
+            if ((float)$v[$key] > 0) $lines[] = [$label, '- ' . Fmt::inr((float)$v[$key], 2)];
+        }
+        $lines[] = ['Balance to pay', Fmt::inr((float)$v['balance_payable'], 2)];
+        $open = [];
+        if ((float)$v['freight_pending'] > 0) $open[] = ['Freight still to recover', Fmt::inr((float)$v['freight_pending'], 2)];
+        $claims = DB::one("SELECT count(*) AS n, COALESCE(SUM(e.amount), 0) AS total FROM exceptions e LEFT JOIN loads l ON l.id = e.load_id
+            WHERE COALESCE(e.po_id, l.po_id) = ? AND e.status IN ('open', 'deferred')", [$poId]);
+        if ((int)$claims['n'] > 0) $open[] = ['Claims still open', $claims['n'] . ' · ' . Fmt::inr((float)$claims['total'], 2)];
+        if ((float)$v['cash_discount_expected'] > 0 && !in_array($v['cash_discount_status'], ['booked', 'waived'], true)) {
+            $open[] = ['Cash cutting expected', Fmt::inr((float)$v['cash_discount_expected'], 2)];
+        }
+        return ['lines' => $lines, 'open' => $open, 'balance' => (float)$v['balance_payable']];
+    }
+
     public static function bookValues(array $po, ?array $sources = null): array
     {
         $sources ??= self::sources($po);

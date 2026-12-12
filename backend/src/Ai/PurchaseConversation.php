@@ -140,11 +140,14 @@ final class PurchaseConversation
         if ($load && !$posted && Auth::seesMoney() && !\App\Domain\LoadEvidence::qualityRecorded($load)) {
             $next = ['quality', 'Quality', Meta::ask('draft_arrival_quality', 'outcome'), ['No dispute'], 'Arrival quality'];
         } elseif ($load && $posted && !in_array($id, $state['payments_offered'] ?? [], true) && Auth::seesMoney()
-            && ($balance = (float)(\App\Domain\PurchaseChecklist::read('', (int)$load['po_id'])['deals'][0]['balance_payable'] ?? 0)) > 0) {
-            // Every document is verified and the purchase is booked: offer to record the supplier payment.
+            && ($breakdown = \App\Domain\Settlement::breakdown((int)$load['po_id']))['balance'] > 0) {
+            // Every document is verified and the purchase is booked: offer to record the supplier payment, showing how the
+            // balance is made up (TDS, freight, claims, cash cutting) and what is still open.
             $pay = Meta::agent()['payment_follow_up'];
+            $made = implode(', ', array_map(fn($l) => "{$l[0]} {$l[1]}", array_slice($breakdown['lines'], 0, -1)));
             $text = strtr($pay['question'], ['{vehicle}' => $load['vehicle_no'], '{party}' => $load['party'], '{ref}' => $load['ref_no']])
-                . strtr($pay['balance'], ['{amount}' => \App\Core\Fmt::inr($balance, 2)]);
+                . rtrim(strtr($pay['balance'], ['{amount}' => \App\Core\Fmt::inr($breakdown['balance'], 2)]), '.') . " ($made)."
+                . ($breakdown['open'] ? ' Not settled yet: ' . implode('; ', array_map(fn($l) => "{$l[0]} {$l[1]}", $breakdown['open'])) . '.' : '');
             $next = ['payment', 'Payment', $text, $pay['choices'], 'Supplier payment'];
         } elseif ($load && !$posted && !\App\Domain\PurchaseChecklist::plan($id)) {
             $next = isset($follow['disposition'])

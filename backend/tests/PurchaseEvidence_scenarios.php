@@ -171,6 +171,11 @@ try {
         $reply = json_encode(Agent::message($cid, 'Payment: Record payment'), JSON_UNESCAPED_UNICODE);
         verify(str_contains($reply, "Ref {$load['ref_no']}") && stripos($reply, 'amount') !== false && App\Ai\PurchaseConversation::followUp($cid) === null,
             'Tapping "Record payment" did not ask for the payment details: ' . mb_substr($reply, 0, 400));
+        // The owner sees how the balance is made up (bills less TDS, freight, claims, cash cutting, payments) before paying.
+        $breakdown = App\Domain\Settlement::breakdown((int)$load['po_id']);
+        verify($breakdown['lines'][0][0] === 'Bills booked' && end($breakdown['lines'])[0] === 'Balance to pay'
+            && str_contains($reply, 'Bills booked') && str_contains($reply, 'Balance to pay') && str_contains($card['text'], 'Bills booked'),
+            'The payment step does not show how the balance is made up: ' . mb_substr($reply, 0, 400));
     });
 
     scenario('Freight follows the physical lorry’s confirmed terms in both directions', function () use ($make, $add, $quality, $party) {
