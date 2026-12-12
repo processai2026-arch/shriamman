@@ -1072,3 +1072,18 @@ queue.
   the "Noted for the developers" reply, and nothing was left in the queue.
 - To work the queue, open `amman-corrections <account>` in a terminal on this computer.
 
+## AJ. Close the pinned step in chat (12 Dec 2026)
+
+The owner asked to be able to close a card that stays in the chat after they move on.
+- The pinned "Current ERP step" above the message box has a close button (×). It calls
+  `POST /agent/conversations/{id}/set-aside` (own chats only). `PurchaseConversation::setAside` keeps an open draft's
+  values but makes it no longer current. Asking to continue resumes it, because the tool reuses the saved fields. A
+  `draft_erp_action` card is dropped, and a lorry follow-up leaves the chat; the purchase checklist keeps reminding
+  about it. The response returns any next pinned card.
+- The ERP state carries `set_aside` with "do not bring it up; resume only if asked". The "hi" briefing lists it as
+  "set aside, ask to continue it", including drafts set aside in other chats.
+- The "saved … Open record" note above the message box can be closed too. Live Talk keeps its own pinned card.
+- Checks: 138 database scenarios pass (new: close, state and briefing, close twice, resume with values, lorry follow-up,
+  another user's chat refused). TypeScript is clean. A browser check on a throwaway stack: supplier draft pinned, ×
+  closes it with the toast, and "hi" lists it as set aside.
+

@@ -67,6 +67,38 @@ final class PurchaseConversation
         self::save($cid, $state);
     }
 
+    /**
+     * The user closed the pinned step to move on. An open draft keeps what was entered (calling its tool again resumes
+     * it) but stops being the current step; a lorry follow-up goes back to the purchase checklist, which keeps
+     * reminding. Returns the name of what was closed, or null when nothing was open.
+     */
+    public static function setAside(int $cid): ?string
+    {
+        return DB::tx(function () use ($cid) {
+            self::lock($cid);
+            $state = self::state($cid);
+            $tool = $state['active'] ?? null;
+            if ($tool !== null && isset($state[$tool])) {
+                $name = $tool === Meta::ACTION_TOOL ? ($state[$tool]['card']['workflow'] ?? $state[$tool]['card']['title'] ?? 'ERP entry')
+                    : (Meta::workflow($tool)['label'] ?? $tool);
+                if ($tool === Meta::ACTION_TOOL) {
+                    unset($state[$tool]);
+                } else {
+                    unset($state[$tool]['token'], $state[$tool]['card']);
+                    $state['set_aside'] = $tool;
+                }
+                unset($state['active']);
+            } elseif (isset($state['arrival_question'])) {
+                unset($state['arrival_question']);
+                $name = 'Lorry follow-up';
+            } else {
+                return null;
+            }
+            self::save($cid, $state);
+            return $name;
+        });
+    }
+
     public static function currentCard(int $cid): ?array
     {
         $state = self::state($cid);

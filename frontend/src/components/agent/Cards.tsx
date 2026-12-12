@@ -270,14 +270,19 @@ function ConfirmCard({ c, act }: { c: Card; act: CardActions }) {
   )
 }
 
-export function WorkflowCard({ card, act }: { card: Card; act: CardActions }) {
+/** The open draft pinned above the message box. onClose sets it aside so the chat can move on; asking resumes it. */
+export function WorkflowCard({ card, act, onClose }: { card: Card; act: CardActions; onClose?: () => void }) {
   const question = card.type === 'purchase_question'
   return (
     <section aria-label="Current ERP step" className="max-h-[42vh] overflow-y-auto rounded-xl border bg-background p-2">
       <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1 px-1 text-xs">
         <span className="font-semibold">{card.workflow ?? 'Current ERP step'}</span>
-        <span className="text-muted-foreground" role="status">{act.busy ? 'Waiting for the ERP…'
-          : card.phone_review ? 'Draft · phone needs confirmation' : question ? 'Draft · needs your answer' : 'Draft · review required'}</span>
+        <span className="flex items-center gap-1.5">
+          <span className="text-muted-foreground" role="status">{act.busy ? 'Waiting for the ERP…'
+            : card.phone_review ? 'Draft · phone needs confirmation' : question ? 'Draft · needs your answer' : 'Draft · review required'}</span>
+          {onClose && <button type="button" onClick={onClose} disabled={act.busy} aria-label="Close this step" title="Close: set this draft aside and carry on. Ask to continue it any time."
+            className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"><X className="h-3.5 w-3.5" /></button>}
+        </span>
       </div>
       {question && (card.draft_lines?.length > 0 || card.skipped?.length > 0) && (
         <details className="mb-1.5 rounded-lg border bg-muted/30 p-2 text-xs">

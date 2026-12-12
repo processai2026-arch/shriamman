@@ -50,6 +50,11 @@ Sent as the "ERP state" in every chat turn and as `erp_state` in every Live tool
 Private values (GSTIN, PAN, phone, email, address, state) appear only as `entered`. The model may claim a save only
 when `last_saved` or an ERP update shows it. The owner's rules for the current step travel in the state for every role.
 
+When the user closes the pinned step in chat (the × on "Current ERP step"), the draft is set aside. It is no longer the
+`workflow`; the state carries `"set_aside": {"tool": "draft_vendor", "name": "Supplier draft", "how": "…"}` so the
+model does not bring it up, and calling that tool again resumes it with what was entered. A closed lorry follow-up
+leaves the chat; the purchase checklist keeps that reminder.
+
 ## Values the user said
 
 A private value from the model must appear in what the user said in their last three messages. Spoken digits

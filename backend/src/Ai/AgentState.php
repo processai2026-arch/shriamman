@@ -55,6 +55,11 @@ final class AgentState
             $out['follow_up'] = array_filter(['lorry_id' => $follow['load_id'] ?? null, 'step' => $follow['step'] ?? null,
                 'question' => $follow['card']['text'] ?? null, 'choices' => $follow['card']['choices'] ?? null], fn($v) => $v !== null);
         }
+        $aside = $state['set_aside'] ?? null;
+        if ($aside && $aside !== $tool && isset($state[$aside]) && ($w = Meta::workflow($aside))) {
+            $out['set_aside'] = ['tool' => $aside, 'name' => $w['label'],
+                'how' => 'The user closed this draft to do something else. Do not bring it up. Only if they ask to continue it, call its tool: it resumes with what was entered.'];
+        }
         if ($saved = $state['last_saved'] ?? null) $out['last_saved'] = $saved;
         $stage = $tool ? Meta::stage($tool) : (isset($state['arrival_question']) ? 'planning' : null);
         if ($stage && ($rules = PurchaseRules::forStage($stage))) $out['rules'] = ['step' => $stage, 'apply' => $rules];

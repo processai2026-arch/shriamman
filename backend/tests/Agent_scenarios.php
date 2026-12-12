@@ -409,6 +409,39 @@ try {
         }
     });
 
+    $scenario('17. Closing the pinned step sets the draft aside: the agent stops pushing it, and asking resumes it with what was entered', function () {
+        $cid = conversation();
+        $name = 'Aside Fixture ' . bin2hex(random_bytes(3));
+        Agent::runTool('draft_vendor', ['name' => $name, 'place' => 'Fixture Town', 'gst_status' => 'unregistered'], $cid, 'agent', "Add $name, Fixture Town, unregistered");
+        check(PurchaseConversation::currentCard($cid) !== null, 'The supplier draft did not pin a step.');
+        $closed = Router::call('POST', "/agent/conversations/$cid/set-aside")['data'];
+        $state = AgentState::snapshot($cid);
+        check(($closed['closed'] ?? null) === 'Supplier draft' && $closed['workflow_card'] === null && PurchaseConversation::currentCard($cid) === null,
+            'Closing did not clear the pinned step: ' . json_encode($closed));
+        check($state['workflow'] === null && ($state['set_aside']['name'] ?? null) === 'Supplier draft' && str_contains($state['set_aside']['how'], 'Do not bring it up'),
+            'The agent is not told the draft was set aside: ' . json_encode($state));
+        [$brief] = Agent::runTool('read_data', ['dataset' => 'briefing'], $cid);
+        check(str_contains(json_encode($brief['pending']), 'set aside'), 'The briefing forgot the set-aside draft.');
+        check(PurchaseConversation::setAside($cid) === null, 'Closing twice found something to close.');
+
+        Agent::runTool('draft_vendor', ['skip' => ['pan']], $cid, 'agent', 'continue the supplier draft and skip the PAN');
+        $after = PurchaseConversation::state($cid);
+        check(($after['active'] ?? null) === 'draft_vendor' && ($after['draft_vendor']['fields']['name'] ?? null) === $name
+            && !isset(AgentState::snapshot($cid)['set_aside']), 'Asking again did not resume the draft with its values.');
+
+        PurchaseConversation::setAside($cid);
+        PurchaseConversation::setFollowUp($cid, ['load_id' => 999999]);
+        check(PurchaseConversation::setAside($cid) === 'Lorry follow-up' && !isset(PurchaseConversation::state($cid)['arrival_question']),
+            'Closing a lorry follow-up did not hand it back to the checklist.');
+
+        Auth::actAs('accountant');
+        try {
+            refusal(fn() => Router::call('POST', "/agent/conversations/$cid/set-aside"), 404, 'own chats');
+        } finally {
+            Auth::actAs('owner');
+        }
+    });
+
     $scenario('10. The real-sentence eval fits the metadata and scores the first tool call', function () {
         $set = AgentEval::load();
         check(AgentEval::validate($set) === [], 'Eval cases do not fit the metadata: ' . implode(' | ', AgentEval::validate($set)));

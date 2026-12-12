@@ -26,6 +26,9 @@ final class Briefing
                 $next = $state['question']['text'] ?? (isset($state['approval']) ? 'Waiting for your Yes on: ' . $state['approval']['title'] : 'In progress');
                 $add('Unfinished in this chat', $state['workflow']['name'] . ' · ' . $next, 'Now');
             }
+            if (isset($state['set_aside'])) {
+                $add('Unfinished in this chat', $state['set_aside']['name'] . ' · set aside, ask to continue it', 'When you want');
+            }
             if (isset($state['follow_up']['question'])) {
                 $add('Unfinished in this chat', 'Lorry follow-up · ' . $state['follow_up']['question'], 'Now', '/purchase/lorries/' . $state['follow_up']['lorry_id']);
             }
@@ -33,7 +36,7 @@ final class Briefing
         foreach (DB::all("SELECT id, title FROM ai_conversations WHERE user_id = ? AND NOT archived AND id IS DISTINCT FROM ?
                 AND updated_at > now() - interval '7 days' ORDER BY updated_at DESC LIMIT 10", [Auth::id(), $cid]) as $chat) {
             $other = PurchaseConversation::state((int)$chat['id']);
-            $tool = $other['active'] ?? null;
+            $tool = $other['active'] ?? (isset($other['set_aside'], $other[$other['set_aside']]) ? $other['set_aside'] : null);
             if ($tool && ($w = Meta::workflow($tool))) $add('Unfinished in another chat', "{$w['label']} · chat \"{$chat['title']}\"", 'Open that chat');
         }
         $counts = [];

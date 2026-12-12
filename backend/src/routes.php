@@ -600,6 +600,11 @@ $router->put('/agent/conversations/{id}', function ($p) {
         [...array_map(fn($v) => is_bool($v) ? ($v ? 't' : 'f') : $v, array_values($row)), (int)$p['id'], Auth::id()]);
     Response::json(['ok' => true]);
 });
+// Close the pinned step in chat: the draft is set aside (resumable) or the lorry follow-up goes back to the checklist.
+$router->post('/agent/conversations/{id}/set-aside', function ($p) {
+    $closed = \App\Ai\PurchaseConversation::setAside((int)$p['id']);
+    Response::json(['closed' => $closed, 'workflow_card' => \App\Ai\PurchaseConversation::currentCard((int)$p['id'])]);
+});
 $router->post('/agent/conversations/{id}/compact', function ($p) {
     $c = DB::one('SELECT * FROM ai_conversations WHERE id = ? AND user_id = ?', [(int)$p['id'], Auth::id()]) ?? throw new HttpError('Not found', 404);
     $steps = [];

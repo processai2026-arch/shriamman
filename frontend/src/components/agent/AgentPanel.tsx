@@ -362,6 +362,15 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
     busy: !!pending || !!voice?.answering || (!!voice && voice.phase !== 'live'),
   }), [send, showSavedRecord, pending, voice?.answering, voice?.phase])
   const currentWorkflow = voice ? voice.workflowCard ?? voice.followUp?.card : chatWorkflow
+  // Close the pinned step to move on: the server sets the draft aside (asking resumes it) or returns a lorry follow-up to the checklist.
+  const closeWorkflow = useCallback(async () => {
+    if (!cid) { setChatWorkflow(null); return }
+    try {
+      const r = await api<{ closed: string | null; workflow_card: Card | null }>(`/agent/conversations/${cid}/set-aside`, { method: 'POST' })
+      setChatWorkflow(r.workflow_card ?? null)
+      if (r.closed) toast(`${r.closed} set aside. Ask to continue it any time.`)
+    } catch (e: any) { toast.error(e.message) }
+  }, [cid])
   const receipt = voice ? voice.receipt : chatReceipt
 
   const setMode = async (mode: 'manual' | 'auto') => {
@@ -642,12 +651,16 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
         {/* composer */}
         <div className={cn('shrink-0 p-3 pt-2', full && 'mx-auto w-full max-w-3xl')}>
           {view === 'chat' && (currentWorkflow || receipt || voice?.workflowError) && <div className="mb-2 space-y-2">
-            {receipt && <div role="status" className="rounded-lg border bg-muted/40 px-3 py-2 text-sm">
-              <span>{receipt.text}</span>
-              {receipt.destination && <Link to={receipt.destination} className="ml-2 font-medium text-primary hover:underline">Open record</Link>}
+            {receipt && <div role="status" className="flex items-start gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-sm">
+              <span className="min-w-0 flex-1">
+                <span>{receipt.text}</span>
+                {receipt.destination && <Link to={receipt.destination} className="ml-2 font-medium text-primary hover:underline">Open record</Link>}
+              </span>
+              {!voice && <button type="button" onClick={() => setChatReceipt(null)} aria-label="Close this note" title="Close"
+                className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"><X className="h-3.5 w-3.5" /></button>}
             </div>}
             {voice?.workflowError && <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">{voice.workflowError}</p>}
-            {currentWorkflow && <WorkflowCard card={currentWorkflow} act={act} />}
+            {currentWorkflow && <WorkflowCard card={currentWorkflow} act={act} onClose={voice ? undefined : () => void closeWorkflow()} />}
           </div>}
           {voiceError && !voice && <div className="mb-2 space-y-2 rounded-lg border border-destructive/30 p-3 text-sm">
             <p role="alert">{voiceError}</p>
