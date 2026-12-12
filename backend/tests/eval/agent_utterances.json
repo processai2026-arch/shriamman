@@ -623,6 +623,18 @@
         "draft_purchase_payment",
         "draft_erp_action"
       ]
+    },
+    {
+      "id": "note-capability",
+      "lang": "en",
+      "state": "none",
+      "say": "Note it down for the developers: I want you to be able to create stock items. Ask me the item name, unit, GST rate and opening stock, then show me a card to confirm.",
+      "expect": {
+        "tool": "draft_erp_action",
+        "args": {
+          "action": "request_capability"
+        }
+      }
     }
   ]
 }

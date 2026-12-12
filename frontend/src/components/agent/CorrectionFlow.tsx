@@ -20,6 +20,8 @@ type Report = {
 type Note = { id: number; kind: 'question' | 'answer'; body: string }
 type Correction = {
   id: number
+  kind: 'fix' | 'capability'
+  title: string | null
   observed: string
   expected: string | null
   status: 'queued' | 'working' | 'needs_input' | 'staged' | 'failed'
@@ -288,12 +290,13 @@ export function CorrectionFlowProvider({ children }: { children: ReactNode }) {
             </form>
           ) : (
             <div className="space-y-2">
-              {!rows.length && <p className="text-sm text-muted-foreground">No corrections yet. Type /correction-flow in chat or say “correction flow” in Live Talk.</p>}
+              {!rows.length && <p className="text-sm text-muted-foreground">No corrections yet. Type /correction-flow in chat or say “correction flow” in Live Talk. When the agent cannot do something, ask it to note a capability request.</p>}
               {rows.map((row) => (
                 <article key={row.id} className="space-y-1.5 rounded-lg border p-3 text-sm">
-                  <p className="text-xs font-semibold text-muted-foreground">{STATUS[row.status]}</p>
+                  <p className="text-xs font-semibold text-muted-foreground">{row.kind === 'capability' ? 'Agent capability · ' : ''}{STATUS[row.status]}</p>
+                  {row.kind === 'capability' && row.title && <p className="font-semibold">{row.title}</p>}
                   <p className="whitespace-pre-wrap break-words font-medium">{row.observed}</p>
-                  {row.expected && <p className="whitespace-pre-wrap break-words text-muted-foreground">Expected · {row.expected}</p>}
+                  {row.expected && <p className="whitespace-pre-wrap break-words text-muted-foreground">{row.kind === 'capability' ? 'How it should work' : 'Expected'} · {row.expected}</p>}
                   {row.summary && <p className="whitespace-pre-wrap break-words">{row.summary}</p>}
                   {row.staging_url && <a className="inline-flex items-center gap-1 text-primary underline" href={row.staging_url} target="_blank" rel="noreferrer">
                     Open staging <ExternalLink className="h-3.5 w-3.5" />

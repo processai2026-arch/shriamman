@@ -10,6 +10,26 @@ The report stores what happened, what you expected, the screen and a small amoun
 
 Use the wrench button in the Agent header to open **Corrections**. If the worker needs a decision, a question appears on the site while you are signed in. Answer it there to put the issue back in the queue. A completed correction links to staging. If a check or release fails, the issue stays visible and can be retried.
 
+## Ask for a capability the agent does not have
+
+When the agent cannot do something, such as creating a stock item, it says so, names the screen where it is done and
+offers to note it for the developers. Say "note it down" or answer yes. Describe how it should work if you like: the
+questions to ask, what may be skipped, what the card shows and what is saved. The agent shows a **Capability request**
+card. When you confirm it, the request joins the correction queue as an **Agent capability** item. Only the owner can
+confirm one, because it starts a code change.
+
+The worker handles it like a correction. Codex receives the request, your flow and the metadata guide. It adds the
+capability the way the agent's other actions are built: a route action in `backend/src/Ai/Metadata/workflows.json`
+when a screen's API already does the job, or the smallest backend route when none exists. Every write stays behind the
+agent's approval card. Codex also adds a scenario test and your sentence to the eval. The same compulsory database tests
+decide whether it reaches staging. A change that needs a migration or a new dependency comes back as a question
+instead. The commit is titled "Add Agent capability N: …".
+
+Staged corrections and capabilities are committed to the worker's private history
+(`~/.local/state/shriamman-dallmill-test-corrections/history.git`, branch `corrections-staging`), not to GitHub. To keep
+them, fetch that branch into the app checkout, merge it into `develop-purchase-workflow` and push. The other build PC's
+staging deploy refuses while staging runs a commit it does not have.
+
 ## Set up the reporting API
 
 1. Apply migrations 022 and 023 with the reporting site's normal release process. Migration 023 separates issue recording from ordinary Talk sessions so it does not run ERP tools or add the report transcript to chat history.
@@ -33,6 +53,14 @@ The worker starts the adapter from the verified candidate checkout and provides:
 The adapter installs or reuses the backend Composer dependencies on staging and uses the candidate's frontend build. Have it write the candidate SHA into the deployed backend's `RELEASE` file, as the standard app packaging already does. A release is only marked **Available on staging** once `/api/health` reports that SHA (or its short form) with a healthy database. Use the staging adapter's normal rollback procedure if it fails.
 
 ## Open a correction terminal
+
+On this computer the queue terminal is `amman-corrections <account>`. The account is one of the four Codex accounts:
+`personal`, `poiuhjkl0197@gmail.com`, `client1` or `client2`. Whichever you open, it resumes the same full-context
+project conversation and works only on the queue: the oldest correction or capability request first, one at a time,
+each in a fresh copy of that conversation and a disposable checkout. When an account reaches its Codex usage limit,
+close the terminal and open it with another account; the unfinished item goes back to the queue. Only one terminal
+may run at a time.
+
 
 On the configured development computer, run `amman-corrections <cx-account>` in a terminal. The launcher resumes the same project conversation with the account you select. Close the session and run the launcher with another CX account to continue from the last saved turn. Reports can be submitted anytime. They are processed while the conversation is open through this launcher. If the selected account reaches its Codex usage limit during a correction, the report goes back into the queue.
 

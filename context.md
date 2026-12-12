@@ -1039,3 +1039,27 @@ doing.
 
 - `c1b4a8c` went to dallmill-test.kynetropo.com after a fetch showed no newer pushes. The server dumped `amman_test`
   first. There were no new migrations, and the health check passed with the full SHA. Production is unchanged.
+
+## AI. Capability requests: the agent notes what it cannot do and Codex builds it (12 Dec 2026)
+
+The owner asked that, when the agent cannot do something (creating stock and others), it note the request with the flow
+the owner describes and queue it in the database. Codex sessions on any of the four accounts then work through the
+queue.
+- One queue for corrections and capabilities. Migration 036 adds `kind` (`fix` or `capability`) and `title` to
+  `agent_corrections`. A capability keeps what the owner wants in `observed` and the flow in `expected`.
+  `POST /agent/corrections` accepts `kind` and `title`, and makes the request id when the agent sends none.
+- New metadata action `request_capability`, owner only, behind a card with the phrase "confirm request". The prompt's
+  capability rule now says: say plainly the agent cannot do it yet, name or open the screen, then offer the owner a
+  capability request and ask how it should work. Staff are told the owner can request it.
+- Corrections (the wrench button) shows these as **Agent capability** items, with the title and "How it should work".
+- `scripts/correction_worker.py` (also on `develop`, which the launcher runs) gives Codex a capability prompt. It
+  adds a metadata route action when a screen's route exists, otherwise the smallest route; every write stays behind
+  the card; it adds a scenario and the eval sentence. Commits are titled "Add Agent capability N: …". The compulsory
+  database tests, the path limits and the staging deploy are unchanged.
+- `amman-corrections <account>` (personal, poiuhjkl0197@gmail.com, client1, client2) is the queue terminal. It resumes
+  the full-context conversation and runs one item at a time. Switch accounts when one hits its usage limit.
+  `docs/CORRECTION-FLOW.md` covers asking for a capability, the terminal, and how staged commits get to GitHub.
+- Checks: 137 database scenarios pass (new: capability request queued with its flow, staff refused, the worker
+  receives kind and title without the conversation). 40 eval sentences, including "note it down … create stock items".
+  An offline worker check confirmed the capability prompt and commit title, with fixes unchanged.
+

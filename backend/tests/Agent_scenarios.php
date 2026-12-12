@@ -7,6 +7,7 @@ declare(strict_types=1);
 use App\Ai\Agent;
 use App\Ai\AgentEval;
 use App\Ai\AgentState;
+use App\Ai\CorrectionFlow;
 use App\Ai\DataSets;
 use App\Ai\EntityReader;
 use App\Ai\Meta;
@@ -332,7 +333,7 @@ try {
             'Without an AI model, hi did not show the pending list and ask what to do: ' . json_encode($hi));
         $prompt = Agent::systemPrompt();
         check(str_contains($prompt, 'call read_data with dataset briefing') && str_contains($prompt, 'customer receipt')
-            && str_contains($prompt, 'never offer, promise or pretend'), 'The greeting or the capability limits are missing from the prompt.');
+            && str_contains($prompt, 'never pretend to do it') && str_contains($prompt, 'request_capability'), 'The greeting or the capability limits are missing from the prompt.');
     });
 
     $scenario('14. A draft sales order is confirmed through its screen route after approval', function () {
@@ -369,6 +370,43 @@ try {
         check((int)DB::value("SELECT count(*) FROM ai_routes r JOIN ai_models m ON m.id = ANY(r.model_ids) JOIN ai_providers p ON p.id = m.provider_id
             WHERE p.key = 'gemini_paid'") === 0, 'The free preset still uses the paid Google key.');
         check(DB::value("SELECT model_ids FROM ai_routes WHERE task = 'voice_live'") === $live, 'Changing the preset changed Live Talk.');
+    });
+
+    $scenario('16. The owner asks the agent to note a missing capability; it is queued for the Codex worker with its flow', function () {
+        check(str_contains(Agent::systemPrompt(), 'request_capability'), 'The agent is not told it can note capability requests.');
+        $cid = conversation();
+        $tag = bin2hex(random_bytes(3));
+        [$result, $card] = Agent::runTool(Meta::ACTION_TOOL, ['action' => 'request_capability', 'capability' => "Create stock items $tag",
+            'asked' => 'Let the agent create a new stock item when I ask.', 'flow' => 'Ask the name, unit, GST rate and opening stock, then show a card.'], $cid);
+        check(!empty($card['token']) && str_contains(json_encode($card, JSON_UNESCAPED_UNICODE), "Create stock items $tag"), 'No approval card for the capability request: ' . json_encode($result));
+        $done = Agent::execute($card['token']);
+        $row = DB::one("SELECT * FROM agent_corrections WHERE title = ?", ["Create stock items $tag"]);
+        check($row && $row['kind'] === 'capability' && $row['status'] === 'queued' && str_contains($row['expected'], 'GST rate')
+            && str_contains(json_encode($done, JSON_UNESCAPED_UNICODE), 'Noted for the developers'), 'The capability request was not queued: ' . json_encode($row));
+
+        Auth::actAs('accountant');
+        try {
+            [, $staffCard] = Agent::runTool(Meta::ACTION_TOOL, ['action' => 'request_capability', 'capability' => "Staff request $tag", 'asked' => 'Something new.'], conversation());
+            if (!empty($staffCard['token'])) Agent::execute($staffCard['token']);
+        } catch (HttpError $e) {
+            check($e->status === 403, 'Staff got the wrong refusal: ' . $e->getMessage());
+        } finally {
+            Auth::actAs('owner');
+        }
+        check(!DB::value('SELECT 1 FROM agent_corrections WHERE title = ?', ["Staff request $tag"]), 'Staff queued a code change.');
+
+        putenv('CORRECTION_WORKER_TOKEN=' . str_repeat('w', 40));
+        $_SERVER['HTTP_AUTHORIZATION'] = 'Bearer ' . str_repeat('w', 40);
+        try {
+            DB::exec("UPDATE agent_corrections SET status = 'staged' WHERE status IN ('queued', 'working') AND id <> ?", [$row['id']]);
+            $job = CorrectionFlow::claim();
+            check(($job['id'] ?? null) == $row['id'] && $job['kind'] === 'capability' && $job['title'] === "Create stock items $tag"
+                && !isset($job['conversation_id']), 'The worker did not receive the capability request as written.');
+            CorrectionFlow::release((int)$job['id'], ['lease_token' => $job['lease_token']]);
+        } finally {
+            putenv('CORRECTION_WORKER_TOKEN');
+            unset($_SERVER['HTTP_AUTHORIZATION']);
+        }
     });
 
     $scenario('10. The real-sentence eval fits the metadata and scores the first tool call', function () {

@@ -1652,6 +1652,44 @@
           "description": "Email address, only if the user gives one; otherwise the party's email is used."
         }
       }
+    },
+    "request_capability": {
+      "label": "Capability request",
+      "title": "Ask the developers to add this to the agent?",
+      "approval_phrase": "confirm request",
+      "roles": [
+        "owner"
+      ],
+      "route": "POST /agent/corrections",
+      "description": "Something the agent cannot do yet, noted for the developers so the next Codex session builds it on the test site. Use only when the owner asks to note it down or says yes to your offer. Put what they want the agent to do, and how it should work (questions to ask, approvals, what to save, which screen) if they said it.",
+      "body": {
+        "kind": "capability",
+        "source": "chat",
+        "screen": "/",
+        "title": "{capability}",
+        "observed": "{asked}",
+        "expected": "{flow}"
+      },
+      "done": "Noted for the developers. It is in the queue; the next Codex session builds it and puts it on the test site. Follow it under Corrections (the wrench button).",
+      "fields": {
+        "capability": {
+          "type": "string",
+          "label": "Capability",
+          "required": true,
+          "description": "Short name of what the agent should be able to do, in English, e.g. Create stock items."
+        },
+        "asked": {
+          "type": "string",
+          "label": "What the owner wants",
+          "required": true,
+          "description": "What the owner wants the agent to do, in plain English, close to their words."
+        },
+        "flow": {
+          "type": "string",
+          "label": "How it should work",
+          "description": "Steps, questions to ask, approvals and what to save, as the owner described them. Leave out if they did not say."
+        }
+      }
     }
   }
 }

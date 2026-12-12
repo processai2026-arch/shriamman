@@ -8,10 +8,13 @@ use App\Core\DB;
 use App\Core\HttpError;
 use App\Core\V;
 
-/** Owner-created issue reports. The worker credential has access only to this queue. */
+/**
+ * Owner-created issue reports ("fix") and requests for something the agent cannot do yet ("capability").
+ * The worker credential has access only to this queue.
+ */
 final class CorrectionFlow
 {
-    private const FIELDS = 'id, source, conversation_id, screen, observed, expected, diagnostics, status,
+    private const FIELDS = 'id, kind, title, source, conversation_id, screen, observed, expected, diagnostics, status,
         summary, staging_url, release_id, created_at, updated_at';
     private const LEASE = "interval '35 minutes'";
 
@@ -28,7 +31,9 @@ final class CorrectionFlow
     public static function create(array $in): array
     {
         $owner = Auth::id();
-        $requestId = self::uuid($in['request_id'] ?? null);
+        // The agent's approved card is used once, so its request needs no client identifier.
+        $requestId = array_key_exists('request_id', $in) ? self::uuid($in['request_id']) : (string)DB::value('SELECT gen_random_uuid()');
+        $kind = V::oneOf($in, 'kind', ['fix', 'capability'], 'fix');
         $source = V::oneOf($in, 'source', ['chat', 'live_talk'], 'chat');
         $cid = V::int($in, 'conversation_id', false);
         if ($cid !== null && !DB::value('SELECT 1 FROM ai_conversations WHERE id = ? AND user_id = ?', [$cid, $owner])) {
@@ -37,6 +42,7 @@ final class CorrectionFlow
         $masker = new Masker(null);
         $observed = self::privateText($masker, V::str($in, 'observed', true, 4000));
         $expected = self::privateText($masker, V::str($in, 'expected', false, 3000));
+        $title = self::privateText($masker, V::str($in, 'title', $kind === 'capability', 120));
         $screen = is_string($in['screen'] ?? null) ? $in['screen'] : '/';
         if (!preg_match('~^/[a-z0-9/_-]{0,220}$~iD', $screen) || str_starts_with($screen, '//')) $screen = '/';
         $diag = is_array($in['diagnostics'] ?? null) ? $in['diagnostics'] : [];
@@ -48,9 +54,9 @@ final class CorrectionFlow
             $diagnostics['voice_state'] = $diag['voice_state'];
         }
         DB::exec('INSERT INTO agent_corrections
-            (user_id, request_id, conversation_id, source, screen, observed, expected, diagnostics)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?::jsonb) ON CONFLICT (user_id, request_id) DO NOTHING',
-            [$owner, $requestId, $cid, $source, $screen, $observed, $expected, json_encode((object)$diagnostics, JSON_THROW_ON_ERROR)]);
+            (user_id, request_id, kind, title, conversation_id, source, screen, observed, expected, diagnostics)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb) ON CONFLICT (user_id, request_id) DO NOTHING',
+            [$owner, $requestId, $kind, $title, $cid, $source, $screen, $observed, $expected, json_encode((object)$diagnostics, JSON_THROW_ON_ERROR)]);
         return self::view(DB::one('SELECT ' . self::FIELDS . ' FROM agent_corrections WHERE user_id = ? AND request_id = ?',
             [$owner, $requestId]) ?? throw new HttpError('Could not save the correction.', 500));
     }
