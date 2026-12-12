@@ -1,17 +1,14 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, type ReactNode } from 'react'
 import { cn } from '@/lib/utils'
 
 export type OrbMood = 'idle' | 'connecting' | 'listening' | 'speaking' | 'saving'
 
 /**
- * The Live Talk orb: a lit 3D sphere with a slow swirl inside. It swells with the user's voice (teal) and ripples
- * with the agent's voice (violet). Levels are eased every frame so it moves smoothly between the session's updates.
- * Pure CSS layers driven by two custom properties, so it costs almost nothing to draw.
+ * Eases the voice levels into the --mic and --voice custom properties every frame: rise quickly, fall slowly, so speech
+ * reads as a pulse rather than a flicker between the session's updates.
  */
-export function VoiceOrb({ level = 0, speaking = 0, mood = 'idle', size = 180, className, onClick, label }: {
-  level?: number; speaking?: number; mood?: OrbMood; size?: number; className?: string; onClick?: () => void; label?: string
-}) {
-  const ref = useRef<HTMLDivElement>(null)
+function useVoiceLevels(level: number, speaking: number) {
+  const ref = useRef<HTMLElement>(null)
   const target = useRef({ level, speaking })
   target.current = { level, speaking }
 
@@ -22,7 +19,6 @@ export function VoiceOrb({ level = 0, speaking = 0, mood = 'idle', size = 180, c
     let mic = 0
     let voice = 0
     const step = () => {
-      // Rise quickly, fall slowly: speech reads as a pulse rather than a flicker.
       const ease = (now: number, want: number) => now + (want - now) * (want > now ? 0.35 : 0.08)
       mic = ease(mic, target.current.level)
       voice = ease(voice, target.current.speaking)
@@ -33,22 +29,40 @@ export function VoiceOrb({ level = 0, speaking = 0, mood = 'idle', size = 180, c
     frame = requestAnimationFrame(step)
     return () => cancelAnimationFrame(frame)
   }, [])
+  return ref
+}
 
+/**
+ * The Live Talk orb ("Nebula"): a dark glass ball with cyan, pink and violet light swimming inside and a glossy top.
+ * It swells and glows with the user's voice and the agent's voice. Pure CSS layers driven by --mic and --voice.
+ */
+export function VoiceOrb({ level = 0, speaking = 0, mood = 'idle', size = 180, className, onClick, label }: {
+  level?: number; speaking?: number; mood?: OrbMood; size?: number; className?: string; onClick?: () => void; label?: string
+}) {
+  const ref = useVoiceLevels(level, speaking)
   const Tag = onClick ? 'button' : 'div'
   return (
     <Tag ref={ref as any} type={onClick ? 'button' : undefined} onClick={onClick} aria-label={label} title={label}
-      className={cn('vo-orb', `vo-${mood}`, onClick && 'vo-clickable', className)} style={{ width: size, height: size }}>
+      className={cn('vo-orb', `vo-${mood}`, onClick && 'vo-clickable', className)}
+      style={{ width: size, height: size, ['--s' as string]: `${size}px` }}>
       <span aria-hidden className="vo-halo" />
-      <span aria-hidden className="vo-ring vo-ring-1" />
-      <span aria-hidden className="vo-ring vo-ring-2" />
-      <span aria-hidden className="vo-sphere">
-        <span className="vo-swirl vo-swirl-a" />
-        <span className="vo-swirl vo-swirl-b" />
-        <span className="vo-core" />
-        <span className="vo-shine" />
+      <span aria-hidden className="vo-ball">
+        <span className="vo-blob vo-blob-a" />
+        <span className="vo-blob vo-blob-b" />
+        <span className="vo-blob vo-blob-c" />
+        <span className="vo-gloss" />
       </span>
+      {size >= 120 && <span aria-hidden className="vo-floor" />}
     </Tag>
   )
+}
+
+/** A box with rainbow light running round its edge; the glow brightens while someone is talking. */
+export function VoiceRim({ level = 0, speaking = 0, className, children }: {
+  level?: number; speaking?: number; className?: string; children: ReactNode
+}) {
+  const ref = useVoiceLevels(level, speaking)
+  return <div ref={ref as any} className={cn('vo-rim', className)}>{children}</div>
 }
 
 /** What the orb is doing, from the voice session's state. */

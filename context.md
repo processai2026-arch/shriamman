@@ -1251,3 +1251,16 @@ quality, plan, three upload batches with real AI reading (Gemini 3.8 Flash, paid
 - 141 database scenarios pass (the real-papers scenario now covers Verify on an unmarked Bill of Supply, reversed
   names and confirming terms through the agent).
 
+## AI. Nebula orb and rainbow talk box (12 Dec 2026)
+
+The owner picked from a design page of 6 orbs and 4 edge lights (local only, `_notes/orb-designs.html`): orb 2
+**Nebula** and talk box A **Rainbow light**.
+- `VoiceOrb` is now the Nebula orb everywhere: the header Talk button, the Ask bar, the floating talk box and the
+  agent panel (normal and full screen).
+  - It is a dark glass ball with cyan, pink and violet light swimming inside, a glossy top and a turning colour halo.
+  - It swells and glows with the user's voice and the agent's voice. The light swims faster while the agent talks.
+  - Colours dim while connecting or saving. Large orbs also cast a soft floor shadow.
+- New `VoiceRim`: purple, blue, pink and orange light runs round the edge (a CSS `@property` angle on a conic
+  gradient). It glows brighter with the voice. It wraps the floating talk box and the captions box in the panel.
+- Frontend only. tsc and the build are clean, and it was checked in the browser.
+- Not deployed: the owner said merge and push only.

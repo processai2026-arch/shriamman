@@ -20,7 +20,7 @@ import { ActivityLoader, activityPlan, type Activity } from './ActivityLoader'
 import { AgentCard, WorkflowCard, type Card, type CardActions } from './Cards'
 import { VoiceSession, type VoiceState } from './liveVoice'
 import { correctionText, useCorrectionFlow } from './CorrectionFlow'
-import { MOOD_TEXT, VoiceOrb, orbMood } from './VoiceOrb'
+import { MOOD_TEXT, VoiceOrb, VoiceRim, orbMood } from './VoiceOrb'
 
 type Step = { kind: string; label: string }
 type Msg = { id?: number; at?: string; role: 'user' | 'assistant'; content: string; cards?: Card[]; steps?: Step[]; feedback?: number | null; files?: string[]; model?: string; charge?: number }
@@ -511,7 +511,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
             {voice.evidence && <p role="status" className="text-sm text-muted-foreground">{voice.evidence.message}</p>}
             {(voice.error || voice.workflowError) && <p role="alert" className="text-sm text-destructive">{voice.error ?? voice.workflowError}</p>}
           </div>}
-          <div className="flex items-center gap-3 rounded-full border bg-card/95 p-1.5 pr-2 shadow-2xl shadow-slate-900/15 backdrop-blur">
+          <VoiceRim level={voice.level} speaking={voice.speaking} className="rounded-full shadow-2xl shadow-slate-900/15">
+          <div className="flex items-center gap-3 rounded-full bg-card p-1.5 pr-2">
             <VoiceOrb size={56} level={voice.level} speaking={voice.speaking} mood={mood} />
             <div className="min-w-0 flex-1" aria-live="polite">
               <p role="status" className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">{voiceStatus} · <span className="tabular-nums">{voiceClock}</span></p>
@@ -523,6 +524,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
               title="Open Kynetropo Agent" aria-label="Open Kynetropo Agent"><PanelRightOpen className="h-4 w-4" /></button>
             {stopButton}
           </div>
+          </VoiceRim>
         </div>
         {liveEvidenceDialog}
       </div>
@@ -584,8 +586,9 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                     <p role="status" className="mt-3 text-base font-semibold">{voiceStatus}</p>
                     <p className="text-xs tabular-nums text-muted-foreground">{voiceClock}</p>
                   </div>
+                  <VoiceRim level={voice.level} speaking={voice.speaking} className="rounded-2xl">
                   <div ref={captionsRef} aria-label="Live captions" aria-live="polite"
-                    className="vo-captions max-h-[38vh] space-y-3 overflow-y-auto rounded-2xl border bg-card p-4 shadow-sm">
+                    className="vo-captions max-h-[38vh] space-y-3 overflow-y-auto rounded-[14px] bg-card p-4">
                     {!voice.user && !voice.assistant && <p className="flex items-center justify-center gap-2 text-center text-sm text-muted-foreground">
                       <AudioLines className="h-4 w-4" />Speak in Tamil, Tanglish or English. Ask to open a screen, check a lorry or draft a purchase.</p>}
                     {voice.user && <div className="ai-fade-in">
@@ -597,6 +600,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                       <p className="break-words text-[15px] font-medium text-foreground">{voice.assistant}</p>
                     </div>}
                   </div>
+                  </VoiceRim>
                   {voice.error && <p role="alert" className="mt-3 text-sm text-destructive">{voice.error}</p>}
                   <div className="mt-4 space-y-3">
                     {voice.cards.filter(({ card }) => card !== currentWorkflow && card.type !== 'purchase_question')
