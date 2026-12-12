@@ -3,6 +3,7 @@ import type { CSSProperties, MouseEvent } from 'react'
 import { Factory, ReceiptText, Truck, Sparkles } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { MillLogo } from '@/components/layout/MillLogo'
 
 /*
  * The picture beside the sign-in card, built the Diamond Fencing way (soft glows, a faint grid, a
@@ -44,7 +45,7 @@ export function LoginShowcase({ className }: { className?: string }) {
       </div>
 
       <div className="relative flex items-center gap-3">
-        <span className="grid h-10 w-10 place-items-center rounded-xl bg-primary text-sm font-bold text-primary-foreground shadow-lg shadow-primary/30">SA</span>
+        <MillLogo size={40} className="drop-shadow-lg" />
         <div className="leading-tight"><div className="font-semibold">Shri Amman Dhall Mill</div><div className="text-xs text-slate-600">Theni</div></div>
       </div>
 

@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Loader } from '@/components/ui/loader'
 import { LoginShowcase } from '@/components/auth/LoginShowcase'
+import { MillLogo } from '@/components/layout/MillLogo'
 
 export default function Login() {
   const { login } = useAuth()
@@ -29,7 +30,7 @@ export default function Login() {
         <div className="w-full max-w-md">
           <Card className="shadow-2xl lg:border-0 lg:bg-transparent lg:shadow-none">
             <CardHeader className="space-y-4 pb-2 text-center">
-              <span className="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-primary text-xl font-bold text-primary-foreground" aria-hidden>SA</span>
+              <MillLogo size={56} className="mx-auto block" />
               <div>
                 <CardTitle className="text-xl font-semibold text-foreground">Sign in to Shri Amman Dhall Mill ERP</CardTitle>
                 <CardDescription className="mt-1 text-muted-foreground">Welcome back — Kynetropo Agent has your day ready.</CardDescription>

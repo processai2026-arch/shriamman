@@ -1296,3 +1296,33 @@ Fixes:
   `confirm all deal terms` worked, and posting waited only on one open "other" exception to decide in Needs you.
   The test order Ref 3787 and the two test chats were then deleted at the owner's word.
 
+## AS. Shining Ask bar, agent badge and the Three grains logo (12 Dec 2026)
+
+- **Ask bar:** the floating "Ask Kynetropo Agent…" box now has a soft rainbow light running round it all the time
+  (`VoiceRim` with `vo-rim-soft`: slower and dimmer than the talk box).
+- **Agent badge:** new `AgentMark` replaces the plain blue star in the Ask bar, the agent panel's title bar and the
+  agent menu. It is a glossy dark badge with Nebula colours turning behind a glowing white star, and a sheen sweeps
+  across it every few seconds. The top bar's agent button and the "Ask AI" page buttons keep the plain star.
+- **Sidebar:** the "Theni · FY 2026-27" line is gone; only the mill's name shows.
+- **Logo:** the owner picked logo 3, **Three grains**, from 8 options (local page `_notes/logo-options.html`). It shows
+  three split pulses (two gold, one green) in a blue-framed white square.
+  - New `MillLogo` (inline SVG) replaces the "SA" square in the sidebar, on the login card and in the login
+    showcase.
+  - The browser tab icon stays Kynetropo.
+- Frontend only. tsc and the build are clean. The sidebar logo, Ask bar light and badge were checked in the browser.
+- Not deployed: the owner said merge and push only.
+
+## AT. Orb shine, header orb follows the voice, F1 as an icon (12 Dec 2026)
+
+- **Cross-check:** voice levels reached the orbs in the panel and the floating talk box, but the header's Talk orb got
+  none, so it could not glow with speech. Now the panel shares the levels (`setLiveLevels` in `VoiceOrb.tsx`). The
+  header orb reads them each frame (`follow`, on while a talk runs) and switches to the speaking look by itself.
+  Checked in the browser: with the agent talking, the header orb's `--voice` reached 0.9 and it took the speaking class;
+  then it faded back.
+- **Shine:**
+  - Every orb has a light that glints across it every few seconds. While the agent talks it sweeps fast.
+  - The outer glow and the brightness rise with your voice and rise much more with the agent's voice ("super shine").
+  - Connecting and saving still dim the colours.
+- **Top bar:** the "F1 Shortcuts" text is now a keyboard icon. Its tooltip says "Keyboard shortcuts (F1)", and F1 still
+  opens the list.
+- Frontend only. tsc and the build are clean.

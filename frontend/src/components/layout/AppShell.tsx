@@ -1,13 +1,14 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
-import { Sparkles, LogOut, Bell, KeyRound, ChevronDown, Maximize2, Minimize2, Settings, MonitorDown, Headset } from 'lucide-react'
+import { Sparkles, LogOut, Bell, KeyRound, ChevronDown, Maximize2, Minimize2, Settings, MonitorDown, Headset, Keyboard } from 'lucide-react'
 import { TOP, MODULES, KEYS, allowedItem, bestMatch, type Item } from './nav'
 import { GlobalSearch } from './GlobalSearch'
 import { WorkspaceTabs } from './WorkspaceTabs'
 import { ShortcutsDialog } from './ShortcutsDialog'
 import { useInstallApp } from '@/lib/installApp'
 import { VoiceOrb } from '@/components/agent/VoiceOrb'
+import { MillLogo } from './MillLogo'
 import { ChangePassword } from './ChangePassword'
 import { useAuth } from '@/contexts/Auth'
 import { api } from '@/lib/api'
@@ -69,11 +70,8 @@ function AppSidebar({ needs }: { needs: number | null }) {
     <Sidebar collapsible="icon" className="border-r-sidebar-border group-data-[collapsible=icon]:overflow-hidden">
       <button type="button" onClick={toggleSidebar} aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
         className="flex h-14 w-full shrink-0 items-center gap-2.5 px-3 text-left transition-colors hover:bg-sidebar-accent group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-1">
-        <span aria-hidden className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-primary text-[13px] font-bold tracking-tight text-primary-foreground">SA</span>
-        <span className="flex min-w-0 flex-col leading-tight group-data-[collapsible=icon]:hidden">
-          <span className="truncate text-base font-bold tracking-tight text-sidebar-foreground">Shri Amman Dhall Mill</span>
-          <span className="mt-0.5 truncate text-xs font-medium text-primary">Theni · FY 2026-27</span>
-        </span>
+        <MillLogo size={36} />
+        <span className="min-w-0 truncate text-base font-bold leading-tight tracking-tight text-sidebar-foreground group-data-[collapsible=icon]:hidden">Shri Amman Dhall Mill</span>
       </button>
 
       <SidebarContent className="eco-noscrollbar group-data-[collapsible=icon]:!overflow-y-auto">
@@ -204,7 +202,7 @@ function TopNavbar({ notes, aiOpen, onToggleAi, talking, onTalk }: {
           <div className="sm:hidden"><GlobalSearch compact /></div>
           {agent && tip(talking ? 'Live voice is on' : 'Talk to Kynetropo Agent (Alt V)',
             <span className="grid h-9 w-9 place-items-center">
-              <VoiceOrb size={30} mood={talking ? 'listening' : 'idle'} onClick={onTalk} label={talking ? 'Live voice is on' : 'Talk to Kynetropo Agent'} />
+              <VoiceOrb size={30} mood={talking ? 'listening' : 'idle'} follow={talking} onClick={onTalk} label={talking ? 'Live voice is on' : 'Talk to Kynetropo Agent'} />
             </span>)}
           {agent && tip(aiOpen ? 'Close Kynetropo Agent (Alt J)' : 'Kynetropo Agent (Alt J)',
             <button type="button" onClick={onToggleAi} aria-label="Kynetropo Agent" aria-pressed={aiOpen} className={cn(iconBtn, aiOpen && 'bg-primary/10 text-primary')}>
@@ -241,10 +239,10 @@ function TopNavbar({ notes, aiOpen, onToggleAi, talking, onTalk }: {
               </ul>
             </PopoverContent>
           </Popover>
-          <button type="button" title="Keyboard shortcuts (F1)" onClick={() => setKeysOpen(true)}
-            className="hidden shrink-0 rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-muted sm:block">
-            <kbd className="font-semibold">F1</kbd> <span className="hidden md:inline">Shortcuts</span>
-          </button>
+          {tip('Keyboard shortcuts (F1)',
+            <button type="button" onClick={() => setKeysOpen(true)} aria-label="Keyboard shortcuts" className={cn(iconBtn, 'hidden sm:grid')}>
+              <Keyboard className="h-5 w-5" />
+            </button>)}
           {seesMoney && tip('Settings',
             <Link to="/settings" aria-label="Settings" className={cn(iconBtn, 'hidden sm:grid', pathname.startsWith('/settings') && 'bg-primary/10 text-primary')}>
               <Settings className="h-5 w-5" />
