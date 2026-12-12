@@ -23,6 +23,9 @@ const PROVIDERS: { key: string; name: string; tag: string; tagTone: 'free' | 'pa
     what: 'Chat, reading bills and weighment slips, and Tamil or English voice notes.', link: 'https://aistudio.google.com/apikey', linkLabel: 'Get a free key' },
   { key: 'groq', name: 'Groq', tag: 'Backup · free', tagTone: 'free', icon: Zap,
     what: 'Answers when Gemini is busy. Text only.', link: 'https://console.groq.com/keys', linkLabel: 'Get a free key' },
+  { key: 'gemini_paid', name: 'Google Gemini (paid)', tag: 'Paid · for go-live', tagTone: 'paid', icon: Gem,
+    what: 'Gemini 3.8 Flash for chat, bills, slips and voice notes, on a Google Cloud (Vertex AI) or paid AI Studio key. Charged to the AI wallet. Live Talk keeps the free key.',
+    link: 'https://console.cloud.google.com/apis/credentials', linkLabel: 'Get a key' },
   { key: 'anthropic', name: 'Claude', tag: 'Paid · for go-live', tagTone: 'paid', icon: Crown,
     what: 'The most careful answers for real work. Charged to the AI wallet.', link: 'https://console.anthropic.com/settings/keys', linkLabel: 'Get a key' },
 ]
@@ -313,8 +316,8 @@ export default function AiSettings() {
               <ModeCard active={!quality} busy={busy} onPick={() => pick('free')} icon={Gem} title="Free (testing)"
                 sub="Gemini first, Groq as backup. No cost. Free plans may use what you send to improve their AI, so use this with sample data." />
               <ModeCard active={quality} busy={busy} onPick={() => pick('quality')} icon={Crown} title="Best quality (paid)"
-                sub="Claude for chat and decisions, Gemini for photos and voice. Each answer is charged to the AI wallet."
-                warn={!hasKey(prov.anthropic) ? 'Connect Claude above first; until then Gemini answers.' : undefined} />
+                sub="Gemini 3.8 Flash on the paid Google key for chat, bills, slips and voice notes, with Claude as backup when connected. Live Talk keeps its own model and key. Each answer is charged to the AI wallet."
+                warn={!hasKey(prov.gemini_paid) ? 'Connect the paid Google Gemini key above first; until then the free Gemini answers.' : undefined} />
             </div>
           </Section>
 

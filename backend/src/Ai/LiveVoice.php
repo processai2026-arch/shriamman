@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Ai;
 
 use App\Ai\Providers\GeminiLive;
+use App\Ai\Providers\GeminiProvider;
 use App\Core\Audit;
 use App\Core\Auth;
 use App\Core\DB;
@@ -40,6 +41,8 @@ final class LiveVoice
         foreach (DB::all("SELECT id, key AS provider_key, label, api_keys_enc FROM ai_providers WHERE kind = 'gemini' AND is_active ORDER BY id") as $p) {
             if ($provider !== null && $p['provider_key'] !== $provider) continue;
             foreach (ModelRouter::keys($p) as $key) {
+                // Live Talk runs on the Gemini API; a Google Cloud (Vertex AI) key cannot open it.
+                if (GeminiProvider::isVertexKey($key)) continue;
                 try {
                     $available = GeminiLive::models($key);
                     foreach ($available as $m) $models[] = $m + ['provider' => $p['provider_key'], 'provider_label' => $p['label']];

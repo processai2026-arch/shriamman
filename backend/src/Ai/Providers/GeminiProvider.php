@@ -11,8 +11,21 @@ final class GeminiProvider implements Provider
     private const AUDIO_TIMEOUT = 150;
     // Base64 expands the bytes by a third. Leave room for the rest of the 20 MB request.
     public const INLINE_AUDIO_BYTES = 14 * 1024 * 1024;
+    /** Vertex AI express mode: the same generateContent API on Google Cloud. */
+    public const VERTEX_URL = 'https://aiplatform.googleapis.com/v1/publishers/google';
 
     public function __construct(private string $baseUrl) {}
+
+    /** Google Cloud keys ("AQ." keys from Vertex AI) only work on Vertex AI; AI Studio keys ("AIza") use the Gemini API. */
+    public static function isVertexKey(string $key): bool
+    {
+        return str_starts_with($key, 'AQ.');
+    }
+
+    public static function url(string $baseUrl, string $key, string $modelId): string
+    {
+        return (self::isVertexKey($key) ? self::VERTEX_URL : rtrim($baseUrl, '/')) . '/models/' . rawurlencode($modelId) . ':generateContent';
+    }
 
     public function chat(array $model, array $req, string $apiKey): array
     {
@@ -26,6 +39,8 @@ final class GeminiProvider implements Provider
                         $part['audio']['b64'] = base64_encode(self::audioBytes($audio['path']));
                         continue;
                     }
+                    // Vertex AI has no file upload for API keys: long recordings need an AI Studio key.
+                    if (self::isVertexKey($apiKey)) throw new ProviderError('This Google Cloud key reads recordings up to 14 MB. Use a shorter recording.', 0);
                     $file = $this->uploadAudio($audio, $apiKey);
                     $uploaded[] = $file['name'];
                     $file = $this->waitForAudio($file, $apiKey);
@@ -140,7 +155,7 @@ final class GeminiProvider implements Provider
         }
         if (!empty($req['json']) && empty($req['tools'])) $body['generationConfig']['responseMimeType'] = 'application/json';
 
-        $url = rtrim($this->baseUrl, '/') . '/models/' . rawurlencode($model['model_id']) . ':generateContent';
+        $url = self::url($this->baseUrl, $apiKey, $model['model_id']);
         $isAudio = ($req['task'] ?? '') === 'voice_transcribe';
         $res = Http::postJson($url, $body, ['x-goog-api-key: ' . $apiKey], $isAudio ? self::AUDIO_TIMEOUT : self::TIMEOUT);
         if ($isAudio && ($res['candidates'][0]['finishReason'] ?? '') === 'MAX_TOKENS') {

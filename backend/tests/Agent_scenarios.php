@@ -350,6 +350,27 @@ try {
             'The order was not confirmed through its route.');
     });
 
+    $scenario('15. A Google Cloud key goes to Vertex AI; Best quality runs every task on Gemini 3.8 Flash and leaves Live Talk alone', function () {
+        $gemini = 'https://generativelanguage.googleapis.com/v1beta';
+        check(App\Ai\Providers\GeminiProvider::url($gemini, 'AQ.test-cloud-key', 'gemini-3.8-flash')
+            === 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.8-flash:generateContent'
+            && App\Ai\Providers\GeminiProvider::url($gemini, 'AIza-test-studio-key', 'gemini-3.5-flash') === "$gemini/models/gemini-3.5-flash:generateContent",
+            'Keys are not sent to the right Google endpoint.');
+        $live = DB::value("SELECT model_ids FROM ai_routes WHERE task = 'voice_live'");
+        $first = fn() => DB::all("SELECT r.task, m.model_id, p.key AS provider FROM ai_routes r JOIN ai_models m ON m.id = r.model_ids[1]
+            JOIN ai_providers p ON p.id = m.provider_id WHERE r.task <> 'voice_live' ORDER BY r.task");
+        Router::call('PUT', '/ai/preset', [], ['preset' => 'quality']);
+        $quality = $first();
+        check(count($quality) === 7 && !array_filter($quality, fn($r) => $r['model_id'] !== 'gemini-3.8-flash' || $r['provider'] !== 'gemini_paid'),
+            'Best quality does not start every task on Gemini 3.8 Flash with the paid key: ' . json_encode($quality));
+        check((int)DB::value("SELECT count(*) FROM ai_routes WHERE task <> 'voice_live' AND model_ids[array_length(model_ids, 1)] <> (SELECT id FROM ai_models WHERE model_id = 'scripted-v1')") === 0,
+            'A route lost the built-in answer at the end of its chain.');
+        Router::call('PUT', '/ai/preset', [], ['preset' => 'free']);
+        check((int)DB::value("SELECT count(*) FROM ai_routes r JOIN ai_models m ON m.id = ANY(r.model_ids) JOIN ai_providers p ON p.id = m.provider_id
+            WHERE p.key = 'gemini_paid'") === 0, 'The free preset still uses the paid Google key.');
+        check(DB::value("SELECT model_ids FROM ai_routes WHERE task = 'voice_live'") === $live, 'Changing the preset changed Live Talk.');
+    });
+
     $scenario('10. The real-sentence eval fits the metadata and scores the first tool call', function () {
         $set = AgentEval::load();
         check(AgentEval::validate($set) === [], 'Eval cases do not fit the metadata: ' . implode(' | ', AgentEval::validate($set)));

@@ -896,3 +896,19 @@ and the purchase walkthrough checked against the system again.
   decisions waiting, unverified count) ending "Idhula edhu ippo seiyanum, illaina vera edhavathu venuma?". "Can you
   cancel voucher 245?" got a plain no and the Vouchers screen.
 
+## AE. Paid Google key: Gemini 3.8 Flash for every task, Live Talk on the free key (12 Dec 2026)
+
+The owner gave a paid Google key and asked for Gemini 3.8 Flash for all work, with Live Talk staying on Gemini 4 Live
+with the earlier free key.
+- The key is a Google Cloud (Vertex AI) key: Google blocks it on the Gemini API and accepts it on Vertex AI.
+  `GeminiProvider` now sends "AQ." keys to Vertex AI (`aiplatform.googleapis.com/v1/publishers/google`). AI Studio keys
+  still go to the Gemini API. Vertex AI has no file upload for API keys, so on that key a recording over 14 MB moves
+  to the next model in the chain. Live Talk never uses a Vertex key.
+- Migration 035 adds Gemini 3.8 Flash to the paid Google connection (`gemini_paid`) at Google's list price, $0.75 input
+  and $3.75 output per 1M tokens until 31 Dec 2026. Google lists $1.50 and $7.50 from 1 Jan 2027: update the price in
+  Settings → AI assistant → Advanced then.
+- Best quality now runs every task on Gemini 3.8 Flash with the paid key, then Claude if connected, then free Gemini,
+  then the built-in replies. Free mode never uses the paid key. Neither mode touches the Live Talk route.
+- Settings → AI assistant → Connect an AI has a "Google Gemini (paid)" card, so the owner can paste or replace the
+  paid key. Keys stay encrypted in the database and never go in files.
+
