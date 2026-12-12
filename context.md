@@ -912,3 +912,19 @@ with the earlier free key.
 - Settings → AI assistant → Connect an AI has a "Google Gemini (paid)" card, so the owner can paste or replace the
   paid key. Keys stay encrypted in the database and never go in files.
 
+### Deployed to staging and opened to everyone (12 Dec 2026)
+
+- `2bf30f2` on dallmill-test.kynetropo.com: database dump before migration 035, migration applied, health check passed.
+- The paid Google key was saved through the Settings route (encrypted, audited; never in a file) and staging switched
+  to Best quality. The connection test answered on Gemini 3.8 Flash. Routes: every task starts on
+  `gemini_paid:gemini-3.8-flash`; `voice_live` stays `gemini:gemini-4-live` on the free key, and a rolled-back Talk
+  start minted a durable session on it. The re-run of the 39 eval sentences on Gemini 3.8 Flash is still to be done
+  (the first run's connection hung and was stopped).
+- The staging site had an Apache IP allowlist (11 Dec), which refused the owner's new IP with 403. At the owner's
+  request it is now open to everyone (`Require all granted`). Dotfiles and .sql/.log/.sh/.conf files stay denied, and
+  `X-Robots-Tag: noindex, nofollow` keeps it out of search results. Backup of the old config:
+  `/root/amman-stage-deploy/dallmill-test-ssl.conf.bak-20261212T064850`. Before opening, none of the staging logins
+  accepted the default passwords from `scripts/seed_dev.php`, which is in the public repository. The owner password
+  that appeared in a Codex chat should be changed now that the login page is public.
+- Production is unchanged on `9ba9e08`.
+
