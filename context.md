@@ -997,3 +997,11 @@ left when the agent opens; and for the Diamond Fencing header.
 - **Not yet tried:** a real Live voice call with the orb reacting to real audio, and a phone.
 - **Build PC:** `scripts/db_scenarios.py` is Linux-only (Unix sockets). On Windows, run the scenarios against a
   throwaway database on the local 5433 cluster with `DB_NAME=<copy>`.
+
+### Deployed to staging (12 Dec 2026, 12:54 IST)
+
+- `15a0472` went to dallmill-test.kynetropo.com from the build PC with `deploy-staging.sh`, after a fetch showed no newer
+  pushes. The server dumped `amman_test` first. There were no new migrations, and the health check passed with the full
+  SHA.
+- From outside, `GET /api/search` answers 401 without a login, and the new header bundle is served. Production is
+  unchanged.
