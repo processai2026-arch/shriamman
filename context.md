@@ -1094,3 +1094,15 @@ The owner asked to be able to close a card that stays in the chat after they mov
 - A rolled-back check on staging: a supplier draft was closed ("Supplier draft", no pinned card, state `set_aside`),
   then resumed with its name kept. Signed out, the route answers 401.
 
+## AK. Queue terminal: no silent exit (12 Dec 2026)
+
+- The owner's `amman-corrections personal` returned to the prompt with no message, and `client11`/`client12` are not
+  account names. In a captured terminal, Codex opened on its start-up "update available" question (0.177.1 → 0.177.3).
+  Picking "Update now" there closes Codex, which ends the queue terminal, and the full-screen view clears, so the
+  command looks as if it did nothing.
+- `run_terminal` now passes `-c check_for_update_on_startup=false` to `codex resume`. It prints "Opening Codex …"
+  before the session, "Codex closed (exit code N). Stopping the queue worker…" when the session ends, and "Queue
+  worker stopped" afterwards. The `develop` copy, which the launcher runs, and this branch's copy match.
+- Checked: a stand-in Codex that closes at once gave all three messages. The real launcher opened Codex straight to its
+  ready screen (no update question) and stayed open for the whole 25 s capture.
+

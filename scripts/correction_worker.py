@@ -213,13 +213,20 @@ def run_terminal(cfg, root):
     worker = None
     session = None
     try:
-        session = subprocess.Popen((*cfg.codex_command, "resume", str(cfg.context_session)), cwd=cwd, env=clean_env())
+        print("Opening Codex with the full project conversation. Keep it open: the queue worker takes corrections and "
+              "capability requests in the background (log: " + str(root / "terminal-worker.log") + "). Close Codex to stop.",
+              file=sys.stderr, flush=True)
+        # No start-up update question here: picking "Update now" would close the queue terminal.
+        session = subprocess.Popen((*cfg.codex_command, "resume", "-c", "check_for_update_on_startup=false", str(cfg.context_session)),
+                                   cwd=cwd, env=clean_env())
         with (root / "terminal-worker.log").open("a", encoding="utf-8") as log:
             worker = subprocess.Popen((sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:],
                                        "--terminal-fd", str(read_fd)),
                                       stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                       start_new_session=True, pass_fds=(read_fd,))
-        return session.wait()
+        code = session.wait()
+        print(f"\nCodex closed (exit code {code}). Stopping the queue worker…", file=sys.stderr, flush=True)
+        return code
     finally:
         os.close(write_fd)
         os.close(read_fd)
@@ -237,6 +244,7 @@ def run_terminal(cfg, root):
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(worker.pid, signal.SIGKILL)
                 worker.wait()
+            print("Queue worker stopped. Run amman-corrections <account> to open it again.", file=sys.stderr, flush=True)
 
 
 def requirements(path):

@@ -59,7 +59,9 @@ On this computer the queue terminal is `amman-corrections <account>`. The accoun
 project conversation and works only on the queue: the oldest correction or capability request first, one at a time,
 each in a fresh copy of that conversation and a disposable checkout. When an account reaches its Codex usage limit,
 close the terminal and open it with another account; the unfinished item goes back to the queue. Only one terminal
-may run at a time.
+may run at a time. The terminal prints "Opening Codex …" first. Codex opens without its start-up update question,
+because picking "Update now" there would close the queue terminal. When Codex closes, the terminal says so and stops
+the worker. A typo in the account name (for example `client11`) only prints the list of accounts.
 
 
 On the configured development computer, run `amman-corrections <cx-account>` in a terminal. The launcher resumes the same project conversation with the account you select. Close the session and run the launcher with another CX account to continue from the last saved turn. Reports can be submitted anytime. They are processed while the conversation is open through this launcher. If the selected account reaches its Codex usage limit during a correction, the report goes back into the queue.
