@@ -1106,3 +1106,17 @@ The owner asked to be able to close a card that stays in the chat after they mov
 - Checked: a stand-in Codex that closes at once gave all three messages. The real launcher opened Codex straight to its
   ready screen (no update question) and stayed open for the whole 25 s capture.
 
+## AL. Popups: a request finished, and a new version is ready (12 Dec 2026)
+
+The owner got no notice on the site when Codex staged "Create stock items" (item 7, release `798b4a9`).
+- The owner's Corrections check, every 8 s, now calls `announce()`. A correction or capability request that turns
+  staged shows "… is ready on staging"; a failed one shows "… needs attention". Both carry the summary and an Open
+  button for Corrections. What was seen is kept per user in this browser, so an item that finished while the owner was
+  away is announced once, and a browser's first visit only remembers the current state. Questions from Codex still use
+  the existing answer dialog.
+- `useNewVersionNotice` (in the app shell, for everyone) reads the release from `/api/health` about once a minute and
+  when the tab comes back into view. When it changes, it shows "A new version of the ERP is ready" with Reload.
+  Backend-only changes, such as a new metadata action, work without a reload.
+- Checked in a browser on a throwaway stack: a request going from working to staged showed the popup, Open showed
+  Corrections, a reload did not repeat it, and a release change showed the Reload popup. No page errors.
+

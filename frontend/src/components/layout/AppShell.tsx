@@ -19,6 +19,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { UpdateBar } from './UpdateBar'
 import { AskBar } from './AskBar'
 import { CorrectionFlowProvider, useCorrectionFlow } from '@/components/agent/CorrectionFlow'
+import { useNewVersionNotice } from '@/lib/useNewVersionNotice'
 import { PageLoader, SectionLoader } from '@/components/ui/loader'
 import { NavLink } from '@/components/shared/NavLink'
 import {
@@ -295,6 +296,7 @@ export function AppShell() {
 }
 
 function ShellContents() {
+  useNewVersionNotice()
   const { me, seesMoney } = useAuth()
   const fieldSales = me?.role === 'sales'
   const nav = useNavigate()

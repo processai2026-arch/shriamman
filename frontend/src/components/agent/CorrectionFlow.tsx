@@ -31,6 +31,26 @@ type Correction = {
   notes: Note[]
 }
 
+/**
+ * Tell the owner once when a correction or capability request finishes, including one that finished while they were
+ * away. The first visit on a browser only remembers the current state.
+ */
+function announce(list: Correction[], userId: number, open: () => void) {
+  const key = `amman.corrections.seen.${userId}`
+  let seen: Record<string, string> | null = null
+  try { seen = JSON.parse(localStorage.getItem(key) ?? 'null') } catch { seen = null }
+  const next: Record<string, string> = {}
+  for (const row of list) {
+    next[row.id] = row.status
+    if (!seen || seen[row.id] === row.status) continue
+    const name = row.kind === 'capability' && row.title ? row.title : 'Your correction'
+    const options = { id: `correction-${row.id}`, duration: 20_000, description: row.summary?.slice(0, 180) ?? undefined, action: { label: 'Open', onClick: open } }
+    if (row.status === 'staged') toast.success(`${name} is ready on staging`, options)
+    else if (row.status === 'failed') toast.error(`${name} needs attention`, options)
+  }
+  try { localStorage.setItem(key, JSON.stringify(next)) } catch { /* Private mode: announce again next time. */ }
+}
+
 const STATUS: Record<Correction['status'], string> = {
   queued: 'Waiting for local Codex', working: 'Being checked', needs_input: 'Waiting for your answer',
   staged: 'Available on staging', failed: 'Needs attention',
@@ -138,7 +158,10 @@ export function CorrectionFlowProvider({ children }: { children: ReactNode }) {
       running = true
       try {
         const ticketList = await api<Correction[]>('/agent/corrections')
-        if (active) setRows(ticketList)
+        if (active) {
+          setRows(ticketList)
+          if (me?.id) announce(ticketList, me.id, () => setMode('inbox'))
+        }
       } catch { /* The queue can be read again when the connection returns. */ }
       finally { running = false }
     }
