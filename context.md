@@ -1164,3 +1164,28 @@ The owner asked that, after all lorry documents qualify, the agent ask whether t
 - Checks: 140 database scenarios pass (new: question after auto-post, Later closes it for good, Record payment asks for
   the payment details for that Ref). TypeScript is clean.
 
+### Deployed to staging, and a test scenario for the owner (12 Dec 2026)
+
+- `04a5485` on dallmill-test.kynetropo.com (payment question): database dump taken, no migrations, health check
+  passed. The correction worker's staging history was advanced to `04a5485`.
+- The owner asked to delete all purchase orders on staging. That cannot be done on its own: the purchased urad was
+  milled (3 batches) and sold (7 invoices), and stock may never go below zero (`stock_never_negative`). Removing the
+  purchase bills would take raw stock to -10,010 kg in a godown. The cleanup ran in one transaction and rolled back
+  both times. The owner chose to keep the old data. Backup taken first:
+  `backups/pre-delete-purchase-orders-20261212T111323.dump`. Delivery plans also have a no-delete guard.
+- Test scenario: Ref 3786, created through the agent (chat "Test PO for Mach Impex lorry TN30BS3659", real
+  Gemini 3.8 Flash). Terms: Chennai - Mach Impex, 50kgs Faq Orid, 30,000 kg at ₹90.50/kg, spot at Chennai (mill pays
+  freight), advance, no cash cutting, deal date 25 Nov 2026, ETA 28-30 Nov. A rolled-back arrival ("receiving 30 tons
+  of FAQ urad from Mach Impex, lorry TN30BS3659") mapped straight to Ref 3786.
+- The owner's photos (a WhatsApp zip and a photo in Downloads) were sorted into
+  `~/Downloads/Amman test upload - Mach Impex TN30BS3659/` on the owner's computer: 9 required documents numbered in
+  upload order, plus a note of what the checks should find:
+  - Chennai 30,050 kg against Theni 29,955 kg (95 kg short);
+  - the GPS photo shows plate TN 33 BP 9930;
+  - the GPS time is before the Theni weighing;
+  - the bill is at ₹90.60 against the agreed ₹90.50;
+  - freight ₹57,000.
+
+  The transporter's bank page (Aadhaar and account number) and a duplicate were left out. Nothing from these documents
+  is in the repository.
+
