@@ -131,6 +131,32 @@ final class LoadEvidence
             || in_array($doc['doc_type'], ['unknown', 'other'], true);
     }
 
+    /**
+     * What a lorry still needs, by name: documents not uploaded, uploaded but not yet verified, and mismatches to decide.
+     * Optional, waived and verified documents are left out.
+     * @return array{missing: string[], review: string[], mismatch: string[]}
+     */
+    public static function pending(int $loadId): array
+    {
+        $out = ['missing' => [], 'review' => [], 'mismatch' => []];
+        foreach (self::rows($loadId) as $kind => $row) {
+            if (!isset(self::LABELS[$kind]) || !isset($out[$row['status']]) || ($row['status'] === 'missing' && !$row['required'])) continue;
+            $out[$row['status']][] = self::LABELS[$kind];
+        }
+        return $out;
+    }
+
+    /** "not uploaded: …; to verify: …; mismatch to decide: …", or '' when nothing is pending. */
+    public static function pendingText(int $loadId): string
+    {
+        $p = self::pending($loadId);
+        return implode('; ', array_filter([
+            $p['missing'] ? 'not uploaded: ' . implode(', ', $p['missing']) : null,
+            $p['review'] ? 'to verify: ' . implode(', ', $p['review']) : null,
+            $p['mismatch'] ? 'mismatch to decide: ' . implode(', ', $p['mismatch']) : null,
+        ]));
+    }
+
     private static function rows(int $id): array
     {
         return array_column(DB::all('SELECT e.*, u.name AS waiver_actor FROM load_evidence e LEFT JOIN users u ON u.id = e.waived_by WHERE e.load_id = ?', [$id]), null, 'kind');

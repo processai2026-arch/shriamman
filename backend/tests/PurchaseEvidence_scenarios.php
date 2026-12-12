@@ -139,6 +139,24 @@ try {
         refuses(fn() => Loads::post($id), 409, 'already posted');
     });
 
+    scenario('Documents still outstanding are named in the reminder and when the arrival steps move on', function () use ($make, $add) {
+        [$id, $docs] = $make(true);
+        $add($id, array_intersect_key($docs, array_flip(['proforma', 'lorry_receipt', 'origin_weighbridge'])));
+        $load = Loads::crossCheck($id);
+        $pending = LoadEvidence::pending($id);
+        verify(in_array('Original final tax invoice', $pending['missing'], true) && in_array('Theni weighbridge', $pending['missing'], true)
+            && !in_array('Proforma', $pending['missing'], true), 'Pending documents are not named correctly: ' . json_encode($pending));
+        $task = array_values(array_filter(App\Domain\PurchaseChecklist::read()['tasks'],
+            fn($t) => $t['kind'] === 'evidence' && str_contains($t['link'], "/purchase/lorries/$id")))[0] ?? null;
+        verify($task && str_contains($task['detail'], $load['vehicle_no']) && str_contains($task['detail'], 'not uploaded: ')
+            && str_contains($task['detail'], 'Original final tax invoice'), 'The checklist reminder does not name the missing documents: ' . json_encode($task));
+        $cid = DB::insert('ai_conversations', ['user_id' => Auth::id(), 'title' => 'Pending documents check', 'approval_mode' => 'manual']);
+        $said = App\Ai\PurchaseConversation::advanceArrivalQuestions($cid, 'save_purchase_plan', ['load_id' => $id], ['text' => 'Material plan saved.']);
+        verify(str_contains($said['text'], "Still needed for lorry {$load['vehicle_no']}") && str_contains($said['text'], 'Theni weighbridge')
+            && str_contains($said['text'], 'morning alert') && isset($said['documents_pending']['missing']),
+            'Moving on did not say which documents are still needed: ' . $said['text']);
+    });
+
     scenario('Real supplier papers: a Bill of Supply is the final bill, the freight voucher can be waived, and a declaration finds its lorry', function () use ($make, $add, $quality) {
         [$id, $docs] = $make(true);
         $declaration = $docs['declaration_194c'];

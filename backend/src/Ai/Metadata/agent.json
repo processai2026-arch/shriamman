@@ -151,5 +151,6 @@
       "Later"
     ],
     "later": "Okay, not now. The payment for Ref {ref} stays on the purchase checklist under balances to pay."
-  }
+  },
+  "documents_pending": "Still needed for lorry {vehicle}: {list}. I will remind you on the purchase checklist and in the morning alert until they are uploaded and verified."
 }

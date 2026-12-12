@@ -220,6 +220,15 @@ final class PurchaseConversation
             self::setFollowUp($cid, ['load_id' => $id]);
         }
         $next = self::followUp($cid);
+        // While the arrival steps move on, say which documents are still outstanding; the checklist keeps reminding.
+        $status = DB::value('SELECT status FROM loads WHERE id = ?', [$id]);
+        $pending = $status !== null && !in_array($status, ['posted', 'rejected'], true) && $action !== 'record_lorry_arrival'
+            ? \App\Domain\LoadEvidence::pendingText($id) : '';
+        if ($pending !== '') {
+            $vehicle = (string)DB::value('SELECT vehicle_no FROM loads WHERE id = ?', [$id]);
+            $result['text'] = trim(($result['text'] ?? '') . ' ' . strtr(Meta::agent()['documents_pending'], ['{vehicle}' => $vehicle, '{list}' => $pending]));
+            $result['documents_pending'] = \App\Domain\LoadEvidence::pending($id);
+        }
         if (!$next || $next['load_id'] !== $id) return $result;
         if ($action === 'record_lorry_arrival') {
             $result['text'] = "Arrival recorded for {$load['vehicle_no']} on Ref {$load['ref_no']}. Upload the receipt documents for cross-checking.";

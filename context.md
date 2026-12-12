@@ -1326,3 +1326,21 @@ Fixes:
 - **Top bar:** the "F1 Shortcuts" text is now a keyboard icon. Its tooltip says "Keyboard shortcuts (F1)", and F1 still
   opens the list.
 - Frontend only. tsc and the build are clean.
+
+## AU. Name the documents still outstanding, and keep reminding (12 Dec 2026)
+
+The owner asked that the arrival check every document against the others, carry on with the next steps, and remind
+about any document not uploaded or not verified. Cross-checking already runs after every upload (lorry number,
+weights, rate, GPS, declaration, RC; mismatches become claims). The arrival steps already continue (quality, plan,
+posting, payment). The reminder only said "N documents to resolve".
+- `LoadEvidence::pending()` and `pendingText()` name what is outstanding: not uploaded, uploaded but to verify, and
+  mismatches to decide. Optional, waived and verified documents are left out.
+- The checklist task now says, for example, "TN30BS3659 — not uploaded: Theni weighbridge, Original final tax
+  invoice; to verify: GPS unloading photo; mismatch to decide: Proforma." The same line reaches the "hi" briefing and
+  the morning alert.
+- When the arrival steps move on (quality, plan, attach, waive, post) and the lorry still has documents outstanding, the
+  agent adds `agent.json` → `documents_pending`: "Still needed for lorry …: …. I will remind you on the purchase
+  checklist and in the morning alert until they are uploaded and verified." The result also carries
+  `documents_pending`.
+- 143 database scenarios pass (new: pending documents named in the reminder and when moving on).
+

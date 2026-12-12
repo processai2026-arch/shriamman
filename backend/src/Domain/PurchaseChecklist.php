@@ -81,7 +81,10 @@ final class PurchaseChecklist
                 $loadHref = "/purchase/lorries/{$load['id']}";
                 if ($load['status'] !== 'posted') {
                     $left = (int)$load['evidence_remaining'];
-                    $detail = $left ? "$left documents to resolve for {$load['vehicle_no']}." : "Check the posting status for {$load['vehicle_no']}.";
+                    // Name the documents, so the reminder (checklist, briefing, morning alert) says exactly what is missing.
+                    $named = $left ? LoadEvidence::pendingText((int)$load['id']) : '';
+                    $detail = $left ? ($named !== '' ? "{$load['vehicle_no']} — $named." : "$left documents to resolve for {$load['vehicle_no']}.")
+                        : "Check the posting status for {$load['vehicle_no']}.";
                     $tasks[] = self::task($ref, 'evidence', $detail, $loadHref);
                 }
                 if ($load['theni_net_kg'] === null && !$load['theni_at']) continue;

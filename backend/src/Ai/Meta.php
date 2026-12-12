@@ -604,6 +604,9 @@ final class Meta
         if (($ag['default_live_voice'] ?? null) !== '' && !in_array($ag['default_live_voice'] ?? null, $voices, true)) $problems[] = 'agent.default_live_voice must be empty or a listed voice.';
         if (!is_string($ag['greeting'] ?? null) || !str_contains($ag['greeting'], 'briefing')) $problems[] = 'agent.greeting must tell the agent to read the briefing.';
         if (!isset($all['entities']['datasets']['briefing'])) $problems[] = 'entities.datasets.briefing is required for the greeting.';
+        if (!str_contains((string)($ag['documents_pending'] ?? ''), '{vehicle}') || !str_contains((string)($ag['documents_pending'] ?? ''), '{list}')) {
+            $problems[] = 'agent.documents_pending must contain {vehicle} and {list}.';
+        }
         $pay = $ag['payment_follow_up'] ?? [];
         foreach (['{vehicle}', '{party}', '{ref}'] as $slot) if (!str_contains((string)($pay['question'] ?? ''), $slot)) $problems[] = "agent.payment_follow_up.question must contain $slot.";
         if (!str_contains((string)($pay['balance'] ?? ''), '{amount}') || count($pay['choices'] ?? []) !== 2 || !str_contains((string)($pay['later'] ?? ''), '{ref}')) {
