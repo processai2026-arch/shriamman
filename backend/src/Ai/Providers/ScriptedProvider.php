@@ -52,6 +52,9 @@ final class ScriptedProvider implements Provider
         }
         if (preg_match('/stock|இருப்பு/u', $t)) return $call('read_data', ['dataset' => 'stock']);
         if (preg_match('/owe|balance|payable|clearance|baki|பாக்கி/u', $t)) return $call('read_data', ['dataset' => 'party_balances', 'filters' => ['name' => self::party($text)]]);
+        if (preg_match('/^\W*(?:please\s+)?(?:open|go to|show me|take me to)\s+(?:the\s+)?(.+?)(?:\s+(?:screen|page))?\W*$/u', $t, $m) && ($screen = \App\Ai\Screens::named($m[1]))) {
+            return $call('open_screen', ['screen' => $screen]);
+        }
         if (preg_match('/open (deal|order)s?|pending deal|open pos?/u', $t)) return $call('read_data', ['dataset' => 'open_deals']);
         if (preg_match('/^\W*(hi+|hello|hey|vanakkam|good (morning|afternoon|evening)|வணக்கம்|காலை வணக்கம்)\b|what.*(pending|next|left)|enna pending|pending enna/u', $t)) {
             return $call('read_data', ['dataset' => 'briefing']);

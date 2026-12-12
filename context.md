@@ -928,3 +928,72 @@ with the earlier free key.
   that appeared in a Codex chat should be changed now that the login page is public.
 - Production is unchanged on `9ba9e08`.
 
+## AF. Staging deploy from the build PC (12 Dec 2026)
+
+- Work continues on `develop-purchase-workflow`. Every change goes to staging (dallmill-test.kynetropo.com) first.
+  Production (amman.kynetropo.com, `deploy/deploy.sh`) gets a release only when the owner says so.
+- The local staging script was on another PC, so it was recreated on this build PC at
+  `~/.local/share/shriamman-staging/deploy-staging.sh`. It is kept outside the repo, as `docs/CORRECTION-FLOW.md`
+  requires.
+- What the script does:
+  - refuses a dirty tree or any branch other than `develop-purchase-workflow`;
+  - fetches origin and refuses if `origin/develop-purchase-workflow` has commits this checkout lacks, or if the release
+    staging runs is not in this checkout's history;
+  - builds the web app;
+  - packs `app/`, `database/` and `public_html/` (no vendor, no dotfiles; `app/RELEASE` holds the full SHA);
+  - uploads to `/root/amman-stage-deploy/incoming/<sha>.tar.gz`;
+  - runs the server's `/root/amman-stage-deploy/install-release.sh`.
+- What the server's install script does:
+  - dumps the `amman_test` database;
+  - copies vendor from production, but only if `composer.lock` matches;
+  - runs the migrations;
+  - swaps the `current` link;
+  - checks `/api/health` for the SHA and rolls the link back if the check fails.
+- `--pack-only` builds and packs without uploading. Its bundle for `2bf30f2` matched the one already on the
+  server (315 entries).
+- Staging has been open to everyone since 12 Dec 2026 (see the section above). Before each staging deploy, fetch and merge
+  the latest pushes on `develop-purchase-workflow`: another PC also works on this branch and deploys to staging.
+
+## AG. Live Talk orb, talk from anywhere, screen moves and the Diamond Fencing header (12 Dec 2026)
+
+The owner asked for a 3D circle for Live Talk with the old content moved out of the way and the live text clearly below
+it; for talking without opening the agent, with the AI moving between screens and doing the work; for the screen to move
+left when the agent opens; and for the Diamond Fencing header.
+- **Orb** (`frontend/src/components/agent/VoiceOrb.tsx`, styles in `agent.css`): a lit 3D sphere made of CSS layers.
+  It swells teal with the user's voice and ripples violet with the agent's voice. `liveVoice.ts` now reports
+  `speaking`, the loudness of the agent's audio. Its states are Connecting, Listening, Speaking and Saving.
+- **Talk in the panel:**
+  - the chat folds into an "Earlier chat (n)" button;
+  - the orb, status and timer sit on top;
+  - large captions (You / Kynetropo Agent) sit below, then any cards;
+  - the composer becomes a bar with Attach evidence, Report a problem and a round Stop.
+- **Talk from anywhere:**
+  - the header orb, the orb in the floating ask bar and **Alt V** start Live voice without opening the panel;
+  - closing the panel no longer ends a talk: it carries on in a dock at the bottom (orb, latest words, the card waiting
+    for a decision, attach, open the agent, Stop);
+  - when a talk fails while the panel is closed, a message pops up saying why.
+- **Screen moves:**
+  - new agent tool `open_screen` (`backend/src/Ai/Screens.php`, 20 tools now): it opens a screen by name, or a record
+    link from find_records / read_data, with the same role rules as the sidebar;
+  - it works in Chat and in Live Talk, and the browser moves there;
+  - a full-screen agent steps back to the side panel so the page shows on the left;
+  - on a phone, a talking agent steps down to the dock;
+  - the built-in test replies understand "open <screen>".
+- **Header like Diamond Fencing:**
+  - a centre search box: Ctrl K, records through the new `GET /api/search` (RecordFinder for every kind the role may
+    see), every page under "Go to", and "Ask Kynetropo Agent";
+  - Talk orb, agent, bell, **F1 Shortcuts** (dialog), Settings, Install app (when the browser offers it), fullscreen,
+    Report a problem (owner) and account;
+  - the open-page **tab strip** below: pin with a right-click, Clear all, up to 6 unpinned tabs;
+  - the menu list moved to `components/layout/nav.ts`, shared by the sidebar, search, tabs and shortcuts.
+- **Checks:**
+  - 135 database scenarios pass on a fresh database. Agent test 13 fails only when this PC's `.env` Gemini key answers
+    instead of the built-in replies; with the keys blanked, all 15 agent tests pass;
+  - `open_screen`: role refusals (mill cannot open the checklist or the Day Book), outside links refused, search by Ref
+    and by lorry;
+  - TypeScript, the Vite build and the metadata check are clean;
+  - browser checks: header, Ctrl K search, tabs, panel stage, dock, desktop layout, and "purchase checklist screen open
+    pannu" in chat opening the screen.
+- **Not yet tried:** a real Live voice call with the orb reacting to real audio, and a phone.
+- **Build PC:** `scripts/db_scenarios.py` is Linux-only (Unix sockets). On Windows, run the scenarios against a
+  throwaway database on the local 5433 cluster with `DB_NAME=<copy>`.

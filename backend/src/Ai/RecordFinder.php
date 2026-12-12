@@ -63,6 +63,21 @@ final class RecordFinder
         ];
     }
 
+    /** The header search: every record kind the user may open, a few of each, with the same role rules. */
+    public static function everywhere(string $query): array
+    {
+        $query = trim($query);
+        if (mb_strlen($query) < 2) return [];
+        $groups = [];
+        foreach (self::TYPES as $kind => [$title, , $roles]) {
+            if ($kind === 'documents' || !Auth::is(...$roles)) continue;
+            $found = self::search(['kind' => $kind, 'query' => $query]);
+            $records = array_slice($found['result']['records'], 0, 6);
+            if ($records) $groups[] = ['kind' => $kind, 'title' => $title, 'records' => $records];
+        }
+        return $groups;
+    }
+
     private static function documents(?string $query): array
     {
         return DB::all("SELECT d.id, replace(d.doc_type, '_', ' ') || ' #' || d.id AS name,

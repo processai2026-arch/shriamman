@@ -315,6 +315,16 @@ export function AgentCard({ card, act }: { card: Card; act: CardActions }) {
     case 'purchase_question': return <PurchaseQuestion c={card} act={act} />
     case 'confirm': return <ConfirmCard c={card} act={act} />
     case 'notice': return <NoticeCard c={card} />
+    case 'open_screen': return <OpenedScreen c={card} />
     default: return null
   }
+}
+
+/** The agent moved the window to a screen (open_screen); the link takes the user back there later. */
+function OpenedScreen({ c }: { c: Card }) {
+  return (
+    <div className="inline-flex items-center gap-2 rounded-lg border bg-muted/40 px-3 py-1.5 text-sm">
+      <ArrowUpRight className="h-4 w-4 text-primary" />Opened <Link to={c.path} className="font-medium text-primary hover:underline">{c.label}</Link>
+    </div>
+  )
 }

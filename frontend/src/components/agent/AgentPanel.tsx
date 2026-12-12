@@ -5,6 +5,7 @@ import {
   Sparkles, Plus, Maximize2, Minimize2, X, Mic, ArrowUp, ChevronRight, ChevronDown, ThumbsUp, ThumbsDown, Copy, Volume2,
   FileText, CalendarClock, ShieldCheck, ShieldOff, Wrench, Database, Shuffle, Archive, Check, Layers, Square, Menu, Search,
   SquarePen, FolderOpen, Zap, MoreHorizontal, Bot, Wallet, ShoppingCart, Truck, BookOpen, Factory, Boxes, Landmark, BellRing, Users, Calculator,
+  PanelRightOpen, AudioLines,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, fileUrl } from '@/lib/api'
@@ -19,6 +20,7 @@ import { ActivityLoader, activityPlan, type Activity } from './ActivityLoader'
 import { AgentCard, WorkflowCard, type Card, type CardActions } from './Cards'
 import { VoiceSession, type VoiceState } from './liveVoice'
 import { correctionText, useCorrectionFlow } from './CorrectionFlow'
+import { MOOD_TEXT, VoiceOrb, orbMood } from './VoiceOrb'
 
 type Step = { kind: string; label: string }
 type Msg = { id?: number; at?: string; role: 'user' | 'assistant'; content: string; cards?: Card[]; steps?: Step[]; feedback?: number | null; files?: string[]; model?: string; charge?: number }
@@ -131,8 +133,13 @@ function ApprovalsTab({ act }: { act: CardActions }) {
 }
 
 // ── Panel ────────────────────────────────────────────────────────────────────
-export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
+export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRequest = 0, onTalking, onOpen, onExitFull }: {
   open: boolean; onClose: () => void; full: boolean; onToggleFull: () => void; question: { text: string } | null
+  /** Each new number starts Live voice, with the panel open or closed. */
+  talkRequest?: number
+  onTalking?: (talking: boolean) => void
+  onOpen?: () => void
+  onExitFull?: () => void
 }) {
   const { me, isOwner } = useAuth()
   const correction = useCorrectionFlow()
@@ -144,6 +151,17 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
     if (destination !== window.location.pathname + window.location.search) navigate(destination)
     refreshAfterAgentSave()
   }, [navigate])
+  const shell = useRef({ onClose, onExitFull, open })
+  shell.current = { onClose, onExitFull, open }
+  /** The agent showed a screen (open_screen): move there and keep it visible beside the panel. */
+  const goTo = useCallback((path: string) => {
+    if (path !== window.location.pathname + window.location.search) navigate(path)
+    shell.current.onExitFull?.()
+    // On a phone the panel covers the page: during Live voice it steps aside to the small voice dock.
+    if (window.innerWidth < 768 && voiceRef.current) shell.current.onClose()
+  }, [navigate])
+  const [showEarlier, setShowEarlier] = useState(false)
+  const captionsRef = useRef<HTMLDivElement>(null)
   const [view, setView] = useState<View>('chat')
   const [menu, setMenu] = useState(false)
   const [speaking, setSpeaking] = useState<number | null>(null)
@@ -189,8 +207,11 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
   const voiceQuestion = voice?.followUp?.card.text
   useEffect(() => { scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' }) }, [msgs, pending, voiceCards, voiceQuestion])
 
-  useEffect(() => { if (!open) voiceRef.current?.stop() }, [open])
+  // Closing the panel keeps a Live voice session running in the small dock; leaving the app ends it.
   useEffect(() => () => voiceRef.current?.stop(), [])
+  const talking = !!voice
+  useEffect(() => { onTalking?.(talking); if (talking) setShowEarlier(false) }, [talking]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { captionsRef.current?.scrollTo({ top: captionsRef.current.scrollHeight }) }, [voice?.user, voice?.assistant])
 
   const openConv = async (id: number) => {
     openingConv.current = true
@@ -265,6 +286,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
       if (r.wallet) setWallet(r.wallet.available_inr)
       if (r.destination) setChatReceipt({ text: r.message.content, destination: r.destination })
       showSavedRecord(r.destination)
+      const opened = (r.message.cards as Card[] | undefined)?.filter((card) => card.type === 'open_screen').at(-1)
+      if (opened && typeof opened.path === 'string') goTo(opened.path)
     } catch (e: any) {
       setMsgs((m) => [...m, { role: 'assistant', content: e.message, cards: [{ type: 'notice', tone: 'warn', text: e.status === 402 ? 'The AI wallet is empty. Top up to continue with paid models.' : 'That did not go through. Try again in a moment.' }] }])
       if (questionStep && cid && e.status === 409) {
@@ -272,7 +295,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
         if (current) setChatWorkflow(current.workflow_card)
       }
     } finally { setPending(null) }
-  }, [text, files, pending, cid, location.pathname, loadConvs, msgs, reportCorrection, showSavedRecord])
+  }, [text, files, pending, cid, location.pathname, loadConvs, msgs, reportCorrection, showSavedRecord, goTo])
 
   // The shell can receive a question before this panel has loaded or restored the saved chat.
   useEffect(() => {
@@ -348,7 +371,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
     setVoiceError('')
     setView('chat')
     setMenu(false)
-    const session = new VoiceSession({ state: setVoice, savedRecord: showSavedRecord, userTurn: (spoken, state, conversationId) => {
+    const session = new VoiceSession({ state: setVoice, savedRecord: showSavedRecord, navigate: goTo, userTurn: (spoken, state, conversationId) => {
       const issue = correctionText(spoken, true)
       if (!correction) return
       if (issue !== null) {
@@ -363,6 +386,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
       voiceRef.current = null
       setVoice(null)
       if (error) setVoiceError(error)
+      // Started from the header or the ask bar with the panel closed: say why it stopped there too.
+      if (error && !shell.current.open) toast.error(error)
       void loadConvs()
       if (isOwner) void api<any>('/wallet').then((w) => setWallet(w.available_inr)).catch(() => {})
     } })
@@ -377,6 +402,13 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
     })
     voiceRef.current?.stop()
   }
+  const lastTalk = useRef(0)
+  useEffect(() => {
+    if (!talkRequest || talkRequest === lastTalk.current) return
+    lastTalk.current = talkRequest
+    talk()
+  }, [talkRequest]) // eslint-disable-line react-hooks/exhaustive-deps
+
   /** Read a reply aloud in the browser (Tamil voice when the reply is in Tamil script). */
   const speak = (i: number) => {
     const synth = window.speechSynthesis
@@ -389,7 +421,80 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
     setSpeaking(i); synth.speak(u)
   }
   useEffect(() => () => window.speechSynthesis?.cancel(), [])
-  if (!open) return null
+  const renderMsg = (m: Msg, i: number) => m.role === 'user' ? (
+                    <div key={i} className="flex justify-end ai-fade-in">
+                      <div className="max-w-[85%] space-y-1">
+                        {m.files?.length ? <div className="flex flex-wrap justify-end gap-1">{m.files.map((f) => <span key={f} className="inline-flex items-center gap-1 rounded-md border bg-card px-1.5 py-0.5 text-[11px]"><FileText className="h-3 w-3" />{f}</span>)}</div> : null}
+                        <div className="ai-bubble-user whitespace-pre-wrap rounded-2xl rounded-br-md px-3.5 py-2 text-[13.5px]">{m.content}</div>
+                        {m.at && <div className="text-right text-[10.5px] text-muted-foreground">{clock(m.at)}</div>}
+                      </div>
+                    </div>
+                  ) : (
+                    <div key={i} className="space-y-2 ai-fade-in">
+                      {m.steps && m.steps.length > 0 && <Steps steps={m.steps} />}
+                      {m.content && <Md text={m.content} />}
+                      {m.cards?.filter((c) => c.type !== 'purchase_question' && (c.type !== 'confirm'
+                        || (!c.workflow && !voice && !currentWorkflow && m === msgs.at(-1))))
+                        .map((c, j) => <AgentCard key={j} card={c} act={act} />)}
+                      <div className="flex flex-wrap items-center gap-0.5 text-muted-foreground">
+                        <button className="rounded p-1 hover:bg-muted hover:text-foreground" title="Copy" aria-label="Copy reply" onClick={() => { void navigator.clipboard.writeText(m.content); toast('Copied') }}><Copy className="h-3.5 w-3.5" /></button>
+                        <button className={cn('rounded p-1 hover:bg-muted hover:text-foreground', speaking === i && 'text-primary')} title={speaking === i ? 'Stop reading' : 'Read aloud'} aria-label={speaking === i ? 'Stop reading' : 'Read reply aloud'} onClick={() => speak(i)}><Volume2 className="h-3.5 w-3.5" /></button>
+                        <button className={cn('rounded p-1 hover:bg-muted hover:text-foreground', m.feedback === 1 && 'text-success')} title="Good answer" aria-label="Good answer" onClick={() => feedback(i, 1)}><ThumbsUp className="h-3.5 w-3.5" /></button>
+                        <button className={cn('rounded p-1 hover:bg-muted hover:text-foreground', m.feedback === -1 && 'text-destructive')} title="Not right" aria-label="Not right" onClick={() => feedback(i, -1)}><ThumbsDown className="h-3.5 w-3.5" /></button>
+                        {m.at && <span className="ml-1 text-[10.5px]">{clock(m.at)}</span>}
+                        {m.model && <span className="ml-1 text-[10.5px]">· {m.model}{m.charge ? ` · ${inr(m.charge, 2)}` : ' · free'}</span>}
+                      </div>
+                    </div>
+                  )
+  const mood = orbMood(voice)
+  const voiceClock = voice ? `${Math.floor(voice.seconds / 60)}:${String(voice.seconds % 60).padStart(2, '0')}` : ''
+  const voiceStatus = voice?.phase === 'retry' ? 'Live voice ended' : MOOD_TEXT[mood]
+  const canEvidence = voice?.phase === 'live' && (isOwner || ['manager', 'accountant', 'mill', 'store'].includes(me?.role ?? ''))
+  const stopButton = voice && (voice.phase === 'retry'
+    ? <Button size="sm" onClick={() => voiceRef.current?.retry()}>Retry</Button>
+    : <button type="button" onClick={() => voiceRef.current?.stop()} disabled={voice.phase === 'saving'} aria-label="Stop Live voice" title="Stop Live voice"
+        className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-destructive text-white shadow-md transition-transform hover:scale-105 disabled:opacity-50">
+        <Square className="h-4 w-4 fill-current" />
+      </button>)
+  const confirmHint = voice?.confirmation
+    ? <p className="text-sm">Say <strong>“Yes”</strong> or <strong>“{voice.confirmation}”</strong> to confirm, or <strong>“No”</strong> to decline.</p>
+    : voice?.confirmationMessage ? <p role="status" className="text-sm">{voice.confirmationMessage}</p> : null
+  const liveEvidenceDialog = chooseLiveEvidence && <DocumentUploadDialog title="Attach evidence in Live Talk" accept={DOCUMENT_FILES} multiple submitLabel="Upload evidence"
+    allowedCategories={['general', 'rc', 'store_only']}
+    onClose={() => setChooseLiveEvidence(null)} onSubmit={(attachments) => chooseLiveEvidence.attachEvidence(attachments)} />
+
+  // Panel closed during Live voice: a small dock with the orb, the latest words and any card waiting for a decision.
+  if (!open) {
+    if (!voice) return null
+    const dockCard = currentWorkflow ?? voice.cards.filter(({ card }) => card.type === 'confirm').at(-1)?.card
+    return (
+      <div className="pointer-events-none fixed inset-x-0 bottom-4 z-40 flex justify-center px-3 print:hidden" aria-label="Live voice">
+        <div className="vo-dock pointer-events-auto w-full max-w-xl space-y-2">
+          {dockCard && <div className="max-h-[45vh] overflow-y-auto rounded-2xl border bg-card p-3 shadow-xl">
+            {dockCard === currentWorkflow ? <WorkflowCard card={dockCard} act={act} /> : <AgentCard card={dockCard} act={act} />}
+          </div>}
+          {(confirmHint || voice.error || voice.workflowError || voice.evidence) && <div className="space-y-1 rounded-xl border bg-card px-3 py-2 shadow-lg">
+            {confirmHint}
+            {voice.evidence && <p role="status" className="text-sm text-muted-foreground">{voice.evidence.message}</p>}
+            {(voice.error || voice.workflowError) && <p role="alert" className="text-sm text-destructive">{voice.error ?? voice.workflowError}</p>}
+          </div>}
+          <div className="flex items-center gap-3 rounded-full border bg-card/95 p-1.5 pr-2 shadow-2xl shadow-slate-900/15 backdrop-blur">
+            <VoiceOrb size={56} level={voice.level} speaking={voice.speaking} mood={mood} />
+            <div className="min-w-0 flex-1" aria-live="polite">
+              <p role="status" className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">{voiceStatus} · <span className="tabular-nums">{voiceClock}</span></p>
+              <p className="line-clamp-2 text-sm">{voice.assistant || voice.user || 'Speak now. Ask to open a screen, check a lorry or draft a purchase.'}</p>
+            </div>
+            {canEvidence && <button type="button" onClick={() => setChooseLiveEvidence(voiceRef.current)} disabled={voice.evidence?.uploading}
+              className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" title="Attach evidence" aria-label="Attach evidence"><Plus className="h-4 w-4" /></button>}
+            <button type="button" onClick={onOpen} className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"
+              title="Open Kynetropo Agent" aria-label="Open Kynetropo Agent"><PanelRightOpen className="h-4 w-4" /></button>
+            {stopButton}
+          </div>
+        </div>
+        {liveEvidenceDialog}
+      </div>
+    )
+  }
   const first = me?.name?.split(' ')[0] ?? ''
   const activity: Activity | null = listening ? 'listening' : pending ? pending[phase] : null
   const current = convs.find((c) => c.id === cid)
@@ -402,7 +507,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
   )
 
   return (
-    <aside className={cn('flex h-full border-l bg-background', full ? 'fixed inset-0 z-50 border-l-0' : 'relative w-[420px] shrink-0 max-md:fixed max-md:inset-0 max-md:z-50 max-md:w-full')} aria-label="Kynetropo Agent">
+    <aside className={cn('flex h-full border-l bg-background', full ? 'fixed inset-0 z-50 border-l-0' : 'ai-panel-in relative w-[420px] shrink-0 max-md:fixed max-md:inset-0 max-md:z-50 max-md:w-full')} aria-label="Kynetropo Agent">
       {full && <div className="hidden w-72 shrink-0 border-r bg-muted/30 md:flex md:flex-col">{nav}</div>}
       {menu && (
         <div className={cn('absolute inset-0 z-20 flex', full && 'md:hidden')}>
@@ -433,7 +538,41 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
               : view === 'jobs' ? <JobsTab />
               : view === 'approvals' ? <ApprovalsTab act={act} />
               : loadingConv ? <SectionLoader label="Opening chat" />
-              : msgs.length === 0 && !voice ? (
+              : voice ? (
+                <div className="flex min-h-full flex-col p-4">
+                  {msgs.length > 0 && <button type="button" onClick={() => setShowEarlier((v) => !v)}
+                    className="inline-flex items-center gap-1 self-center rounded-full border bg-card px-3 py-1 text-xs text-muted-foreground shadow-sm hover:text-foreground">
+                    <ChevronDown className={cn('h-3.5 w-3.5 transition-transform', showEarlier && 'rotate-180')} />
+                    {showEarlier ? 'Hide earlier chat' : `Earlier chat (${msgs.length})`}
+                  </button>}
+                  {showEarlier && <div className="mt-4 space-y-5 border-b pb-4 opacity-80">{msgs.map(renderMsg)}</div>}
+                  <div className="flex flex-col items-center gap-1.5 pb-5 pt-8">
+                    <VoiceOrb size={full ? 230 : 172} level={voice.level} speaking={voice.speaking} mood={mood} />
+                    <p role="status" className="mt-3 text-base font-semibold">{voiceStatus}</p>
+                    <p className="text-xs tabular-nums text-muted-foreground">{voiceClock}</p>
+                  </div>
+                  <div ref={captionsRef} aria-label="Live captions" aria-live="polite"
+                    className="vo-captions max-h-[38vh] space-y-3 overflow-y-auto rounded-2xl border bg-card p-4 shadow-sm">
+                    {!voice.user && !voice.assistant && <p className="flex items-center justify-center gap-2 text-center text-sm text-muted-foreground">
+                      <AudioLines className="h-4 w-4" />Speak in Tamil, Tanglish or English. Ask to open a screen, check a lorry or draft a purchase.</p>}
+                    {voice.user && <div className="ai-fade-in">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">You</p>
+                      <p className="break-words text-[15px]">{voice.user}</p>
+                    </div>}
+                    {voice.assistant && <div className="ai-fade-in">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-primary">Kynetropo Agent</p>
+                      <p className="break-words text-[15px] font-medium text-foreground">{voice.assistant}</p>
+                    </div>}
+                  </div>
+                  {voice.error && <p role="alert" className="mt-3 text-sm text-destructive">{voice.error}</p>}
+                  <div className="mt-4 space-y-3">
+                    {voice.cards.filter(({ card }) => card !== currentWorkflow && card.type !== 'purchase_question')
+                      .map(({ id, card }) => <AgentCard key={id} card={card} act={act} />)}
+                    {activity && !listening && <ActivityLoader kind={activity} />}
+                  </div>
+                </div>
+              )
+              : msgs.length === 0 ? (
                 <div className="flex min-h-[calc(100vh-15rem)] flex-col justify-end gap-5 p-4">
                   <div>
                     <div className="text-2xl font-semibold tracking-tight">Vanakkam{first ? `, ${first}` : ''}.</div>
@@ -469,33 +608,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
                 </div>
               ) : (
                 <div className="space-y-5 p-4">
-                  {msgs.map((m, i) => m.role === 'user' ? (
-                    <div key={i} className="flex justify-end ai-fade-in">
-                      <div className="max-w-[85%] space-y-1">
-                        {m.files?.length ? <div className="flex flex-wrap justify-end gap-1">{m.files.map((f) => <span key={f} className="inline-flex items-center gap-1 rounded-md border bg-card px-1.5 py-0.5 text-[11px]"><FileText className="h-3 w-3" />{f}</span>)}</div> : null}
-                        <div className="ai-bubble-user whitespace-pre-wrap rounded-2xl rounded-br-md px-3.5 py-2 text-[13.5px]">{m.content}</div>
-                        {m.at && <div className="text-right text-[10.5px] text-muted-foreground">{clock(m.at)}</div>}
-                      </div>
-                    </div>
-                  ) : (
-                    <div key={i} className="space-y-2 ai-fade-in">
-                      {m.steps && m.steps.length > 0 && <Steps steps={m.steps} />}
-                      {m.content && <Md text={m.content} />}
-                      {m.cards?.filter((c) => c.type !== 'purchase_question' && (c.type !== 'confirm'
-                        || (!c.workflow && !voice && !currentWorkflow && m === msgs.at(-1))))
-                        .map((c, j) => <AgentCard key={j} card={c} act={act} />)}
-                      <div className="flex flex-wrap items-center gap-0.5 text-muted-foreground">
-                        <button className="rounded p-1 hover:bg-muted hover:text-foreground" title="Copy" aria-label="Copy reply" onClick={() => { void navigator.clipboard.writeText(m.content); toast('Copied') }}><Copy className="h-3.5 w-3.5" /></button>
-                        <button className={cn('rounded p-1 hover:bg-muted hover:text-foreground', speaking === i && 'text-primary')} title={speaking === i ? 'Stop reading' : 'Read aloud'} aria-label={speaking === i ? 'Stop reading' : 'Read reply aloud'} onClick={() => speak(i)}><Volume2 className="h-3.5 w-3.5" /></button>
-                        <button className={cn('rounded p-1 hover:bg-muted hover:text-foreground', m.feedback === 1 && 'text-success')} title="Good answer" aria-label="Good answer" onClick={() => feedback(i, 1)}><ThumbsUp className="h-3.5 w-3.5" /></button>
-                        <button className={cn('rounded p-1 hover:bg-muted hover:text-foreground', m.feedback === -1 && 'text-destructive')} title="Not right" aria-label="Not right" onClick={() => feedback(i, -1)}><ThumbsDown className="h-3.5 w-3.5" /></button>
-                        {m.at && <span className="ml-1 text-[10.5px]">{clock(m.at)}</span>}
-                        {m.model && <span className="ml-1 text-[10.5px]">· {m.model}{m.charge ? ` · ${inr(m.charge, 2)}` : ' · free'}</span>}
-                      </div>
-                    </div>
-                  ))}
-                  {voice?.cards.filter(({ card }) => card !== currentWorkflow && card.type !== 'purchase_question')
-                    .map(({ id, card }) => <AgentCard key={id} card={card} act={act} />)}
+                  {msgs.map(renderMsg)}
                   {activity && !listening && <ActivityLoader kind={activity} />}
                 </div>
               )}
@@ -516,35 +629,18 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
             <p role="alert">{voiceError}</p>
             {correction && <Button size="sm" variant="outline" onClick={reportLiveProblem}>Report a problem</Button>}
           </div>}
-          {voice && <div className="max-h-[35vh] space-y-3 overflow-y-auto rounded-xl border bg-card p-3 shadow-sm">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <p role="status" className="text-sm font-semibold">{voice.phase === 'connecting' ? 'Connecting to Live voice…' : voice.phase === 'saving' ? 'Saving Live voice…' : voice.phase === 'retry' ? 'Live voice ended' : 'Live voice'}</p>
-                <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                  <span className="tabular-nums">{Math.floor(voice.seconds / 60)}:{String(voice.seconds % 60).padStart(2, '0')}</span>
-                  <meter min={0} max={1} value={voice.level} aria-label="Microphone level" className="h-2 w-20" />
-                </div>
-              </div>
-              {voice.phase === 'retry' ? <Button onClick={() => voiceRef.current?.retry()}>Retry</Button>
-                : <Button size="lg" variant="destructive" onClick={() => voiceRef.current?.stop()} disabled={voice.phase === 'saving'}><Square className="h-4 w-4" />Stop</Button>}
+          {voice && <div className="space-y-2 rounded-2xl border bg-card p-2.5 shadow-sm">
+            {confirmHint}
+            {voice.evidence && <p role="status" className="text-sm text-muted-foreground">{voice.evidence.message}</p>}
+            <div className="flex flex-wrap items-center gap-2">
+              {canEvidence && <Button size="sm" variant="outline" disabled={voice.evidence?.uploading} onClick={() => setChooseLiveEvidence(voiceRef.current)}>
+                <Plus className="h-4 w-4" />Attach evidence
+              </Button>}
+              {voice.evidence?.retry && <Button size="sm" variant="outline" onClick={() => voiceRef.current?.retryEvidence()}>Retry evidence</Button>}
+              {correction && <Button size="sm" variant="ghost" onClick={reportLiveProblem}>Report a problem</Button>}
+              <div className="flex-1" />
+              {stopButton}
             </div>
-            {voice.error && <p role="alert" className="text-sm text-destructive">{voice.error}</p>}
-            {voice.phase === 'live' && (isOwner || ['manager', 'accountant', 'mill', 'store'].includes(me?.role ?? '')) && (
-              <div className="flex flex-wrap items-center gap-2">
-                <Button size="sm" variant="outline" disabled={voice.evidence?.uploading} onClick={() => setChooseLiveEvidence(voiceRef.current)}>
-                  <Plus className="h-4 w-4" />Attach evidence
-                </Button>
-                {voice.evidence?.retry && <Button size="sm" variant="outline" onClick={() => voiceRef.current?.retryEvidence()}>Retry evidence</Button>}
-                {voice.evidence && <p role="status" className="text-sm text-muted-foreground">{voice.evidence.message}</p>}
-              </div>
-            )}
-            {voice.confirmation && <p className="text-sm">Say <strong>“Yes”</strong> or <strong>“{voice.confirmation}”</strong> to confirm, or <strong>“No”</strong> to decline.</p>}
-            {voice.confirmationMessage && <p role="status" className="text-sm">{voice.confirmationMessage}</p>}
-            {correction && <Button size="sm" variant="outline" onClick={reportLiveProblem}>Report a problem</Button>}
-            {(voice.user || voice.assistant) && <div aria-label="Live captions" className="max-h-40 space-y-1 overflow-y-auto break-words text-sm">
-              {voice.user && <p><span className="font-medium">You</span> · {voice.user}</p>}
-              {voice.assistant && <p><span className="font-medium">AI caption</span> · {voice.assistant}</p>}
-            </div>}
           </div>}
           {!voice && <>
           {listening && <div className="mb-2 flex items-center justify-between"><ActivityLoader kind="listening" label={`Recording ${Math.floor(recSecs / 60)}:${String(recSecs % 60).padStart(2, '0')} · ${recSecs >= 55 * 60 ? 'stops at 60 minutes' : 'tap the mic to send'}`} /></div>}
@@ -584,9 +680,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question }: {
       </div>
       {chooseFiles && <DocumentUploadDialog title="Attach files" accept={`${DOCUMENT_FILES},${AUDIO_FILES}`} multiple submitLabel="Attach files"
         onClose={() => setChooseFiles(false)} onSubmit={(attachments) => { setFiles((current) => [...current, ...attachments]) }} />}
-      {chooseLiveEvidence && <DocumentUploadDialog title="Attach evidence in Live Talk" accept={DOCUMENT_FILES} multiple submitLabel="Upload evidence"
-        allowedCategories={['general', 'rc', 'store_only']}
-        onClose={() => setChooseLiveEvidence(null)} onSubmit={(attachments) => chooseLiveEvidence.attachEvidence(attachments)} />}
+      {liveEvidenceDialog}
     </aside>
   )
 }

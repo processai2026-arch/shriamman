@@ -1,12 +1,14 @@
 import { useState } from 'react'
 import { ArrowUp, Sparkles } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { VoiceOrb } from '@/components/agent/VoiceOrb'
 
 /**
  * Shown while Kynetropo Agent is closed (as Hostinger does): a small "ask" box floating at the
- * bottom. Typing a question opens the agent with it sent; the sparkle alone just opens the agent.
+ * bottom. Typing a question opens the agent with it sent; the sparkle alone just opens the agent; the orb starts
+ * Live voice without opening the panel.
  */
-export function AskBar({ onOpen, onAsk }: { onOpen: () => void; onAsk: (text: string) => void }) {
+export function AskBar({ onOpen, onAsk, onTalk }: { onOpen: () => void; onAsk: (text: string) => void; onTalk: () => void }) {
   const [text, setText] = useState('')
   const send = () => { const t = text.trim(); if (!t) { onOpen(); return } setText(''); onAsk(t) }
   return (
@@ -19,6 +21,7 @@ export function AskBar({ onOpen, onAsk }: { onOpen: () => void; onAsk: (text: st
         <input value={text} onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); send() } }}
           placeholder="Ask Kynetropo Agent…" aria-label="Ask Kynetropo Agent"
           className="min-w-0 flex-1 bg-transparent px-1 text-sm outline-none placeholder:text-muted-foreground" />
+        <VoiceOrb size={32} onClick={onTalk} label="Talk to Kynetropo Agent (Alt V)" />
         <button type="button" onClick={send} aria-label="Send to Kynetropo Agent"
           className={cn('grid h-8 w-8 shrink-0 place-items-center rounded-full transition-colors', text.trim() ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground')}>
           <ArrowUp className="h-4 w-4" />

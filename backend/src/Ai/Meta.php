@@ -110,7 +110,7 @@ final class Meta
         foreach (self::actions() as $a) $can[] = mb_strtolower($a['label']);
         $read = array_map(fn($d) => mb_strtolower($d['label']), array_filter(self::datasets(), fn($d) => empty($d['builtin'])));
         return 'You can prepare these for approval: ' . implode(', ', array_unique($can)) . '. You can read: ' . implode(', ', $read)
-            . ', and the summaries in read_data. Nothing else: you cannot cancel or edit a saved voucher, change settings, users or masters'
+            . ', and the summaries in read_data. You can open any screen or record page the user may see with open_screen, and should do so when the user asks to see, open or go to something. Nothing else: you cannot cancel or edit a saved voucher, change settings, users or masters'
             . ' other than suppliers and customers, file GST, make a bank transfer or delete anything. If the user asks for something no'
             . ' tool does, say plainly that it is done on its screen and name the screen (from read_data links); never offer, promise or pretend it.';
     }
@@ -264,6 +264,7 @@ final class Meta
             if (self::actions()) $out[] = self::actionTool();
             $out[] = RecordFinder::tool();
             $out[] = self::readTool();
+            $out[] = Screens::tool();
         }
         return $out;
     }

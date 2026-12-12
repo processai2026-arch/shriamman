@@ -44,6 +44,8 @@ export type VoiceState = {
   phase: 'connecting' | 'live' | 'saving' | 'retry'
   seconds: number
   level: number
+  /** How loud the agent's own voice is right now, 0 to 1, for the orb. */
+  speaking: number
   user: string
   assistant: string
   cards: { id: string; card: Card }[]
@@ -99,7 +101,9 @@ async function post<T>(endpoint: string, body: unknown, keepalive = false): Prom
 }
 
 export class VoiceSession {
-  private state: VoiceState = { phase: 'connecting', seconds: 0, level: 0, user: '', assistant: '', cards: [] }
+  private state: VoiceState = { phase: 'connecting', seconds: 0, level: 0, speaking: 0, user: '', assistant: '', cards: [] }
+  private speakChunks = 0
+  private speakQuiet?: number
   private id = crypto.randomUUID()
   private context?: AudioContext
   private mic?: MediaStream
@@ -139,6 +143,8 @@ export class VoiceSession {
     state: (state: VoiceState) => void
     done: (id?: number, error?: string, transcript?: string) => void
     savedRecord?: (destination?: string | null) => void
+    /** The agent asked to show a screen or record (open_screen). */
+    navigate?: (path: string) => void
     userTurn?: (text: string, state: VoiceState, conversationId?: number) => void
   }, private readonly purpose: 'talk' | 'correction' = 'talk') {}
 
@@ -259,9 +265,10 @@ export class VoiceSession {
     window.clearInterval(this.timer)
     window.clearTimeout(this.connectTimeout)
     window.clearTimeout(this.userTurnTimeout)
+    window.clearTimeout(this.speakQuiet)
     document.removeEventListener('visibilitychange', this.visibility)
     const wasLive = this.state.phase === 'live'
-    this.update({ phase: 'saving', level: 0 })
+    this.update({ phase: 'saving', level: 0, speaking: 0 })
     if (!leaving && !message && wasLive && this.socket?.readyState === WebSocket.OPEN) {
       this.send({ realtimeInput: { audioStreamEnd: true } })
       this.drainTimeout = window.setTimeout(() => void this.finish(), this.purpose === 'correction' ? 4500 : 1500)
@@ -471,6 +478,7 @@ export class VoiceSession {
     if (this.playback && !this.stopping && !content?.interrupted) for (const part of content?.modelTurn?.parts ?? []) {
       if (part.inlineData?.mimeType.startsWith('audio/pcm')) {
         const pcm = decode(part.inlineData.data)
+        this.speakLevel(pcm)
         this.playback?.port.postMessage(pcm, [pcm])
       }
     }
@@ -481,6 +489,7 @@ export class VoiceSession {
       delete this.lastLine.user
     }
     if (content?.turnComplete || content?.interrupted) delete this.lastLine.assistant
+    if (content?.interrupted && this.state.speaking) this.update({ speaking: 0 })
     for (const id of message.toolCallCancellation?.ids ?? []) this.cancelled.add(id)
     const update = message.sessionResumptionUpdate
     if (update?.resumable && update.newHandle) this.handle = update.newHandle
@@ -585,7 +594,25 @@ export class VoiceSession {
     if (!this.stopping && functionResponses.length) this.send({ toolResponse: { functionResponses } })
   }
 
+  /** Loudness of the agent's audio as it arrives (16-bit PCM), eased back to silence when it stops. */
+  private speakLevel(pcm: ArrayBuffer) {
+    if (++this.speakChunks % 2 === 0) {
+      const samples = new Int16Array(pcm)
+      let sum = 0
+      for (let i = 0; i < samples.length; i += 8) sum += (samples[i] / 32768) ** 2
+      const rms = Math.sqrt(sum / Math.max(1, samples.length / 8))
+      this.update({ speaking: Math.min(1, rms * 5) })
+    }
+    window.clearTimeout(this.speakQuiet)
+    // Playback runs a little behind the network, so the orb settles a moment after the last chunk.
+    this.speakQuiet = window.setTimeout(() => this.update({ speaking: 0 }), 700)
+  }
+
   private showTool(id: string, { card, voice_confirmation, sequence, workflow }: ToolReply) {
+    if (card?.type === 'open_screen') {
+      if (typeof card.path === 'string') this.events.navigate?.(card.path)
+      return
+    }
     if (workflow && sequence > this.proposalSequence) {
       this.proposalSequence = sequence
       const cards = this.state.cards.filter((entry) => entry.id !== this.workflowCardId)

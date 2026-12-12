@@ -105,6 +105,9 @@ $router->post('/auth/refresh', function () {
 
 $router->get('/me', fn() => Response::json(Auth::user() + ['file_token' => Auth::issue(Auth::user(), 'file'), 'company' => DB::one('SELECT name, address, gstin, pan, state_name, state_code, phone, email FROM company WHERE id = 1')]), ACCOUNT_ROLES);
 
+// ── Header search: records of every kind the user may open ───────────────────
+$router->get('/search', fn() => Response::json(\App\Ai\RecordFinder::everywhere(mb_substr((string)(Request::query('q') ?? ''), 0, 120))));
+
 // ── Dashboard ────────────────────────────────────────────────────────────────
 $router->get('/dashboard', function () {
     // The figures over the dates chosen (default this month); balances, stock and counts are as of now.

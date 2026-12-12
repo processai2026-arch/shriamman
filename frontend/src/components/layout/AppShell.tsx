@@ -1,11 +1,13 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
-import {
-  LayoutDashboard, BellRing, ShoppingCart, Truck, BookOpen, Users, Boxes, Factory, Bot, Wallet, SlidersHorizontal, ScrollText,
-  Sparkles, LogOut, Search, Bell, ArrowLeftRight, ReceiptIndianRupee, Landmark, BarChart3, Mail, MessageCircle, KeyRound, ChevronDown, ChevronRight,
-  Maximize2, Minimize2, Settings, Calculator, FileText, HandCoins, Package, Warehouse, PackageOpen, Gauge, AlarmClock, Percent, Scale, ClipboardCheck, CalendarDays,
-} from 'lucide-react'
+import { Sparkles, LogOut, Bell, KeyRound, ChevronDown, Maximize2, Minimize2, Settings, MonitorDown, Headset } from 'lucide-react'
+import { TOP, MODULES, KEYS, allowedItem, bestMatch, type Item } from './nav'
+import { GlobalSearch } from './GlobalSearch'
+import { WorkspaceTabs } from './WorkspaceTabs'
+import { ShortcutsDialog } from './ShortcutsDialog'
+import { useInstallApp } from '@/lib/installApp'
+import { VoiceOrb } from '@/components/agent/VoiceOrb'
 import { ChangePassword } from './ChangePassword'
 import { useAuth } from '@/contexts/Auth'
 import { api } from '@/lib/api'
@@ -16,7 +18,7 @@ import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/compon
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { UpdateBar } from './UpdateBar'
 import { AskBar } from './AskBar'
-import { CorrectionFlowProvider } from '@/components/agent/CorrectionFlow'
+import { CorrectionFlowProvider, useCorrectionFlow } from '@/components/agent/CorrectionFlow'
 import { PageLoader, SectionLoader } from '@/components/ui/loader'
 import { NavLink } from '@/components/shared/NavLink'
 import {
@@ -28,88 +30,6 @@ import '@/styles/enterprise.css'
 import '@/styles/agent.css'
 
 const AgentPanel = lazy(() => import('@/components/agent/AgentPanel').then((m) => ({ default: m.AgentPanel })))
-
-type Item = { to: string; label: string; icon: any; money?: boolean; owner?: boolean; roles?: readonly string[]; badge?: 'needs' }
-type Module = { label: string; icon: any; items: Item[] }
-const SALES_ROLES = ['sales', 'manager', 'accountant']
-const DISPATCH_ROLES = ['store', 'manager', 'accountant']
-
-function allowedItem(i: Item, role: string, seesMoney: boolean, isOwner: boolean) {
-  const roleAllowed = isOwner || (i.roles ? i.roles.includes(role) : role !== 'sales')
-  return roleAllowed && (!i.money || seesMoney) && (!i.owner || isOwner)
-}
-
-const TOP: Item[] = [
-  { to: '/', label: 'Dashboard', icon: LayoutDashboard },
-  { to: '/needs-you', label: 'Needs you', icon: BellRing, money: true, badge: 'needs' },
-]
-const MODULES: Module[] = [
-  { label: 'Purchase', icon: ShoppingCart, items: [
-    { to: '/purchase/deals', label: 'Deals', icon: ShoppingCart },
-    { to: '/purchase/checklist', label: 'Purchase checklist', icon: ClipboardCheck, money: true },
-    { to: '/purchase/lorries', label: 'Lorries & documents', icon: Truck },
-    { to: '/purchase/bills', label: 'Purchase bills', icon: FileText, money: true },
-    { to: '/purchase/payments', label: 'Supplier payments', icon: HandCoins, money: true },
-    { to: '/purchase/suppliers', label: 'Suppliers', icon: Users },
-  ] },
-  { label: 'Inventory', icon: Boxes, items: [
-    { to: '/stock', label: 'Stock summary', icon: Boxes },
-    { to: '/inventory/movement', label: 'Stock movement', icon: ArrowLeftRight, money: true },
-    { to: '/inventory/items', label: 'Items', icon: Package },
-    { to: '/inventory/godowns', label: 'Godowns', icon: Warehouse },
-    { to: '/inventory/stock-count', label: 'Stock count', icon: ClipboardCheck },
-  ] },
-  { label: 'Production', icon: Factory, items: [
-    { to: '/milling', label: 'Milling batches', icon: Factory },
-    { to: '/production/repack', label: 'Repack', icon: PackageOpen },
-    { to: '/production/yield', label: 'Yield standards', icon: Gauge },
-  ] },
-  { label: 'Sales', icon: ReceiptIndianRupee, items: [
-    { to: '/sales/orders', label: 'Orders', icon: ClipboardCheck, roles: ['store', ...SALES_ROLES] },
-    { to: '/sales/dispatch', label: 'Dispatch', icon: Truck, roles: DISPATCH_ROLES },
-    { to: '/sales', label: 'Invoices', icon: ReceiptIndianRupee, money: true },
-    { to: '/sales/dues', label: 'Dues', icon: AlarmClock, money: true },
-    { to: '/sales/receipts', label: 'Receipts', icon: HandCoins, money: true },
-    { to: '/sales/customers', label: 'Customers', icon: Users, roles: SALES_ROLES },
-    { to: '/sales/visits', label: 'Visits', icon: CalendarDays, roles: SALES_ROLES },
-  ] },
-  { label: 'Accounts', icon: Calculator, items: [
-    { to: '/vouchers', label: 'Day Book', icon: BookOpen, money: true },
-    { to: '/accounts/expenses', label: 'Expenses', icon: Wallet, money: true },
-    { to: '/ledgers', label: 'Ledgers', icon: Users, money: true },
-    { to: '/bank', label: 'Bank reconciliation', icon: Landmark, money: true },
-  ] },
-  { label: 'Reports', icon: BarChart3, items: [
-    { to: '/reports', label: 'All reports', icon: BarChart3 },
-    { to: '/reports/gstr1', label: 'GST returns', icon: Percent, money: true },
-    { to: '/reports/trial-balance', label: 'Trial balance', icon: Scale, money: true },
-    { to: '/reports/receivables', label: 'Outstandings', icon: HandCoins, money: true },
-  ] },
-  { label: 'Settings', icon: Settings, items: [
-    { to: '/settings', label: 'All settings', icon: Settings, money: true },
-    { to: '/settings/ai', label: 'AI assistant', icon: Bot, owner: true },
-    { to: '/settings/rules', label: 'Checks & limits', icon: SlidersHorizontal, money: true },
-    { to: '/settings/purchase-rules', label: 'Agent purchase rules', icon: SlidersHorizontal, owner: true },
-    { to: '/settings/automations', label: 'Automations', icon: AlarmClock, owner: true },
-    { to: '/settings/email', label: 'Email', icon: Mail, owner: true },
-    { to: '/settings/whatsapp', label: 'WhatsApp', icon: MessageCircle, owner: true },
-    { to: '/settings/import-export', label: 'Import / Export', icon: ArrowLeftRight, money: true },
-    { to: '/settings/audit', label: 'Audit log', icon: ScrollText, owner: true },
-  ] },
-]
-
-/** Tally-style keys: F9 purchase deals, F8 sales invoice, F5 ledgers (payments), F4 lorries, F10 Day Book, Alt+J Kynetropo Agent. */
-const KEYS: Record<string, string> = { F9: '/purchase/deals', F8: '/sales/new', F5: '/ledgers', F4: '/purchase/lorries', F10: '/vouchers' }
-
-/** The page a path belongs to: the longest menu address it starts with. */
-function bestMatch(path: string, urls: string[]): string | null {
-  let best: string | null = null
-  for (const u of urls) {
-    const hit = u === '/' ? path === '/' : path === u || path.startsWith(u + '/')
-    if (hit && (!best || u.length > best.length)) best = u
-  }
-  return best
-}
 
 const ACTIVE_ITEM_OVERRIDE = 'data-[active=true]:bg-sidebar-primary data-[active=true]:text-sidebar-primary-foreground data-[active=true]:hover:bg-sidebar-primary data-[active=true]:hover:text-sidebar-primary-foreground data-[active=true]:[&>svg]:text-sidebar-primary-icon data-[active=true]:font-semibold'
 const ACTIVE_LINK = 'bg-sidebar-primary text-sidebar-primary-foreground font-semibold hover:bg-sidebar-primary [&>svg]:text-sidebar-primary-icon'
@@ -240,30 +160,32 @@ function AppSidebar({ needs }: { needs: number | null }) {
   )
 }
 
-function TopNavbar({ notes, aiOpen, onToggleAi }: { notes: any[]; aiOpen: boolean; onToggleAi: () => void }) {
-  const { me, logout } = useAuth()
+function TopNavbar({ notes, aiOpen, onToggleAi, talking, onTalk }: {
+  notes: any[]; aiOpen: boolean; onToggleAi: () => void; talking: boolean; onTalk: () => void
+}) {
+  const { me, logout, seesMoney } = useAuth()
+  const correction = useCorrectionFlow()
+  const { pathname } = useLocation()
   const [full, setFull] = useState(false)
   const [account, setAccount] = useState(false)
   const [pwOpen, setPwOpen] = useState(false)
+  const [keysOpen, setKeysOpen] = useState(false)
+  const { canInstall, install } = useInstallApp()
   const unread = notes.filter((n) => !n.read_at).length
+  const agent = me?.role !== 'sales'
   useEffect(() => {
     const f = () => setFull(!!document.fullscreenElement)
     document.addEventListener('fullscreenchange', f)
     return () => document.removeEventListener('fullscreenchange', f)
   }, [])
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => { if (e.key === 'F1') { e.preventDefault(); setKeysOpen(true) } }
+    window.addEventListener('keydown', h)
+    return () => window.removeEventListener('keydown', h)
+  }, [])
   const toggleFull = () => { if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {}); else void document.exitFullscreen() }
   const initials = ((me?.name ?? '').replace(/[^\p{L}\s]/gu, ' ').trim().split(/\s+/).filter(Boolean).map((p) => p[0]).join('').slice(0, 2) || '?').toUpperCase()
-
-  const { pathname } = useLocation()
-  const { seesMoney, isOwner } = useAuth()
-  const crumb = useMemo(() => {
-    const items = [...TOP, ...MODULES.flatMap((m) => m.items)].filter((i) => allowedItem(i, me?.role ?? '', seesMoney, isOwner))
-    const hit = bestMatch(pathname, items.map((i) => i.to))
-    const mod = MODULES.find((m) => m.items.some((i) => i.to === hit))
-    const page = items.find((i) => i.to === hit)
-    return { mod, page }
-  }, [pathname, me?.role, seesMoney, isOwner])
-  const iconBtn = 'relative grid h-9 w-9 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground'
+  const iconBtn = 'relative grid h-9 w-9 shrink-0 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground'
   const tip = (label: string, node: React.ReactNode) => (
     <Tooltip><TooltipTrigger asChild>{node}</TooltipTrigger><TooltipContent side="bottom">{label}</TooltipContent></Tooltip>
   )
@@ -271,18 +193,22 @@ function TopNavbar({ notes, aiOpen, onToggleAi }: { notes: any[]; aiOpen: boolea
   return (
     <header className="shrink-0 border-b bg-card shadow-sm">
       <div className="flex h-14 items-center justify-between gap-2 bg-gradient-to-r from-primary/[0.09] via-primary/[0.03] to-transparent px-3 md:px-6">
-        <div className="flex min-w-0 items-center gap-2">
-          <SidebarTrigger className="shrink-0 lg:hidden" />
-          {/* Where you are, as plain text: module › page. */}
-          <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1.5 text-sm">
-            {crumb.mod && <><crumb.mod.icon className="h-4 w-4 shrink-0 text-primary" /><span className="hidden truncate font-medium text-muted-foreground sm:inline">{crumb.mod.label}</span><ChevronRight className="hidden h-3.5 w-3.5 shrink-0 text-muted-foreground sm:block" /></>}
-            {!crumb.mod && crumb.page && <crumb.page.icon className="h-4 w-4 shrink-0 text-primary" />}
-            <span className="truncate font-semibold text-foreground">{crumb.page?.label ?? ''}</span>
-          </nav>
+        <div className="flex shrink-0 items-center gap-2 lg:hidden">
+          <SidebarTrigger className="shrink-0" />
+        </div>
+        <div className="hidden flex-1 justify-center px-2 sm:flex md:px-4">
+          <div className="w-full max-w-xl"><GlobalSearch /></div>
         </div>
         <div className="flex shrink-0 items-center gap-0.5 md:gap-1">
-          {me?.role !== 'sales' && tip('Search: a lorry, Ref, party or anything (Alt J)',
-            <button type="button" aria-label="Search everything" onClick={() => askAI()} className={iconBtn}><Search className="h-5 w-5" /></button>)}
+          <div className="sm:hidden"><GlobalSearch compact /></div>
+          {agent && tip(talking ? 'Live voice is on' : 'Talk to Kynetropo Agent (Alt V)',
+            <span className="grid h-9 w-9 place-items-center">
+              <VoiceOrb size={30} mood={talking ? 'listening' : 'idle'} onClick={onTalk} label={talking ? 'Live voice is on' : 'Talk to Kynetropo Agent'} />
+            </span>)}
+          {agent && tip(aiOpen ? 'Close Kynetropo Agent (Alt J)' : 'Kynetropo Agent (Alt J)',
+            <button type="button" onClick={onToggleAi} aria-label="Kynetropo Agent" aria-pressed={aiOpen} className={cn(iconBtn, aiOpen && 'bg-primary/10 text-primary')}>
+              <Sparkles className="h-5 w-5" />
+            </button>)}
           <Popover>
             <Tooltip><TooltipTrigger asChild>
               <PopoverTrigger asChild>
@@ -314,18 +240,32 @@ function TopNavbar({ notes, aiOpen, onToggleAi }: { notes: any[]; aiOpen: boolea
               </ul>
             </PopoverContent>
           </Popover>
+          <button type="button" title="Keyboard shortcuts (F1)" onClick={() => setKeysOpen(true)}
+            className="hidden shrink-0 rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-muted sm:block">
+            <kbd className="font-semibold">F1</kbd> <span className="hidden md:inline">Shortcuts</span>
+          </button>
+          {seesMoney && tip('Settings',
+            <Link to="/settings" aria-label="Settings" className={cn(iconBtn, 'hidden sm:grid', pathname.startsWith('/settings') && 'bg-primary/10 text-primary')}>
+              <Settings className="h-5 w-5" />
+            </Link>)}
+          {canInstall && tip('Install the app on this device',
+            <button type="button" aria-label="Install the app on this device" className={cn(iconBtn, 'hidden sm:grid')}
+              onClick={() => void install().then((ok) => { if (ok) toast.success('Installed. Find it in the Start menu.') })}>
+              <MonitorDown className="h-5 w-5" />
+            </button>)}
           {tip(full ? 'Exit fullscreen' : 'Fullscreen',
             <button type="button" onClick={toggleFull} aria-label={full ? 'Exit fullscreen' : 'Enter fullscreen'} className={cn(iconBtn, 'hidden sm:grid')}>
               {full ? <Minimize2 className="h-5 w-5" /> : <Maximize2 className="h-5 w-5" />}
             </button>)}
-          {me?.role !== 'sales' && tip(aiOpen ? 'Close Kynetropo Agent (Alt J)' : 'Kynetropo Agent (Alt J)',
-            <button type="button" onClick={onToggleAi} aria-label="Kynetropo Agent" aria-pressed={aiOpen} className={cn(iconBtn, aiOpen && 'bg-primary/10 text-primary')}>
-              <Sparkles className="h-5 w-5" />
+          {correction && tip('Report a problem to Kynetropo',
+            <button type="button" aria-label="Report a problem to Kynetropo" className={cn(iconBtn, 'hidden sm:grid')}
+              onClick={() => correction.report({ source: 'chat', observed: '', screen: pathname, conversation_id: null, diagnostics: {} } as any)}>
+              <Headset className="h-5 w-5" />
             </button>)}
           <div className="hidden h-6 w-px shrink-0 bg-border md:block" />
           <Popover open={account} onOpenChange={setAccount}>
             <PopoverTrigger asChild>
-              <button type="button" aria-label={`Account — signed in as ${me?.name ?? ''}`} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-brand-ink text-xs font-semibold uppercase text-brand-ink-foreground transition-opacity hover:opacity-90">{initials}</button>
+              <button type="button" aria-label={`Account, signed in as ${me?.name ?? ''}`} className="ml-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-brand-ink text-xs font-semibold uppercase text-brand-ink-foreground transition-opacity hover:opacity-90">{initials}</button>
             </PopoverTrigger>
             <PopoverContent align="end" className="w-64 p-0">
               <div className="border-b p-3">
@@ -342,8 +282,10 @@ function TopNavbar({ notes, aiOpen, onToggleAi }: { notes: any[]; aiOpen: boolea
             </PopoverContent>
           </Popover>
           {pwOpen && <ChangePassword onClose={() => setPwOpen(false)} />}
+          <ShortcutsDialog open={keysOpen} onOpenChange={setKeysOpen} seesMoney={seesMoney} agent={agent} />
         </div>
       </div>
+      <WorkspaceTabs />
     </header>
   )
 }
@@ -365,6 +307,15 @@ function ShellContents() {
   const aiOpen = agent === 'open'
   const [aiFull, setAiFull] = useState(false)
   const [question, setQuestion] = useState<{ text: string } | null>(null)
+  // Talk works with the panel open or closed: each request starts Live voice once; the panel reports while it runs.
+  const [talkRequest, setTalkRequest] = useState(0)
+  const [talking, setTalking] = useState(false)
+  const talk = () => {
+    if (fieldSales) return
+    if (talking) { setAgent('open'); return }
+    setAgent((state) => (state === 'idle' ? 'closed' : state))
+    setTalkRequest((n) => n + 1)
+  }
   const [needs, setNeeds] = useState<number | null>(null)
   const [notes, setNotes] = useState<any[]>([])
   const mainRef = useRef<HTMLElement>(null)
@@ -381,7 +332,9 @@ function ShellContents() {
   useEffect(() => {
     if (fieldSales) return
     const h = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); window.dispatchEvent(new Event('amman-search')); return }
       if (e.altKey && e.key.toLowerCase() === 'j') { e.preventDefault(); setAgent((state) => state === 'open' ? 'closed' : 'open'); return }
+      if (e.altKey && e.key.toLowerCase() === 'v') { e.preventDefault(); talk(); return }
       const t = e.target as HTMLElement
       if (t && ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName)) return
       if (KEYS[e.key] && (seesMoney || e.key === 'F9' || e.key === 'F4')) { e.preventDefault(); nav(KEYS[e.key]) }
@@ -393,7 +346,7 @@ function ShellContents() {
     }
     window.addEventListener('keydown', h); window.addEventListener('amman-ai', ask)
     return () => { window.removeEventListener('keydown', h); window.removeEventListener('amman-ai', ask) }
-  }, [nav, fieldSales, seesMoney])
+  }, [nav, fieldSales, seesMoney, talking]) // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     // 5.25rem collapsed rail so each module keeps a readable label under its glyph; <main> is the only scroller.
@@ -401,10 +354,11 @@ function ShellContents() {
       <div className="flex h-full w-full overflow-hidden">
         <AppSidebar needs={needs} />
         <div className="flex min-w-0 flex-1 flex-col">
-          <TopNavbar notes={notes} aiOpen={!fieldSales && aiOpen} onToggleAi={() => setAgent((state) => state === 'open' ? 'closed' : 'open')} />
-          <main ref={mainRef} className={cn('flex-1 overflow-auto p-4 md:p-6', !fieldSales && !aiOpen && 'pb-24 md:pb-24')}><Suspense fallback={<PageLoader />}><Outlet /></Suspense></main>
+          <TopNavbar notes={notes} aiOpen={!fieldSales && aiOpen} onToggleAi={() => setAgent((state) => state === 'open' ? 'closed' : 'open')}
+            talking={talking} onTalk={talk} />
+          <main ref={mainRef} className={cn('flex-1 overflow-auto p-4 md:p-6', !fieldSales && (!aiOpen || talking) && 'pb-24 md:pb-24')}><Suspense fallback={<PageLoader />}><Outlet /></Suspense></main>
         </div>
-        {!fieldSales && !aiOpen && <AskBar onOpen={() => setAgent('open')} onAsk={askAI} />}
+        {!fieldSales && !aiOpen && !talking && <AskBar onOpen={() => setAgent('open')} onAsk={askAI} onTalk={talk} />}
         <UpdateBar path={loc.pathname} />
         {!fieldSales && agent !== 'idle' && (
           <Suspense fallback={aiOpen && (
@@ -412,7 +366,8 @@ function ShellContents() {
               <SectionLoader label="Opening Kynetropo Agent" />
             </aside>
           )}>
-            <AgentPanel open={aiOpen} question={question} full={aiFull}
+            <AgentPanel open={aiOpen} question={question} full={aiFull} talkRequest={talkRequest} onTalking={setTalking}
+              onOpen={() => setAgent('open')} onExitFull={() => setAiFull(false)}
               onClose={() => { setAgent('closed'); setAiFull(false) }} onToggleFull={() => setAiFull((f) => !f)} />
           </Suspense>
         )}

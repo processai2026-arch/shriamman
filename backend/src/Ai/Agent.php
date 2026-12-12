@@ -277,6 +277,10 @@ TXT;
                 $data = RecordFinder::search($a);
                 return [$data['result'], $data['card'], false];
 
+            case 'open_screen':
+                [$result, $card] = Screens::open($a);
+                return [$result, $card, false];
+
             case 'read_data':
                 if (($a['dataset'] ?? null) === 'briefing') {
                     $data = Briefing::read($cid);
@@ -348,6 +352,7 @@ TXT;
     {
         return match ($tool) {
             'find_records' => 'Searched ERP records',
+            'open_screen' => 'Opened ' . str_replace('_', ' ', (string)($a['screen'] ?? $a['link'] ?? 'a screen')),
             'read_data' => 'Read ' . str_replace('_', ' ', (string)($a['dataset'] ?? 'data')),
             'draft_purchase_order' => 'Drafted a purchase deal',
             'draft_vendor' => 'Checked supplier master details',
