@@ -1121,3 +1121,19 @@ The owner got no notice on the site when Codex staged "Create stock items" (item
 - Checked in a browser on a throwaway stack: the started, ready and not-deployed (with reason) popups all appeared,
   Open showed Corrections, a reload did not repeat them, and a release change showed the Reload popup. No page errors.
 
+## AM. Everything deployed together; the Codex worker keeps the branch and staging in step (12 Dec 2026)
+
+The owner asked to deploy everything, and for Codex to deploy everything after its tests.
+- Codex's item 7 (`798b4a9`, create stock items) was merged into `develop-purchase-workflow` as `b8abee6`, together
+  with the popups. Checks on the merge: 139 database scenarios, 42 eval cases, metadata, TypeScript and the build.
+- Worker (`develop` copy, which the launcher runs, and this branch's copy):
+  - `sync_base` moves the staging history to the app branch before a job when the branch already contains it, so the
+    candidate and its deploy include all committed work. When the two have diverged, it says so and changes nothing.
+  - `sync_branch` fast-forwards `~/vscode/shriamman-purchase-workflow` to the staged commit when that folder is on the
+    branch and clean, and appends the result to the summary ("Added to develop-purchase-workflow; push it to GitHub when
+    ready", or why it was not added).
+  - The launcher passes `--app-branch develop-purchase-workflow --app-worktree ~/vscode/shriamman-purchase-workflow`.
+- An offline test on throwaway repositories covered: branch ahead (base moves), staging ahead (stays), a clean
+  fast-forward, a dirty folder (left alone), diverged (nothing forced) and another branch (left alone).
+- A queue terminal that is already open runs the old worker until it is closed and opened again.
+

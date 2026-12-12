@@ -25,10 +25,12 @@ agent's approval card. Codex also adds a scenario test and your sentence to the 
 decide whether it reaches staging. A change that needs a migration or a new dependency comes back as a question
 instead. The commit is titled "Add Agent capability N: …".
 
-Staged corrections and capabilities are committed to the worker's private history
-(`~/.local/state/shriamman-dallmill-test-corrections/history.git`, branch `corrections-staging`), not to GitHub. To keep
-them, fetch that branch into the app checkout, merge it into `develop-purchase-workflow` and push. The other build PC's
-staging deploy refuses while staging runs a commit it does not have.
+Each job starts from the app branch (`develop-purchase-workflow`) when that branch already holds what staging runs, so
+Codex's deploy carries all committed work, not only its own change. After a successful deploy, the worker adds the
+commit to the branch by fast-forward in `~/vscode/shriamman-purchase-workflow`, but only when that folder is on the
+branch and has no uncommitted changes. Otherwise the summary says to merge it by hand from
+`~/.local/state/shriamman-dallmill-test-corrections/history.git` (branch `corrections-staging`). Pushing to GitHub
+stays with you. The other build PC's staging deploy refuses while staging runs a commit GitHub does not have.
 
 ## Set up the reporting API
 
