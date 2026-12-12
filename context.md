@@ -1087,3 +1087,10 @@ The owner asked to be able to close a card that stays in the chat after they mov
   another user's chat refused). TypeScript is clean. A browser check on a throwaway stack: supplier draft pinned, ×
   closes it with the toast, and "hi" lists it as set aside.
 
+### Deployed to staging (12 Dec 2026)
+
+- `a2b16b2` on dallmill-test.kynetropo.com: database dump taken (no migrations), health check passed. The correction
+  worker's staging history was advanced to `a2b16b2`.
+- A rolled-back check on staging: a supplier draft was closed ("Supplier draft", no pinned card, state `set_aside`),
+  then resumed with its name kept. Signed out, the route answers 401.
+
