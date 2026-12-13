@@ -205,29 +205,52 @@ final class Stock
     }
 
     /** Close a batch and carry the raw and production costs into the outputs by weight. */
-    public static function finishMilling(int $batchId, array $outputs, string $via = 'screen'): array
+    public static function finishMilling(int $batchId, array $outputs, string $via = 'screen', array $options = []): array
     {
-        return DB::tx(function () use ($batchId, $outputs, $via) {
+        return DB::tx(function () use ($batchId, $outputs, $via, $options) {
             self::lockMilling();
             $b = DB::one('SELECT * FROM milling_batches WHERE id = ? FOR UPDATE', [$batchId]) ?? throw new HttpError('Batch not found.', 404);
             if ($b['status'] !== 'running') throw new HttpError('This batch is already closed. Open a running batch.', 409);
             $issue = DB::one('SELECT status FROM vouchers WHERE id = ? FOR UPDATE', [$b['issue_voucher_id']]);
             if (($issue['status'] ?? null) !== 'active') throw new HttpError('The milling issue voucher was cancelled. Start a new batch.', 409);
 
+            if (!$outputs) throw new HttpError('Enter weighed milling outputs before closing this batch.', 422);
+            if (!array_key_exists('loss', $outputs) || $outputs['loss'] === '' || $outputs['loss'] === null) {
+                throw new HttpError('Enter the weighed process loss (enter 0 if none) to reconcile the batch.', 422);
+            }
             $std = array_column(DB::all('SELECT y.*, i.pack_kg FROM yield_standards y LEFT JOIN stock_items i ON i.id = y.item_id'), null, 'output_kind');
             $weights = [];
             $saleable = 0.0;
             foreach ($outputs as $kind => $weight) {
                 if (!isset($std[$kind])) throw new HttpError('Select a listed milling output.', 422);
+                if ($weight === '' || $weight === null || !is_numeric($weight)) {
+                    throw new HttpError('Enter numeric weights (0 if none) for all provided output fields.', 422);
+                }
                 $kg = self::weight(['kg' => $weight], 'kg', 0);
                 $weights[$kind] = $kg;
                 if ($kind === 'loss' || $kg <= 0) continue;
                 if (!$std[$kind]['item_id']) throw new HttpError('Ask the owner to link a stock item for ' . $std[$kind]['label'] . ' before closing the batch.', 422);
                 $saleable += $kg;
             }
-            $total = array_sum($weights);
+            $total = round(array_sum($weights), 3);
             $input = (float)$b['input_kg'];
             if ($total > $input * 1.001) throw new HttpError(sprintf('Outputs (%s kg) exceed the input (%s kg). Check the weights.', number_format($total, 3), number_format($input, 3)), 422);
+            $unaccounted = round($input - $total, 3);
+            $maxUnaccounted = max(1.0, round($input * 0.005, 3));
+            $totalLossApproved = !empty($options['total_loss_approved']);
+            $lossReason = V::str($options, 'loss_reason', false, 500);
+            if ($saleable <= 0) {
+                if ($totalLossApproved && !Auth::is('owner')) {
+                    throw new HttpError('Only the owner can approve a total-loss milling batch.', 403);
+                }
+                if (!$totalLossApproved || $lossReason === null || !Auth::is('owner')) {
+                    throw new HttpError('Measured saleable output must be greater than zero, or obtain owner total-loss approval with a reason.', 422);
+                }
+            }
+            if ($unaccounted > $maxUnaccounted && !($totalLossApproved && $lossReason !== null && Auth::is('owner'))) {
+                throw new HttpError(sprintf('Outputs and process loss (%s kg) leave %s kg unaccounted against %s kg input. Reconcile weights or obtain owner approval.',
+                    number_format($total, 3), number_format($unaccounted, 3), number_format($input, 3)), 422);
+            }
 
             $endedAt = (string)DB::value('SELECT clock_timestamp()');
             $day = substr($endedAt, 0, 10);
@@ -262,13 +285,21 @@ final class Stock
                 if ($kind === 'dal') $dalCost = round($value / $kg, 4);
             }
             $vid = Books::post(['type' => 'Processing', 'date' => $day, 'narration' => 'Milling output ' . $b['batch_no'], 'created_by' => Auth::id()], [], $moves, $via);
-            DB::update('milling_batches', $batchId, ['status' => 'done', 'ended_at' => $endedAt, 'output_voucher_id' => $vid,
-                'expense_value' => $expense, 'cost_per_kg_dal' => $dalCost]);
+            $batchUpdate = ['status' => 'done', 'ended_at' => $endedAt, 'output_voucher_id' => $vid,
+                'expense_value' => $expense, 'cost_per_kg_dal' => $dalCost];
+            if ($saleable <= 0 && $totalLossApproved) {
+                $batchUpdate += ['total_loss_approved' => true, 'loss_reason' => $lossReason, 'loss_approved_by' => Auth::id()];
+            }
+            DB::update('milling_batches', $batchId, $batchUpdate);
             $dal = $weights['dal'] ?? 0;
             $dalPct = round($dal / $input * 100, 2);
             $expected = (float)($b['expected_dal_pct'] ?? $std['dal']['pct']);
             $variance = round($dalPct - $expected, 2);
-            if (abs($variance) > (float)$std['dal']['tolerance_pct']) {
+            if ($saleable <= 0 && $totalLossApproved) {
+                DB::insert('exceptions', ['kind' => 'yield', 'status' => 'yes', 'decided_by' => Auth::id(), 'decided_at' => date('c'),
+                    'decision_note' => $lossReason,
+                    'detail' => ['batch_id' => $batchId, 'dal_pct' => $dalPct, 'expected' => $expected, 'variance' => $variance, 'total_loss_approved' => true]]);
+            } elseif (abs($variance) > (float)$std['dal']['tolerance_pct']) {
                 DB::insert('exceptions', ['kind' => 'yield', 'detail' => ['batch_id' => $batchId, 'dal_pct' => $dalPct, 'expected' => $expected, 'variance' => $variance]]);
             }
             $batch = DB::one('SELECT * FROM milling_batches WHERE id = ?', [$batchId]);
@@ -335,6 +366,17 @@ final class Stock
                 $from = DB::one('SELECT * FROM stock_items WHERE id = ?', [$fromItem]) ?? throw new HttpError('Choose a source item.', 404);
                 $to = DB::one('SELECT * FROM stock_items WHERE id = ?', [$toItem]) ?? throw new HttpError('Choose a destination item.', 404);
                 if ((float)$from['pack_kg'] <= 0 || (float)$to['pack_kg'] <= 0) throw new HttpError('Choose two items with bag sizes.', 422);
+                // H24: Restrict repacking to pack variants of the same product kind, commodity, and compatible grade.
+                $fromCommodity = strtolower(trim((string)($from['commodity'] ?? '')));
+                $toCommodity = strtolower(trim((string)($to['commodity'] ?? '')));
+                if ($from['kind'] !== $to['kind'] || $fromCommodity === '' || $fromCommodity !== $toCommodity) {
+                    throw new HttpError('Source and destination items must belong to the same commodity and stock family to repack.', 422);
+                }
+                $fromGrade = strtolower(trim((string)($from['grade'] ?? '')));
+                $toGrade = strtolower(trim((string)($to['grade'] ?? '')));
+                if ($fromGrade !== '' && $toGrade !== '' && $fromGrade !== $toGrade) {
+                    throw new HttpError('Source and destination items must have the same grade to repack.', 422);
+                }
 
                 $fromBags = self::weight(['bags' => $fromBags], 'bags', 0.001);
                 $kg = round($fromBags * (float)$from['pack_kg'], 3);

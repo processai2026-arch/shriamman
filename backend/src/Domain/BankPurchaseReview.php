@@ -121,7 +121,7 @@ final class BankPurchaseReview
             LEFT JOIN LATERAL (SELECT fb.* FROM freight_bookings fb WHERE fb.voucher_id = v.id AND fb.status = 'active' ORDER BY fb.id LIMIT 1) f ON true
             LEFT JOIN loads l ON l.id = v.load_id
             LEFT JOIN purchase_orders p ON p.id = COALESCE(v.po_id, f.po_id, l.po_id)
-            LEFT JOIN purchase_payment_evidence pe ON pe.voucher_id = v.id
+            LEFT JOIN purchase_payment_evidence pe ON pe.voucher_id = v.id AND pe.active
             LEFT JOIN documents d ON d.id = pe.document_id AND d.doc_type = 'supplier_payment_voucher'
                 AND d.status = 'read' AND d.evidence_superseded_at IS NULL
             WHERE EXISTS (SELECT 1 FROM voucher_entries e WHERE e.voucher_id = v.id AND e.ledger_id = ?)
@@ -240,7 +240,7 @@ final class BankPurchaseReview
         DB::all('SELECT id FROM voucher_entries WHERE voucher_id = ? FOR SHARE', [$voucher['id']]);
         DB::all('SELECT id FROM freight_bookings WHERE voucher_id = ? FOR SHARE', [$voucher['id']]);
         if ($voucher['document']) {
-            DB::value('SELECT document_id FROM purchase_payment_evidence WHERE voucher_id = ? FOR SHARE', [$voucher['id']]);
+            DB::value('SELECT document_id FROM purchase_payment_evidence WHERE voucher_id = ? AND active FOR SHARE', [$voucher['id']]);
             DB::value('SELECT id FROM documents WHERE id = ? FOR SHARE', [$voucher['document']['id']]);
         }
     }

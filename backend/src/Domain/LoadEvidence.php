@@ -38,14 +38,12 @@ final class LoadEvidence
     private const FREIGHT_WEIGHT_FIELDS = ['reported_weight', 'weight_unit', 'weight_basis'];
     private const FREIGHT_WEIGHT_BASES = ['origin_net', 'origin_gross', 'origin_tare', 'receiving_net', 'receiving_gross', 'receiving_tare'];
 
-    /** A proforma or tax invoice starts the incremental workflow for an active lorry. */
+    /** A proforma, tax invoice or bill of supply starts the incremental workflow for an active unstarted lorry regardless of upload order. */
     public static function startFromRead(int $id): void
     {
         Loads::lockDeal($id);
         if (DB::exec("UPDATE loads SET evidence_started_at = now()
-            WHERE id = ? AND evidence_started_at IS NULL AND status IN ('arriving','reading','needs_you','accepted')
-              AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.load_id = loads.id AND d.doc_type = 'bill_of_supply'
-                AND d.status = 'read' AND d.evidence_superseded_at IS NULL)", [$id])) {
+            WHERE id = ? AND evidence_started_at IS NULL AND status IN ('arriving','reading','needs_you','accepted')", [$id])) {
             Audit::log('start evidence', 'load', $id, null, null, 'auto');
         }
     }
@@ -71,6 +69,7 @@ final class LoadEvidence
                 if (DB::value("SELECT 1 FROM exceptions WHERE load_id = ? AND kind = 'quality' AND status IN ('open','deferred')", [$id])) {
                     throw new HttpError('Review the open quality claim in Decisions.', 409);
                 }
+                // Recording arrival quality is a physical observation only; commercial posting stays separate and never auto-posts here.
                 DB::exec('UPDATE loads SET quality_checked_by = ?, quality_checked_at = now() WHERE id = ?', [Auth::id(), $id]);
                 Audit::log('confirm arrival quality', 'load', $id);
             }
@@ -296,7 +295,9 @@ final class LoadEvidence
             if (($f['handwritten_amount'] ?? $f['amount'] ?? 0) <= 0) $missing[] = 'amount';
         }
         if (isset($f['at']) && Loads::timestamp($f['at']) === null) $missing[] = 'date and time';
-        if ($kind === 'tax_invoice' && ($f['is_original'] ?? null) !== true) $missing[] = 'original invoice confirmation';
+        if ($kind === 'tax_invoice' && ($f['is_original'] ?? null) !== true) {
+            $missing[] = 'original invoice confirmation (tax invoice or bill of supply)';
+        }
         if ($kind === 'mill_voucher' && isset($f['purpose']) && !self::isFreightVoucher($f)) $missing[] = 'freight purpose';
         if ($kind === 'gps_photo' && (!isset($f['lat'], $f['lng']) || abs($f['lat']) > 90 || abs($f['lng']) > 180)) {
             $missing[] = 'GPS coordinates';
@@ -481,11 +482,14 @@ final class LoadEvidence
             }
         }
         if ($bill) {
-            $rateDelta = round($bill['rate_per_kg'] - (float)$po['rate_per_kg'], 4);
+            $agreedRate = (float)$po['rate_per_kg'];
+            $billedRate = (float)$bill['rate_per_kg'];
+            $billedKg = (float)$bill['kg'];
+            $rateDelta = round($billedRate - $agreedRate, 4);
             if (abs($rateDelta) > $rateTol) {
                 $issues['tax_invoice'][] = 'Billed rate differs from the agreed rate.';
-                $conditions['rate_difference'] = ['amount' => round($rateDelta * $bill['kg'], 2),
-                    'detail' => ['diff_per_kg' => $rateDelta, 'billed' => $bill['rate_per_kg'], 'agreed' => (float)$po['rate_per_kg'], 'kg' => $bill['kg']]];
+                $conditions['rate_difference'] = ['amount' => round($rateDelta * $billedKg, 2),
+                    'detail' => ['diff_per_kg' => $rateDelta, 'billed' => $billedRate, 'agreed' => $agreedRate, 'kg' => $billedKg]];
             }
             $tax = $bill['tax_amount'] ?? 0;
             $rounding = $bill['round_off'] ?? 0;
@@ -549,9 +553,12 @@ final class LoadEvidence
             $shortage = round($origin['net'] - $theni['net'], 3);
             $tolerance = max(Rules::num('weight_shortage_tolerance_kg', 50), $origin['net'] * Rules::num('weight_shortage_tolerance_pct', 0.5) / 100);
             if ($shortage > 0) {
-                $rate = $bill['rate_per_kg'] ?? (float)$po['rate_per_kg'];
+                $agreedRate = (float)$po['rate_per_kg'];
+                $billedRate = isset($bill['rate_per_kg']) ? (float)$bill['rate_per_kg'] : $agreedRate;
+                // Value shortage at the agreed PO rate (or lower billed rate) so rate_difference on billed kg never double-counts missing kg.
+                $rate = ($billedRate > 0 && $billedRate < $agreedRate) ? $billedRate : $agreedRate;
                 $conditions['weight_shortage'] = ['amount' => round($shortage * $rate, 2),
-                    'detail' => ['short_kg' => $shortage, 'rate' => $rate]];
+                    'detail' => ['short_kg' => $shortage, 'rate' => $rate, 'agreed_rate' => $agreedRate, 'billed_rate' => $billedRate]];
                 if ($shortage > $tolerance) $issues['theni_weighbridge'][] = 'The weight shortage exceeds the configured tolerance.';
             } elseif (abs($shortage) > $tolerance) {
                 $issues['theni_weighbridge'][] = 'Theni weight exceeds the origin weight by more than the configured tolerance.';
@@ -620,7 +627,11 @@ final class LoadEvidence
             $hard = $hard || in_array($status, ['missing', 'review'], true);
             DB::exec('INSERT INTO load_evidence (load_id,kind,status,required,document_id,issues,waived_by,waived_at,waiver_reason)
                 VALUES (?,?,?,?,?,?::jsonb,?,?,?) ON CONFLICT (load_id,kind) DO UPDATE
-                SET status = EXCLUDED.status, required = EXCLUDED.required, document_id = EXCLUDED.document_id, issues = EXCLUDED.issues',
+                SET status = EXCLUDED.status, required = EXCLUDED.required, document_id = EXCLUDED.document_id, issues = EXCLUDED.issues,
+                    reviewed_document_id = CASE WHEN load_evidence.document_id IS DISTINCT FROM EXCLUDED.document_id THEN NULL ELSE load_evidence.reviewed_document_id END,
+                    reviewed_fields = CASE WHEN load_evidence.document_id IS DISTINCT FROM EXCLUDED.document_id THEN NULL ELSE load_evidence.reviewed_fields END,
+                    reviewed_by = CASE WHEN load_evidence.document_id IS DISTINCT FROM EXCLUDED.document_id THEN NULL ELSE load_evidence.reviewed_by END,
+                    reviewed_at = CASE WHEN load_evidence.document_id IS DISTINCT FROM EXCLUDED.document_id THEN NULL ELSE load_evidence.reviewed_at END',
                 [$id, $kind, $status, $required[$kind] ? 't' : 'f', $doc['id'] ?? null, json_encode($why, JSON_THROW_ON_ERROR),
                     $previous['waived_by'] ?? null, $previous['waived_at'] ?? null, $previous['waiver_reason'] ?? null]);
             if (!empty($previous['waived_by']) && $status !== 'waived') {
@@ -643,6 +654,26 @@ final class LoadEvidence
         return [$load, $checks, $conditions, $hard];
     }
 
+    /** Resolve the current version-aware tax invoice / bill of supply fields for a lorry, respecting matching review overrides only. */
+    public static function verifiedBillFields(int $loadId): ?array
+    {
+        $row = DB::one("SELECT d.id, d.fields, le.reviewed_document_id, le.reviewed_fields
+            FROM loads l
+            LEFT JOIN load_evidence le ON le.load_id = l.id AND le.kind = 'tax_invoice'
+            LEFT JOIN documents d ON d.id = COALESCE(
+                CASE WHEN le.reviewed_document_id IS NOT NULL AND le.reviewed_document_id = le.document_id THEN le.reviewed_document_id ELSE le.document_id END,
+                (SELECT d2.id FROM documents d2 WHERE d2.load_id = l.id AND d2.evidence_superseded_at IS NULL
+                    AND d2.doc_type IN ('tax_invoice', 'bill_of_supply') AND d2.status = 'read' ORDER BY d2.id DESC LIMIT 1)
+            )
+            WHERE l.id = ?", [$loadId]);
+        if (!$row || !$row['id']) return null;
+        $raw = ($row['reviewed_document_id'] !== null && (int)$row['reviewed_document_id'] === (int)$row['id'])
+            ? $row['reviewed_fields']
+            : $row['fields'];
+        $decoded = json_decode((string)$raw, true);
+        return is_array($decoded) ? $decoded : null;
+    }
+
     private static function fill(array $load, array $docs, array &$review): array
     {
         $bill = $docs['tax_invoice'] ?? [];
@@ -651,6 +682,7 @@ final class LoadEvidence
             'bill_no' => ['tax_invoice', $bill['bill_no'] ?? null], 'bill_date' => ['tax_invoice', $bill['bill_date'] ?? null],
             'bags' => ['tax_invoice', $bill['bags'] ?? null], 'bill_rate_per_kg' => ['tax_invoice', $bill['rate_per_kg'] ?? null],
             'bill_amount' => ['tax_invoice', $bill['amount'] ?? null],
+            'bill_tax_amount' => ['tax_invoice', isset($bill['tax_amount']) ? round((float)$bill['tax_amount'], 2) : null],
             'origin_net_kg' => ['origin_weighbridge', $docs['origin_weighbridge']['net'] ?? (($docs['proforma'] ?? []) ? Loads::proformaKg($docs['proforma']) : null)],
             'origin_at' => ['origin_weighbridge', $docs['origin_weighbridge']['at'] ?? null],
             'theni_net_kg' => ['theni_weighbridge', $docs['theni_weighbridge']['net'] ?? null],
@@ -663,15 +695,22 @@ final class LoadEvidence
         $fill = $next = [];
         foreach ($fields as $key => [$kind, $value]) {
             if ($load[$key] === null || isset($derived[$key])) {
-                if ($value !== null) $next[$key] = true;
-                if ($load[$key] !== null || $value !== null) $fill[$key] = $value;
+                if ($value !== null) {
+                    $next[$key] = true;
+                    $fill[$key] = $value;
+                } elseif (($derived[$key] ?? null) === 'auto' && $load[$key] !== null) {
+                    // Preserve initial auto-matched pending kg until an origin weighbridge or proforma overrides it.
+                    $next[$key] = 'auto';
+                } elseif ($load[$key] !== null) {
+                    $fill[$key] = null;
+                }
                 continue;
             }
             if ($value === null || ($key === 'origin_net_kg' && !isset($docs['origin_weighbridge']))) continue;
             $same = match ($key) {
                 'origin_at', 'theni_at' => strtotime($load[$key]) === strtotime($value),
                 'origin_net_kg', 'theni_net_kg' => !self::differs((float)$load[$key], $value, 0),
-                'bill_amount', 'freight_amount' => !self::moneyDiffers((float)$load[$key], $value),
+                'bill_amount', 'freight_amount', 'bill_tax_amount' => !self::moneyDiffers((float)$load[$key], $value),
                 'bill_rate_per_kg' => !self::differs((float)$load[$key], $value, 0, 4),
                 'bags' => (float)$load[$key] === $value,
                 default => strcasecmp((string)$load[$key], (string)$value) === 0,

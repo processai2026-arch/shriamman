@@ -46,14 +46,18 @@ final class Sales
             if (!in_array($item['kind'], ['finished', 'byproduct', 'trading'], true)) throw new HttpError("{$item['name']} is not a saleable item", 422);
             $bags = (float)(V::num($l, 'bags', false, 0) ?? 0);
             $kg = (float)(V::num($l, 'kg', false, 0) ?? 0);
-            if ($dispatchId === null && (float)$item['pack_kg'] > 0) {
-                if ($kg <= 0 && $bags > 0) $kg = $bags * (float)$item['pack_kg'];
-                if ($bags <= 0 && $kg > 0) $bags = round($kg / (float)$item['pack_kg'], 3);
+            $packKg = (float)$item['pack_kg'];
+            if ($bags > 0 && $kg > 0 && $packKg > 0 && abs($bags * $packKg - $kg) > 0.05) {
+                throw new HttpError("Bags and kg do not match the pack size ({$packKg} kg/bag) for {$item['name']}.", 422);
             }
-            if ($kg <= 0) throw new HttpError("Quantity is missing for {$item['name']}", 422);
+            if ($dispatchId === null && $packKg > 0) {
+                if ($kg <= 0 && $bags > 0) $kg = $bags * $packKg;
+                if ($bags <= 0 && $kg > 0) $bags = round($kg / $packKg, 3);
+            }
+            if ($kg <= 0) throw new HttpError("Quantity must be greater than zero for {$item['name']}.", 422);
             $rate = V::num($l, 'rate_per_kg', false, 0);
-            if ($rate === null && isset($l['rate_per_bag']) && (float)$item['pack_kg'] > 0) $rate = (float)$l['rate_per_bag'] / (float)$item['pack_kg'];
-            if ($rate === null) throw new HttpError("Rate is missing for {$item['name']}", 422);
+            if ($rate === null && isset($l['rate_per_bag']) && $packKg > 0) $rate = (float)$l['rate_per_bag'] / $packKg;
+            if ($rate === null || $rate <= 0) throw new HttpError("Enter a rate greater than zero for {$item['name']}.", 422);
             $taxable = round($kg * $rate, 2);
             $g = (float)$item['gst_rate'];
             $tax = round($taxable * $g / 100, 2);

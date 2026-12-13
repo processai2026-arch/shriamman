@@ -103,15 +103,34 @@ final class PurchaseBankPosting
             }
         } else {
             $po = V::int($in, 'po_id');
-            $deal = DB::one("SELECT id, ref_no, party_ledger_id FROM purchase_orders WHERE id = ? AND status <> 'cancelled' FOR UPDATE", [$po])
+            $deal = DB::one("SELECT * FROM purchase_orders WHERE id = ? AND status <> 'cancelled' FOR UPDATE", [$po])
                 ?? throw new HttpError('Choose a current purchase order.', 422);
             if ($state['deal_refs'] && $state['deal_refs'] !== [(int)$deal['ref_no']]) {
                 throw new HttpError('Choose the purchase referenced by this bank line.', 422);
             }
             if ($receipt) {
-                $ledger = (int)$deal['party_ledger_id'];
-                $id = Settlement::postTransfer($voucher + ['party_ledger_id' => $ledger], [[$bank, $amount], [$ledger, -$amount]],
-                    ['po_id' => $po, 'payment_kind' => 'advance']);
+                // H21: A newly earned cash discount received in bank must not reopen a ₹0 supplier balance.
+                // Apply to party only up to any existing negative payable (already-booked discount / overpayment);
+                // post any remaining discount receipt directly to Cash Discount Received (Indirect Incomes).
+                $party = (int)$deal['party_ledger_id'];
+                $values = Settlement::bookValues($deal);
+                $overpaid = max(0.0, round(-(float)$values['balance_payable'], 2));
+                $toParty = min($amount, $overpaid);
+                $earnedDiscount = round($amount - $toParty, 2);
+                $cdLedger = Books::ledgerId('Cash Discount Received', 'Indirect Incomes');
+                if ($toParty > 0 && $earnedDiscount <= 0.0) {
+                    $ledger = $party;
+                    $id = Settlement::postTransfer($voucher + ['party_ledger_id' => $ledger], [[$bank, $amount], [$ledger, -$amount]],
+                        ['po_id' => $po, 'payment_kind' => 'advance']);
+                } else {
+                    $entries = [[$bank, $amount]];
+                    if ($toParty > 0) $entries[] = [$party, -$toParty];
+                    $entries[] = [$cdLedger, -$earnedDiscount];
+                    $ledger = $toParty > 0 ? $party : $cdLedger;
+                    $id = Books::post($voucher + ['po_id' => $po, 'party_ledger_id' => $toParty > 0 ? $party : null], $entries);
+                    DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$po]);
+                }
+                Purchase::recomputeStatus($po, false);
             } else {
                 $ledger = V::int($in, 'ledger_id');
                 $valid = DB::value("SELECT l.id FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id

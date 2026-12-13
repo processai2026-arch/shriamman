@@ -298,18 +298,29 @@ try {
         verify(itemStatus($verified, 'mill_voucher') === 'verified' && $verified['can_post'], 'A human-confirmed voucher with no printed weight was blocked.');
     });
 
-    scenario('Proforma assignment enrolls an active arrival and keeps an older posted lorry intact', function () use ($make, $add) {
+    scenario('Proforma assignment enrolls an active arrival and keeps an older posted lorry intact', function () use ($make, $add, $quality) {
         [$id, $docs, $po] = $make(false, false);
         $doc = document($id, 'proforma', $docs['proforma']);
         DB::update('documents', $doc, ['load_id' => null, 'match_status' => 'unmatched']);
         Documents::assign($doc, $po, $id);
         verify(Loads::get($id)['evidence']['counts']['received'] === 1, 'Proforma did not start the checklist.');
+        // H10: New screen lorries with Bill of Supply no longer bypass full evidence tracking.
+        [$screenLoad, $screenDocs] = $make(false, false);
+        $screenDocs['bill_of_supply'] = $screenDocs['tax_invoice'];
+        unset($screenDocs['tax_invoice']);
+        $add($screenLoad, $screenDocs);
+        $checkedScreen = Loads::crossCheck($screenLoad);
+        verify($checkedScreen['evidence'] !== null && $checkedScreen['status'] !== 'posted' && !$checkedScreen['can_post'], 'A new screen lorry with Bill of Supply bypassed evidence tracking.');
+        noPosting($screenLoad);
+        verify($quality($screenLoad)['can_post'] && Loads::crossCheck($screenLoad)['status'] === 'posted', 'Verified Bill of Supply and quality check did not post.');
+        // Truly historical pre-tracking rows (opening import / pre-024 rows) retain legacy handling until closed.
         [$legacy, $legacyDocs] = $make(false, false);
+        DB::update('loads', $legacy, ['evidence_started_at' => null]);
         $legacyDocs['bill_of_supply'] = $legacyDocs['tax_invoice'];
         unset($legacyDocs['tax_invoice']);
         $add($legacy, $legacyDocs);
-        verify(Loads::crossCheck($legacy)['status'] === 'posted', 'The Bill of Supply workflow regressed.');
-        verify(Loads::get($legacy)['evidence'] === null, 'The legacy posting was enrolled after the fact.');
+        verify(Loads::crossCheck($legacy)['status'] === 'posted', 'Historical pre-tracking Bill of Supply workflow regressed.');
+        verify(Loads::get($legacy)['evidence'] === null, 'The posted historical row was enrolled after the fact.');
         refuses(fn() => LoadEvidence::change($legacy, ['action' => 'start']), 409, 'closed');
     });
 
@@ -391,13 +402,21 @@ try {
         $claims = array_column($load['exceptions'], null, 'kind');
         verify(isset($claims['rate_difference'], $claims['weight_shortage'], $claims['other']), 'Expected financial claims were not raised.');
         Claims::defer((int)$claims['weight_shortage']['id'], '2026-11-20', 'Waiting for supplier response');
+        // C4: Once corrected evidence removes discrepancies completely, earlier open/deferred claims are superseded with history preserved;
+        // if a changed discrepancy remains, it stays active for owner decision.
+        $stillWrong = array_replace($docs['tax_invoice'], ['rate_per_kg' => 92, 'amount' => 1840000]);
+        document($id, 'tax_invoice', $stillWrong);
+        $changedRecheck = Loads::crossCheck($id);
+        $changedClaims = array_column($changedRecheck['exceptions'], null, 'kind');
+        verify($changedClaims['weight_shortage']['status'] === 'deferred' && $changedClaims['rate_difference']['status'] === 'open', 'Active discrepancies did not remain open.');
+        refuses(fn() => Loads::post($id), 409, 'decide these exceptions');
         foreach (['tax_invoice','theni_weighbridge','mill_voucher','declaration_194c'] as $kind) document($id, $kind, $docs[$kind]);
         $rechecked = Loads::crossCheck($id);
-        $claims = array_column($rechecked['exceptions'], null, 'kind');
-        verify($claims['weight_shortage']['status'] === 'deferred' && $claims['rate_difference']['status'] === 'open', 'Financial claims cleared without a decision.');
-        refuses(fn() => Loads::approve($id, 'Supplier review ongoing'), 409, 'decide these exceptions');
+        $superseded = DB::all("SELECT kind, status, decision_note FROM exceptions WHERE load_id = ? AND kind IN ('weight_shortage','rate_difference','other')", [$id]);
+        verify(count($superseded) === 3 && !array_filter($superseded, fn($r) => $r['status'] !== 'cleared'), 'Disappeared claims were not superseded.');
+        verify((bool)DB::value("SELECT 1 FROM exception_events e JOIN exceptions x ON x.id = e.exception_id WHERE x.load_id = ? AND e.action = 'supersede'", [$id]), 'Audit trail missing supersede event.');
         verify((float)$rechecked['bill_rate_per_kg'] === 90.0 && (float)$rechecked['bill_amount'] === 1800000.0, 'Replacement invoice did not update derived figures.');
-        noPosting($id);
+        verify($rechecked['status'] === 'posted', 'Clean replacement documents did not allow posting.');
     });
 
     scenario('Document mismatch still requires owner approval and quality disputes stay open', function () use ($make, $add) {

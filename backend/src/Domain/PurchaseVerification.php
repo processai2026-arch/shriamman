@@ -17,7 +17,8 @@ final class PurchaseVerification
         $loads = DB::all("SELECT id, load_no, vehicle_no, status, origin_net_kg, theni_net_kg, shortage_kg, bill_no,
             bill_amount, evidence_started_at, quality_checked_at FROM loads WHERE po_id = ? AND status <> 'rejected'
             ORDER BY load_no, id", [$id]);
-        $readings = array_column(DB::all("SELECT d.id, COALESCE(e.reviewed_fields, d.fields) AS fields
+        $readings = array_column(DB::all("SELECT d.id,
+            CASE WHEN e.reviewed_document_id = e.document_id AND e.reviewed_fields IS NOT NULL THEN e.reviewed_fields ELSE d.fields END AS fields
             FROM loads l JOIN load_evidence e ON e.load_id = l.id JOIN documents d ON d.id = e.document_id
             WHERE l.po_id = ? AND e.status = 'verified'", [$id]), 'fields', 'id');
         foreach ($loads as &$load) {

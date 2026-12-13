@@ -14,8 +14,8 @@ import { Textarea } from '@/components/ui/textarea'
 
 const EVENT: Record<string, string> = {
   raised: 'Claim raised', decide: 'Decision recorded', defer: 'Waiting for supplier', reopen: 'Claim reopened',
-  recovery_booked: 'Debit Note booked', recovery_cancelled: 'Debit Note cancelled', settlement_adjusted: 'Settlement adjustment booked',
-  letter_drafted: 'Letter drafted', supplier_reply: 'Supplier replied',
+  supersede: 'Claim superseded', recovery_booked: 'Debit Note booked', recovery_cancelled: 'Debit Note cancelled',
+  settlement_adjusted: 'Settlement adjustment booked', letter_drafted: 'Letter drafted', supplier_reply: 'Supplier replied',
 }
 const DECISION: Record<string, string> = { yes: 'Recover', no: 'Let go', alter: 'Recover an adjusted amount' }
 type Event = { id: number; action: string; at: string; note: string | null; actor: string; delivery_status: string | null
@@ -55,10 +55,26 @@ export function ClaimActions({ id, status, amount, canLetter, initialHistory = f
       if (!mode) throw e
     } finally { setBusy(false) }
   }
+  const numericAmount = amount == null ? null : Number(amount)
+  const hasPositiveAmount = numericAmount !== null && Number.isFinite(numericAmount) && numericAmount > 0
+  const [alterMode, setAlterMode] = useState(false)
+  const [alterAmount, setAlterAmount] = useState('')
   const act = {
     execute: async () => {}, ask: () => {},
-    decide: async (_id: number, decision: 'yes' | 'no' | 'alter', newAmount?: number) =>
-      run(async () => { await api(`${path}/decide`, { body: { decision, alter: decision === 'alter' ? { amount: newAmount } : null } }) }, 'Decision saved'),
+    decide: async (_id: number, decision: 'yes' | 'no' | 'alter', newAmount?: number) => {
+      if (decision === 'yes' && !hasPositiveAmount) {
+        toast.error('Enter an agreed positive amount via Alter before marking as recovered.')
+        return
+      }
+      if (decision === 'alter' && !(newAmount != null && newAmount > 0)) {
+        toast.error('Enter a positive recovery amount greater than zero.')
+        return
+      }
+      return run(async () => {
+        await api(`${path}/decide`, { body: { decision, alter: decision === 'alter' ? { amount: newAmount } : null } })
+        setAlterMode(false); setAlterAmount('')
+      }, 'Decision saved')
+    },
   }
   const openAction = async (next: Mode) => {
     setNote(next === 'defer' ? followUpNote ?? history.data?.follow_up_note ?? '' : '')
@@ -113,13 +129,27 @@ export function ClaimActions({ id, status, amount, canLetter, initialHistory = f
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-1.5">
-        {canDecide && <DecideButtons key={status} id={id} amount={amount == null ? null : Number(amount)} act={act} />}
+        {canDecide && hasPositiveAmount && <DecideButtons key={status} id={id} amount={numericAmount} act={act} />}
+        {canDecide && !hasPositiveAmount && (
+          <>
+            <Button size="sm" variant="default" disabled={busy} onClick={() => setAlterMode(!alterMode)}>Set amount & recover</Button>
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => void act.decide(id, 'no')}>Let go</Button>
+          </>
+        )}
         {canDecide && <Button size="sm" variant="outline" onClick={() => openAction('defer')}>{status === 'deferred' ? 'Change follow-up' : 'Defer'}</Button>}
         {canReopen && <Button size="sm" variant="outline" onClick={() => openAction('reopen')}>Reopen</Button>}
         {canLetter && <Button size="sm" variant="outline" onClick={() => openAction('letter')}>Supplier letter</Button>}
         <Button size="sm" variant="outline" onClick={() => openAction('reply')}>Record reply</Button>
         <Button size="sm" variant="ghost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? 'Hide history' : 'History'}</Button>
       </div>
+      {canDecide && !hasPositiveAmount && alterMode && (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/20 p-2 text-sm">
+          <span className="text-xs text-muted-foreground">Agreed recovery amount (₹):</span>
+          <Input className="h-8 w-36" inputMode="decimal" value={alterAmount} onChange={(e) => setAlterAmount(e.target.value)} placeholder="Positive ₹ amount" />
+          <Button size="sm" disabled={busy || !(Number(alterAmount) > 0)} onClick={() => void act.decide(id, 'alter', Number(alterAmount))}><BusyLabel busy={busy}>Save recovery</BusyLabel></Button>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => setAlterMode(false)}>Cancel</Button>
+        </div>
+      )}
       {expanded && <div className="rounded-lg border bg-muted/20 px-3 py-2 text-sm">
         {!history.data && !history.error && <SectionLoader label="Loading claim history" />}
         {history.error && <p className="text-destructive">{history.error}</p>}

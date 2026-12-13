@@ -67,7 +67,7 @@ final class PurchasePayment
                     AND doc_type = 'supplier_payment_voucher' AND evidence_superseded_at IS NULL FOR UPDATE", [$document, Auth::id()])) {
                     throw new HttpError('The payment evidence is no longer available. Review the current voucher.', 409);
                 }
-                if (DB::value('SELECT 1 FROM purchase_payment_evidence WHERE document_id = ?', [$document])) {
+                if (DB::value('SELECT 1 FROM purchase_payment_evidence WHERE document_id = ? AND active', [$document])) {
                     throw new HttpError('This document is already linked to a payment voucher.', 409);
                 }
             }

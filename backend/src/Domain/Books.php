@@ -72,22 +72,43 @@ final class Books
         return $id;
     }
 
-    /** Post a voucher from Voucher Entry, reserving a freight booking when it uses freight ledgers. */
+    /** Post a voucher from Voucher Entry, distinguishing freight obligation bookings from paying existing Freight Payable. */
     public static function postManual(array $v, array $entries, array $freight): int
     {
         $ids = DB::arr(array_map(fn($e) => (int)$e[0], $entries));
-        $freightLedgers = array_fill_keys(array_column(DB::all("SELECT id FROM ledgers WHERE id = ANY(?::bigint[]) AND name ILIKE '%freight%'", [$ids]), 'id'), true);
-        if (!$freightLedgers) return DB::tx(fn() => self::post($v, $entries));
+        $freightRows = DB::all("SELECT l.id, l.name, g.nature, g.name AS group_name
+            FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
+            WHERE l.id = ANY(?::bigint[]) AND l.name ILIKE '%freight%'", [$ids]);
+        if (!$freightRows) return DB::tx(fn() => self::post($v, $entries));
+        $byLedger = array_column($freightRows, null, 'id');
+
+        // Booking a freight obligation debits a freight expense OR credits a freight payable liability.
+        // Paying an already-booked liability only debits Lorry Freight Payable (Current Liabilities) against Bank/Cash.
+        $booking = false;
+        $dr = $cr = 0;
+        foreach ($entries as [$ledger, $amount]) {
+            $meta = $byLedger[(int)$ledger] ?? null;
+            if (!$meta) continue;
+            if ($amount > 0) $dr += $amount;
+            else $cr -= $amount;
+            if (($meta['nature'] === 'expenses' && $amount > 0) || ($meta['nature'] === 'liabilities' && $amount < 0)) {
+                $booking = true;
+            }
+        }
+        if (!$booking) {
+            return DB::tx(function () use ($v, $entries, $dr) {
+                $id = self::post($v, $entries);
+                if (!empty($v['po_id']) && !empty($v['source_voucher_id'])) {
+                    DB::insert('purchase_bank_allocations', ['voucher_id' => $id, 'source_voucher_id' => (int)$v['source_voucher_id'],
+                        'po_id' => (int)$v['po_id'], 'amount' => round($dr, 2)], false);
+                }
+                return $id;
+            });
+        }
         $vehicle = V::vehicle(V::str($freight, 'vehicle_no', false, 20));
         $lr = V::str($freight, 'lr_no', false, 60);
         if ($vehicle === null || $lr === null) throw new HttpError('Enter the lorry number and LR number for this freight Voucher', 422);
 
-        $dr = $cr = 0;
-        foreach ($entries as [$ledger, $amount]) {
-            if (!isset($freightLedgers[$ledger])) continue;
-            if ($amount > 0) $dr += $amount;
-            else $cr -= $amount;
-        }
         return DB::tx(function () use ($v, $entries, $vehicle, $lr, $dr, $cr) {
             $loads = DB::all("SELECT id, po_id, lr_no FROM loads WHERE vehicle_no = ? AND status <> 'rejected' ORDER BY id DESC", [$vehicle]);
             $exact = array_values(array_filter($loads, fn($l) => strcasecmp(trim($l['lr_no'] ?? ''), $lr) === 0));
@@ -101,17 +122,27 @@ final class Books
         });
     }
 
-    /** Shared by lorry posting and Voucher Entry. The caller owns the voucher transaction. */
+    /** Shared by lorry posting and Voucher Entry. Keyed by load_id and normalized (vehicle_no, lr_no). */
     public static function bookFreight(int $voucherId, string $vehicle, ?string $lr, float $amount, string $paidBy, ?int $poId, ?int $loadId): void
     {
+        $vehicle = strtoupper(trim($vehicle));
         $lr = $lr === null ? null : strtoupper(trim($lr));
+        if ($lr === '') $lr = null;
         $findExisting = fn() => DB::one("SELECT t.name, v.voucher_no FROM freight_bookings f
             LEFT JOIN vouchers v ON v.id = f.voucher_id LEFT JOIN voucher_types t ON t.id = v.voucher_type_id
-            WHERE f.status = 'active' AND f.vehicle_no = ? AND (upper(trim(f.lr_no)) = ? OR f.po_id = ?)
-            ORDER BY f.id LIMIT 1", [$vehicle, $lr, $poId]);
+            WHERE f.status = 'active' AND (
+                (?::bigint IS NOT NULL AND f.load_id = ?)
+                OR (?::text IS NOT NULL AND upper(trim(f.vehicle_no)) = ? AND upper(trim(f.lr_no)) = ?)
+            )
+            ORDER BY f.id LIMIT 1", [$loadId, $loadId, $lr, $vehicle, $lr]);
         $existing = $findExisting();
-        if (!$existing && DB::one("INSERT INTO freight_bookings (voucher_id, vehicle_no, lr_no, amount, paid_by, po_id, load_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id", [$voucherId, $vehicle, $lr, $amount, $paidBy, $poId, $loadId])) return;
+        if (!$existing) {
+            if ($poId !== null && DB::value("SELECT 1 FROM freight_bookings WHERE status = 'active' AND upper(trim(vehicle_no)) = ? AND po_id = ? LIMIT 1", [$vehicle, $poId])) {
+                Audit::log('repeat_lorry_trip', 'purchase_order', $poId, null, ['vehicle_no' => $vehicle, 'lr_no' => $lr, 'load_id' => $loadId], 'auto');
+            }
+            if (DB::one("INSERT INTO freight_bookings (voucher_id, vehicle_no, lr_no, amount, paid_by, po_id, load_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id", [$voucherId, $vehicle, $lr, $amount, $paidBy, $poId, $loadId])) return;
+        }
         $existing ??= $findExisting();
         $receipt = $lr ? " LR $lr" : '';
         $where = isset($existing['voucher_no']) ? " in {$existing['name']} {$existing['voucher_no']}" : '';
@@ -181,6 +212,33 @@ final class Books
         DB::exec('DELETE FROM stock_moves WHERE voucher_id = ?', [$voucherId]);
         DB::exec("UPDATE vouchers SET status = 'cancelled' WHERE id = ?", [$voucherId]);
         DB::exec("UPDATE freight_bookings SET status = 'cancelled' WHERE voucher_id = ?", [$voucherId]);
+        // H22: Atomically unwind matched bank lines and active payment evidence links while keeping audit history.
+        foreach (DB::all('SELECT id, status, suggestion FROM bank_lines WHERE voucher_id = ? FOR UPDATE', [$voucherId]) as $bl) {
+            $nextStatus = $bl['suggestion'] ? 'suggested' : 'unmatched';
+            $unwindNote = "Voucher {$v['voucher_no']} cancelled: $reason";
+            DB::exec("UPDATE bank_lines SET status = ?, voucher_id = NULL, last_voucher_id = ?, unwind_note = ?,
+                review_record = jsonb_set(COALESCE(review_record, '{}'::jsonb), '{unwound}', ?::jsonb, true)
+                WHERE id = ?",
+                [$nextStatus, $voucherId, $unwindNote,
+                 json_encode(['voucher_id' => $voucherId, 'at' => date(DATE_ATOM), 'reason' => $reason], JSON_THROW_ON_ERROR),
+                 $bl['id']]);
+            Audit::log('unwind_match', 'bank_line', (int)$bl['id'], ['status' => $bl['status'], 'voucher_id' => $voucherId],
+                ['status' => $nextStatus, 'voucher_id' => null], 'screen', $reason);
+        }
+        $evidence = DB::all('SELECT id, document_id FROM purchase_payment_evidence WHERE voucher_id = ? AND active FOR UPDATE', [$voucherId]);
+        if ($evidence) {
+            DB::exec('UPDATE purchase_payment_evidence SET active = false, unlinked_at = now(), unlinked_reason = ? WHERE voucher_id = ? AND active',
+                [$reason, $voucherId]);
+            foreach ($evidence as $ev) {
+                Audit::log('unlink_payment_evidence', 'document', (int)$ev['document_id'],
+                    ['voucher_id' => $voucherId, 'active' => true], ['voucher_id' => $voucherId, 'active' => false], 'screen', $reason);
+            }
+        }
+        $baseType = DB::value('SELECT base_type FROM voucher_types WHERE id = ?', [$v['voucher_type_id']]);
+        if ($baseType === 'Purchase') PurchaseTax::onCancelPurchase($voucherId, $reason);
+        if (!empty($v['po_id']) && DB::value('SELECT status FROM purchase_orders WHERE id = ?', [$v['po_id']]) === 'settled') {
+            Purchase::recomputeStatus((int)$v['po_id'], false);
+        }
         Audit::log('cancel', 'voucher', $voucherId, ['voucher' => $v, 'moves' => $moves], null, 'screen', $reason);
     }
 

@@ -7,6 +7,7 @@ use App\Core\DB;
 use App\Core\Audit;
 use App\Core\Auth;
 use App\Core\HttpError;
+use App\Core\Notify;
 use App\Core\Rules;
 use App\Core\V;
 
@@ -34,10 +35,16 @@ final class PurchaseTax
             JOIN vouchers v ON v.id = t.source_voucher_id AND v.status = 'active'
             WHERE t.supplier_key = ? AND t.fiscal_year = ?", [$key, $fy]);
         $opening = DB::one('SELECT purchase_basis, deducted FROM purchase_tds_openings WHERE supplier_key = ? AND fiscal_year = ?', [$key, $fy]);
+        $openAdjustments = DB::all("SELECT id, cancelled_source_voucher_id, affected_source_voucher_id, po_id,
+                previous_tax_due, recalculated_tax_due, excess_tds, status, note, created_at
+            FROM purchase_tds_adjustments
+            WHERE supplier_key = ? AND fiscal_year = ? AND status = 'open'
+            ORDER BY id", [$key, $fy]);
         return ['financial_year' => $fy, 'pan' => $pan, 'supplier_key' => $key,
             'purchase_total' => round($purchases + $events + (float)($opening['purchase_basis'] ?? 0), 2),
             'threshold' => Rules::num('tds_194q_threshold', 5000000), 'rate' => Rules::num('tds_194q_rate', 0.1),
-            'applicable' => Rules::get('purchase_tds_applicable', true) === true];
+            'applicable' => Rules::get('purchase_tds_applicable', true) === true,
+            'open_adjustments' => $openAdjustments];
     }
 
     /** The invoice is already in the books when applying the incremental taxable amount. */
@@ -73,10 +80,7 @@ final class PurchaseTax
             return $saved['journal_id'] ? ['journal_id' => (int)$saved['journal_id'],
                 'base' => (float)$saved['base_amount'], 'tds' => (float)$saved['tax_due']] : null;
         }
-        $fields = $source['load_id'] ? DB::value("SELECT COALESCE(le.reviewed_fields, d.fields) FROM load_evidence le
-            JOIN documents d ON d.id = le.document_id WHERE le.load_id = ? AND le.kind = 'tax_invoice'
-            AND le.status = 'verified'", [$source['load_id']]) : null;
-        $invoice = $fields ? json_decode((string)$fields, true) : [];
+        $invoice = $source['load_id'] ? (LoadEvidence::verifiedBillFields((int)$source['load_id']) ?? []) : [];
         $separateTax = isset($invoice['tax_amount']) && is_numeric($invoice['tax_amount'])
             ? max(0, min($gross, (float)$invoice['tax_amount'])) : 0;
         $basis = round($gross - $separateTax, 2);
@@ -127,6 +131,81 @@ final class PurchaseTax
             Audit::log('opening purchase TDS', 'ledger', $party, $before, $after);
             return $after;
         });
+    }
+
+    /** Re-check surviving FY 194Q deductions after a purchase voucher is cancelled and log any excess deduction notices. */
+    public static function onCancelPurchase(int $cancelledVoucherId, string $reason = ''): array
+    {
+        $v = DB::one("SELECT v.id, v.party_ledger_id, v.voucher_date, t.base_type
+            FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id WHERE v.id = ?", [$cancelledVoucherId]);
+        if (!$v || $v['base_type'] !== 'Purchase' || !$v['party_ledger_id']) return [];
+        $supplier = (int)$v['party_ledger_id'];
+        $pan = DB::value("SELECT NULLIF(upper(trim(pan)), '') FROM ledgers WHERE id = ?", [$supplier]);
+        $key = $pan ?: "NO-PAN:$supplier";
+        $fy = Books::fy($v['voucher_date']);
+        $start = substr($fy, 0, 4) . '-04-01';
+        $end = ((int)substr($fy, 0, 4) + 1) . '-03-31';
+        DB::value("SELECT pg_advisory_xact_lock(hashtext('purchase_tds'), hashtext(?))", [$key]);
+
+        $opening = (float)(DB::value('SELECT purchase_basis FROM purchase_tds_openings WHERE supplier_key = ? AND fiscal_year = ?', [$key, $fy]) ?? 0);
+        $nonEventPurchases = (float)DB::value("SELECT COALESCE(SUM(-e.amount), 0) FROM vouchers v
+            JOIN voucher_types t ON t.id = v.voucher_type_id
+            JOIN voucher_entries e ON e.voucher_id = v.id AND e.ledger_id = v.party_ledger_id
+            JOIN ledgers l ON l.id = v.party_ledger_id
+            WHERE t.base_type = 'Purchase' AND v.status = 'active' AND v.voucher_date BETWEEN ? AND ?
+              AND NOT EXISTS (SELECT 1 FROM purchase_tds_events x WHERE x.source_voucher_id = v.id)
+              AND (v.party_ledger_id = ? OR NULLIF(upper(trim(l.pan)), '') = ?)",
+            [$start, $end, $supplier, $pan ?: null]);
+        $events = DB::all("SELECT x.*, v.voucher_no FROM purchase_tds_events x
+            JOIN vouchers v ON v.id = x.source_voucher_id AND v.status = 'active'
+            WHERE x.supplier_key = ? AND x.fiscal_year = ?
+            ORDER BY x.event_date, x.source_voucher_id FOR UPDATE OF x", [$key, $fy]);
+        if (!$events) return [];
+
+        $threshold = Rules::num('tds_194q_threshold', 5000000);
+        $rate = Rules::num('tds_194q_rate', 0.1);
+        $applicable = Rules::get('purchase_tds_applicable', true) === true;
+        $running = round($opening + $nonEventPurchases, 2);
+        $created = [];
+        foreach ($events as $ev) {
+            $basis = (float)$ev['purchase_basis'];
+            $above = round(max(0, $running + $basis - $threshold) - max(0, $running - $threshold), 2);
+            $recalculated = $applicable ? round($above * $rate / 100, 0) : 0.0;
+            $running = round($running + $basis, 2);
+            $previous = (float)$ev['tax_due'];
+            $excess = round($previous - $recalculated, 2);
+            if ($excess <= 0) continue;
+            $affectedId = (int)$ev['source_voucher_id'];
+            if (DB::value('SELECT 1 FROM purchase_tds_adjustments WHERE cancelled_source_voucher_id = ? AND affected_source_voucher_id = ?',
+                [$cancelledVoucherId, $affectedId])) continue;
+            DB::exec("UPDATE purchase_tds_adjustments SET status = 'superseded' WHERE affected_source_voucher_id = ? AND status = 'open'", [$affectedId]);
+            $note = sprintf(
+                'Cancelling purchase voucher #%d reduced cumulative FY %s 194Q basis; bill %s (%d) TDS recalculated from ₹%.2f to ₹%.2f (excess ₹%.2f).%s',
+                $cancelledVoucherId, $fy, $ev['voucher_no'], $affectedId, $previous, $recalculated, $excess,
+                $reason !== '' ? " Reason: $reason" : ''
+            );
+            $adjId = DB::insert('purchase_tds_adjustments', [
+                'cancelled_source_voucher_id' => $cancelledVoucherId, 'affected_source_voucher_id' => $affectedId,
+                'po_id' => (int)$ev['po_id'], 'supplier_key' => $key, 'fiscal_year' => $fy,
+                'previous_tax_due' => $previous, 'recalculated_tax_due' => $recalculated, 'excess_tds' => $excess,
+                'status' => 'open', 'note' => $note, 'created_by' => Auth::id(),
+            ]);
+            Audit::log('tds_adjustment_notice', 'purchase_tds_adjustment', $adjId, null, [
+                'cancelled_source_voucher_id' => $cancelledVoucherId, 'affected_source_voucher_id' => $affectedId, 'excess_tds' => $excess,
+            ]);
+            Notify::send('tds_adjustment', 'Review 194Q TDS after purchase cancellation', $note, 'warn', "/purchase/deals/{$ev['po_id']}");
+            $created[] = DB::one('SELECT * FROM purchase_tds_adjustments WHERE id = ?', [$adjId]);
+        }
+        return $created;
+    }
+
+    public static function adjustments(?string $fiscalYear = null, ?string $status = 'open'): array
+    {
+        return DB::all("SELECT a.*, v.voucher_no AS affected_voucher_no, p.ref_no
+            FROM purchase_tds_adjustments a JOIN vouchers v ON v.id = a.affected_source_voucher_id
+            JOIN purchase_orders p ON p.id = a.po_id
+            WHERE (?::text IS NULL OR a.fiscal_year = ?::text) AND (?::text IS NULL OR a.status = ?::text)
+            ORDER BY a.id DESC LIMIT 200", [$fiscalYear, $fiscalYear, $status, $status]);
     }
 
     public static function opening(string $year): array
