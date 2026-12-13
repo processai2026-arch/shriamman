@@ -46,6 +46,11 @@ class VoicePlayback extends AudioWorkletProcessor {
   position = 0
   step = 24000 / sampleRate
   playing = false
+  // Gentle ~3 ms fade-in/out removes speaker clicks on start and barge-in.
+  fadeSamples = Math.max(1, Math.round(sampleRate * 0.003))
+  fadeIn = 0
+  fadeOut = 0
+  lastSample = 0
 
   constructor() {
     super()
@@ -53,8 +58,11 @@ class VoicePlayback extends AudioWorkletProcessor {
       if (data === 'clear') {
         this.queue = []
         this.position = 0
+        if (this.playing) this.fadeOut = this.fadeSamples
         this.playingNow(false)
       } else if (data.byteLength >= 2) {
+        if (!this.playing) this.fadeIn = this.fadeSamples
+        this.fadeOut = 0
         this.queue.push(new DataView(data, 0, data.byteLength - data.byteLength % 2))
         this.playingNow(true)
       }
@@ -69,17 +77,28 @@ class VoicePlayback extends AudioWorkletProcessor {
 
   process(_, outputs) {
     const output = outputs[0][0]
-    for (let i = 0; i < output.length && this.queue.length; i++) {
+    let i = 0
+    for (; i < output.length && this.queue.length; i++) {
       const current = this.queue[0]
       const index = Math.floor(this.position) * 2
       const a = current.getInt16(index, true)
       const b = index + 2 < current.byteLength ? current.getInt16(index + 2, true) : this.queue[1]?.getInt16(0, true) ?? a
-      output[i] = (a + (b - a) * (this.position % 1)) / 32768
+      let sample = (a + (b - a) * (this.position % 1)) / 32768
+      if (this.fadeIn > 0) {
+        sample *= (this.fadeSamples - this.fadeIn + 1) / this.fadeSamples
+        this.fadeIn--
+      }
+      output[i] = sample
+      this.lastSample = sample
       this.position += this.step
       while (this.queue.length && this.position * 2 >= this.queue[0].byteLength) {
         this.position -= this.queue.shift().byteLength / 2
       }
       if (!this.queue.length) this.position = 0
+    }
+    for (; i < output.length && this.fadeOut > 0; i++) {
+      output[i] = this.lastSample * (--this.fadeOut / this.fadeSamples)
+      if (this.fadeOut === 0) this.lastSample = 0
     }
     if (!this.queue.length) this.playingNow(false)
     return true

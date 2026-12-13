@@ -728,5 +728,105 @@
     "க்கு",
     "ல்",
     "ல"
-  ]
+  ],
+  "spoken_dates": {
+    "about": "Relative day words and month names in English, Tanglish and Tamil (Meta::spokenDate).",
+    "relative": {
+      "0": [
+        "today",
+        "innaiku",
+        "inniku",
+        "inru",
+        "indru",
+        "இன்று",
+        "இன்னைக்கு"
+      ],
+      "-1": [
+        "yesterday",
+        "nethu",
+        "netru",
+        "நேற்று",
+        "நேத்து"
+      ],
+      "1": [
+        "tomorrow",
+        "naalaiku",
+        "nalaiku",
+        "naalai",
+        "nalai",
+        "நாளை",
+        "நாளைக்கு"
+      ],
+      "2": [
+        "day after tomorrow",
+        "naalaaniku",
+        "naalaanniku",
+        "nalaniku",
+        "நாளை மறுநாள்",
+        "நாளான்னைக்கு"
+      ]
+    },
+    "months": {
+      "1": [
+        "january",
+        "jan",
+        "ஜனவரி"
+      ],
+      "2": [
+        "february",
+        "feb",
+        "பிப்ரவரி"
+      ],
+      "3": [
+        "march",
+        "mar",
+        "மார்ச்"
+      ],
+      "4": [
+        "april",
+        "apr",
+        "ஏப்ரல்"
+      ],
+      "5": [
+        "may",
+        "மே"
+      ],
+      "6": [
+        "june",
+        "jun",
+        "ஜூன்"
+      ],
+      "7": [
+        "july",
+        "jul",
+        "ஜூலை"
+      ],
+      "8": [
+        "august",
+        "aug",
+        "ஆகஸ்ட்"
+      ],
+      "9": [
+        "september",
+        "sep",
+        "sept",
+        "செப்டம்பர்"
+      ],
+      "10": [
+        "october",
+        "oct",
+        "அக்டோபர்"
+      ],
+      "11": [
+        "november",
+        "nov",
+        "நவம்பர்"
+      ],
+      "12": [
+        "december",
+        "dec",
+        "டிசம்பர்"
+      ]
+    }
+  }
 }

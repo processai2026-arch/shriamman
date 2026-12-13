@@ -196,6 +196,9 @@ export class VoiceSession {
   private turnTool = false
   private eventLog: { kind: string; at: string; data: Record<string, unknown> }[] = []
   private eventTimer?: number
+  private eventsSaved = 0
+  /** Increments on every WebSocket connect, so tool replies finished across a reconnect recover cleanly. */
+  private socketGen = 0
 
   constructor(private readonly events: {
     state: (state: VoiceState) => void
@@ -233,7 +236,7 @@ export class VoiceSession {
       this.update({ conversationId: this.conversationId, workflowCard: session.workflow_card ?? undefined, listening: this.listening })
       await context.audioWorklet.addModule(`${import.meta.env.BASE_URL}live-voice-audio.js`)
       if (this.stopping) return
-      const mic = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } })
+      const mic = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
       if (this.stopping) { mic.getTracks().forEach((track) => track.stop()); return }
       this.mic = mic
       if (this.purpose === 'talk') {
@@ -270,6 +273,7 @@ export class VoiceSession {
     const url = new URL(session.ws_url)
     url.searchParams.set('access_token', session.token)
     const socket = this.socket = new WebSocket(url)
+    this.socketGen++
     socket.binaryType = 'arraybuffer'
     this.lastClientContent = 0 // A refusal is only blamed on content sent over this connection.
     socket.onopen = () => this.send({ setup: { model: session.model } })
@@ -426,6 +430,15 @@ export class VoiceSession {
     this.stopped = true
     window.clearTimeout(this.drainTimeout)
     window.removeEventListener('pagehide', this.leave)
+    // Log any in-progress spoken line before flushing events so the server event log has the full call.
+    if (this.lastLine.user && this.lastLine.user !== this.lastUserTurn) {
+      this.log('user_turn', { text: this.lastLine.user.text })
+      this.lastUserTurn = this.lastLine.user
+    }
+    if (this.lastLine.assistant) {
+      this.log('agent_turn', { text: this.lastLine.assistant.text })
+      delete this.lastLine.assistant
+    }
     await this.flushEvents(leaving)
     if (this.socket) {
       this.socket.onopen = this.socket.onmessage = this.socket.onclose = this.socket.onerror = null
@@ -444,7 +457,10 @@ export class VoiceSession {
     this.update({ phase: 'saving', error: undefined })
     try {
       if (this.conversationId) {
-        const body = this.body({ transcript: this.purpose === 'correction' ? [] : this.transcript })
+        const body = this.body({
+          transcript: this.purpose === 'correction' ? [] : this.transcript,
+          from_events: this.purpose === 'talk' && this.eventsSaved > 0,
+        })
         const keepalive = leaving && new Blob([JSON.stringify(body)]).size < 60_000
         const saved = await Promise.allSettled([
           post('end', body, keepalive),
@@ -495,8 +511,11 @@ export class VoiceSession {
     this.eventTimer = undefined
     if (!this.eventLog.length || !this.conversationId) return
     const events = this.eventLog.splice(0, 60)
-    // The log is for diagnosis: a failed send never disturbs the call.
-    try { await post('events', this.body({ events }), keepalive) } catch { /* not recorded */ }
+    // The log is for diagnosis and server-authored transcripts: a failed send never disturbs the call.
+    try {
+      const res = await post<{ saved?: number }>('events', this.body({ events, client_now: new Date().toISOString() }), keepalive)
+      this.eventsSaved += res?.saved ?? events.length
+    } catch { /* not recorded */ }
   }
 
   /**
@@ -852,6 +871,7 @@ export class VoiceSession {
     // The model's reply to a turn the ERP already handled (an approval, a skip) must not act on it again.
     const saving = this.confirming || (!!decision && decision.line === this.lastUserTurn && this.modelTurns <= decision.modelTurn + 1
       && await decision.decided)
+    const callSocketGen = this.socketGen
     this.toolsRunning++
     // One at a time, in Google's order: two drafts in parallel would race for the same card.
     const replies: ({ id: string; name: string; response: Record<string, unknown> } | null)[] = []
@@ -889,8 +909,18 @@ export class VoiceSession {
       }
       return this.cancelled.has(id) ? null : { id, name, response }
     })()) } finally { this.toolsRunning-- }
-    const functionResponses = replies.filter(Boolean)
-    if (!this.stopping && functionResponses.length) this.send({ toolResponse: { functionResponses } })
+    const functionResponses = replies.filter((r): r is { id: string; name: string; response: Record<string, unknown> } => !!r)
+    if (!this.stopping && functionResponses.length) {
+      if (this.socketGen === callSocketGen && this.socket?.readyState === WebSocket.OPEN) {
+        this.send({ toolResponse: { functionResponses } })
+      } else {
+        // The socket dropped or reconnected while this tool call was in flight: sending an orphaned toolResponse on a
+        // new socket can close it (1007), so deliver the finished outcome as an [ERP update] once the new socket is live.
+        for (const r of functionResponses) {
+          this.erpUpdate(`Completed ${r.name} while reconnecting (${String(r.response.status ?? 'done')}): ${JSON.stringify(r.response)}`)
+        }
+      }
+    }
     this.flushUpdates()
     this.reconnectNow()
   }

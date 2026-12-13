@@ -105,9 +105,14 @@ final class EntityReader
     public static function compact(mixed $data): array
     {
         for ($rows = self::ROWS; ; $rows = intdiv($rows, 2)) {
-            $out = is_array($data) && array_is_list($data)
-                ? ['rows' => self::shrink($data, 0, $rows), 'total_rows' => count($data)]
-                : ['record' => self::shrink($data, 0, $rows)];
+            if (is_array($data) && array_is_list($data)) {
+                $total = count($data);
+                $shown = min($total, $rows);
+                $out = ['rows' => self::shrink($data, 0, $rows), 'total_rows' => $total]
+                    + ($total > $shown ? ['truncated' => true, 'shown_rows' => $shown] : []);
+            } else {
+                $out = ['record' => self::shrink($data, 0, $rows)];
+            }
             if ($rows <= 2 || strlen(json_encode($out, JSON_UNESCAPED_UNICODE | JSON_PARTIAL_OUTPUT_ON_ERROR)) <= self::MAX_BYTES) return $out;
         }
     }

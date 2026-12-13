@@ -307,7 +307,7 @@ final class Meta
             $actions = $can === null ? self::actions() : array_filter(self::actions(), fn($a) => $can($a['roles']));
             if ($actions) $out[] = self::actionTool($actions);
             $out[] = RecordFinder::tool();
-            $out[] = self::readTool();
+            $out[] = self::readTool($can);
             $out[] = Screens::tool();
         }
         return $out;
@@ -375,12 +375,30 @@ final class Meta
                 'required' => ['action']]];
     }
 
+    /** Roles permitted to read a catalogued dataset (null = any staff role with agent access). */
+    public static function datasetRoles(array $d): ?array
+    {
+        if (isset($d['roles']) && is_array($d['roles'])) return $d['roles'];
+        if (!empty($d['route'])) {
+            $sample = str_replace(['{id}', '{kind}'], ['1', $d['kinds'][0] ?? 'x'], (string)$d['route']);
+            $routeRoles = Router::app()->roles('GET', $sample);
+            if (is_array($routeRoles) && $routeRoles !== []) {
+                return array_values(array_unique([...$routeRoles, 'owner', 'super_admin']));
+            }
+            if ($routeRoles === null) return ['owner', 'manager', 'accountant', 'mill', 'store'];
+        }
+        return null;
+    }
+
     /** read_data: the builtin datasets and every catalogued screen the signed-in user may read. */
-    public static function readTool(): array
+    public static function readTool(?\Closure $can = null): array
     {
         $catalogue = [];
         $used = [];
+        $allowed = [];
         foreach (self::datasets() as $key => $d) {
+            if ($can !== null && ($roles = self::datasetRoles($d)) !== null && !$can($roles)) continue;
+            $allowed[] = $key;
             $params = $d['params'] ?? [];
             $used = [...$used, ...$params];
             $catalogue[] = "$key: {$d['description']}" . ($params ? ' [' . implode(', ', $params) . ']' : '')
@@ -393,9 +411,9 @@ final class Meta
         }
         return ['name' => 'read_data',
             'description' => 'Read ERP data as the signed-in user, with the same access as the screens. Use find_records to find a record by name first, then read it by id. Datasets: ' . implode(' ', $catalogue)
-                . ' ' . Views::help(),
+                . ' ' . Views::help($can),
             'schema' => ['type' => 'object', 'properties' => [
-                'dataset' => ['type' => 'string', 'enum' => array_keys(self::datasets())],
+                'dataset' => ['type' => 'string', 'enum' => $allowed],
                 'filters' => ['type' => 'object', 'properties' => $filters, 'description' => 'Only the parameters listed for the dataset.'],
                 'show' => Views::showSchema(),
                 'view_id' => ['type' => 'string', 'description' => 'To change a chart already on screen (mark a row, switch measure or kind): its view_id, with show.'],
@@ -618,6 +636,55 @@ final class Meta
         return str_contains(self::code($words), $value) || str_contains(self::code(self::spoken($words)), $value);
     }
 
+    /**
+     * Reads a spoken date in English, Tamil or Tanglish into YYYY-MM-DD: "innaiku", "naalaiku", "nethu",
+     * "december padhinanju", "15 dec", "பதினைந்து டிசம்பர்", "15-12-2026" or "2026-12-15". Null when not a date.
+     */
+    public static function spokenDate(string $text, ?string $today = null): ?string
+    {
+        $base = $today ?? date('Y-m-d');
+        $raw = trim(rtrim(trim($text), '.!?,'));
+        if ($raw === '') return null;
+        if (preg_match('/^(\d{4})-(\d{1,2})-(\d{1,2})$/D', $raw, $m) && checkdate((int)$m[2], (int)$m[3], (int)$m[1])) {
+            return sprintf('%04d-%02d-%02d', (int)$m[1], (int)$m[2], (int)$m[3]);
+        }
+        if (preg_match('/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})$/D', $raw, $m) && checkdate((int)$m[2], (int)$m[1], (int)$m[3])) {
+            return sprintf('%04d-%02d-%02d', (int)$m[3], (int)$m[2], (int)$m[1]);
+        }
+        $g = self::glossary()['spoken_dates'] ?? [];
+        $flat = mb_strtolower(preg_replace('/\s+/u', ' ', $raw));
+        foreach ($g['relative'] ?? [] as $offset => $phrases) {
+            foreach ($phrases as $p) {
+                $q = mb_strtolower((string)$p);
+                if ($flat === $q || preg_match('/^' . preg_quote($q, '/') . '(?:\s+(?:morning|evening|kaalai|maalai))?$/u', $flat)) {
+                    $dt = (new \DateTimeImmutable($base))->modify(((int)$offset >= 0 ? '+' : '') . (int)$offset . ' days');
+                    return $dt->format('Y-m-d');
+                }
+            }
+        }
+        // Spoken day + month or month + day ("december padhinanju", "15th dec", "பதினைந்து டிசம்பர் 2026").
+        $spoken = self::spoken($flat);
+        $spoken = preg_replace('/(?<=\d)(?:st|nd|rd|th)\b/u', '', $spoken);
+        $spoken = preg_replace('/(?<![\pL\pN])(?:thethi|thedhi|aam|am|தேதி|ஆம்)(?![\pL\pN])/u', ' ', $spoken);
+        $spoken = trim(preg_replace('/[\s,]+/u', ' ', (string)$spoken));
+        $monthMap = [];
+        foreach ($g['months'] ?? [] as $num => $names) {
+            foreach ($names as $name) $monthMap[mb_strtolower((string)$name)] = (int)$num;
+        }
+        if (!$monthMap) return null;
+        $mAlt = self::alternation(array_keys($monthMap));
+        $yearNow = (int)substr($base, 0, 4);
+        if (preg_match('/^(\d{1,2})\s+(' . $mAlt . ')(?:\s+(\d{4}))?$/u', $spoken, $m)) {
+            [$day, $mon, $yr] = [(int)$m[1], $monthMap[$m[2]] ?? 0, isset($m[3]) ? (int)$m[3] : $yearNow];
+            return $mon && checkdate($mon, $day, $yr) ? sprintf('%04d-%02d-%02d', $yr, $mon, $day) : null;
+        }
+        if (preg_match('/^(' . $mAlt . ')\s+(\d{1,2})(?:\s+(\d{4}))?$/u', $spoken, $m)) {
+            [$mon, $day, $yr] = [$monthMap[$m[1]] ?? 0, (int)$m[2], isset($m[3]) ? (int)$m[3] : $yearNow];
+            return $mon && checkdate($mon, $day, $yr) ? sprintf('%04d-%02d-%02d', $yr, $mon, $day) : null;
+        }
+        return null;
+    }
+
     // ── Checks for an edit ───────────────────────────────────────────────────
 
     /** @return string[] problems in the metadata files; empty when they are consistent with the code. */
@@ -741,6 +808,9 @@ final class Meta
         foreach ($all['entities']['datasets'] ?? [] as $key => $d) {
             $at = "entities.datasets.$key";
             foreach (['label', 'description'] as $k) if (!is_string($d[$k] ?? null) || $d[$k] === '') $problems[] = "$at: $k is required.";
+            if (isset($d['roles']) && (!is_array($d['roles']) || !$d['roles'] || array_diff($d['roles'], self::ROLES))) {
+                $problems[] = "$at: roles must list known roles.";
+            }
             foreach ($d['params'] ?? [] as $p) if (!isset($params[$p])) $problems[] = "$at: parameter $p is not defined in entities.params.";
             if (!empty($d['builtin'])) {
                 if (!in_array($key, DataSets::BUILTIN, true)) $problems[] = "$at: builtin dataset has no code in DataSets.";
@@ -789,6 +859,10 @@ final class Meta
         if (array_diff(array_keys($g['units']['quantity'] ?? []), $qtyUnits)) $problems[] = 'glossary.units.quantity keys must be quantity units used in workflows.';
         if (array_diff(array_keys($g['units']['rate'] ?? []), $rateUnits)) $problems[] = 'glossary.units.rate keys must be rate units used in workflows.';
         if (array_keys($g['spoken_digits'] ?? []) !== range(0, 9)) $problems[] = 'glossary.spoken_digits needs the digits 0 to 9 in order.';
+        $sd = $g['spoken_dates'] ?? [];
+        if (empty($sd['relative']) || array_map('intval', array_keys($sd['months'] ?? [])) !== range(1, 12)) {
+            $problems[] = 'glossary.spoken_dates needs relative days and months 1 to 12.';
+        }
         foreach (['delivery' => ['theni', 'spot'], 'payment_terms' => ['credit', 'advance', 'against_lr', 'cad']] as $group => $keys) {
             if (array_diff($keys, array_keys($g[$group] ?? []))) $problems[] = "glossary.$group needs " . implode(', ', $keys) . '.';
         }

@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import subprocess
@@ -347,6 +348,9 @@ Product requirements
     return outcome
 
 
+SECRET_PATTERN = re.compile(r"AQ\.Ab8|AIza[0-9A-Za-z_-]{20,}|BEGIN (?:RSA|OPENSSH|PRIVATE)|root@[0-9]{1,3}\.[0-9]{1,3}")
+
+
 def validate_diff(checkout, base):
     if git(checkout, "rev-parse", "HEAD") != base:
         raise WorkerError("Codex changed the candidate Git history. The change needs review.")
@@ -368,6 +372,10 @@ def validate_diff(checkout, base):
     summaries = git(checkout, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames").splitlines()
     if any(line.split()[1] not in {"100644", "100755", "000000"} for line in summaries):
         raise WorkerError("The fix contains a symlink or another unsupported file type.")
+    added = "\n".join(line for line in git(checkout, "diff", "--cached", "--unified=0").splitlines()
+                      if line.startswith("+") and not line.startswith("+++"))
+    if SECRET_PATTERN.search(added):
+        raise WorkerError("Not deployed: the candidate diff looks like it contains a secret or server login.")
     return paths
 
 
@@ -386,6 +394,11 @@ def verify(cfg, folder, checkout, paths, baseline, subject):
             run(("php", "-l", str(target)), cwd=checkout, timeout=15, log=log)
     web = checkout / "frontend"
     run(("npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"), cwd=web, timeout=240, log=log)
+    if (web / "tsconfig.app.json").is_file():
+        run(("npx", "tsc", "--noEmit", "-p", "tsconfig.app.json"), cwd=web, timeout=180, log=log)
+    pkg = json.loads((web / "package.json").read_text(encoding="utf-8")) if (web / "package.json").is_file() else {}
+    if "check:live" in pkg.get("scripts", {}):
+        run(("npm", "run", "check:live"), cwd=web, timeout=120, log=log)
     run(("npm", "run", "build"), cwd=web, timeout=180, log=log)
     if cfg.verify_command:
         run(cfg.verify_command, cwd=checkout, timeout=240, log=log)
@@ -585,12 +598,19 @@ def handle(cfg, root, history, report, spec):
             outcome = {"status": "failed", "summary": result["summary"][:1800]}
         else:
             checked = f" Database tests: {tests['passed']} scenarios passed on a fresh database."
-            outcome = {"status": "staged", "summary": result["summary"][:1800 - len(checked)] + checked,
-                       "staging_url": cfg.stage_url, "release_id": release}
-            stage(cfg, history, folder, checkout, job, lease, outcome)
-            note = sync_branch(cfg, history, release)
-            print(f"Job {job}:{note}", flush=True)
-            outcome["summary"] = outcome["summary"][:1800 - len(note)] + note
+            if cfg.no_deploy:
+                record_staging(history, checkout, release)
+                note = f" Verified locally as {release[:7]} (not deployed: --no-deploy)."
+                outcome = {"status": "needs_input",
+                           "question": f"Release {release[:7]} passed all checks. Review and deploy to staging?",
+                           "summary": result["summary"][:1800 - len(checked) - len(note)] + checked + note}
+            else:
+                outcome = {"status": "staged", "summary": result["summary"][:1800 - len(checked)] + checked,
+                           "staging_url": cfg.stage_url, "release_id": release}
+                stage(cfg, history, folder, checkout, job, lease, outcome)
+                note = sync_branch(cfg, history, release)
+                print(f"Job {job}:{note}", flush=True)
+                outcome["summary"] = outcome["summary"][:1800 - len(note)] + note
     except AccountUsageLimit:
         raise
     except (OSError, WorkerError, ValueError, subprocess.SubprocessError) as error:
@@ -621,6 +641,7 @@ def main():
     parser.add_argument("--requirements", type=Path, help="Approved PDF or text requirements for Codex")
     parser.add_argument("--app-branch", help="App branch to build on when it holds the staging release, and to add staged work to")
     parser.add_argument("--app-worktree", type=Path, help="Checkout of --app-branch that receives staged work by fast-forward")
+    parser.add_argument("--no-deploy", action="store_true", help="Verify and commit locally without deploying to staging")
     parser.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/shriamman-corrections")
     cfg = parser.parse_args()
     if (cfg.context_home is None) != (cfg.initial_context_home is None):

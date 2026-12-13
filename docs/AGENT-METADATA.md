@@ -137,21 +137,25 @@ tool is declared `BLOCKING`, so the model waits for the ERP's reply before it sp
 of the setup, the session drops one feature at a time (blocking tools, listening profile, resumption, voice) and logs
 it, so Talk still starts.
 
-**In the browser** (`liveVoice.ts`):
-- While the agent's voice is playing (the playback worklet reports when it starts and stops), the microphone is held
-  back: silence is sent, so the agent never hears itself or the room as the user. Speaking over it for about 160 ms
-  barges in: playback stops at once and the held-back audio is sent first.
-- The user's turn ends when Google says so: transcription finished, the model's turn complete, or the start of a new
-  reply. A 3-second quiet fallback covers a session that never says so. There is no short timer, so a pause after
-  "yes" does not confirm before the user finishes.
-- `[ERP update]` news waits until nobody is speaking and no tool is running, then goes as one merged `clientContent`
-  turn. If the model refuses mid-call content (the connection closes as invalid), later news goes as plain text.
-- Tool calls run one at a time in Google's order.
-- After an arrival confirmation, documents uploaded earlier in the conversation come back as `attach_call`: a
-  recorded call of its own, so a tap or a spoken yes confirms the attach, never the arrival again.
+- **In the browser** (`liveVoice.ts`):
+  - While the agent's voice is playing (the playback worklet reports when it starts and stops, with a 3 ms fade-in/out on start and barge-in), the microphone (`autoGainControl: true`) is held
+    back: silence is sent, so the agent never hears itself or the room as the user. Speaking over it for about 160 ms
+    barges in: playback stops at once and the held-back audio is sent first.
+  - The user's turn ends when Google says so: transcription finished, the model's turn complete, or the start of a new
+    reply. A 3-second quiet fallback covers a session that never says so. There is no short timer, so a pause after
+    "yes" does not confirm before the user finishes.
+  - `[ERP update]` news waits until nobody is speaking and no tool is running, then goes as one merged `clientContent`
+    turn. If the model refuses mid-call content (the connection closes as invalid), later news goes as plain text.
+  - Tool calls run one at a time in Google's order. If the socket drops and reconnects while a tool call is in flight, its
+    finished card still updates on screen and its outcome flushes as an `[ERP update]` on the resumed socket rather than
+    sending an orphaned `toolResponse`.
+  - Starting Live Talk on an existing chat carries a compact masked summary of recent chat turns into the call.
+  - After an arrival confirmation, documents uploaded earlier in the conversation come back as `attach_call`: a
+    recorded call of its own, so a tap or a spoken yes confirms the attach, never the arrival again.
 
 `npm run check:live` (in `frontend/`) drives the real session code against a fake Google socket, microphone and
-speaker and checks all of the above.
+speaker and checks all of the above (31 checks). `php backend/scripts/live_sim.php` runs a rolled-back multi-turn Live
+Talk simulation end to end.
 
 **Outcomes and claims.** Every Live tool reply carries `status` (`awaiting_confirmation`, `question`,
 `draft_updated`, `read`); a failed call goes back to the model as `status: failed` with the words to say ("Nothing
@@ -163,10 +167,12 @@ screen shows "Not saved yet" and the model is told to correct itself. After the 
 transcript against its own record of confirmations: each unbacked "saved" is recorded and marked in the saved chat
 ("[ERP: nothing was saved at this point.]") so later replies do not trust it.
 
-**Event log.** `ai_live_events` records every call as it happens: the server writes tool calls (with status and any
+**Event log & server-authored transcript.** `ai_live_events` records every call as it happens: the server writes tool calls (with status and any
 unheard figure), confirmations and refusals (even when the call's transaction rolled back); the browser sends turns,
 ERP updates, interruptions, barge-ins, reconnects, goAway, errors (with the close code) and claims to
-`POST /agent/live/events`. Text is stored masked. `php backend/scripts/live_report.php [days|session]` lists each
+`POST /agent/live/events` (with `client_now` for server clock alignment). Text is stored masked. When the call ends,
+`LiveVoice::end()` builds the saved chat transcript directly from `ai_live_events` (and server confirmations) instead of
+trusting client-posted lines, falling back only if no turn events were logged. `php backend/scripts/live_report.php [days|session]` lists each
 call: counts, unbacked claims, refusals, errors, and confirmations whose figures were not heard.
 
 **Google errors** are classified (`GeminiLive::classify`): refused key, model not offered, limit used up, setup
@@ -185,22 +191,23 @@ it is confirmed by voice or tap like any other.
 
 ## Reading what is there instead of guessing
 
-- **Words:** `Meta::spoken` reads Tamil and Tanglish numbers (irupathu anju, rendu aayiram, onnara lakh, thonnooru
+- **Words & dates:** `Meta::spoken` reads Tamil and Tanglish numbers (irupathu anju, rendu aayiram, onnara lakh, thonnooru
   point anju; `glossary.json` → spoken_tens, spoken_numbers); digits said one by one and written figures stay as they
-  are. Units come from `glossary.json` → units (mootai, kilo, டன்). Negation after the word (advance illa, spot vendam;
+  are. `Meta::spokenDate` reads Tamil, Tanglish and English dates (`innaiku`, `naalaiku`, `december padhinanju`,
+  `பதினைந்து டிசம்பர்`; `glossary.json` → `spoken_dates`), including answering `Plan date` cards in Live Talk. Units come from `glossary.json` → units (mootai, kilo, டன்). Negation after the word (advance illa, spot vendam;
   `glossary.json` → negation) cancels that term only; case endings (thenila, credit-la, தேனியில்) are understood.
 - **Names:** a supplier, broker or customer said differently gets up to three "did you mean" candidates
   (`NameMatch`: Tamil script in Latin letters, sounds written alike folded, every word must resemble one), never picked
   without asking; the name said is learned for the party picked (`ledger_aliases`).
-- **Notes, settings, checklist, documents:** `read_data` notes (deal notes, change reasons, claim, plan and visit
-  notes; plan notes only for mill and store), business_rules, checklist_template and document.
-- **Charts:** `read_data` with `show` {kind, measure, compare_with, top, highlight}, or `view_id` to change one on
-  screen. The datasets that can be shown, with their measures and kinds, are `entities.json` → `view`. The ERP reads
+- **Notes, settings, checklist, documents:** `read_data` notes (deal notes, change reasons, claim, plan, visit notes and
+  the user's own masked past voice/chat transcripts; plan notes and own chats only for mill and store), business_rules, checklist_template and document.
+- **Charts & role-filtered reads:** `read_data` hides disallowed datasets and rupee chart measures from non-money roles.
+  Twelve datasets support `show` {kind, measure, compare_with, top, highlight} or `view_id` (`entities.json` → `view`). The ERP reads
   with the user's role rules and computes every figure; the model gets facts to say, never rows. Rupee measures only
   for money roles; compare only in one unit. A figure in a chat reply that is not on the chart is flagged.
 - **Tokens:** the chat instruction is byte-identical through the day and the turn's ERP context travels at the start
-  of the latest user turn; each role is sent only its tools and actions; the route's effort is the thinking level;
-  `ai_model_calls` records thinking tokens, tools sent and hop.
+  of the latest user turn; each role is sent only its tools, actions and readable datasets; the route's effort is the thinking level;
+  `ai_model_calls` records thinking tokens, tools sent and hop; `EntityReader::compact` marks truncated lists (`truncated: true`).
 
 ## Measuring the agent
 

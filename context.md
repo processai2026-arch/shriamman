@@ -1452,3 +1452,32 @@ Continues AX, on the owner's "go ahead and fix in the core". Report items 13 to 
 - **Not done (larger, or needs a live trial):** replaying in-flight tool replies after a reconnect; the server writing
   the transcript from the event log instead of the browser's; a simulated-user harness.
 
+## AZ. Research review, remaining code items closed (13 Dec 2026)
+
+Continues AY on the owner's instruction to finish the remaining code gaps and deploy to staging:
+- **Role-filtered `read_data` & 12 chart views:** `Meta::readTool()` and `Views::help()` now filter datasets and rupee
+  measures by the signed-in role (cutting ~40% of `read_data` schema for mill and store roles while keeping the cached
+  prefix byte-stable per role). Added `view` definitions for `purchase_orders`, `claims`, `purchase_checklist` and
+  `stock_movement` (12 chartable datasets total). `EntityReader::compact()` explicitly flags `truncated: true` +
+  `shown_rows`, and `AgentState::describeCards()` preserves compact row digests and chart facts in history.
+- **Server-authored Live transcript & chat continuity:** `LiveVoice::instruction()` carries a compact masked summary of
+  recent chat turns when starting or resuming Live Talk on an existing conversation. `LiveVoice::events()` aligns
+  browser timestamps with `client_now` to handle device clock skew, and `LiveVoice::end()` authors the saved
+  `ai_messages` transcript directly from `ai_live_events` (merged with server `tool_call` and `confirm` events) instead
+  of trusting client-posted transcripts. `DataSets::notes()` also searches the user's own masked past voice/chat
+  conversations (`Voice call note` / `Chat note`).
+- **Reconnect tool-reply recovery & audio polish:** `liveVoice.ts` tracks WebSocket generation; any tool call whose
+  HTTP response returns after a socket drop/reconnect still renders its card and delivers its outcome as a queued
+  `[ERP update]` on the resumed connection (never as an orphaned `toolResponse`). Microphone capture explicitly sets
+  `autoGainControl: true`, and `live-voice-audio.js` adds a 3 ms fade-in/out on start and barge-in.
+- **Tamil/Tanglish spoken dates:** `glossary.json` → `spoken_dates` and `Meta::spokenDate()` parse relative days
+  (`innaiku`, `naalaiku`, `nethu`, `naalaaniku`, Tamil equivalents) and spoken month+day dates (`december padhinanju`,
+  `பதினைந்து டிசம்பர்`), wired into `PurchaseConversation` and `LiveVoice::turn` for `Plan date` answers.
+- **Multi-turn Live simulation & worker gates:** added `backend/scripts/live_sim.php` (rolled-back multi-turn Live Talk
+  simulator), 4 new database scenarios (167 pass), and 4 new browser checks (`npm run check:live`, 31 pass).
+  `scripts/correction_worker.py` (synced to `develop`) now runs secret-scanning, `tsc`, and `npm run check:live`
+  before build and database tests, and supports `--no-deploy` for review-only runs.
+- **Still the owner's:** Live Talk on a paid key; password rotation, making GitHub private and cleaning git history;
+  real Tamil/Tanglish voice clips & Claude judge; production deploy (only on explicit owner OK); Android APK (parked).
+
+

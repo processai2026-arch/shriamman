@@ -74,6 +74,12 @@ final class DataSets
                 JOIN ledgers l ON l.id = p.party_ledger_id WHERE e.note IS NOT NULL";
             $sources[] = "SELECT 'Customer visit', v.visit_date::timestamptz, NULL::integer, l.name, v.note, '/sales' FROM customer_visits v JOIN ledgers l ON l.id = v.customer_ledger_id";
         }
+        // Past voice and chat conversations belonging to the signed-in user (masked text only, never unmasked private values).
+        $uid = Auth::id();
+        $sources[] = "SELECT CASE WHEN c.channel = 'voice' THEN 'Voice call note' ELSE 'Chat note' END, m.created_at, NULL::integer, COALESCE(c.title, ''), m.masked_content, ''
+            FROM ai_messages m JOIN ai_conversations c ON c.id = m.conversation_id
+            WHERE c.user_id = $uid AND NOT c.archived AND m.role IN ('user', 'assistant') AND m.masked_content IS NOT NULL AND length(btrim(m.masked_content)) >= 12
+              AND m.masked_content NOT LIKE '[ERP %'";
         $rows = DB::all('SELECT source, at::date AS date, ref_no, party, text, link,
                 (CASE WHEN ? = \'\' THEN 0 ELSE ts_rank(to_tsvector(\'simple\', text), websearch_to_tsquery(\'simple\', ?)) + word_similarity(lower(?), lower(text)) END) AS score
             FROM (' . implode(' UNION ALL ', $sources) . ') n

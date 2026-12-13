@@ -17,7 +17,8 @@ globalThis.window = globalThis
 window.addEventListener = window.removeEventListener = () => {}
 globalThis.document = { hidden: false, addEventListener() {}, removeEventListener() {} }
 const track = { stop() {}, onended: null }
-Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }) } } })
+let micConstraints = null
+Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { mediaDevices: { getUserMedia: async (c) => { micConstraints = c; return { getTracks: () => [track], getAudioTracks: () => [track] } } } } })
 let nodes = {}
 class Port { constructor() { this.sent = []; this.onmessage = null } postMessage(m) { this.sent.push(m) } }
 globalThis.AudioWorkletNode = class { constructor(_c, name) { this.port = new Port(); nodes[name] = this } connect() {} disconnect() {} }
@@ -55,6 +56,7 @@ const s = new VoiceSession({ state: (v) => { state = v }, done() {}, userTurn() 
 await s.start(null, 'manual'); await sleep(5)
 const ws = sockets[0]
 check(ws.sent[0]?.setup?.model === 'models/x', 'opens the socket with the setup')
+check(micConstraints?.audio?.autoGainControl === true && micConstraints?.audio?.echoCancellation === true && micConstraints?.audio?.noiseSuppression === true, 'microphone enables echo cancellation, noise suppression and autoGainControl')
 msg(ws, { setupComplete: {} })
 check(state.phase === 'live' && state.listening === 'auto', 'goes live and knows the listening mode')
 const mic = (level, pcm = loud()) => nodes['voice-capture'].port.onmessage({ data: { pcm, level } })
@@ -116,8 +118,10 @@ const failed = ws.sent.filter((m) => m.toolResponse).at(-1)?.toolResponse.functi
 check(failed?.status === 'failed' && failed.record_saved === false && String(failed.say).includes('Nothing was saved'), 'a failed tool is reported to the model with status failed')
 setHandler(handlerRef)
 await sleep(1600)
-const logged = calls.filter((c) => c.path === '/agent/live/events').flatMap((c) => c.body.events.map((e) => e.kind))
+const eventPosts = calls.filter((c) => c.path === '/agent/live/events')
+const logged = eventPosts.flatMap((c) => c.body.events.map((e) => e.kind))
 check(['user_turn', 'agent_turn', 'claim', 'update', 'barge_in'].every((k) => logged.includes(k)), 'turns, updates, barge-in and claims are sent to the event log')
+check(eventPosts.every((c) => typeof c.body.client_now === 'string'), 'event batches carry client_now for server clock alignment')
 
 msg(ws, { sessionResumptionUpdate: { resumable: true, newHandle: 'h1' } })
 s['liveSince'] = Date.now() - 61_000; s['reconnects'] = 3
@@ -151,6 +155,36 @@ h.holdStart(); mic(0.2); mic(0.2); h.holdEnd(); mic(0.2)
 const kinds = hw.sent.filter((m) => m.realtimeInput).map((m) => Object.keys(m.realtimeInput)[0])
 check(JSON.stringify(kinds) === JSON.stringify(['activityStart', 'audio', 'audio', 'activityEnd']), 'hold sends activityStart, audio while held, then activityEnd')
 h.stop()
+await sleep(30)
+const endPost = calls.find((c) => c.path === '/agent/live/end')
+check(endPost?.body?.from_events === true, 'ending a call asks the server to author the transcript from the event log')
+
+// In-flight tool reply across a reconnect: card still updates and the outcome flushes as an [ERP update] on the resumed socket, never as an orphaned toolResponse.
+listening = 'auto'; nodes = {}
+let rstate, releaseTool
+const rSocketsStart = sockets.length
+setHandler((path, body) => {
+  if (path === '/agent/live/tool' && body.id === 'inflight-1') {
+    return new Promise((resolve) => {
+      releaseTool = () => resolve({ result: { prepared: true, status: 'awaiting_confirmation' }, card: { type: 'confirm', token: 'T3', title: 'PO draft' }, voice_confirmation: 'confirm purchase order', sequence: 1, workflow: true, screen: null })
+    })
+  }
+  return handlerRef(path, body)
+})
+const r = new VoiceSession({ state: (v) => { rstate = v }, done() {}, userTurn() {} })
+await r.start(null, 'manual'); await sleep(10)
+const rw1 = sockets[rSocketsStart]; msg(rw1, { setupComplete: {} })
+msg(rw1, { sessionResumptionUpdate: { resumable: true, newHandle: 'h-inflight' } })
+msg(rw1, { toolCall: { functionCalls: [{ id: 'inflight-1', name: 'draft_purchase_order', args: {} }] } })
+await sleep(350) // let the 300 ms transcript wait finish so the HTTP call is in flight
+rw1.onclose({ code: 1006 }); await sleep(20)
+const rw2 = sockets[rSocketsStart + 1]; msg(rw2, { setupComplete: {} })
+releaseTool(); await sleep(50)
+const orphanedToolResp = rw2.sent.some((m) => m.toolResponse)
+check(rstate.workflowCard?.token === 'T3' && !orphanedToolResp && updates(rw2).some((u) => u.includes('Completed draft_purchase_order while reconnecting')),
+  'an in-flight tool reply that finishes after a reconnect updates the card and flushes as an ERP update, not an orphaned toolResponse')
+r.stop(); await sleep(20)
+setHandler(handlerRef)
 
 for (const [ok, what] of results) console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`)
 console.log(`${results.filter(([ok]) => ok).length} of ${results.length} browser checks passed`)

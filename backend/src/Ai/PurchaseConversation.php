@@ -1249,9 +1249,10 @@ final class PurchaseConversation
                     return ['draft_purchase_plan', ['load_id' => $load, 'disposition' => $answer]];
                 }
                 $disposition = self::state($cid)['arrival_question']['disposition'] ?? null;
-                if ($next['card']['field'] === 'Plan date' && $disposition && ($answer === 'date undecided' || preg_match('/^\d{4}-\d{2}-\d{2}$/D', $answer))) {
+                $parsedDate = $next['card']['field'] === 'Plan date' ? Meta::spokenDate($answer) : null;
+                if ($next['card']['field'] === 'Plan date' && $disposition && ($answer === 'date undecided' || $parsedDate !== null)) {
                     return ['draft_purchase_plan', ['load_id' => $load, 'disposition' => $disposition,
-                        'planned_on' => $answer === 'date undecided' ? 'unknown' : $answer]];
+                        'planned_on' => $answer === 'date undecided' ? 'unknown' : $parsedDate]];
                 }
             }
         }

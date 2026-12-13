@@ -20,17 +20,26 @@ final class Views
     private const MAX_ROWS = 20;
 
     /** @return array<string, array> dataset => view block */
-    public static function catalogue(): array
+    public static function catalogue(?\Closure $can = null): array
     {
-        return array_filter(array_map(fn($d) => $d['view'] ?? null, Meta::datasets()));
+        $out = [];
+        foreach (Meta::datasets() as $key => $d) {
+            if (empty($d['view'])) continue;
+            if ($can !== null && ($roles = Meta::datasetRoles($d)) !== null && !$can($roles)) continue;
+            $out[$key] = $d['view'];
+        }
+        return $out;
     }
 
     /** How to ask for a chart, added to read_data's description. */
-    public static function help(): string
+    public static function help(?\Closure $can = null): string
     {
+        $money = $can === null || $can(['owner', 'manager', 'accountant']);
         $lines = [];
-        foreach (self::catalogue() as $key => $v) {
-            $lines[] = "$key (" . implode(', ', array_map(fn($m, $spec) => "$m={$spec['label']}", array_keys($v['measures']), $v['measures']))
+        foreach (self::catalogue($can) as $key => $v) {
+            $measures = $money ? $v['measures'] : array_filter($v['measures'], fn($spec) => ($spec['unit'] ?? null) !== 'inr');
+            if (!$measures) continue;
+            $lines[] = "$key (" . implode(', ', array_map(fn($m, $spec) => "$m={$spec['label']}", array_keys($measures), $measures))
                 . '; ' . implode('/', $v['kinds']) . ')';
         }
         return 'To show figures on screen as a chart, figure tiles or a table, add show: the ERP computes every number. Then say one sentence '

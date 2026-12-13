@@ -87,13 +87,31 @@ final class AgentState
                 'confirm' => '[ERP approval card] ' . ($c['title'] ?? '') . ' ' . self::lineText($c['lines'] ?? []),
                 'checklist' => '[ERP saved] ' . ($c['title'] ?? 'Checklist'),
                 'lorry' => '[ERP lorry] ' . trim(($c['load']['vehicle_no'] ?? '') . ' Ref ' . ($c['load']['ref_no'] ?? '') . ' · ' . ($c['load']['status'] ?? '')),
-                'table' => '[ERP table] ' . ($c['title'] ?? '') . ' · ' . count($c['rows'] ?? []) . ' rows',
+                'table' => '[ERP table] ' . ($c['title'] ?? '') . ' · ' . count($c['rows'] ?? []) . ' rows' . self::tableDigest($c),
+                'view' => '[ERP chart ' . ($c['view_id'] ?? '') . '] ' . ($c['title'] ?? '')
+                    . (!empty($c['facts']) ? ': ' . implode(' ', array_slice((array)$c['facts'], 0, 3)) : ''),
+                'needs_you' => '[ERP needs you] ' . count($c['items'] ?? []) . ' items'
+                    . (($top = array_slice(array_filter(array_column($c['items'] ?? [], 'text')), 0, 2)) ? ': ' . implode('; ', $top) : ''),
                 'notice' => '[ERP notice] ' . ($c['text'] ?? ''),
                 'deal' => '[ERP deal] Ref ' . ($c['po']['ref_no'] ?? ''),
                 default => '[ERP ' . ($c['type'] ?? 'card') . ']',
             };
         }
         return implode("\n", array_filter($out));
+    }
+
+    /** Short row digest (top 3 rows) so later turns keep key identifiers without re-reading the whole table. */
+    private static function tableDigest(array $card): string
+    {
+        $rows = array_slice((array)($card['rows'] ?? []), 0, 3);
+        if (!$rows) return '';
+        $parts = [];
+        foreach ($rows as $row) {
+            if (!is_array($row)) continue;
+            $cells = array_values(array_filter(array_map(fn($x) => trim((string)$x), array_slice($row, 0, 4)), fn($x) => $x !== ''));
+            if ($cells) $parts[] = implode(' / ', $cells);
+        }
+        return $parts ? ' (' . mb_substr(implode('; ', $parts), 0, 220) . ')' : '';
     }
 
     private static function lines(array $lines): array

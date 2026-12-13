@@ -176,10 +176,43 @@ final class LiveVoice
     private static function instruction(string $mode, ?int $cid): string
     {
         $state = $cid ? AgentState::snapshot($cid) : null;
+        $parts = [];
         // Evidence and ERP-update rules are part of Live Talk's own short instruction (Agent::LIVE); the talker's is shorter still.
-        $pending = $state && $state !== ['workflow' => null]
-            ? 'ERP state at the start of this call: ' . json_encode((new Masker($cid))->maskDeep($state, true), JSON_UNESCAPED_UNICODE) : '';
+        if ($state && $state !== ['workflow' => null]) {
+            $parts[] = 'ERP state at the start of this call: ' . json_encode((new Masker($cid))->maskDeep($state, true), JSON_UNESCAPED_UNICODE);
+        }
+        if ($cid && ($recent = self::recentHistory($cid))) {
+            $parts[] = "Recent messages in this chat before the call:\n$recent";
+        }
+        $pending = implode("\n", $parts);
         return Meta::liveDesign() === 'talker' ? Agent::talkerInstruction($mode, $pending) : Agent::liveInstruction($mode, $pending);
+    }
+
+    /** Compact, masked summary of the latest chat turns so Live Talk starts with the same context as chat. */
+    private static function recentHistory(int $cid): string
+    {
+        $rows = array_reverse(DB::all(
+            "SELECT role, COALESCE(NULLIF(btrim(masked_content), ''), content) AS text, cards
+             FROM ai_messages WHERE conversation_id = ? AND role IN ('user', 'assistant')
+             ORDER BY id DESC LIMIT 6",
+            [$cid]
+        ));
+        if (!$rows) return '';
+        $masker = new Masker($cid);
+        $lines = [];
+        $budget = 1200;
+        foreach ($rows as $r) {
+            $text = trim((string)($r['text'] ?? ''));
+            $cards = $r['cards'] ? json_decode((string)$r['cards'], true) : [];
+            if ($text === '' && $cards) $text = AgentState::describeCards($cards);
+            if ($text === '') continue;
+            $who = $r['role'] === 'user' ? 'User' : 'Agent';
+            $line = "$who: " . mb_substr(preg_replace('/\s+/u', ' ', $masker->mask($text)), 0, 200);
+            if (mb_strlen($line) > $budget) break;
+            $lines[] = $line;
+            $budget -= mb_strlen($line) + 1;
+        }
+        return implode("\n", $lines);
     }
 
     /**
@@ -485,11 +518,12 @@ final class LiveVoice
 
     public static function end(array $in): array
     {
-        $transcript = $in['transcript'] ?? null;
+        $transcript = $in['transcript'] ?? [];
         if (!is_array($transcript) || !array_is_list($transcript) || strlen(json_encode($transcript, JSON_THROW_ON_ERROR)) > 1_000_000) {
             throw new HttpError('The Live voice transcript could not be read. Try saving it again.', 422);
         }
-        return DB::tx(function () use ($in, $transcript) {
+        $preferEvents = !empty($in['from_events']);
+        return DB::tx(function () use ($in, $transcript, $preferEvents) {
             $s = self::lock($in);
             if ($s['ended_at']) return ['ok' => true];
             if ($s['purpose'] === 'correction') {
@@ -499,6 +533,11 @@ final class LiveVoice
             $cid = (int)$s['conversation_id'];
             $masker = new Masker($cid);
             $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
+            // Prefer the server's live event log (ai_live_events) whenever it recorded the call's turns (or the client asked
+            // for it / sent no transcript), so saved chat history comes from server-ordered events and server confirmations.
+            $fromLog = self::transcriptFromEvents($s['id'], $preferEvents || $transcript === []);
+            $source = $fromLog !== null ? 'events' : 'client';
+            if ($fromLog !== null) $transcript = $fromLog;
             $privateAnswers = array_column(array_filter($calls, fn($call) => $call['private_answer'] ?? false), 'private_answer', 'answer');
             $notes = self::unbackedClaims($s['id'], $transcript, $calls);
             $title = null;
@@ -537,8 +576,47 @@ final class LiveVoice
             foreach ($calls as $id => $call) self::saveTool($cid, (string)$id, $call, $masker);
             DB::exec("UPDATE ai_live_sessions SET ended_at = now(), tool_calls = '{}' WHERE id = ?", [$s['id']]);
             DB::exec("UPDATE ai_conversations SET updated_at = now(), title = CASE WHEN title = 'Live voice' THEN COALESCE(?, title) ELSE title END WHERE id = ?", [$title, $cid]);
-            return ['ok' => true, 'unbacked_claims' => count($notes)];
+            return ['ok' => true, 'unbacked_claims' => count($notes), 'transcript_source' => $source];
         });
+    }
+
+    /**
+     * Reconstructs an ordered transcript from ai_live_events (user/agent turns + server tool calls + server
+     * confirmations). Used automatically when the event log captured the conversation, so saved history does not trust
+     * client-forged confirmation markers or reordered turns.
+     */
+    private static function transcriptFromEvents(string $sessionId, bool $anyTurn): ?array
+    {
+        $rows = DB::all(
+            "SELECT id, kind, source, data, COALESCE(client_at, at) AS ts
+             FROM ai_live_events
+             WHERE session_id = ? AND kind IN ('user_turn', 'agent_turn', 'tool_call', 'confirm')
+             ORDER BY COALESCE(client_at, at), id",
+            [$sessionId]
+        );
+        if (!$rows) return null;
+        $hasUser = false;
+        $hasAgent = false;
+        foreach ($rows as $r) {
+            if ($r['kind'] === 'user_turn') $hasUser = true;
+            if ($r['kind'] === 'agent_turn') $hasAgent = true;
+        }
+        if (!$anyTurn && !($hasUser && $hasAgent)) return null;
+        if ($anyTurn && !$hasUser && !$hasAgent) return null;
+        $out = [];
+        foreach ($rows as $r) {
+            $d = json_decode((string)$r['data'], true) ?: [];
+            if ($r['kind'] === 'user_turn' && is_string($d['text'] ?? null) && trim($d['text']) !== '') {
+                $out[] = ['role' => 'user', 'text' => trim($d['text'])];
+            } elseif ($r['kind'] === 'agent_turn' && is_string($d['text'] ?? null) && trim($d['text']) !== '') {
+                $out[] = ['role' => 'assistant', 'text' => trim($d['text'])];
+            } elseif ($r['kind'] === 'tool_call' && $r['source'] === 'server' && is_string($d['id'] ?? null) && $d['id'] !== '') {
+                $out[] = ['role' => 'tool', 'id' => $d['id'], 'name' => (string)($d['name'] ?? '')];
+            } elseif ($r['kind'] === 'confirm' && $r['source'] === 'server' && ($d['status'] ?? null) === 'saved' && is_string($d['id'] ?? null) && $d['id'] !== '') {
+                $out[] = ['role' => 'tool', 'id' => 'confirm-' . $d['id'], 'name' => 'confirm'];
+            }
+        }
+        return $out ?: null;
     }
 
     public static function usage(array $in): array
@@ -626,6 +704,7 @@ final class LiveVoice
         if (!empty($card['skip']) && in_array($words, $list('skip'), true)) return "$label: skip";
         $unknown = array_values(array_filter($card['choices'] ?? [], fn($c) => preg_match('/^(unknown|date undecided|undecided)$/i', (string)$c)))[0] ?? null;
         if ($unknown !== null && in_array($words, $list('unknown'), true)) return "$label: $unknown";
+        if (($card['field'] ?? null) === 'Plan date' && ($date = Meta::spokenDate($text)) !== null) return "$label: $date";
         return null;
     }
 
@@ -696,6 +775,9 @@ final class LiveVoice
             $s = self::lock($in);
             if ($s['ended_at'] && strtotime($s['ended_at']) < time() - 600) return ['saved' => 0];
             $masker = new Masker((int)$s['conversation_id']);
+            // Align browser timestamps to the server clock when client_now is supplied, so phone clock skew never misorders events.
+            $clientNow = is_string($in['client_now'] ?? null) ? self::parseIsoTime($in['client_now']) : null;
+            $skew = $clientNow !== null ? (microtime(true) - $clientNow) : 0.0;
             $saved = 0;
             foreach ($events as $e) {
                 $kind = $e['kind'] ?? null;
@@ -703,12 +785,31 @@ final class LiveVoice
                 if (!in_array($kind, self::BROWSER_EVENTS, true) || !is_array($data)) continue;
                 if (isset($data['text']) && is_string($data['text'])) $data['text'] = $masker->mask(mb_substr($data['text'], 0, 2000));
                 if (strlen(json_encode($data, JSON_INVALID_UTF8_SUBSTITUTE)) > 6000) $data = ['truncated' => true];
-                $at = is_string($e['at'] ?? null) && strtotime($e['at']) ? date('c', strtotime($e['at'])) : null;
+                $ts = is_string($e['at'] ?? null) ? self::parseIsoTime($e['at']) : null;
+                $at = $ts !== null ? self::formatIsoTime($ts + $skew) : null;
                 self::event($s['id'], $kind, $data, 'browser', $at);
                 $saved++;
             }
             return ['saved' => $saved];
         });
+    }
+
+    private static function parseIsoTime(string $iso): ?float
+    {
+        try {
+            $dt = new \DateTimeImmutable($iso);
+            return (float)$dt->format('U.u');
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    private static function formatIsoTime(float $unix): string
+    {
+        $sec = (int)floor($unix);
+        $ms = (int)round(($unix - $sec) * 1000);
+        if ($ms >= 1000) { $sec++; $ms -= 1000; }
+        return gmdate('Y-m-d\TH:i:s', $sec) . sprintf('.%03dZ', $ms);
     }
 
     /**

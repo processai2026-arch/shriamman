@@ -169,7 +169,12 @@
           "bar",
           "table"
         ]
-      }
+      },
+      "roles": [
+        "owner",
+        "manager",
+        "accountant"
+      ]
     },
     "lorries_recent": {
       "builtin": true,
@@ -206,7 +211,12 @@
       "builtin": true,
       "link": "/reports",
       "label": "Unit cost",
-      "description": "Unit cost of the latest finished milling batch."
+      "description": "Unit cost of the latest finished milling batch.",
+      "roles": [
+        "owner",
+        "manager",
+        "accountant"
+      ]
     },
     "buyer_dues": {
       "builtin": true,
@@ -232,7 +242,12 @@
           "kpis",
           "table"
         ]
-      }
+      },
+      "roles": [
+        "owner",
+        "manager",
+        "accountant"
+      ]
     },
     "sales_recent": {
       "builtin": true,
@@ -261,19 +276,34 @@
           "kpis",
           "table"
         ]
-      }
+      },
+      "roles": [
+        "owner",
+        "manager",
+        "accountant"
+      ]
     },
     "bank_open": {
       "builtin": true,
       "link": "/bank",
       "label": "Open bank lines",
-      "description": "Bank statement lines not yet matched."
+      "description": "Bank statement lines not yet matched.",
+      "roles": [
+        "owner",
+        "manager",
+        "accountant"
+      ]
     },
     "books_summary": {
       "builtin": true,
       "link": "/reports/trial-balance",
       "label": "Books summary",
-      "description": "Purchases, sales, receipts, payments and expenses this month."
+      "description": "Purchases, sales, receipts, payments and expenses this month.",
+      "roles": [
+        "owner",
+        "manager",
+        "accountant"
+      ]
     },
     "monthly_review": {
       "builtin": true,
@@ -282,6 +312,11 @@
       "description": "Monthly buying and selling review with what changed.",
       "params": [
         "month"
+      ],
+      "roles": [
+        "owner",
+        "manager",
+        "accountant"
       ]
     },
     "purchase_checklist": {
@@ -291,7 +326,48 @@
       "description": "Pending purchase tasks, progress and clearance, optionally for one Ref.",
       "params": [
         "ref_no"
-      ]
+      ],
+      "roles": [
+        "owner",
+        "manager",
+        "accountant"
+      ],
+      "view": {
+        "rows": "deals",
+        "label": "party",
+        "key": "ref_no",
+        "prefix_key": "Ref ",
+        "measures": {
+          "balance_payable": {
+            "label": "Balance to pay",
+            "unit": "inr"
+          },
+          "billed": {
+            "label": "Billed",
+            "unit": "inr"
+          },
+          "paid": {
+            "label": "Paid",
+            "unit": "inr"
+          },
+          "freight_pending": {
+            "label": "Freight to claim",
+            "unit": "inr"
+          },
+          "debit_notes": {
+            "label": "Debit notes",
+            "unit": "inr"
+          }
+        },
+        "default": "bar",
+        "measure": "balance_payable",
+        "kinds": [
+          "bar",
+          "compare",
+          "kpis",
+          "table"
+        ]
+      }
     },
     "purchase_insights": {
       "builtin": true,
@@ -300,6 +376,11 @@
       "description": "Seasonal stock planning, overpayments and historical stock exceptions.",
       "params": [
         "month"
+      ],
+      "roles": [
+        "owner",
+        "manager",
+        "accountant"
       ]
     },
     "dashboard": {
@@ -319,7 +400,43 @@
         "status"
       ],
       "link": "/purchase/deals",
-      "description": "All purchase orders (deals), optionally by status such as open or settled."
+      "description": "All purchase orders (deals), optionally by status such as open or settled.",
+      "view": {
+        "rows": "",
+        "label": "party",
+        "key": "ref_no",
+        "prefix_key": "Ref ",
+        "measures": {
+          "qty_kg": {
+            "label": "Ordered",
+            "unit": "kg"
+          },
+          "received_kg": {
+            "label": "Received",
+            "unit": "kg"
+          },
+          "short_kg": {
+            "label": "Short",
+            "unit": "kg"
+          },
+          "billed_amount": {
+            "label": "Billed",
+            "unit": "inr"
+          },
+          "pending_amount": {
+            "label": "Pending",
+            "unit": "inr"
+          }
+        },
+        "default": "bar",
+        "measure": "qty_kg",
+        "kinds": [
+          "bar",
+          "compare",
+          "kpis",
+          "table"
+        ]
+      }
     },
     "purchase_order": {
       "label": "Purchase order",
@@ -403,7 +520,27 @@
       "label": "Claims",
       "route": "/exceptions",
       "link": "/needs-you",
-      "description": "Shortage, rate and quality claims with their status."
+      "description": "Shortage, rate and quality claims with their status.",
+      "view": {
+        "rows": "items",
+        "label": "party",
+        "label2": "kind",
+        "key": "ref_no",
+        "prefix_key": "Ref ",
+        "measures": {
+          "amount": {
+            "label": "Claim value",
+            "unit": "inr"
+          }
+        },
+        "default": "bar",
+        "measure": "amount",
+        "kinds": [
+          "bar",
+          "kpis",
+          "table"
+        ]
+      }
     },
     "claim_history": {
       "label": "Claim history",
@@ -676,7 +813,41 @@
         "to"
       ],
       "link": "/inventory/movement",
-      "description": "Opening, inward, outward and closing stock by item."
+      "description": "Opening, inward, outward and closing stock by item.",
+      "view": {
+        "rows": "",
+        "label": "name",
+        "measures": {
+          "closing_kg": {
+            "label": "Closing stock",
+            "unit": "kg"
+          },
+          "in_kg": {
+            "label": "Inward",
+            "unit": "kg"
+          },
+          "out_kg": {
+            "label": "Outward",
+            "unit": "kg"
+          },
+          "opening_kg": {
+            "label": "Opening",
+            "unit": "kg"
+          },
+          "closing_value": {
+            "label": "Closing value",
+            "unit": "inr"
+          }
+        },
+        "default": "bar",
+        "measure": "closing_kg",
+        "kinds": [
+          "bar",
+          "compare",
+          "kpis",
+          "table"
+        ]
+      }
     },
     "daily_profit": {
       "label": "Daily profit",

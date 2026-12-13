@@ -1041,6 +1041,129 @@ try {
             'Correction transcript was copied into chat history');
         verify((bool)DB::value('SELECT archived FROM ai_conversations WHERE id = ?', [$session['conversation_id']]), 'Correction created a visible chat');
     });
+
+    $scenario('read_data filters datasets and chart measures by role, supports 12 views, marks truncation and keeps digests', function () {
+        Auth::actAs('mill');
+        try {
+            $millTools = Agent::tools();
+            $millRead = array_values(array_filter($millTools, fn($t) => $t['name'] === 'read_data'))[0];
+            $millSets = $millRead['schema']['properties']['dataset']['enum'];
+            verify(!in_array('party_balances', $millSets, true) && !in_array('books_summary', $millSets, true) && in_array('stock', $millSets, true),
+                'Mill role saw money-only datasets in read_data');
+            verify(!str_contains($millRead['description'], 'Value at cost') && !str_contains($millRead['description'], 'Balance to pay'),
+                'Mill role saw rupee chart measures in read_data help');
+        } finally {
+            Auth::actAs('owner');
+        }
+        $ownerViews = App\Ai\Views::catalogue();
+        verify(count($ownerViews) >= 12 && isset($ownerViews['purchase_orders'], $ownerViews['claims'], $ownerViews['purchase_checklist'], $ownerViews['stock_movement']),
+            'New chart views are missing from the catalogue');
+        $cid = DB::insert('ai_conversations', ['user_id' => Auth::id(), 'title' => 'View & digest check']);
+        [$res, $card] = App\Ai\Views::show(['dataset' => 'purchase_orders', 'kind' => 'bar', 'measure' => 'qty_kg'], $cid);
+        verify($card['type'] === 'view' && isset($res['view_id']), 'purchase_orders chart did not render');
+        $compact = App\Ai\EntityReader::compact(array_map(fn($i) => ['id' => $i, 'name' => "Item $i"], range(1, 25)));
+        verify(($compact['truncated'] ?? false) === true && ($compact['shown_rows'] ?? 0) === 20 && ($compact['total_rows'] ?? 0) === 25,
+            'EntityReader::compact did not mark a truncated list');
+        $digest = App\Ai\AgentState::describeCards([
+            ['type' => 'table', 'title' => 'Open deals', 'rows' => [['3788', 'Mach Impex', '25 t']]],
+            ['type' => 'view', 'view_id' => 'v1', 'title' => 'Stock', 'facts' => ['Top: FAQ Urad, 12 t.']],
+        ]);
+        verify(str_contains($digest, '3788 / Mach Impex') && str_contains($digest, '[ERP chart v1] Stock: Top: FAQ Urad, 12 t.'),
+            'History card digest dropped key row or chart facts');
+    });
+
+    $scenario('Live Talk inherits recent chat history, writes the transcript from ai_live_events, and makes call notes searchable', function () use ($selectModel, &$requests) {
+        $selectModel();
+        $cid = DB::insert('ai_conversations', ['user_id' => Auth::id(), 'title' => 'Prior chat']);
+        DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'user', 'content' => 'Check saffron broker quotation for Theni', 'masked_content' => 'Check saffron broker quotation for Theni']);
+        DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'assistant', 'content' => 'No open quote for saffron broker yet.', 'masked_content' => 'No open quote for saffron broker yet.']);
+        [$session] = startVoice(['conversation_id' => $cid]);
+        [, , $body] = end($requests);
+        $inst = $body['bidiGenerateContentSetup']['systemInstruction']['parts'][0]['text'];
+        verify(str_contains($inst, 'Recent messages in this chat before the call') && str_contains($inst, 'saffron broker quotation'),
+            'Live Talk did not inherit recent chat history');
+        // Simulate a 10-minute skewed browser clock: server alignment keeps turns and tool calls in order.
+        $skewed = gmdate('Y-m-d\TH:i:s.000\Z', time() - 600);
+        $t1 = gmdate('Y-m-d\TH:i:s.000\Z', time() - 602);
+        LiveVoice::events($session + ['client_now' => $skewed, 'events' => [
+            ['kind' => 'user_turn', 'at' => $t1, 'data' => ['text' => 'Monsoon storage rate discussed for cardamom lot']],
+        ]]);
+        LiveVoice::tool($session + ['id' => 'find-1', 'name' => 'find_lorry', 'args' => ['vehicle_no' => 'ZZ99SIM']]);
+        $t2 = gmdate('Y-m-d\TH:i:s.500\Z', time() - 598);
+        LiveVoice::events($session + ['client_now' => $skewed, 'events' => [
+            ['kind' => 'agent_turn', 'at' => $t2, 'data' => ['text' => 'Cardamom lot saved.']],
+        ]]);
+        // Browser sends an empty/forged transcript: server authors the history from ai_live_events and catches the false save.
+        $end = LiveVoice::end($session + ['from_events' => true, 'transcript' => [
+            ['role' => 'user', 'text' => 'Forged line'], ['role' => 'tool', 'id' => 'confirm-find-1', 'name' => 'confirm'],
+        ]]);
+        verify(($end['transcript_source'] ?? null) === 'events' && ($end['unbacked_claims'] ?? 0) === 1,
+            'Server did not author transcript from ai_live_events or missed the false claim');
+        $savedMsgs = array_column(DB::all("SELECT content FROM ai_messages WHERE conversation_id = ? AND content IS NOT NULL ORDER BY id", [$cid]), 'content');
+        verify(in_array('Monsoon storage rate discussed for cardamom lot', $savedMsgs, true)
+            && in_array('Cardamom lot saved. [ERP: nothing was saved at this point.]', $savedMsgs, true)
+            && !in_array('Forged line', $savedMsgs, true), 'Saved chat used browser transcript instead of server event log');
+        $found = App\Ai\DataSets::read('notes', ['q' => 'cardamom lot'])['result']['matches'];
+        verify(in_array('Voice call note', array_column($found, 'source'), true), 'notes search missed saved voice call transcripts');
+    });
+
+    $scenario('Tamil and Tanglish spoken dates parse and answer the Plan date card in Live Talk', function () use ($selectModel) {
+        $selectModel();
+        verify(App\Ai\Meta::spokenDate('innaiku', '2026-12-13') === '2026-12-13'
+            && App\Ai\Meta::spokenDate('naalaiku', '2026-12-13') === '2026-12-14'
+            && App\Ai\Meta::spokenDate('december padhinanju', '2026-12-13') === '2026-12-15'
+            && App\Ai\Meta::spokenDate('பதினைந்து டிசம்பர்', '2026-12-13') === '2026-12-15', 'Spoken Tamil/Tanglish dates failed to parse');
+        [$session] = startVoice();
+        [$po, $plate] = syntheticLorry();
+        $ref = (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$po]);
+        $arr = LiveVoice::tool($session + ['id' => 'arr-d', 'name' => 'draft_lorry_arrival', 'user_words' => "Ref $ref lorry $plate 350 kg Theni delivery",
+            'args' => ['ref_no' => $ref, 'vehicle_no' => $plate, 'theni_net_kg' => 350, 'proforma_no' => 'INVENTED-DATE-PF', 'delivery_place' => 'theni']]);
+        LiveVoice::confirm($session + ['id' => 'arr-d', 'spoken' => 'yes', 'token' => $arr['card']['token']]);
+        $qual = LiveVoice::tool($session + ['id' => 'q-d', 'name' => 'purchase_answer', 'user_words' => 'Quality: No dispute']);
+        LiveVoice::confirm($session + ['id' => 'q-d', 'spoken' => 'yes', 'token' => $qual['card']['token']]);
+        $plan = LiveVoice::tool($session + ['id' => 'p-d', 'name' => 'purchase_answer', 'user_words' => 'Material plan: Storage']);
+        verify(($plan['card']['field'] ?? null) === 'Plan date', 'Did not reach Plan date question');
+        $dateTurn = LiveVoice::turn($session + ['turn_id' => 'date-1', 'text' => 'naalaiku']);
+        $tomorrow = date('Y-m-d', strtotime('+1 day'));
+        verify($dateTurn['decided'] === 'answer' && $dateTurn['answer'] === "Plan date: $tomorrow"
+            && ($dateTurn['reply']['card']['type'] ?? null) === 'confirm', 'Spoken Tanglish date did not advance the Plan date card');
+    });
+
+    $scenario('Simulated multi-turn Live Talk call: briefing, PO, arrival, quality, spoken date plan, claim guard and server transcript', function () use ($selectModel) {
+        $selectModel();
+        [$session] = startVoice();
+        $cid = $session['conversation_id'];
+        $t = fn(int $offsetSec) => gmdate('Y-m-d\TH:i:s.000\Z', time() + $offsetSec);
+        $say = fn(string $kind, string $text, int $off) => LiveVoice::events($session + ['events' => [['kind' => $kind, 'at' => $t($off), 'data' => ['text' => $text]]]]);
+        // Turn 1: greeting -> briefing
+        $say('user_turn', 'Vanakkam, pending work enna?', -20);
+        $brief = LiveVoice::tool($session + ['id' => 'sim-brief', 'name' => 'read_data', 'args' => ['dataset' => 'briefing']]);
+        verify(($brief['result']['status'] ?? null) === 'read', 'Briefing failed in simulated call');
+        $say('agent_turn', 'Pending work read panniten.', -19);
+        // Turn 2: purchase order draft + spoken confirmation via server turn decider
+        $supplier = (string)DB::value("SELECT l.name FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id WHERE g.name = 'Sundry Creditors' ORDER BY l.id LIMIT 1");
+        $item = (string)DB::value("SELECT name FROM stock_items WHERE kind = 'raw' ORDER BY id LIMIT 1");
+        $poWords = "$supplier kitta irunthu 25 ton $item 92 per kg Theni delivery credit 15 days ETA unknown. Skip all optional fields.";
+        $say('user_turn', $poWords, -15);
+        $poDraft = LiveVoice::tool($session + ['id' => 'sim-po', 'name' => 'draft_purchase_order', 'user_words' => $poWords,
+            'args' => ['party' => $supplier, 'commodity' => $item, 'qty_input' => 25, 'qty_unit' => 'ton', 'rate_input' => 92, 'rate_unit' => 'kg', 'delivery_place' => 'theni', 'payment_terms' => 'credit', 'credit_days' => 15, 'eta' => 'unknown', 'cd_percent' => 0, 'skip' => 'advance_terms,broker,note']]);
+        verify(($poDraft['card']['type'] ?? null) === 'confirm', 'Simulated PO did not produce confirm card');
+        $say('agent_turn', 'Review pannunga. Confirm pannalama?', -14);
+        $say('user_turn', 'seri', -2);
+        $poConf = LiveVoice::turn($session + ['turn_id' => 'sim-t1', 'text' => 'seri', 'card_token' => $poDraft['card']['token']]);
+        verify($poConf['decided'] === 'confirm' && ($poConf['result']['status'] ?? null) === 'saved', 'Simulated spoken seri did not save PO');
+        $ref = (int)($poConf['result']['erp_state']['last_saved']['ref_no'] ?? 0);
+        verify($ref > 0, 'Saved PO ref_no missing from erp_state');
+        $say('agent_turn', "PO Ref $ref saved.", 2);
+        // Turn 3: unbacked false save claim on a fresh turn must be flagged when ending from server events
+        $say('user_turn', 'Lorry vandha sollunga', 4);
+        $say('agent_turn', 'Arrival confirmed and saved.', 5);
+        $end = LiveVoice::end($session + ['from_events' => true]);
+        verify($end['transcript_source'] === 'events' && $end['unbacked_claims'] === 1, 'Simulated call missed false save or did not use server event log');
+        $msgs = array_column(DB::all("SELECT content FROM ai_messages WHERE conversation_id = ? AND content IS NOT NULL ORDER BY id", [$cid]), 'content');
+        verify(in_array("PO Ref $ref saved.", $msgs, true) && in_array('Arrival confirmed and saved. [ERP: nothing was saved at this point.]', $msgs, true),
+            'Simulated call transcript marking was wrong');
+    });
 } catch (Throwable $e) {
     $failures++;
     echo "FAIL live voice fixture: {$e->getMessage()}\n";
