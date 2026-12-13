@@ -35,10 +35,9 @@ $step = static function (string $label, bool $ok, string $detail = '') use (&$pa
     }
 };
 
-GeminiLive::setTransport(static fn(string $method, string $url, array $headers, ?array $body) => [200, json_encode([
-    'name' => 'auth_tokens/live-sim-' . bin2hex(random_bytes(4)),
-    'models' => [['name' => 'models/gemini-4-live', 'displayName' => 'Gemini 4 Live', 'inputTokenLimit' => 131072, 'supportedGenerationMethods' => ['bidiGenerateContent']]],
-])]);
+GeminiLive::setTransport(static fn(string $method, string $url, array $headers, ?array $body): array => $method === 'POST'
+    ? ['name' => 'auth_tokens/live-sim-' . bin2hex(random_bytes(4))]
+    : ['models' => [['name' => 'models/gemini-4-live', 'displayName' => 'Gemini 4 Live', 'inputTokenLimit' => 131072, 'supportedGenerationMethods' => ['bidiGenerateContent']]]]);
 
 try {
     DB::exec("UPDATE rules SET value = 'true' WHERE key = 'live_voice_enabled'");
