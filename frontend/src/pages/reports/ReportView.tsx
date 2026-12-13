@@ -35,11 +35,17 @@ export default function ReportView() {
   const def = reportByKey(key)
   const { seesMoney, isOwner } = useAuth()
   const [reportRevision, setReportRevision] = useState(0)
-  const [preset, setPreset] = useState<Preset>('fy')
-  const [[from, to], setRange] = useState(presetDates('fy'))
-  const [asOn, setAsOn] = useState(iso(new Date()))
-  const [month, setMonth] = useState(monthKey())
-  const [fy, setFy] = useState(fyOf())
+  // A link from the agent or another screen can open the report on a period: ?from=&to=, ?to= (as on), ?month=, ?fy=.
+  const day = (v: string | null) => (v && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null)
+  const linkedFrom = day(params.get('from'))
+  const linkedTo = day(params.get('to'))
+  const linkedMonth = /^\d{4}-\d{2}$/.test(params.get('month') ?? '') ? params.get('month')! : linkedFrom?.slice(0, 7) ?? null
+  const linkedFy = /^\d{4}-\d{2}$/.test(params.get('fy') ?? '') ? params.get('fy')! : null
+  const [preset, setPreset] = useState<Preset>(linkedFrom && linkedTo ? 'custom' : 'fy')
+  const [[from, to], setRange] = useState<[string, string]>(linkedFrom && linkedTo ? [linkedFrom, linkedTo] : presetDates('fy'))
+  const [asOn, setAsOn] = useState(linkedTo ?? iso(new Date()))
+  const [month, setMonth] = useState(linkedMonth ?? monthKey())
+  const [fy, setFy] = useState(linkedFy ?? fyOf())
   if (!def || (def.money && !seesMoney)) return <Navigate to="/reports" replace />
 
   const selectedMonth = review ? (params.get('month') || MONTHS[1].value) : month

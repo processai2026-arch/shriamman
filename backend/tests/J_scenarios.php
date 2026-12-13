@@ -750,6 +750,14 @@ try {
         verify(count($route) === 1 && $route[0]['fuzzy'] === true && str_starts_with($route[0]['name'], 'Sivakasi - Muthaiah'), 'ERP actions do not offer sound-alike names');
     });
 
+    $scenario('A report the agent reads opens on its own page and period', function () {
+        $read = App\Ai\EntityReader::read('gstr1', ['from' => '2026-11-01', 'to' => '2026-11-30']);
+        verify(($read['result']['link'] ?? null) === '/reports/gstr1?from=2026-11-01&to=2026-11-30', 'GSTR-1 did not link to its own page and period');
+        $register = App\Ai\EntityReader::read('register', ['kind' => 'sales', 'from' => '2026-11-01', 'to' => '2026-11-30']);
+        verify(str_starts_with($register['result']['link'] ?? '', '/reports/sales-register?from=2026-11-01'), 'The sales register linked to the report list');
+        verify(App\Ai\Screens::openable($read['result']['link']) !== null, 'The period link is not an openable screen');
+    });
+
     $scenario('Live purchase carries the enabled rules of the active step with its first reply', function () use ($selectModel) {
         $selectModel();
         [$session] = startVoice();

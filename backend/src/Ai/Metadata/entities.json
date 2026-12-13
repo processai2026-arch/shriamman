@@ -1,80 +1,550 @@
 {
   "about": "ERP records and reports the Kynetropo Agent can read. Each entry reads the same API route as its screen, as the signed-in user, so the screen's role and money rules apply. Datasets marked builtin are compact summaries computed in DataSets.php. Run backend/scripts/meta_check.php after editing.",
   "params": {
-    "id": {"type": "integer", "description": "Record id from a search or another result."},
-    "kind": {"type": "string", "description": "Report kind, from the dataset's list."},
-    "from": {"type": "date", "description": "First date, YYYY-MM-DD."},
-    "to": {"type": "date", "description": "Last date, YYYY-MM-DD."},
-    "month": {"type": "month", "description": "Month, YYYY-MM."},
-    "fy": {"type": "string", "description": "Financial year such as 2026-27."},
-    "status": {"type": "string", "description": "Status filter, for example open."},
-    "group": {"type": "string", "description": "Ledger group, for example Sundry Creditors or Sundry Debtors."},
-    "q": {"type": "string", "description": "Name or text to look for."},
-    "godown_id": {"type": "integer", "description": "Godown id."},
-    "bank_ledger_id": {"type": "integer", "description": "Bank ledger id."},
-    "ref_no": {"type": "integer", "description": "Purchase Ref number."},
-    "name": {"type": "string", "description": "Party name."}
+    "id": {
+      "type": "integer",
+      "description": "Record id from a search or another result."
+    },
+    "kind": {
+      "type": "string",
+      "description": "Report kind, from the dataset's list."
+    },
+    "from": {
+      "type": "date",
+      "description": "First date, YYYY-MM-DD."
+    },
+    "to": {
+      "type": "date",
+      "description": "Last date, YYYY-MM-DD."
+    },
+    "month": {
+      "type": "month",
+      "description": "Month, YYYY-MM."
+    },
+    "fy": {
+      "type": "string",
+      "description": "Financial year such as 2026-27."
+    },
+    "status": {
+      "type": "string",
+      "description": "Status filter, for example open."
+    },
+    "group": {
+      "type": "string",
+      "description": "Ledger group, for example Sundry Creditors or Sundry Debtors."
+    },
+    "q": {
+      "type": "string",
+      "description": "Name or text to look for."
+    },
+    "godown_id": {
+      "type": "integer",
+      "description": "Godown id."
+    },
+    "bank_ledger_id": {
+      "type": "integer",
+      "description": "Bank ledger id."
+    },
+    "ref_no": {
+      "type": "integer",
+      "description": "Purchase Ref number."
+    },
+    "name": {
+      "type": "string",
+      "description": "Party name."
+    }
   },
   "datasets": {
-    "briefing": {"builtin": true, "label": "What's pending", "description": "Read this first when the user greets you or asks what is pending or what to do next: unfinished drafts, lorry follow-ups, tasks due today, decisions waiting and counts of the rest."},
-    "needs_you": {"builtin": true, "link": "/needs-you", "label": "Needs you", "description": "Decisions waiting for the owner: claims, lorries on hold, approvals."},
-    "open_deals": {"builtin": true, "link": "/purchase/deals", "label": "Open deals", "description": "Open purchase orders with ordered and received weight. Does not prove whether a supplier exists; use find_records for that."},
-    "deal": {"builtin": true, "link": "/purchase/deals", "label": "Deal", "description": "One purchase order with its clearance.", "params": ["ref_no"]},
-    "stock": {"builtin": true, "link": "/stock", "label": "Stock", "description": "Stock by item and state, with totals and items below reorder level."},
-    "party_balances": {"builtin": true, "link": "/reports/receivables", "label": "Party balances", "description": "Ledger balances, optionally for one party name.", "params": ["name"]},
-    "lorries_recent": {"builtin": true, "link": "/purchase/lorries", "label": "Recent lorries", "description": "Recent lorries with status and shortage."},
-    "unit_cost": {"builtin": true, "link": "/reports", "label": "Unit cost", "description": "Unit cost of the latest finished milling batch."},
-    "buyer_dues": {"builtin": true, "link": "/sales/dues", "label": "Buyer dues", "description": "Amounts customers owe, optionally for one name.", "params": ["name"]},
-    "sales_recent": {"builtin": true, "link": "/sales", "label": "Recent sales", "description": "Recent sales invoices."},
-    "bank_open": {"builtin": true, "link": "/bank", "label": "Open bank lines", "description": "Bank statement lines not yet matched."},
-    "books_summary": {"builtin": true, "link": "/reports/trial-balance", "label": "Books summary", "description": "Purchases, sales, receipts, payments and expenses this month."},
-    "monthly_review": {"builtin": true, "link": "/reports", "label": "Monthly review", "description": "Monthly buying and selling review with what changed.", "params": ["month"]},
-    "purchase_checklist": {"builtin": true, "link": "/purchase/checklist", "label": "Purchase checklist", "description": "Pending purchase tasks, progress and clearance, optionally for one Ref.", "params": ["ref_no"]},
-    "purchase_insights": {"builtin": true, "link": "/purchase/checklist", "label": "Purchase insights", "description": "Seasonal stock planning, overpayments and historical stock exceptions.", "params": ["month"]},
-
-    "dashboard": {"label": "Dashboard", "route": "/dashboard", "params": ["from", "to"], "link": "/", "description": "Headline figures for a period: purchases, sales, collections, expenses, dues, stock value."},
-    "purchase_orders": {"label": "Purchase orders", "route": "/purchase/deals", "params": ["status"], "link": "/purchase/deals", "description": "All purchase orders (deals), optionally by status such as open or settled."},
-    "purchase_order": {"label": "Purchase order", "route": "/purchase/deals/{id}", "params": ["id"], "link": "/purchase/deals/{id}", "description": "One purchase order by id: terms, checklist, lorries and revisions."},
-    "purchase_clearance": {"label": "Purchase clearance", "route": "/purchase/deals/{id}/clearance", "params": ["id"], "link": "/purchase/deals/{id}?tab=clearance", "description": "Clearance sheet of one purchase order: billed, paid, TDS, freight, deductions and balance."},
-    "purchase_verification": {"label": "Purchase verification", "route": "/purchase/deals/{id}/verification", "params": ["id"], "link": "/purchase/deals/{id}?tab=verification", "description": "Verification status of one purchase order: lorry evidence, weights, claims and payable."},
-    "purchase_settlement": {"label": "Settlement chart", "route": "/purchase/deals/{id}/settlement", "params": ["id"], "link": "/purchase/deals/{id}?tab=settlement", "description": "Settlement chart of one purchase order with deduction lines and approval."},
-    "purchase_delivery_schedule": {"label": "Delivery schedule", "route": "/purchase/deals/{id}/delivery-schedule", "params": ["id"], "link": "/purchase/deals/{id}", "description": "Planned lorries and their expected dates for one purchase order."},
-    "lorries": {"label": "Lorries", "route": "/purchase/lorries", "link": "/purchase/lorries", "description": "All lorries with Ref, status and weights."},
-    "lorry": {"label": "Lorry", "route": "/purchase/lorries/{id}", "params": ["id"], "link": "/purchase/lorries/{id}", "description": "One lorry by id: documents, evidence, cross-checks, claims and posting."},
-    "lorry_material_report": {"label": "Material report", "route": "/purchase/lorries/{id}/material-report", "params": ["id"], "link": "/purchase/lorries/{id}", "description": "Quality material report of one lorry: expected outturn, mesh, moisture."},
-    "lorry_plan": {"label": "Material plan", "route": "/purchase/lorries/{id}/plan", "params": ["id"], "link": "/purchase/lorries/{id}", "description": "Production or storage plan of one lorry."},
-    "claims": {"label": "Claims", "route": "/exceptions", "link": "/needs-you", "description": "Shortage, rate and quality claims with their status."},
-    "claim_history": {"label": "Claim history", "route": "/exceptions/{id}/history", "params": ["id"], "link": "/needs-you?claim={id}", "description": "Negotiation history of one claim."},
-    "purchase_documents": {"label": "Purchase documents", "route": "/documents", "params": ["kind"], "link": "/purchase/lorries", "description": "Uploaded purchase documents and their reading status."},
-    "unmatched_documents": {"label": "Unmatched documents", "route": "/documents/unmatched", "link": "/purchase/lorries", "description": "Uploaded documents not yet linked to a lorry or deal."},
-    "ledgers": {"label": "Ledgers", "route": "/masters/ledgers", "params": ["group", "q"], "link": "/ledgers", "description": "Ledger master, optionally by group or name."},
-    "ledger_statement": {"label": "Ledger statement", "route": "/ledgers/{id}/statement", "params": ["id"], "link": "/ledgers/{id}", "description": "Statement of one ledger with running balance."},
-    "stock_items": {"label": "Stock items", "route": "/masters/items", "link": "/inventory/items", "description": "Stock item master: raw, finished and by-products with pack sizes."},
-    "stock_item": {"label": "Stock item", "route": "/masters/items/{id}", "params": ["id"], "link": "/inventory/items/{id}", "description": "One stock item with stock by godown."},
-    "stock_item_ledger": {"label": "Stock item ledger", "route": "/stock/items/{id}/ledger", "params": ["id", "from", "to", "godown_id"], "link": "/inventory/items/{id}", "description": "Movements of one stock item with the vouchers behind them."},
-    "godowns": {"label": "Godowns", "route": "/masters/godowns", "link": "/inventory/godowns", "description": "Godown list."},
-    "stock_lots": {"label": "Raw lots", "route": "/stock/lots", "link": "/stock", "description": "Raw material lots by lorry with remaining weight and cost."},
-    "stock_counts": {"label": "Stock counts", "route": "/stock/counts", "link": "/stock", "description": "Physical stock counts and their approval."},
-    "milling_batches": {"label": "Milling batches", "route": "/stock/milling", "link": "/milling", "description": "Milling batches with input, outputs and status."},
-    "milling_batch": {"label": "Milling batch", "route": "/stock/milling/{id}", "params": ["id"], "link": "/milling/{id}", "description": "One milling batch: lots, outturn against standard, cost."},
-    "yield_standards": {"label": "Yield standards", "route": "/yield-standards", "link": "/production/yield", "description": "Standard outturn percentages for milling."},
-    "vouchers": {"label": "Day Book", "route": "/vouchers", "params": ["from", "to"], "link": "/vouchers", "description": "Vouchers in a date range: purchase, sales, payment, receipt, journal, debit note."},
-    "voucher": {"label": "Voucher", "route": "/vouchers/{id}", "params": ["id"], "link": "/vouchers/{id}", "description": "One voucher with entries and stock moved."},
-    "sales_orders": {"label": "Sales orders", "route": "/sales/orders", "link": "/sales/orders", "description": "Sales orders with customer, items and status."},
-    "sales_order": {"label": "Sales order", "route": "/sales/orders/{id}", "params": ["id"], "link": "/sales/orders/{id}", "description": "One sales order with lines and dispatches."},
-    "dispatches": {"label": "Dispatches", "route": "/sales/dispatches", "link": "/sales/orders", "description": "Store dispatches against sales orders."},
-    "sales_invoices": {"label": "Sales invoices", "route": "/sales/invoices", "params": ["from", "to"], "link": "/sales", "description": "GST sales invoices in a date range."},
-    "customers": {"label": "Customers", "route": "/sales/customers", "link": "/sales/customers", "description": "Customers with credit status."},
-    "customer_visits": {"label": "Customer visits", "route": "/sales/visits", "link": "/sales/customers", "description": "Sales staff customer visits."},
-    "trial_balance": {"label": "Trial balance", "route": "/reports/trial-balance", "params": ["to"], "link": "/reports/trial-balance", "description": "Trial balance as on a date."},
-    "register": {"label": "Register", "route": "/reports/register/{kind}", "params": ["kind", "from", "to"], "kinds": ["purchase", "sales"], "link": "/reports", "description": "Purchase or sales register for a period."},
-    "tds_194q": {"label": "TDS 194Q", "route": "/reports/tds-194q", "params": ["fy"], "link": "/reports", "description": "TDS 194Q by supplier PAN for a financial year: purchases, threshold and TDS."},
-    "outstandings": {"label": "Outstandings", "route": "/reports/outstandings/{kind}", "params": ["kind"], "kinds": ["receivables", "payables"], "link": "/reports", "description": "Receivables or payables with ageing."},
-    "gstr1": {"label": "GSTR-1", "route": "/reports/gstr1", "params": ["from", "to"], "link": "/reports", "description": "GSTR-1 summary for a period."},
-    "gstr3b": {"label": "GSTR-3B", "route": "/reports/gstr3b", "params": ["from", "to"], "link": "/reports", "description": "GSTR-3B summary for a period."},
-    "stock_movement": {"label": "Stock movement", "route": "/reports/stock-movement", "params": ["from", "to"], "link": "/inventory/movement", "description": "Opening, inward, outward and closing stock by item."},
-    "daily_profit": {"label": "Daily profit", "route": "/reports/daily-profit", "params": ["from", "to"], "link": "/reports", "description": "Profit or loss by day from sales, stock cost and expenses."},
-    "unit_cost_by_batch": {"label": "Unit cost by batch", "route": "/reports/unit-cost-by-batch", "params": ["from", "to"], "link": "/reports", "description": "Cost per kg of each milling batch."},
-    "notifications": {"label": "Alerts", "route": "/notifications", "link": "/", "description": "Recent alerts and reminders for this user."}
+    "briefing": {
+      "builtin": true,
+      "label": "What's pending",
+      "description": "Read this first when the user greets you or asks what is pending or what to do next: unfinished drafts, lorry follow-ups, tasks due today, decisions waiting and counts of the rest."
+    },
+    "needs_you": {
+      "builtin": true,
+      "link": "/needs-you",
+      "label": "Needs you",
+      "description": "Decisions waiting for the owner: claims, lorries on hold, approvals."
+    },
+    "open_deals": {
+      "builtin": true,
+      "link": "/purchase/deals",
+      "label": "Open deals",
+      "description": "Open purchase orders with ordered and received weight. Does not prove whether a supplier exists; use find_records for that."
+    },
+    "deal": {
+      "builtin": true,
+      "link": "/purchase/deals",
+      "label": "Deal",
+      "description": "One purchase order with its clearance.",
+      "params": [
+        "ref_no"
+      ]
+    },
+    "stock": {
+      "builtin": true,
+      "link": "/stock",
+      "label": "Stock",
+      "description": "Stock by item and state, with totals and items below reorder level."
+    },
+    "party_balances": {
+      "builtin": true,
+      "link": "/reports/receivables",
+      "label": "Party balances",
+      "description": "Ledger balances, optionally for one party name.",
+      "params": [
+        "name"
+      ]
+    },
+    "lorries_recent": {
+      "builtin": true,
+      "link": "/purchase/lorries",
+      "label": "Recent lorries",
+      "description": "Recent lorries with status and shortage."
+    },
+    "unit_cost": {
+      "builtin": true,
+      "link": "/reports",
+      "label": "Unit cost",
+      "description": "Unit cost of the latest finished milling batch."
+    },
+    "buyer_dues": {
+      "builtin": true,
+      "link": "/sales/dues",
+      "label": "Buyer dues",
+      "description": "Amounts customers owe, optionally for one name.",
+      "params": [
+        "name"
+      ]
+    },
+    "sales_recent": {
+      "builtin": true,
+      "link": "/sales",
+      "label": "Recent sales",
+      "description": "Recent sales invoices."
+    },
+    "bank_open": {
+      "builtin": true,
+      "link": "/bank",
+      "label": "Open bank lines",
+      "description": "Bank statement lines not yet matched."
+    },
+    "books_summary": {
+      "builtin": true,
+      "link": "/reports/trial-balance",
+      "label": "Books summary",
+      "description": "Purchases, sales, receipts, payments and expenses this month."
+    },
+    "monthly_review": {
+      "builtin": true,
+      "link": "/reports",
+      "label": "Monthly review",
+      "description": "Monthly buying and selling review with what changed.",
+      "params": [
+        "month"
+      ]
+    },
+    "purchase_checklist": {
+      "builtin": true,
+      "link": "/purchase/checklist",
+      "label": "Purchase checklist",
+      "description": "Pending purchase tasks, progress and clearance, optionally for one Ref.",
+      "params": [
+        "ref_no"
+      ]
+    },
+    "purchase_insights": {
+      "builtin": true,
+      "link": "/purchase/checklist",
+      "label": "Purchase insights",
+      "description": "Seasonal stock planning, overpayments and historical stock exceptions.",
+      "params": [
+        "month"
+      ]
+    },
+    "dashboard": {
+      "label": "Dashboard",
+      "route": "/dashboard",
+      "params": [
+        "from",
+        "to"
+      ],
+      "link": "/",
+      "description": "Headline figures for a period: purchases, sales, collections, expenses, dues, stock value."
+    },
+    "purchase_orders": {
+      "label": "Purchase orders",
+      "route": "/purchase/deals",
+      "params": [
+        "status"
+      ],
+      "link": "/purchase/deals",
+      "description": "All purchase orders (deals), optionally by status such as open or settled."
+    },
+    "purchase_order": {
+      "label": "Purchase order",
+      "route": "/purchase/deals/{id}",
+      "params": [
+        "id"
+      ],
+      "link": "/purchase/deals/{id}",
+      "description": "One purchase order by id: terms, checklist, lorries and revisions."
+    },
+    "purchase_clearance": {
+      "label": "Purchase clearance",
+      "route": "/purchase/deals/{id}/clearance",
+      "params": [
+        "id"
+      ],
+      "link": "/purchase/deals/{id}?tab=clearance",
+      "description": "Clearance sheet of one purchase order: billed, paid, TDS, freight, deductions and balance."
+    },
+    "purchase_verification": {
+      "label": "Purchase verification",
+      "route": "/purchase/deals/{id}/verification",
+      "params": [
+        "id"
+      ],
+      "link": "/purchase/deals/{id}?tab=verification",
+      "description": "Verification status of one purchase order: lorry evidence, weights, claims and payable."
+    },
+    "purchase_settlement": {
+      "label": "Settlement chart",
+      "route": "/purchase/deals/{id}/settlement",
+      "params": [
+        "id"
+      ],
+      "link": "/purchase/deals/{id}?tab=settlement",
+      "description": "Settlement chart of one purchase order with deduction lines and approval."
+    },
+    "purchase_delivery_schedule": {
+      "label": "Delivery schedule",
+      "route": "/purchase/deals/{id}/delivery-schedule",
+      "params": [
+        "id"
+      ],
+      "link": "/purchase/deals/{id}",
+      "description": "Planned lorries and their expected dates for one purchase order."
+    },
+    "lorries": {
+      "label": "Lorries",
+      "route": "/purchase/lorries",
+      "link": "/purchase/lorries",
+      "description": "All lorries with Ref, status and weights."
+    },
+    "lorry": {
+      "label": "Lorry",
+      "route": "/purchase/lorries/{id}",
+      "params": [
+        "id"
+      ],
+      "link": "/purchase/lorries/{id}",
+      "description": "One lorry by id: documents, evidence, cross-checks, claims and posting."
+    },
+    "lorry_material_report": {
+      "label": "Material report",
+      "route": "/purchase/lorries/{id}/material-report",
+      "params": [
+        "id"
+      ],
+      "link": "/purchase/lorries/{id}",
+      "description": "Quality material report of one lorry: expected outturn, mesh, moisture."
+    },
+    "lorry_plan": {
+      "label": "Material plan",
+      "route": "/purchase/lorries/{id}/plan",
+      "params": [
+        "id"
+      ],
+      "link": "/purchase/lorries/{id}",
+      "description": "Production or storage plan of one lorry."
+    },
+    "claims": {
+      "label": "Claims",
+      "route": "/exceptions",
+      "link": "/needs-you",
+      "description": "Shortage, rate and quality claims with their status."
+    },
+    "claim_history": {
+      "label": "Claim history",
+      "route": "/exceptions/{id}/history",
+      "params": [
+        "id"
+      ],
+      "link": "/needs-you?claim={id}",
+      "description": "Negotiation history of one claim."
+    },
+    "purchase_documents": {
+      "label": "Purchase documents",
+      "route": "/documents",
+      "params": [
+        "kind"
+      ],
+      "link": "/purchase/lorries",
+      "description": "Uploaded purchase documents and their reading status."
+    },
+    "unmatched_documents": {
+      "label": "Unmatched documents",
+      "route": "/documents/unmatched",
+      "link": "/purchase/lorries",
+      "description": "Uploaded documents not yet linked to a lorry or deal."
+    },
+    "ledgers": {
+      "label": "Ledgers",
+      "route": "/masters/ledgers",
+      "params": [
+        "group",
+        "q"
+      ],
+      "link": "/ledgers",
+      "description": "Ledger master, optionally by group or name."
+    },
+    "ledger_statement": {
+      "label": "Ledger statement",
+      "route": "/ledgers/{id}/statement",
+      "params": [
+        "id"
+      ],
+      "link": "/ledgers/{id}",
+      "description": "Statement of one ledger with running balance."
+    },
+    "stock_items": {
+      "label": "Stock items",
+      "route": "/masters/items",
+      "link": "/inventory/items",
+      "description": "Stock item master: raw, finished and by-products with pack sizes."
+    },
+    "stock_item": {
+      "label": "Stock item",
+      "route": "/masters/items/{id}",
+      "params": [
+        "id"
+      ],
+      "link": "/inventory/items/{id}",
+      "description": "One stock item with stock by godown."
+    },
+    "stock_item_ledger": {
+      "label": "Stock item ledger",
+      "route": "/stock/items/{id}/ledger",
+      "params": [
+        "id",
+        "from",
+        "to",
+        "godown_id"
+      ],
+      "link": "/inventory/items/{id}",
+      "description": "Movements of one stock item with the vouchers behind them."
+    },
+    "godowns": {
+      "label": "Godowns",
+      "route": "/masters/godowns",
+      "link": "/inventory/godowns",
+      "description": "Godown list."
+    },
+    "stock_lots": {
+      "label": "Raw lots",
+      "route": "/stock/lots",
+      "link": "/stock",
+      "description": "Raw material lots by lorry with remaining weight and cost."
+    },
+    "stock_counts": {
+      "label": "Stock counts",
+      "route": "/stock/counts",
+      "link": "/stock",
+      "description": "Physical stock counts and their approval."
+    },
+    "milling_batches": {
+      "label": "Milling batches",
+      "route": "/stock/milling",
+      "link": "/milling",
+      "description": "Milling batches with input, outputs and status."
+    },
+    "milling_batch": {
+      "label": "Milling batch",
+      "route": "/stock/milling/{id}",
+      "params": [
+        "id"
+      ],
+      "link": "/milling/{id}",
+      "description": "One milling batch: lots, outturn against standard, cost."
+    },
+    "yield_standards": {
+      "label": "Yield standards",
+      "route": "/yield-standards",
+      "link": "/production/yield",
+      "description": "Standard outturn percentages for milling."
+    },
+    "vouchers": {
+      "label": "Day Book",
+      "route": "/vouchers",
+      "params": [
+        "from",
+        "to"
+      ],
+      "link": "/vouchers",
+      "description": "Vouchers in a date range: purchase, sales, payment, receipt, journal, debit note."
+    },
+    "voucher": {
+      "label": "Voucher",
+      "route": "/vouchers/{id}",
+      "params": [
+        "id"
+      ],
+      "link": "/vouchers/{id}",
+      "description": "One voucher with entries and stock moved."
+    },
+    "sales_orders": {
+      "label": "Sales orders",
+      "route": "/sales/orders",
+      "link": "/sales/orders",
+      "description": "Sales orders with customer, items and status."
+    },
+    "sales_order": {
+      "label": "Sales order",
+      "route": "/sales/orders/{id}",
+      "params": [
+        "id"
+      ],
+      "link": "/sales/orders/{id}",
+      "description": "One sales order with lines and dispatches."
+    },
+    "dispatches": {
+      "label": "Dispatches",
+      "route": "/sales/dispatches",
+      "link": "/sales/orders",
+      "description": "Store dispatches against sales orders."
+    },
+    "sales_invoices": {
+      "label": "Sales invoices",
+      "route": "/sales/invoices",
+      "params": [
+        "from",
+        "to"
+      ],
+      "link": "/sales",
+      "description": "GST sales invoices in a date range."
+    },
+    "customers": {
+      "label": "Customers",
+      "route": "/sales/customers",
+      "link": "/sales/customers",
+      "description": "Customers with credit status."
+    },
+    "customer_visits": {
+      "label": "Customer visits",
+      "route": "/sales/visits",
+      "link": "/sales/customers",
+      "description": "Sales staff customer visits."
+    },
+    "trial_balance": {
+      "label": "Trial balance",
+      "route": "/reports/trial-balance",
+      "params": [
+        "to"
+      ],
+      "link": "/reports/trial-balance",
+      "description": "Trial balance as on a date."
+    },
+    "register": {
+      "label": "Register",
+      "route": "/reports/register/{kind}",
+      "params": [
+        "kind",
+        "from",
+        "to"
+      ],
+      "kinds": [
+        "purchase",
+        "sales"
+      ],
+      "link": "/reports/purchase-register",
+      "description": "Purchase or sales register for a period.",
+      "link_by_kind": {
+        "purchase": "/reports/purchase-register",
+        "sales": "/reports/sales-register"
+      }
+    },
+    "tds_194q": {
+      "label": "TDS 194Q",
+      "route": "/reports/tds-194q",
+      "params": [
+        "fy"
+      ],
+      "link": "/reports/tds-194q",
+      "description": "TDS 194Q by supplier PAN for a financial year: purchases, threshold and TDS."
+    },
+    "outstandings": {
+      "label": "Outstandings",
+      "route": "/reports/outstandings/{kind}",
+      "params": [
+        "kind"
+      ],
+      "kinds": [
+        "receivables",
+        "payables"
+      ],
+      "link": "/reports/receivables",
+      "description": "Receivables or payables with ageing.",
+      "link_by_kind": {
+        "receivables": "/reports/receivables",
+        "payables": "/reports/payables"
+      }
+    },
+    "gstr1": {
+      "label": "GSTR-1",
+      "route": "/reports/gstr1",
+      "params": [
+        "from",
+        "to"
+      ],
+      "link": "/reports/gstr1",
+      "description": "GSTR-1 summary for a period."
+    },
+    "gstr3b": {
+      "label": "GSTR-3B",
+      "route": "/reports/gstr3b",
+      "params": [
+        "from",
+        "to"
+      ],
+      "link": "/reports/gstr3b",
+      "description": "GSTR-3B summary for a period."
+    },
+    "stock_movement": {
+      "label": "Stock movement",
+      "route": "/reports/stock-movement",
+      "params": [
+        "from",
+        "to"
+      ],
+      "link": "/inventory/movement",
+      "description": "Opening, inward, outward and closing stock by item."
+    },
+    "daily_profit": {
+      "label": "Daily profit",
+      "route": "/reports/daily-profit",
+      "params": [
+        "from",
+        "to"
+      ],
+      "link": "/reports/daily-profit",
+      "description": "Profit or loss by day from sales, stock cost and expenses."
+    },
+    "unit_cost_by_batch": {
+      "label": "Unit cost by batch",
+      "route": "/reports/unit-cost-by-batch",
+      "params": [
+        "from",
+        "to"
+      ],
+      "link": "/reports/unit-cost-by-batch",
+      "description": "Cost per kg of each milling batch."
+    },
+    "notifications": {
+      "label": "Alerts",
+      "route": "/notifications",
+      "link": "/",
+      "description": "Recent alerts and reminders for this user."
+    }
   }
 }

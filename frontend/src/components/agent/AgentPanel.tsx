@@ -528,7 +528,9 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   // Panel closed during Live voice: a small dock with the orb, the latest words and any card waiting for a decision.
   if (!open) {
     if (!voice) return null
+    // With no step waiting, the dock shows the latest result the agent read, so it can say one line instead of reading rows.
     const dockCard = currentWorkflow ?? voice.cards.filter(({ card }) => card.type === 'confirm').at(-1)?.card
+      ?? voice.cards.filter(({ card }) => !['purchase_question', 'open_screen', 'notice'].includes(String(card.type))).at(-1)?.card
     return (
       <div className="pointer-events-none fixed inset-x-0 bottom-4 z-40 flex justify-center px-3 print:hidden" aria-label="Live voice">
         <div className="vo-dock pointer-events-auto w-full max-w-xl space-y-2">
@@ -633,8 +635,16 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                   </VoiceRim>
                   {voice.error && <p role="alert" className="mt-3 text-sm text-destructive">{voice.error}</p>}
                   <div className="mt-4 space-y-3">
-                    {voice.cards.filter(({ card }) => card !== currentWorkflow && card.type !== 'purchase_question')
-                      .map(({ id, card }) => <AgentCard key={id} card={card} act={act} />)}
+                    {/* One current visual stays open; earlier cards fold to their title so the screen shows what is being said. */}
+                    {(() => {
+                      const shown = voice.cards.filter(({ card }) => card !== currentWorkflow && card.type !== 'purchase_question')
+                      return shown.map(({ id, card }, i) => i === shown.length - 1 || card.type === 'confirm'
+                        ? <AgentCard key={id} card={card} act={act} />
+                        : <details key={id} className="rounded-xl border bg-card px-3 py-2 text-sm">
+                            <summary className="cursor-pointer text-muted-foreground">{String(card.title ?? card.text ?? 'Earlier result')}</summary>
+                            <div className="mt-2"><AgentCard card={card} act={act} /></div>
+                          </details>)
+                    })()}
                     {activity && !listening && <ActivityLoader kind={activity} />}
                   </div>
                 </div>

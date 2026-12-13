@@ -25,7 +25,10 @@ final class EntityReader
         [$path, $query, $id] = self::request($d, $filters);
         $data = self::get($path, $query);
         $result = ['dataset' => $dataset, 'label' => $d['label']] + self::compact($data);
-        $link = isset($d['link']) ? str_replace('{id}', (string)$id, $d['link']) : null;
+        $link = isset($d['link']) ? str_replace('{id}', (string)$id, $d['link_by_kind'][$filters['kind'] ?? ''] ?? $d['link']) : null;
+        // The screen opens on the same period the agent read, so "show me" shows what was just said.
+        $period = array_intersect_key($query, array_flip(['from', 'to', 'month', 'fy']));
+        if ($link !== null && $period && str_starts_with($link, '/reports/')) $link .= (str_contains($link, '?') ? '&' : '?') . http_build_query($period);
         return ['result' => $result + ($link ? ['link' => $link] : []), 'card' => self::card($d['label'], $data, $link)];
     }
 
@@ -119,14 +122,19 @@ final class EntityReader
         return $out;
     }
 
-    /** A table card: list rows with up to five readable columns, or one record's fields. */
+    /** A table card: list rows with up to six readable columns (the most telling first), or one record's fields. */
     private static function card(string $title, mixed $data, ?string $link): array
     {
         $readable = fn(array $row) => array_filter($row, fn($v, $k) => is_scalar($v) && $v !== '' && is_string($k)
             && $k !== 'id' && !str_ends_with($k, '_id') && !preg_match(self::HIDDEN, $k), ARRAY_FILTER_USE_BOTH);
         if (is_array($data) && array_is_list($data)) {
             $first = is_array($data[0] ?? null) ? $readable($data[0]) : [];
-            $keys = array_slice(array_keys($first), 0, 5);
+            // The columns that say most first (name, Ref, date, status, quantity, amount), then the rest in order.
+            $prefer = ['name', 'party', 'ref_no', 'vehicle_no', 'item', 'date', 'voucher_date', 'status', 'kg', 'qty_kg', 'bags', 'amount', 'total', 'balance'];
+            $keys = array_keys($first);
+            usort($keys, fn($a, $b) => (array_search($a, $prefer, true) === false ? 99 : array_search($a, $prefer, true))
+                <=> (array_search($b, $prefer, true) === false ? 99 : array_search($b, $prefer, true)) ?: array_search($a, array_keys($first), true) <=> array_search($b, array_keys($first), true));
+            $keys = array_slice($keys, 0, 6);
             $rows = array_map(fn($row) => array_map(fn($k) => is_array($row) ? self::cell($row[$k] ?? '') : '', $keys), array_slice($data, 0, 8));
             return ['type' => 'table', 'title' => $title . (count($data) > 8 ? ' · first 8 of ' . count($data) : ''),
                 'columns' => array_map(fn($k) => ucfirst(str_replace('_', ' ', $k)), $keys), 'rows' => $rows] + ($link ? ['link' => $link] : []);
