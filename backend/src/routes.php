@@ -547,8 +547,9 @@ $router->get('/ledgers/{id}/statement', function ($p) {
 $router->post('/agent/message', function () {
     $in = Request::body();
     $text = V::str($in, 'text', true, 4000);
+    $cardToken = array_key_exists('card_token', $in) ? V::str($in, 'card_token', false, 200) : false;
     Response::json(Agent::message(isset($in['conversation_id']) ? (int)$in['conversation_id'] : null, $text,
-        array_map('intval', (array)($in['attachments'] ?? [])), $in['screen'] ?? null, V::str($in, 'question_step', false, 24)));
+        array_map('intval', (array)($in['attachments'] ?? [])), $in['screen'] ?? null, V::str($in, 'question_step', false, 24), $cardToken));
 });
 $router->get('/ai/agent-preferences', fn() => Response::json(\App\Ai\AgentPreferences::get()), OWNER);
 $router->put('/ai/agent-preferences', fn() => Response::json(\App\Ai\AgentPreferences::save(Request::body())), OWNER);

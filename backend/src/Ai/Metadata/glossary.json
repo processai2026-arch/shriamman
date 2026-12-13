@@ -63,6 +63,19 @@
       "don't",
       "dont"
     ],
+    "casual": [
+      "ok",
+      "okay",
+      "k",
+      "seri",
+      "sari",
+      "சரி",
+      "correct",
+      "right",
+      "done",
+      "sure",
+      "haan"
+    ],
     "filler": [
       "please",
       "sir",
@@ -73,8 +86,7 @@
       "akka",
       "it",
       "that",
-      "this",
-      "ah"
+      "this"
     ]
   },
   "skip": [

@@ -180,9 +180,11 @@ try {
         verify(array_unique(array_column($tools, 'behavior')) === ['BLOCKING'], 'Tools are not declared blocking');
         verify(($response['listening'] ?? null) === 'auto', 'The browser was not told how Google listens');
         verify(isset($setup['contextWindowCompression']['slidingWindow']) && is_object($setup['sessionResumption']), 'The session cannot outlast 15 minutes or resume');
+        verify(is_string($response['expires_at'] ?? null) && strtotime($response['expires_at']) > time(), 'Live start omitted valid expires_at');
         verify($response === ['token' => $token, 'model' => "models/$model", 'conversation_id' => (int)$cid,
             'ws_url' => GeminiLive::WS_URL, 'workflow_card' => null,
-            'meta_version' => App\Ai\Meta::version(), 'listening' => 'auto', 'claim_words' => App\Ai\Meta::glossary()['claims'], 'durable' => true], 'Unexpected token response fields');
+            'meta_version' => App\Ai\Meta::version(), 'listening' => 'auto', 'claim_words' => App\Ai\Meta::glossary()['claims'],
+            'expires_at' => $response['expires_at'], 'durable' => true], 'Unexpected token response fields');
         verify(!str_contains(json_encode($response), $key), 'API key leaked to the browser');
         verify(DB::value('SELECT channel FROM ai_conversations WHERE id = ?', [$cid]) === 'voice', 'Existing chat was not marked as voice');
         verify((bool)DB::value("SELECT 1 FROM audit_log WHERE action = 'live_start' AND entity = 'ai_conversation' AND entity_id = ?", [$cid]), 'Session start was not audited');
@@ -900,11 +902,16 @@ try {
             'The talker was given ERP tools or the long instruction');
         $stock = LiveVoice::tool($session + ['id' => 'ask-stock', 'name' => 'ask_erp', 'args' => ['request' => 'Urad dal stock evlo irukku?']]);
         verify($stock['result']['status'] === 'answered' && $stock['result']['say'] !== '' && ($stock['card']['type'] ?? null) === 'stock'
-            && $stock['result']['record_saved'] === false, 'The thinker did not answer with something to say and the stock card');
+            && $stock['result']['record_saved'] === false && ($stock['result']['safe_propose_only'] ?? false) === true,
+            'The thinker did not answer in safe-propose-only mode with something to say and the stock card');
+        verify((int)DB::value('SELECT count(*) FROM ai_messages WHERE conversation_id = ?', [$session['conversation_id']]) === 0,
+            'ask_erp wrote messages directly instead of letting LiveVoice::end write once');
         $again = LiveVoice::tool($session + ['id' => 'ask-stock', 'name' => 'ask_erp', 'args' => ['request' => 'Urad dal stock evlo irukku?']]);
+        verify($again['result']['say'] === $stock['result']['say'], 'A repeated ask_erp call asked the thinker twice');
+        LiveVoice::end($session + ['transcript' => [['role' => 'user', 'text' => 'Urad dal stock evlo irukku?'], ['role' => 'assistant', 'text' => $stock['result']['say']]]]);
         $said = array_column(DB::all("SELECT content FROM ai_messages WHERE conversation_id = ? AND role = 'user' ORDER BY id", [$session['conversation_id']]), 'content');
-        verify(array_count_values($said)['Urad dal stock evlo irukku?'] === 1 && $again['result']['say'] === $stock['result']['say'],
-            'The request did not reach the chat conversation once (a repeated call asked the thinker twice)');
+        verify((array_count_values($said)['Urad dal stock evlo irukku?'] ?? 0) === 1,
+            'LiveVoice::end did not write the spoken request once');
     });
 
     $scenario('Live charges are capped by the server: a daily limit per user and no report larger than the call', function () use ($selectModel) {
@@ -969,6 +976,7 @@ try {
         $resumed = LiveVoice::start($session + ['resume_handle' => 'invented-resume-handle']);
         [, , $body] = end($requests);
         verify($resumed['resumed'] === true && $resumed['conversation_id'] === $session['conversation_id']
+            && is_string($resumed['expires_at'] ?? null) && strtotime($resumed['expires_at']) > time()
             && $body['bidiGenerateContentSetup']['sessionResumption'] === ['handle' => 'invented-resume-handle'], 'Resumption did not reuse the session and handle.');
         verify((int)DB::value('SELECT count(*) FROM ai_live_sessions WHERE id = ?', [$session['session_id']]) === 1, 'Resumption created another session.');
         LiveVoice::end($session + ['transcript' => []]);

@@ -181,7 +181,7 @@
     },
     "talker": {
       "label": "Talker and thinker (trial)",
-      "hint": "The voice model only talks; every request goes to the chat agent, which does the work and says what to say. A second or two slower, but chat and voice follow the same rules."
+      "hint": "The voice model only talks; every request goes to the chat agent in read-and-propose-only mode (confirmations still require your direct Yes/No or tap)."
     }
   },
   "default_live_design": "direct",

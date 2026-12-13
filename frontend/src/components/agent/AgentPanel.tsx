@@ -214,6 +214,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   const scrollRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const openingConv = useRef(false)
+  const convGen = useRef(0)
   const handledQuestion = useRef<typeof question>(null)
 
   const loadConvs = useCallback(() => api<Conv[]>('/agent/conversations').then(setConvs).catch(() => {}), [])
@@ -253,21 +254,27 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   useEffect(() => { captionsRef.current?.scrollTo({ top: captionsRef.current.scrollHeight }) }, [voice?.user, voice?.assistant])
 
   const openConv = async (id: number) => {
+    const gen = ++convGen.current
     openingConv.current = true
     setView('chat'); setLoadingConv(true); setCid(id)
+    setMsgs([]); setChatWorkflow(null); setChatReceipt(null)
     try {
       const r = await api<any>(`/agent/conversations/${id}`)
+      if (convGen.current !== gen) return
       setMsgs(r.messages.map((m: any) => ({ id: m.id, at: m.created_at, role: m.role, content: m.content ?? '', cards: m.cards, steps: m.steps, feedback: m.feedback })))
       setChatWorkflow(r.workflow_card ?? null)
       setChatReceipt(null)
       setApproval(r.conversation.approval_mode ?? 'manual')
       setCtx((c) => ({ ...c, tokens: r.conversation.tokens_in_context ?? 0 }))
     } catch (e: any) {
+      if (convGen.current !== gen) return
       setCid(null)
       if (e.status === 404) localStorage.removeItem('amman_ai_conv'); else toast.error(e.message)
     } finally {
-      openingConv.current = false
-      setLoadingConv(false)
+      if (convGen.current === gen) {
+        openingConv.current = false
+        setLoadingConv(false)
+      }
     }
   }
   // Reopen the last chat after a reload.
@@ -279,6 +286,9 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   useEffect(() => { if (cid) localStorage.setItem('amman_ai_conv', String(cid)) }, [cid])
   const newChat = () => {
     if (voiceRef.current) return
+    convGen.current++
+    openingConv.current = false
+    setLoadingConv(false)
     localStorage.removeItem('amman_ai_conv'); setCid(null); setMsgs([]); setChatWorkflow(null); setChatReceipt(null); setVoiceError(''); setView('chat'); setCtx({ tokens: 0, window: 1_000_000 }); setTimeout(() => inputRef.current?.focus(), 50)
   }
 
@@ -293,7 +303,10 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
       return
     }
     const sending = recorded ? [...files, { file: recorded }] : files
-    if ((!body && !sending.length) || pending || voiceRef.current) return
+    if ((!body && !sending.length) || pending || voiceRef.current || loadingConv || openingConv.current) return
+    const sendGen = convGen.current
+    const targetCid = cid
+    const cardToken = chatWorkflow?.type === 'confirm' && typeof chatWorkflow.token === 'string' ? chatWorkflow.token : null
     setText(''); setFiles([]); setPicked([]); setPickMany(false); setView('chat')
     setMsgs((m) => [...m, { role: 'user', at: new Date().toISOString(), content: body || (sending.every(({ file }) => isAudioFile(file)) ? 'Voice note' : 'Read these documents'), files: sending.map(({ file }) => file.name) }])
     const hasAudio = sending.some(({ file }) => isAudioFile(file))
@@ -303,6 +316,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
       const heard: string[] = []
       for (const attachment of sending) {
         const d = await uploadDocument(attachment, { source: 'agent' })
+        if (convGen.current !== sendGen) return
         if (d.status !== 'read' || d.error) {
           setMsgs((m) => [...m, { role: 'assistant', content: d.error ?? 'The file was stored on the server.' }])
           continue
@@ -317,8 +331,10 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
       const screen = location.pathname
       const fallback = heard.length ? 'Here is a voice note. If it has a purchase deal, draft it.' : 'I attached documents. Read them and tell me what you found.'
       const text = [body || fallback, ...heard].join('\n\n')
-      const r = await api<any>('/agent/message', { body: { text, conversation_id: cid, attachments: ids, screen, question_step: questionStep } })
-      if (!cid) { setCid(r.conversation_id); void loadConvs() }
+      const r = await api<any>('/agent/message', { body: { text, conversation_id: targetCid, attachments: ids, screen, question_step: questionStep, card_token: cardToken } })
+      if (!targetCid) void loadConvs()
+      if (convGen.current !== sendGen) return
+      if (!targetCid) setCid(r.conversation_id)
       setChatWorkflow(r.workflow_card ?? r.message.cards?.find((card: Card) => card.type === 'purchase_question') ?? null)
       setMsgs((m) => [...m, { id: r.message.id, at: new Date().toISOString(), role: 'assistant', content: r.message.content, cards: r.message.cards, steps: r.message.steps, model: r.model?.label, charge: r.charge_inr }])
       if (r.context?.window) setCtx({ tokens: r.context.tokens, window: r.context.window })
@@ -329,13 +345,14 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
       if (opened && typeof opened.path === 'string') goTo(opened.path)
       else if (typeof r.screen === 'string' && !r.destination) follow(r.screen)
     } catch (e: any) {
+      if (convGen.current !== sendGen) return
       setMsgs((m) => [...m, { role: 'assistant', content: e.message, cards: [{ type: 'notice', tone: 'warn', text: e.status === 402 ? 'The AI wallet is empty. Top up to continue with paid models.' : 'That did not go through. Try again in a moment.' }] }])
-      if (questionStep && cid && e.status === 409) {
-        const current = await api<{ workflow_card: Card | null }>(`/agent/conversations/${cid}`).catch(() => null)
-        if (current) setChatWorkflow(current.workflow_card)
+      if ((questionStep || cardToken !== null) && targetCid && e.status === 409) {
+        const current = await api<{ workflow_card: Card | null }>(`/agent/conversations/${targetCid}`).catch(() => null)
+        if (current && convGen.current === sendGen) setChatWorkflow(current.workflow_card)
       }
     } finally { setPending(null) }
-  }, [text, files, pending, cid, location.pathname, loadConvs, msgs, reportCorrection, showSavedRecord, goTo, follow])
+  }, [text, files, pending, cid, loadingConv, chatWorkflow, location.pathname, loadConvs, msgs, reportCorrection, showSavedRecord, goTo, follow])
 
   // The shell can receive a question before this panel has loaded or restored the saved chat.
   useEffect(() => {
@@ -346,11 +363,14 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
 
   const act: CardActions = useMemo(() => ({
     execute: async (token, edits) => {
+      if (loadingConv || openingConv.current) return
+      const execGen = convGen.current
       setPending(['waiting', 'writing'])
       try {
         if (await voiceRef.current?.executeCard(token, edits?.decline === true)) return
         const r = await api<any>('/agent/execute', { body: { token, edits: edits ?? {} } })
         if (voiceRef.current?.approvalResult(token, r)) return
+        if (convGen.current !== execGen) return
         setMsgs((m) => [...m, { role: 'assistant', content: r.text, cards: r.card ? [r.card] : r.load ? [{ type: 'lorry', load: r.load }] : [] }])
         if (r.declined) toast('Declined')
         else {
@@ -375,8 +395,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
       if (voiceRef.current) voiceRef.current.answer(t, step)
       else void send(t, undefined, step)
     },
-    busy: !!pending || !!voice?.answering || (!!voice && voice.phase !== 'live'),
-  }), [send, showSavedRecord, pending, voice?.answering, voice?.phase])
+    busy: !!pending || loadingConv || !!voice?.answering || (!!voice && voice.phase !== 'live'),
+  }), [send, showSavedRecord, pending, loadingConv, voice?.answering, voice?.phase])
   const currentWorkflow = voice ? voice.workflowCard ?? voice.followUp?.card : chatWorkflow
   // Close the pinned step to move on: the server sets the draft aside (asking resumes it) or returns a lorry follow-up to the checklist.
   const closeWorkflow = useCallback(async () => {
@@ -750,9 +770,9 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
               </button>
               {followChip}
               <div className="flex-1" />
-              <button className={cn('grid h-8 w-8 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground', listening && 'bg-destructive/10 text-destructive')} title={listening ? 'Stop and send' : 'Record a voice note'} aria-label={listening ? 'Stop and send voice note' : 'Record a voice note'} onClick={() => void toggleMic()} disabled={micStarting || (!listening && !!pending)}><Mic className="h-4 w-4" /></button>
+              <button className={cn('grid h-8 w-8 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground', listening && 'bg-destructive/10 text-destructive')} title={listening ? 'Stop and send' : 'Record a voice note'} aria-label={listening ? 'Stop and send voice note' : 'Record a voice note'} onClick={() => void toggleMic()} disabled={micStarting || loadingConv || (!listening && !!pending)}><Mic className="h-4 w-4" /></button>
               <Button size="sm" variant="outline" className="h-8 rounded-full" onClick={talk} disabled={!!pending || listening || micStarting || loadingConv}>Talk</Button>
-              <button onClick={() => void send()} disabled={(!text.trim() && !files.length) || !!pending} aria-label="Send"
+              <button onClick={() => void send()} disabled={(!text.trim() && !files.length) || !!pending || loadingConv} aria-label="Send"
                 className="grid h-8 w-8 place-items-center rounded-full bg-primary text-primary-foreground transition-opacity disabled:opacity-40" title="Send">
                 <ArrowUp className="h-4 w-4" />
               </button>

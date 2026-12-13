@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { webcrypto } from 'node:crypto'
+globalThis.crypto ??= webcrypto
 const here = dirname(fileURLToPath(import.meta.url))
 const out = mkdtempSync(join(tmpdir(), 'live-voice-check-'))
 await build({ stdin: { contents: "export { VoiceSession } from './src/components/agent/liveVoice'\nexport { calls, setHandler } from './scripts/live-voice-check/api-stub'\n",
@@ -35,7 +37,8 @@ const updates = (sock) => sock.sent.filter((m) => m.clientContent).map((m) => m.
 let listening = 'auto'
 const handlerRef = (path, body) => {
   if (path === '/agent/live/session') return { token: 't', model: 'models/x', conversation_id: 9, ws_url: 'wss://example.test/ws', listening,
-    durable: true }
+    durable: true, expires_at: new Date(Date.now() + 900_000).toISOString() }
+  if (path === '/agent/live/events') return { saved: body.events.length, acknowledged: body.events.length }
   // A stand-in for the ERP's turn decider: an approval to the card the user saw is confirmed there.
   if (path === '/agent/live/turn') {
     const yes = ['seri', 'yes please', 'yes'].includes(body.text.trim().toLowerCase())
@@ -70,11 +73,11 @@ mic(0.01); mic(0.01)
 check(audioSent(ws).slice(before).every((d) => d === SILENCE), 'mic is held back (silence sent) while the agent is audible')
 s['erpUpdate']('first news'); s['erpUpdate']('second news')
 check(updates(ws).length === 0, 'ERP news waits while the agent is audible')
-for (let i = 0; i < 7; i++) mic(0.2)
-check(!nodes['voice-playback'].port.sent.includes('clear'), 'a short loud sound does not cut the agent off')
-mic(0.2)
-const flushed = audioSent(ws).slice(before + 9)
-check(nodes['voice-playback'].port.sent.includes('clear') && flushed.length >= 8 && flushed.some((d) => d !== SILENCE), 'speaking over the agent barges in: playback stops and held-back audio is sent first')
+for (let i = 0; i < 2; i++) mic(0.2)
+check(!nodes['voice-playback'].port.sent.includes('clear'), 'a very short transient sound (40 ms) does not cut the agent off')
+for (let i = 0; i < 2; i++) mic(0.2)
+const flushed = audioSent(ws).slice(before + 5)
+check(nodes['voice-playback'].port.sent.includes('clear') && flushed.length >= 4 && flushed.some((d) => d !== SILENCE), 'short Tamil speech ("illa", 80 ms) over the agent barges in and flushes held-back audio')
 speaker(false); await sleep(450)
 check(updates(ws).length === 1 && updates(ws)[0].includes('first news') && updates(ws)[0].includes('second news') && ws.sent.at(-1).clientContent?.turnComplete === true,
   'queued ERP news goes as one clientContent turn once nobody is speaking')
@@ -184,6 +187,191 @@ const orphanedToolResp = rw2.sent.some((m) => m.toolResponse)
 check(rstate.workflowCard?.token === 'T3' && !orphanedToolResp && updates(rw2).some((u) => u.includes('Completed draft_purchase_order while reconnecting')),
   'an in-flight tool reply that finishes after a reconnect updates the card and flushes as an ERP update, not an orphaned toolResponse')
 r.stop(); await sleep(20)
+setHandler(handlerRef)
+
+// H1: A spoken correction while an approval confirm card is open must NOT be discarded while /turn is in flight.
+let h1State, releaseH1Turn
+const h1Start = sockets.length
+const h1ToolCalls = []
+setHandler((path, body) => {
+  if (path === '/agent/live/tool' && body.id === 'h1-init') {
+    return { result: { prepared: true, weight_kg: 500 }, card: { type: 'confirm', token: 'TH1-OLD', title: 'Arrival 500kg' },
+      voice_confirmation: 'confirm arrival', sequence: 1, workflow: true, screen: null }
+  }
+  if (path === '/agent/live/turn') {
+    return new Promise((resolve) => { releaseH1Turn = () => resolve({ decided: null }) })
+  }
+  if (path === '/agent/live/tool' && body.id === 'h1-corr') {
+    h1ToolCalls.push(body)
+    return { result: { prepared: true, weight_kg: 520 }, card: { type: 'confirm', token: 'TH1-NEW', title: 'Arrival 520kg' },
+      voice_confirmation: 'confirm arrival 520', sequence: 2, workflow: true, screen: null }
+  }
+  return handlerRef(path, body)
+})
+const s1 = new VoiceSession({ state: (v) => { h1State = v }, done() {}, userTurn() {} })
+await s1.start(null, 'manual'); await sleep(5)
+const sw1 = sockets[h1Start]; msg(sw1, { setupComplete: {} })
+msg(sw1, { toolCall: { functionCalls: [{ id: 'h1-init', name: 'draft_lorry_arrival', args: {} }] } }); await sleep(20)
+msg(sw1, { serverContent: { turnComplete: true } })
+msg(sw1, { serverContent: { inputTranscription: { text: 'Weight 520 kg maathu', finished: true } } })
+await sleep(10)
+msg(sw1, { toolCall: { functionCalls: [{ id: 'h1-corr', name: 'draft_lorry_arrival', args: { weight: 520 } }] } })
+await sleep(20)
+releaseH1Turn?.(); await sleep(40)
+const h1Resp = sw1.sent.filter((m) => m.toolResponse).flatMap((m) => m.toolResponse.functionResponses).find((r) => r.id === 'h1-corr')
+check(h1ToolCalls.length === 1 && h1Resp?.response?.weight_kg === 520 && h1State.workflowCard?.token === 'TH1-NEW',
+  'H1: a spoken correction while a confirm card is open reaches its tool instead of being suppressed as handled_by_erp')
+s1.stop(); await sleep(20)
+setHandler(handlerRef)
+
+// H4: Failed /events upload is kept in eventLog and retried before /end; permanent failure falls back to client transcript.
+let h4Attempts = 0
+let h4EndBodies = []
+const h4Start = sockets.length
+let h4Done = false
+const s4a = new VoiceSession({ state() {}, done() { h4Done = true }, userTurn() {} })
+setHandler((path, body) => {
+  if (path === '/agent/live/events' && body.session_id === s4a['id']) {
+    h4Attempts++
+    if (h4Attempts <= 2) return Promise.reject(Object.assign(new Error('Temp events outage'), { status: 503 }))
+    return { saved: body.events.length, acknowledged: body.events.length }
+  }
+  if (path === '/agent/live/end' && body.session_id === s4a['id']) {
+    h4EndBodies.push({ body, eventsOkAtEnd: h4Attempts >= 3 })
+    return { ok: true }
+  }
+  return handlerRef(path, body)
+})
+await s4a.start(null, 'manual'); await sleep(5)
+const sw4a = sockets[h4Start]; msg(sw4a, { setupComplete: {} })
+msg(sw4a, { serverContent: { inputTranscription: { text: 'First line saved', finished: true } } }); await sleep(20)
+// Trigger event timer + stop: first two /agent/live/events requests reject (initial + post() retry), then finish() drains cleanly before /end.
+s4a.stop()
+for (let i = 0; i < 60 && !h4Done; i++) await sleep(50)
+check(h4EndBodies.length === 1 && h4EndBodies[0].eventsOkAtEnd && h4EndBodies[0].body.from_events === true
+  && h4EndBodies[0].body.expected_turns === 1 && h4EndBodies[0].body.event_seq >= 1,
+  'H4a: failed /agent/live/events batch is retained, retried before /end, and /end receives complete expected_turns + event_seq')
+
+// Persistent /events outage -> from_events must be false and client transcript preserved
+h4EndBodies = []
+const h4bStart = sockets.length
+let h4bDone = false
+const s4b = new VoiceSession({ state() {}, done() { h4bDone = true }, userTurn() {} })
+setHandler((path, body) => {
+  if (path === '/agent/live/events' && body.session_id === s4b['id']) return Promise.reject(Object.assign(new Error('Persistent events outage'), { status: 503 }))
+  if (path === '/agent/live/end' && body.session_id === s4b['id']) { h4EndBodies.push(body); return { ok: true } }
+  return handlerRef(path, body)
+})
+await s4b.start(null, 'manual'); await sleep(5)
+const sw4b = sockets[h4bStart]; msg(sw4b, { setupComplete: {} })
+msg(sw4b, { serverContent: { inputTranscription: { text: 'Never drop this speech', finished: true } } }); await sleep(20)
+s4b.stop()
+for (let i = 0; i < 40 && !h4bDone; i++) await sleep(50)
+check(h4EndBodies.length === 1 && h4EndBodies[0].from_events === false
+  && h4EndBodies[0].transcript.some((e) => e.role === 'user' && e.text.includes('Never drop this speech')),
+  'H4b: when /agent/live/events fails persistently, /end uses from_events=false and preserves client transcript')
+setHandler(handlerRef)
+
+// H5: toolCall arriving right before reconnect while still awaiting /turn never sends stale toolResponse onto new socket,
+// replaying the same call ID returns stored result without re-running /tool, and flushUpdates does not drop on closed socket.
+let releaseH5Turn, releaseH5Tool
+let h5ToolHits = 0
+const h5Start = sockets.length
+setHandler((path, body) => {
+  if (path === '/agent/live/turn') return new Promise((resolve) => { releaseH5Turn = () => resolve({ decided: null }) })
+  if (path === '/agent/live/tool' && body.id === 'race-h5') {
+    h5ToolHits++
+    return new Promise((resolve) => {
+      releaseH5Tool = () => resolve({ result: { prepared: true, ok: true }, card: { type: 'confirm', token: 'T-H5', title: 'Race H5' },
+        voice_confirmation: 'confirm h5', sequence: 1, workflow: true, screen: null })
+    })
+  }
+  return handlerRef(path, body)
+})
+const s5 = new VoiceSession({ state() {}, done() {}, userTurn() {} })
+await s5.start(null, 'manual'); await sleep(5)
+const w5a = sockets[h5Start]; msg(w5a, { setupComplete: {} })
+msg(w5a, { sessionResumptionUpdate: { resumable: true, newHandle: 'h5-handle' } })
+msg(w5a, { serverContent: { inputTranscription: { text: 'Update supplier weight', finished: true } } })
+msg(w5a, { toolCall: { functionCalls: [{ id: 'race-h5', name: 'draft_purchase_order', args: {} }] } })
+await sleep(15)
+w5a.onclose({ code: 1006 }); await sleep(20)
+const w5b = sockets[h5Start + 1]; msg(w5b, { setupComplete: {} })
+releaseH5Turn?.(); await sleep(340) // wait for 300ms transcript window so /tool is in flight
+releaseH5Tool?.(); await sleep(1250) // allow flushUpdates 1200ms post-user-words quiet window to clear
+const orphanedH5 = w5b.sent.some((m) => m.toolResponse)
+// Replay same toolCall ID on new socket -> must return stored response cleanly without re-calling /tool
+msg(w5b, { toolCall: { functionCalls: [{ id: 'race-h5', name: 'draft_purchase_order', args: {} }] } }); await sleep(30)
+const replayResp = w5b.sent.filter((m) => m.toolResponse).flatMap((m) => m.toolResponse.functionResponses).find((r) => r.id === 'race-h5')
+w5b.readyState = 3
+s5['erpUpdate']('queued while closed'); await sleep(30)
+w5b.readyState = 1; await sleep(450)
+check(!orphanedH5 && updates(w5b).some((u) => u.includes('Completed draft_purchase_order while reconnecting'))
+  && h5ToolHits === 1 && replayResp?.response?.ok === true
+  && updates(w5b).some((u) => u.includes('queued while closed')),
+  'H5: toolCall across /turn + reconnect avoids orphan toolResponse, deduplicates replayed ID, and does not drop ERP updates on closed socket')
+s5.stop(); await sleep(20)
+setHandler(handlerRef)
+
+// H6 (Hold-to-talk): goAway deferred while holding, unexpected close clears hold without orphan activityEnd, and hold downgrade stops cleanly.
+listening = 'hold'
+let h6State, h6DoneError
+const h6Calls = []
+const h6Start = sockets.length
+let h6ResumeListening = 'hold'
+setHandler((path, body) => {
+  if (path === '/agent/live/session') {
+    h6Calls.push(body)
+    return { token: 't', model: 'models/x', conversation_id: 9, ws_url: 'wss://example.test/ws',
+      listening: body.resume_handle ? h6ResumeListening : 'hold', durable: true, expires_at: new Date(Date.now() + 900_000).toISOString() }
+  }
+  return handlerRef(path, body)
+})
+const s6 = new VoiceSession({ state: (v) => { h6State = v }, done(_id, err) { h6DoneError = err }, userTurn() {} })
+await s6.start(null, 'manual'); await sleep(5)
+const w6a = sockets[h6Start]; msg(w6a, { setupComplete: {} })
+msg(w6a, { sessionResumptionUpdate: { resumable: true, newHandle: 'h6-handle' } })
+s6.holdStart()
+msg(w6a, { goAway: { timeLeft: '10s' } }); await sleep(30)
+const deferredDuringHold = sockets.length === h6Start + 1
+s6.holdEnd(); await sleep(30)
+const resumedAfterRelease = sockets.length === h6Start + 2
+const w6b = sockets[h6Start + 1]; msg(w6b, { setupComplete: {} })
+s6.holdStart()
+w6b.onclose({ code: 1006 }); await sleep(20)
+const w6c = sockets[h6Start + 2]; msg(w6c, { setupComplete: {} })
+s6.holdEnd(); await sleep(20)
+const orphanEnd = w6c.sent.some((m) => m.realtimeInput?.activityEnd)
+// Now verify hold downgrade on resume stops cleanly instead of silent open mic
+msg(w6c, { sessionResumptionUpdate: { resumable: true, newHandle: 'h6-downgrade' } })
+h6ResumeListening = 'auto'
+w6c.onclose({ code: 1006 }); await sleep(30)
+check(deferredDuringHold && resumedAfterRelease && !orphanEnd && h6State.phase !== 'live' && String(h6DoneError).includes('Hold-to-talk'),
+  'H6: goAway defers during hold, disconnect during hold emits no orphan activityEnd, and hold downgrade stops cleanly')
+s6.stop(); await sleep(20)
+
+// H7: Durable session proactively renews before expires_at without failing on short TTL.
+listening = 'auto'
+let h7Sessions = 0
+const h7Start = sockets.length
+setHandler((path, body) => {
+  if (path === '/agent/live/session') {
+    h7Sessions++
+    return {
+      token: 't', model: 'models/x', conversation_id: 9, ws_url: 'wss://example.test/ws',
+      listening: 'auto', durable: true,
+      expires_at: new Date(Date.now() + (h7Sessions === 1 ? 220 : 900_000)).toISOString(),
+    }
+  }
+  return handlerRef(path, body)
+})
+const s7 = new VoiceSession({ state() {}, done() {}, userTurn() {} })
+await s7.start(null, 'manual'); await sleep(5)
+const w7a = sockets[h7Start]; msg(w7a, { setupComplete: {} })
+msg(w7a, { sessionResumptionUpdate: { resumable: true, newHandle: 'h7-handle' } })
+await sleep(320)
+check(h7Sessions === 2 && sockets.length === h7Start + 2, 'H7: durable Live session proactively renews before server expires_at')
+s7.stop(); await sleep(20)
 setHandler(handlerRef)
 
 for (const [ok, what] of results) console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`)

@@ -24,6 +24,18 @@ final class Meta
     private const ACTION_FIELD_TYPES = ['string', 'number', 'integer', 'date'];
     /** The one tool for the ERP actions in workflows.json "actions". */
     public const ACTION_TOOL = 'draft_erp_action';
+    /** Financial, external, and supplier-creation actions that require explicit confirmation (not bare ok/seri/correct). */
+    public const HIGH_RISK_ACTIONS = [
+        'record_purchase_payment',
+        'record_customer_receipt',
+        'record_expense_payment',
+        'post_lorry',
+        'decide_exception',
+        'send_supplier_claim',
+        'email_voucher',
+        'create_vendor',
+        'waive_load_evidence',
+    ];
 
     private static ?array $data = null;
 
@@ -425,12 +437,69 @@ final class Meta
     /** "yes" or "no" for an approval word in any supported language, otherwise the trimmed lower-case words. */
     public static function approval(string $words): string
     {
-        $words = mb_strtolower(trim(rtrim(trim(preg_replace('/\s+/u', ' ', $words)), '.!?,')));
+        $raw = mb_strtolower(trim(preg_replace('/\s+/u', ' ', $words)));
+        if (self::isInterrogative($raw)) return $raw;
+        $clean = rtrim($raw, '.!, ');
         $g = self::glossary()['approval'];
         foreach (['yes', 'no'] as $answer) {
-            if (self::madeOf($words, $g[$answer], $g['filler'] ?? [])) return $answer;
+            if (self::madeOf($clean, $g[$answer], $g['filler'] ?? [])) return $answer;
         }
-        return $words;
+        return $clean;
+    }
+
+    /** True when raw text looks like a question or uncertain check ("correct ah?", "சரி?", "confirm?", "ok?"). */
+    public static function isInterrogative(string $raw): bool
+    {
+        if ($raw === '') return false;
+        if (str_contains($raw, '?') || str_contains($raw, '？')) return true;
+        $trimmed = rtrim(mb_strtolower(trim(preg_replace('/\s+/u', ' ', $raw))), '.!, ');
+        if ($trimmed === '') return false;
+        if (preg_match('/(?:^|[\s,\-])(?:ah|aa|aah|eh|oh|va|vaa|la|laa|ஆ|ஓ|யா|வா)$/u', $trimmed)) return true;
+        return (bool)preg_match(
+            '/(?<![\p{L}\p{N}\p{M}])(?:what|why|how|when|which|whether|maybe|perhaps|doubt|unsure|wait|check|shall|should|can|could|would|will|is|are|do|did|'
+            . 'enna|epdi|eppadi|yen|yaen|pannalama|pannalaama|seiyalama|seriya|sariya|seriyaa|sariyaa|okva|okvaa|correcta|correctaa|confirma|confirmaa|'
+            . 'aamaava|aamava|illaiya|illaya|vendama|vendaama|என்ன|எப்படி|ஏன்|சரியா|சரிஆ|ஓகேயா|கரெக்டா|ஆமாவா|வேண்டாமா|இல்லையா|பண்ணலாமா|செய்யலாமா|உறுதியா)(?![\p{L}\p{N}\p{M}])|'
+            . '(?<![\p{L}\p{N}\p{M}])(?:not\s+sure|hold\s+on)(?![\p{L}\p{N}\p{M}])/u',
+            $trimmed
+        );
+    }
+
+    /** True when the action is financial, external (email), supplier creation, or an evidence waiver. */
+    public static function isHighRisk(string $action, ?array $payload = null): bool
+    {
+        if (in_array($action, self::HIGH_RISK_ACTIONS, true)) return true;
+        return $action === 'review_arrival_quality' && !empty($payload['send_supplier_email']);
+    }
+
+    /** True when an approval utterance consists solely of casual/acknowledgement words (e.g. "ok", "seri", "correct"). */
+    public static function isCasualApproval(string $words): bool
+    {
+        $raw = mb_strtolower(trim(preg_replace('/\s+/u', ' ', $words)));
+        if (self::isInterrogative($raw)) return false;
+        $clean = rtrim($raw, '.!, ');
+        $g = self::glossary()['approval'];
+        $casual = $g['casual'] ?? [];
+        return $casual !== [] && self::madeOf($clean, $casual, $g['filler'] ?? []);
+    }
+
+    /**
+     * Evaluates an approval utterance against a specific action, enforcing both interrogative rejection and the
+     * explicit-confirmation requirement for high-risk actions.
+     * @return array{decision: 'yes'|'no'|'phrase'|null, rejected_casual: bool, phrase: ?string}
+     */
+    public static function evaluateApproval(string $text, string $action, ?array $payload = null): array
+    {
+        $norm = self::approval($text);
+        $phrase = $action !== '' ? self::phrase($action) : null;
+        if ($norm === 'no') return ['decision' => 'no', 'rejected_casual' => false, 'phrase' => $phrase];
+        if ($phrase !== null && $norm === $phrase) return ['decision' => 'phrase', 'rejected_casual' => false, 'phrase' => $phrase];
+        if ($norm === 'yes') {
+            if ($action !== '' && self::isHighRisk($action, $payload) && self::isCasualApproval($text)) {
+                return ['decision' => null, 'rejected_casual' => true, 'phrase' => $phrase];
+            }
+            return ['decision' => 'yes', 'rejected_casual' => false, 'phrase' => $phrase];
+        }
+        return ['decision' => null, 'rejected_casual' => false, 'phrase' => $phrase];
     }
 
     /**
@@ -854,6 +923,11 @@ final class Meta
         $g = $all['glossary'] ?? [];
         if (empty($g['approval']['yes']) || empty($g['approval']['no'])) $problems[] = 'glossary.approval needs yes and no words.';
         elseif (array_intersect($g['approval']['yes'], $g['approval']['no'])) $problems[] = 'glossary.approval: a word cannot mean both yes and no.';
+        if (isset($g['approval']['casual'])) {
+            if (!is_array($g['approval']['casual']) || array_diff($g['approval']['casual'], $g['approval']['yes'] ?? [])) {
+                $problems[] = 'glossary.approval.casual words must also belong to glossary.approval.yes.';
+            }
+        }
         $qtyUnits = $wf['draft_purchase_order']['fields']['qty_unit']['enum'] ?? [];
         $rateUnits = $wf['draft_purchase_order']['fields']['rate_unit']['enum'] ?? [];
         if (array_diff(array_keys($g['units']['quantity'] ?? []), $qtyUnits)) $problems[] = 'glossary.units.quantity keys must be quantity units used in workflows.';

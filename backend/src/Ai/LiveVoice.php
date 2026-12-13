@@ -164,12 +164,14 @@ final class LiveVoice
                     'channel' => 'voice', 'approval_mode' => $mode, 'archived' => $correction]);
             }
             $prices = array_intersect_key($m, array_flip([...self::PRICES, 'cache_read_usd', 'cache_write_usd', 'label']));
+            $expiresAt = date('c', $now + $seconds);
             DB::insert('ai_live_sessions', ['id' => $sessionId, 'conversation_id' => $cid, 'model_id' => $m['id'], 'user_role' => Auth::user()['role'],
-                'prices' => $prices, 'purpose' => $purpose, 'expires_at' => date('c', $now + $seconds)], false);
+                'prices' => $prices, 'purpose' => $purpose, 'expires_at' => $expiresAt], false);
             Audit::log('live_start', 'ai_conversation', $cid, null, ['model_id' => (int)$m['id'], 'approval_mode' => $mode, 'purpose' => $purpose], 'agent');
             return ['token' => $token, 'model' => 'models/' . $m['model_id'], 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL,
                 'workflow_card' => $correction ? null : PurchaseConversation::currentCard($cid),
-                'meta_version' => Meta::version(), 'listening' => $listening, 'claim_words' => Meta::glossary()['claims']] + ($durable ? ['durable' => true] : []);
+                'meta_version' => Meta::version(), 'listening' => $listening, 'claim_words' => Meta::glossary()['claims'],
+                'expires_at' => $expiresAt] + ($durable ? ['durable' => true] : []);
         });
     }
 
@@ -227,10 +229,18 @@ final class LiveVoice
         $voice = Meta::liveVoice();
         [, $profile] = Meta::liveListening();
         $talk = $tools !== [];
+        $hold = $talk && !empty($profile['manual']);
         $keep = $durable || $handle !== null;
-        $attempts = [[$keep, $voice, $talk ? $profile : null, $talk], [$keep, $voice, $talk ? $profile : null, false], [$keep, $voice, null, false]];
-        if ($keep && $handle === null) $attempts[] = [false, $voice, null, false];
-        if ($voice !== null) $attempts[] = [$handle !== null, null, null, false];
+        if ($hold) {
+            // Hold-to-talk must NEVER silently degrade to continuous auto-VAD open microphone.
+            $attempts = [[$keep, $voice, $profile, $talk], [$keep, $voice, $profile, false]];
+            if ($keep && $handle === null) $attempts[] = [false, $voice, $profile, false];
+            if ($voice !== null) $attempts[] = [$handle !== null, null, $profile, false];
+        } else {
+            $attempts = [[$keep, $voice, $talk ? $profile : null, $talk], [$keep, $voice, $talk ? $profile : null, false], [$keep, $voice, null, false]];
+            if ($keep && $handle === null) $attempts[] = [false, $voice, null, false];
+            if ($voice !== null) $attempts[] = [$handle !== null, null, null, false];
+        }
         $attempts = array_values(array_unique($attempts, SORT_REGULAR));
         $error = null;
         foreach ($attempts as $i => [$resumable, $chosen, $listening, $blocking]) {
@@ -246,6 +256,9 @@ final class LiveVoice
                 $error = $e;
                 if ($i + 1 < count($attempts)) error_log('[live voice] Google refused a session setup; trying a simpler one');
             }
+        }
+        if ($hold) {
+            throw new HttpError('Hold-to-talk could not be enabled for this Live voice model. Choose another model or listening profile in Settings under AI assistant.', 502);
         }
         throw $error;
     }
@@ -277,11 +290,13 @@ final class LiveVoice
                 }
             }
             if (!$token) throw $error ?? new HttpError('Check the Gemini connection in AI settings.', 502);
-            DB::exec('UPDATE ai_live_sessions SET expires_at = ? WHERE id = ?', [date('c', $now + 900), $s['id']]);
+            $expiresAt = date('c', $now + 900);
+            DB::exec('UPDATE ai_live_sessions SET expires_at = ? WHERE id = ?', [$expiresAt, $s['id']]);
             Audit::log('live_resume', 'ai_conversation', $cid, null, null, 'agent');
             return ['token' => $token, 'model' => 'models/' . $m['model_id'], 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL,
                 'workflow_card' => PurchaseConversation::currentCard($cid),
-                'meta_version' => Meta::version(), 'resumed' => true, 'durable' => true, 'listening' => $listening, 'claim_words' => Meta::glossary()['claims']];
+                'meta_version' => Meta::version(), 'resumed' => true, 'durable' => true, 'listening' => $listening,
+                'claim_words' => Meta::glossary()['claims'], 'expires_at' => $expiresAt];
         });
     }
 
@@ -376,10 +391,14 @@ final class LiveVoice
         }
         $words = V::str($in, 'user_words', false, 4000) ?? '';
         $stepId = V::str($in, 'question_step', false, 24);
-        return DB::tx(function () use ($in, $id, $name, $args, $words, $typed, $stepId) {
+        $clientSeq = isset($in['client_seq']) && is_int($in['client_seq']) && $in['client_seq'] >= 0 ? $in['client_seq'] : null;
+        return DB::tx(function () use ($in, $id, $name, $args, $words, $typed, $stepId, $clientSeq) {
             $s = self::activeTalk($in);
             $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
             if (isset($calls[$id])) {
+                if (!empty($calls[$id]['pending'])) {
+                    throw new HttpError('This request is still in progress.', 409);
+                }
                 if ($calls[$id]['name'] !== $name || $calls[$id]['args'] != $args || ($typed && $calls[$id]['answer'] !== $words)) {
                     throw new HttpError('Ask again to start a new action.', 409);
                 }
@@ -409,8 +428,9 @@ final class LiveVoice
             $phrase = $action && $workflow && isset($card['token']) ? Meta::phrase((string)Agent::tokenAction($card['token'])) : null;
             if ($phrase !== null) $result['voice_confirmation'] = $phrase;
             $result['erp_state'] = AgentState::snapshot($cid);
+            $seqNo = count(array_filter($calls, fn($c) => empty($c['pending']))) + 1;
             $response = ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $card,
-                'voice_confirmation' => $phrase, 'sequence' => count($calls) + 1, 'workflow' => $workflow,
+                'voice_confirmation' => $phrase, 'sequence' => $seqNo, 'workflow' => $workflow,
                 // The screen this work belongs to; the browser moves there while the user talks.
                 'screen' => Screens::follow($tool, $fields, $result, $card)];
             // Dictated phone digits and postal details are kept out of the saved model history.
@@ -423,7 +443,8 @@ final class LiveVoice
                 + ($typed || $privateReply ? ['answer' => $typed ? $words : $latest, 'private_answer' => $privateReply] : []);
             DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
             self::event($s['id'], 'tool_call', ['id' => $id, 'name' => $name, 'tool' => $tool, 'status' => $result['status'],
-                'card' => $card['type'] ?? null, 'title' => $card['title'] ?? $card['field'] ?? null, 'check' => $card['check'] ?? null]);
+                'card' => $card['type'] ?? null, 'title' => $card['title'] ?? $card['field'] ?? null, 'check' => $card['check'] ?? null]
+                + ($clientSeq !== null ? ['client_seq' => $clientSeq] : []));
             return $response;
         });
     }
@@ -441,23 +462,34 @@ final class LiveVoice
     private static function confirmCall(array $in): array
     {
         $id = self::eventId($in, 'id');
-        $words = Agent::approvalWords(V::str($in, 'spoken', true, 120));
+        $rawSpoken = V::str($in, 'spoken', true, 120);
+        $words = Agent::approvalWords($rawSpoken);
         // The card the browser showed: a confirmation only ever applies to that exact draft.
         $token = V::str($in, 'token', false, 200);
+        $turnId = isset($in['turn_id']) && is_string($in['turn_id']) ? $in['turn_id'] : null;
+        $clientSeq = isset($in['client_seq']) && is_int($in['client_seq']) && $in['client_seq'] >= 0 ? $in['client_seq'] : null;
         if (!self::sessionId($in)) throw new HttpError('Start a Live voice session first.', 422);
-        return DB::tx(function () use ($in, $id, $words, $token) {
+        return DB::tx(function () use ($in, $id, $rawSpoken, $words, $token, $turnId, $clientSeq) {
             $s = self::activeTalk($in);
             $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
             $proposal = $calls[$id]['response'] ?? [];
             $phrase = $proposal['voice_confirmation'] ?? null;
-            if (!$phrase || !in_array($words, [$phrase, 'yes', 'no'], true)) {
-                throw new HttpError('Say Yes, No, or the confirmation phrase shown for the complete draft.', 422);
+            $cardToken = (string)($proposal['card']['token'] ?? '');
+            $action = $cardToken !== '' ? (string)Agent::tokenAction($cardToken) : '';
+            $payload = $cardToken !== '' ? Agent::tokenPayload($cardToken) : null;
+            $eval = Meta::evaluateApproval($rawSpoken, $action, $payload);
+            if (!$phrase || $eval['rejected_casual'] || $eval['decision'] === null || !in_array($words, [$phrase, 'yes', 'no'], true)) {
+                $msg = $eval['rejected_casual']
+                    ? "Say \"$phrase\" or \"Yes\" to confirm, or \"No\" to decline."
+                    : 'Say Yes, No, or the confirmation phrase shown for the complete draft.';
+                throw new HttpError($msg, 422);
             }
             if ($token !== null && ($proposal['card']['token'] ?? null) !== $token) {
                 throw new HttpError('Review the latest draft before confirming.', 409);
             }
             // A newer draft makes this one stale, unless this card was already confirmed: a retry returns its saved result.
             if (!isset($calls[$id]['confirmed'])) foreach ($calls as $call) {
+                if (!empty($call['pending']) || !isset($call['response'])) continue;
                 $response = $call['response'];
                 if (($response['workflow'] ?? false) && ($response['sequence'] ?? 0) > $proposal['sequence']) {
                     throw new HttpError('Review the latest draft before confirming.', 409);
@@ -484,7 +516,7 @@ final class LiveVoice
                     $calls[$attachId] = ['name' => 'draft_attach_lorry_documents',
                         'args' => ['load_id' => $attach['load_id'], 'document_ids' => $attach['document_ids']],
                         'response' => ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $saved['card'], 'voice_confirmation' => $phrase,
-                            'sequence' => count($calls) + 1, 'workflow' => true, 'screen' => null],
+                            'sequence' => count(array_filter($calls, fn($c) => empty($c['pending']))) + 1, 'workflow' => true, 'screen' => null],
                         'rule_stage' => 'evidence', 'tool' => 'draft_attach_lorry_documents'];
                     $changed = true;
                 }
@@ -499,8 +531,10 @@ final class LiveVoice
             }
             $response['erp_state'] = (new Masker($cid))->maskDeep(AgentState::snapshot($cid), true);
             // A figure that was not in the user's words when they confirmed is the heard-versus-recorded measure.
-            if ($changed) self::event($s['id'], 'confirm', ['id' => $id, 'status' => $response['status'], 'action' => Agent::tokenAction($proposal['card']['token']),
-                'spoken' => (new Masker($cid))->mask((string)($in['spoken'] ?? '')), 'unheard' => $proposal['card']['check'] ?? [], 'text' => $saved['text']]);
+            if ($changed) self::event($s['id'], 'confirm', ['id' => $id, 'status' => $response['status'], 'action' => $action,
+                'spoken' => (new Masker($cid))->mask($rawSpoken), 'unheard' => $proposal['card']['check'] ?? [], 'text' => $saved['text']]
+                + ($turnId !== null ? ['turn_id' => $turnId] : [])
+                + ($clientSeq !== null ? ['client_seq' => $clientSeq] : []));
             return $response;
         });
     }
@@ -523,7 +557,9 @@ final class LiveVoice
             throw new HttpError('The Live voice transcript could not be read. Try saving it again.', 422);
         }
         $preferEvents = !empty($in['from_events']);
-        return DB::tx(function () use ($in, $transcript, $preferEvents) {
+        $expectedSeq = isset($in['event_seq']) && is_int($in['event_seq']) && $in['event_seq'] >= 0 ? $in['event_seq'] : null;
+        $expectedTurns = isset($in['expected_turns']) && is_int($in['expected_turns']) && $in['expected_turns'] >= 0 ? $in['expected_turns'] : null;
+        return DB::tx(function () use ($in, $transcript, $preferEvents, $expectedSeq, $expectedTurns) {
             $s = self::lock($in);
             if ($s['ended_at']) return ['ok' => true];
             if ($s['purpose'] === 'correction') {
@@ -533,9 +569,9 @@ final class LiveVoice
             $cid = (int)$s['conversation_id'];
             $masker = new Masker($cid);
             $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
-            // Prefer the server's live event log (ai_live_events) whenever it recorded the call's turns (or the client asked
-            // for it / sent no transcript), so saved chat history comes from server-ordered events and server confirmations.
-            $fromLog = self::transcriptFromEvents($s['id'], $preferEvents || $transcript === []);
+            // Only author the transcript from ai_live_events when requested (or no client transcript exists) AND
+            // event coverage is complete, so lost browser event batches never discard valid spoken speech.
+            $fromLog = self::transcriptFromEvents($s['id'], $preferEvents, $transcript, $expectedSeq, $expectedTurns);
             $source = $fromLog !== null ? 'events' : 'client';
             if ($fromLog !== null) $transcript = $fromLog;
             $privateAnswers = array_column(array_filter($calls, fn($call) => $call['private_answer'] ?? false), 'private_answer', 'answer');
@@ -549,7 +585,7 @@ final class LiveVoice
                     if (str_starts_with($id, 'confirm-')) continue; // a marker for the claim check, not a tool call
                     if (isset($shown[$id])) continue;
                     $shown[$id] = true;
-                    if (isset($calls[$id])) {
+                    if (isset($calls[$id]) && empty($calls[$id]['pending']) && isset($calls[$id]['response'])) {
                         self::saveTool($cid, $id, $calls[$id], $masker);
                         unset($calls[$id]);
                     } elseif (is_string($entry['name'] ?? null) && in_array($entry['name'], array_column(Agent::liveTools(), 'name'), true)) {
@@ -573,7 +609,10 @@ final class LiveVoice
                 if ($role === 'user') $title ??= mb_substr($text, 0, 60);
             }
             // Keep tool cards that arrived after the browser started stopping the session.
-            foreach ($calls as $id => $call) self::saveTool($cid, (string)$id, $call, $masker);
+            foreach ($calls as $id => $call) {
+                if (!empty($call['pending']) || !isset($call['response'])) continue;
+                self::saveTool($cid, (string)$id, $call, $masker);
+            }
             DB::exec("UPDATE ai_live_sessions SET ended_at = now(), tool_calls = '{}' WHERE id = ?", [$s['id']]);
             DB::exec("UPDATE ai_conversations SET updated_at = now(), title = CASE WHEN title = 'Live voice' THEN COALESCE(?, title) ELSE title END WHERE id = ?", [$title, $cid]);
             return ['ok' => true, 'unbacked_claims' => count($notes), 'transcript_source' => $source];
@@ -582,41 +621,147 @@ final class LiveVoice
 
     /**
      * Reconstructs an ordered transcript from ai_live_events (user/agent turns + server tool calls + server
-     * confirmations). Used automatically when the event log captured the conversation, so saved history does not trust
-     * client-forged confirmation markers or reordered turns.
+     * confirmations). Returns null whenever coverage is incomplete relative to the client's transcript/sequence so valid
+     * speech is never discarded, and orders confirmations by turn_id / client_seq instead of fragile clock skew.
      */
-    private static function transcriptFromEvents(string $sessionId, bool $anyTurn): ?array
+    private static function transcriptFromEvents(string $sessionId, bool $preferEvents, array $clientTranscript, ?int $expectedSeq, ?int $expectedTurns): ?array
     {
+        if (!$preferEvents && $clientTranscript !== []) return null;
         $rows = DB::all(
-            "SELECT id, kind, source, data, COALESCE(client_at, at) AS ts
+            "SELECT id, kind, source, data, seq, COALESCE(client_at, at) AS ts
              FROM ai_live_events
              WHERE session_id = ? AND kind IN ('user_turn', 'agent_turn', 'tool_call', 'confirm')
              ORDER BY COALESCE(client_at, at), id",
             [$sessionId]
         );
         if (!$rows) return null;
+        if ($clientTranscript !== [] && $expectedSeq !== null && $expectedSeq > 0) {
+            $haveSeq = (int)DB::value('SELECT COUNT(DISTINCT seq) FROM ai_live_events WHERE session_id = ? AND seq BETWEEN 1 AND ?', [$sessionId, $expectedSeq]);
+            if ($haveSeq < $expectedSeq) return null;
+        }
+        $hasSeq = false;
         $hasUser = false;
         $hasAgent = false;
         foreach ($rows as $r) {
+            if ($r['seq'] !== null) $hasSeq = true;
             if ($r['kind'] === 'user_turn') $hasUser = true;
             if ($r['kind'] === 'agent_turn') $hasAgent = true;
         }
-        if (!$anyTurn && !($hasUser && $hasAgent)) return null;
-        if ($anyTurn && !$hasUser && !$hasAgent) return null;
+        if (!$preferEvents && !($hasUser && $hasAgent)) return null;
+        if (!$hasUser && !$hasAgent) return null;
+
+        $ordered = $hasSeq ? self::orderEventsBySeqAndTurn($rows) : self::orderEventsLegacyWithTurnLinks($rows);
         $out = [];
-        foreach ($rows as $r) {
+        $eventTurns = 0;
+        $eventUserTurns = 0;
+        foreach ($ordered as $r) {
             $d = json_decode((string)$r['data'], true) ?: [];
             if ($r['kind'] === 'user_turn' && is_string($d['text'] ?? null) && trim($d['text']) !== '') {
                 $out[] = ['role' => 'user', 'text' => trim($d['text'])];
+                $eventTurns++;
+                $eventUserTurns++;
             } elseif ($r['kind'] === 'agent_turn' && is_string($d['text'] ?? null) && trim($d['text']) !== '') {
                 $out[] = ['role' => 'assistant', 'text' => trim($d['text'])];
+                $eventTurns++;
             } elseif ($r['kind'] === 'tool_call' && $r['source'] === 'server' && is_string($d['id'] ?? null) && $d['id'] !== '') {
                 $out[] = ['role' => 'tool', 'id' => $d['id'], 'name' => (string)($d['name'] ?? '')];
             } elseif ($r['kind'] === 'confirm' && $r['source'] === 'server' && ($d['status'] ?? null) === 'saved' && is_string($d['id'] ?? null) && $d['id'] !== '') {
                 $out[] = ['role' => 'tool', 'id' => 'confirm-' . $d['id'], 'name' => 'confirm'];
             }
         }
-        return $out ?: null;
+        if (!$out || $eventTurns === 0) return null;
+        if ($expectedTurns !== null && $eventUserTurns < $expectedTurns) return null;
+        if ($clientTranscript !== []) {
+            $clientTurns = 0;
+            foreach ($clientTranscript as $entry) {
+                if (in_array($entry['role'] ?? null, ['user', 'assistant'], true) && is_string($entry['text'] ?? null) && trim($entry['text']) !== '') {
+                    $clientTurns++;
+                }
+            }
+            if ($clientTurns > $eventTurns) return null;
+        }
+        return $out;
+    }
+
+    /** Orders browser events by monotonic seq and places server tool_call/confirm rows by turn_id or client_seq. */
+    private static function orderEventsBySeqAndTurn(array $rows): array
+    {
+        $browser = [];
+        $server = [];
+        foreach ($rows as $r) {
+            if ($r['source'] === 'browser') $browser[] = $r;
+            else $server[] = $r;
+        }
+        usort($browser, fn($a, $b) => (($a['seq'] ?? PHP_INT_MAX) <=> ($b['seq'] ?? PHP_INT_MAX)) ?: ((int)$a['id'] <=> (int)$b['id']));
+        usort($server, fn($a, $b) => (int)$a['id'] <=> (int)$b['id']);
+
+        $turnIdx = [];
+        $seqIdx = [];
+        foreach ($browser as $idx => $r) {
+            $d = json_decode((string)$r['data'], true) ?: [];
+            if ($r['kind'] === 'user_turn' && is_string($d['turn_id'] ?? null) && $d['turn_id'] !== '') {
+                $turnIdx[$d['turn_id']] = $idx;
+            }
+            if ($r['seq'] !== null) $seqIdx[(int)$r['seq']] = $idx;
+        }
+        $afterSlot = array_fill(-1, count($browser) + 1, []);
+        foreach ($server as $r) {
+            $d = json_decode((string)$r['data'], true) ?: [];
+            $slot = -1;
+            if ($r['kind'] === 'confirm' && is_string($d['turn_id'] ?? null) && isset($turnIdx[$d['turn_id']])) {
+                $slot = $turnIdx[$d['turn_id']];
+            } elseif (isset($d['client_seq']) && is_int($d['client_seq'])) {
+                $cseq = $d['client_seq'];
+                foreach ($browser as $idx => $br) {
+                    if ($br['seq'] !== null && (int)$br['seq'] <= $cseq) $slot = $idx;
+                }
+            } else {
+                foreach ($browser as $idx => $br) {
+                    if ($br['ts'] <= $r['ts']) $slot = $idx;
+                }
+            }
+            $afterSlot[$slot][] = $r;
+        }
+        $out = $afterSlot[-1];
+        foreach ($browser as $idx => $r) {
+            $out[] = $r;
+            foreach ($afterSlot[$idx] as $srv) $out[] = $srv;
+        }
+        return $out;
+    }
+
+    /** Legacy timestamp order with turn_id relocation so a confirm never drifts past its user_turn. */
+    private static function orderEventsLegacyWithTurnLinks(array $rows): array
+    {
+        $hasTurn = [];
+        foreach ($rows as $r) {
+            if ($r['kind'] === 'user_turn') {
+                $d = json_decode((string)$r['data'], true) ?: [];
+                if (is_string($d['turn_id'] ?? null) && $d['turn_id'] !== '') $hasTurn[$d['turn_id']] = true;
+            }
+        }
+        $byId = [];
+        $confirmByTurn = [];
+        foreach ($rows as $r) {
+            $d = json_decode((string)$r['data'], true) ?: [];
+            if ($r['kind'] === 'confirm' && $r['source'] === 'server' && is_string($d['turn_id'] ?? null) && isset($hasTurn[$d['turn_id']])) {
+                $confirmByTurn[$d['turn_id']][] = $r;
+                $byId[(int)$r['id']] = true;
+            }
+        }
+        if (!$confirmByTurn) return $rows;
+        $out = [];
+        foreach ($rows as $r) {
+            if (isset($byId[(int)$r['id']])) continue;
+            $out[] = $r;
+            $d = json_decode((string)$r['data'], true) ?: [];
+            if ($r['kind'] === 'user_turn' && is_string($d['turn_id'] ?? null) && isset($confirmByTurn[$d['turn_id']])) {
+                foreach ($confirmByTurn[$d['turn_id']] as $c) $out[] = $c;
+                unset($confirmByTurn[$d['turn_id']]);
+            }
+        }
+        foreach ($confirmByTurn as $left) foreach ($left as $c) $out[] = $c;
+        return $out;
     }
 
     public static function usage(array $in): array
@@ -648,10 +793,9 @@ final class LiveVoice
     }
 
     /**
-     * The one decider for a spoken turn. The browser sends every finished user turn here; the server decides once,
-     * against the card it has on screen for this conversation, whether the words answer that card: Yes or No (or the
-     * confirmation phrase) to an approval, Yes or No to a phone number waiting on its card, or skip / "don't know" to
-     * the question. If so it applies the answer and returns the result; otherwise the turn is the model's.
+     * The one decider for a spoken turn. The browser sends every finished user turn here; the server decides once
+     * atomically per (session_id, turn_id) against the card displayed to the user, persists that decision before
+     * returning, and replays the exact stored decision on retry without ever re-evaluating against the next card.
      * @return array{decided: ?string, call_id?: string, result?: array, reply?: array}
      */
     public static function turn(array $in): array
@@ -659,34 +803,109 @@ final class LiveVoice
         $text = V::str($in, 'text', true, 600);
         $turnId = self::eventId($in, 'turn_id');
         $shown = V::str($in, 'card_token', false, 200);
-        $s = DB::tx(fn() => self::activeTalk($in));
-        $cid = (int)$s['conversation_id'];
-        $card = PurchaseConversation::currentCard($cid);
-        $words = Agent::approvalWords($text);
-        $token = $card['token'] ?? null;
-        // A Yes or No said to a card that is no longer the one on screen is refused, not passed to the model.
-        if ($token && $shown !== null && $shown !== $token && in_array($words, ['yes', 'no'], true)) {
-            throw new HttpError('Review the latest draft before confirming.', 409);
-        }
-        // An approval: only for the card the user was looking at, and only for the latest recorded call with that card.
-        if ($token && ($card['type'] ?? null) === 'confirm' && ($shown === null || $shown === $token)) {
-            $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
-            $call = null;
-            foreach ($calls as $id => $c) {
-                if (($c['response']['card']['token'] ?? null) === $token && ($c['response']['voice_confirmation'] ?? null) !== null) $call = (string)$id;
+        $shownStep = V::str($in, 'question_step', false, 64);
+        $clientSeq = isset($in['client_seq']) && is_int($in['client_seq']) && $in['client_seq'] >= 0 ? $in['client_seq'] : null;
+
+        $sessionIdForError = null;
+        $nested = DB::pdo()->inTransaction();
+        if ($nested) DB::exec('SAVEPOINT live_turn');
+        try {
+            $out = DB::tx(function () use ($in, $text, $turnId, $shown, $shownStep, $clientSeq, &$sessionIdForError) {
+                $s = self::activeTalk($in);
+                $sessionIdForError = $s['id'];
+                $existing = DB::one('SELECT * FROM ai_live_turn_decisions WHERE session_id = ? AND turn_id = ? FOR UPDATE', [$s['id'], $turnId]);
+                if ($existing) {
+                    if ($existing['text'] !== $text) {
+                        throw new HttpError('This turn was already decided with different speech.', 409);
+                    }
+                    if ((int)$existing['status'] >= 400) {
+                        throw new HttpError((string)($existing['error_message'] ?: 'Review the latest draft before confirming.'), (int)$existing['status']);
+                    }
+                    return json_decode((string)$existing['response'], true, flags: JSON_THROW_ON_ERROR);
+                }
+
+                $cid = (int)$s['conversation_id'];
+                PurchaseConversation::lock($cid);
+                $card = PurchaseConversation::currentCard($cid);
+                $words = Agent::approvalWords($text);
+                $token = $card['token'] ?? null;
+                $cardType = $card['type'] ?? null;
+
+                $store = function (array $result) use ($s, $turnId, $shown, $shownStep, $text): array {
+                    DB::insert('ai_live_turn_decisions', [
+                        'session_id' => $s['id'], 'turn_id' => $turnId, 'card_token' => $shown,
+                        'question_step' => $shownStep, 'text' => $text, 'status' => 200,
+                        'response' => json_encode($result, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+                    ], false);
+                    return $result;
+                };
+
+                if ($token && $cardType === 'confirm') {
+                    $action = (string)Agent::tokenAction($token);
+                    $eval = Meta::evaluateApproval($text, $action, Agent::tokenPayload($token));
+                    $isPhrase = in_array($words, Meta::phrases(), true);
+                    if ($eval['decision'] !== null || $eval['rejected_casual'] || $isPhrase) {
+                        if ($shown === null || $shown !== $token) {
+                            throw new HttpError('Review the latest draft before confirming.', 409);
+                        }
+                        if ($eval['rejected_casual']) {
+                            $phrase = $eval['phrase'] ?? 'Yes';
+                            throw new HttpError("Say \"$phrase\" or \"Yes\" to confirm, or \"No\" to decline.", 422);
+                        }
+                        $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
+                        $call = null;
+                        foreach ($calls as $id => $c) {
+                            if (($c['response']['card']['token'] ?? null) === $token && ($c['response']['voice_confirmation'] ?? null) !== null) $call = (string)$id;
+                        }
+                        $phrase = $call !== null ? $calls[$call]['response']['voice_confirmation'] : null;
+                        if ($call !== null && in_array($words, ['yes', 'no', $phrase], true)) {
+                            return $store(['decided' => 'confirm', 'call_id' => $call,
+                                'result' => self::confirm(['id' => $call, 'spoken' => $text, 'token' => $token,
+                                    'turn_id' => $turnId, 'client_seq' => $clientSeq]
+                                    + array_intersect_key($in, array_flip(['session_id', 'conversation_id'])))]);
+                        }
+                    }
+                } elseif ($shown !== null && in_array($words, ['yes', 'no', ...Meta::phrases()], true)) {
+                    throw new HttpError('Review the latest draft before confirming.', 409);
+                }
+
+                $answer = self::cardAnswer($text, $card, $words);
+                if ($shownStep !== null && $cardType === 'purchase_question' && ($card['step_id'] ?? null) !== $shownStep) {
+                    if ($answer !== null || in_array($words, ['yes', 'no'], true) || Meta::isSkip($text)) {
+                        throw new HttpError('The workflow moved to another question. Use the current question on screen.', 409);
+                    }
+                }
+                if ($answer === null) return $store(['decided' => null]);
+                $id = 'turn-' . $turnId;
+                return $store(['decided' => 'answer', 'call_id' => $id, 'answer' => $answer,
+                    'reply' => self::tool(['id' => $id, 'name' => 'purchase_answer', 'user_words' => $answer,
+                        'question_step' => $card['step_id'] ?? null, 'client_seq' => $clientSeq]
+                        + array_intersect_key($in, array_flip(['session_id', 'conversation_id'])))]);
+            });
+            if ($nested) DB::exec('RELEASE SAVEPOINT live_turn');
+            return $out;
+        } catch (HttpError $e) {
+            if ($nested) DB::exec('ROLLBACK TO SAVEPOINT live_turn');
+            if ($sessionIdForError !== null) {
+                self::storeTurnError($sessionIdForError, $turnId, $shown, $shownStep, $text, $e->status, $e->getMessage());
+                self::event($sessionIdForError, 'refusal', ['id' => 'turn-' . $turnId, 'turn' => true, 'message' => $e->getMessage()]);
             }
-            $phrase = $call !== null ? $calls[$call]['response']['voice_confirmation'] : null;
-            if ($call !== null && in_array($words, ['yes', 'no', $phrase], true)) {
-                return ['decided' => 'confirm', 'call_id' => $call,
-                    'result' => self::confirm(['id' => $call, 'spoken' => $text, 'token' => $token] + array_intersect_key($in, array_flip(['session_id', 'conversation_id'])))];
-            }
+            throw $e;
         }
-        $answer = self::cardAnswer($text, $card, $words);
-        if ($answer === null) return ['decided' => null];
-        $id = 'turn-' . $turnId;
-        return ['decided' => 'answer', 'call_id' => $id, 'answer' => $answer,
-            'reply' => self::tool(['id' => $id, 'name' => 'purchase_answer', 'user_words' => $answer, 'question_step' => $card['step_id'] ?? null]
-                + array_intersect_key($in, array_flip(['session_id', 'conversation_id'])))];
+    }
+
+    private static function storeTurnError(string $sessionId, string $turnId, ?string $shown, ?string $shownStep, string $text, int $status, string $message): void
+    {
+        $nested = DB::pdo()->inTransaction();
+        try {
+            if ($nested) DB::exec('SAVEPOINT live_turn_err');
+            DB::exec("INSERT INTO ai_live_turn_decisions (session_id, turn_id, card_token, question_step, text, status, error_message)
+                VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (session_id, turn_id) DO NOTHING",
+                [$sessionId, $turnId, $shown, $shownStep, $text, $status, $message]);
+            if ($nested) DB::exec('RELEASE SAVEPOINT live_turn_err');
+        } catch (\PDOException) {
+            if ($nested) DB::exec('ROLLBACK TO SAVEPOINT live_turn_err');
+        }
     }
 
     /** The answer a whole spoken reply gives to the question card on screen, as if tapped; null when it is not one. */
@@ -709,9 +928,9 @@ final class LiveVoice
     }
 
     /**
-     * Talker and thinker (trial): the voice model's request goes to the chat agent on the same conversation, outside
-     * the call's lock (the agent may take a few seconds). Its reply becomes what to say, and its card a recorded call,
-     * so the card is confirmed by voice or tap like any other.
+     * Talker and thinker (trial, read-and-propose-only): reserves the call_id under lock before invoking the
+     * non-persisting Thinker (Agent::thinkerMessage) outside the session lock so concurrent retries cannot run twice
+     * and approvals/declines can never execute through ask_erp.
      */
     private static function askErp(array $in, string $id): array
     {
@@ -719,11 +938,42 @@ final class LiveVoice
         $args = is_array($in['args'] ?? null) ? $in['args'] : [];
         $request = trim((string)($args['request'] ?? ''));
         if ($request === '' || mb_strlen($request) > 2000) throw new HttpError('Say what the user asked.', 422);
-        $s = DB::tx(fn() => self::activeTalk($in));
-        $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
-        if (isset($calls[$id])) return $calls[$id]['response'];
-        $cid = (int)$s['conversation_id'];
-        $answer = Agent::message($cid, $request);
+        $clientSeq = isset($in['client_seq']) && is_int($in['client_seq']) && $in['client_seq'] >= 0 ? $in['client_seq'] : null;
+
+        $reserved = DB::tx(function () use ($in, $id, $args) {
+            $s = self::activeTalk($in);
+            $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
+            if (isset($calls[$id])) {
+                if (!empty($calls[$id]['pending'])) {
+                    throw new HttpError('This request is still in progress.', 409);
+                }
+                if ($calls[$id]['args'] != $args) {
+                    throw new HttpError('Ask again to start a new action.', 409);
+                }
+                return ['cached' => $calls[$id]['response']];
+            }
+            $calls[$id] = ['name' => 'ask_erp', 'args' => $args, 'pending' => true, 'tool' => 'ask_erp'];
+            DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
+            return ['session_id' => $s['id'], 'conversation_id' => (int)$s['conversation_id']];
+        });
+        if (isset($reserved['cached'])) return $reserved['cached'];
+
+        $cid = $reserved['conversation_id'];
+        try {
+            $answer = Agent::thinkerMessage($cid, $request);
+        } catch (\Throwable $e) {
+            DB::tx(function () use ($in, $id) {
+                $s = self::lock($in);
+                $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
+                if (!empty($calls[$id]['pending'])) {
+                    unset($calls[$id]);
+                    DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
+                }
+            });
+            throw $e;
+        }
+
+        $executed = !empty($answer['executed']);
         $cards = $answer['message']['cards'] ?? [];
         $card = array_values(array_filter($cards, fn($c) => ($c['type'] ?? null) === 'confirm'))[0] ?? $answer['workflow_card'] ?? end($cards) ?: null;
         $confirm = ($card['type'] ?? null) === 'confirm' && isset($card['token']);
@@ -731,16 +981,21 @@ final class LiveVoice
         $say = trim((string)($answer['message']['content'] ?? ''));
         if ($say === '' && $card) $say = Meta::line('on_screen');
         $result = ['say' => $say, 'status' => $confirm ? 'awaiting_confirmation' : (($card['type'] ?? null) === 'purchase_question' ? 'question' : 'answered'),
-            'record_saved' => false, 'erp_state' => AgentState::snapshot($cid)] + ($phrase ? ['voice_confirmation' => $phrase] : []);
-        return DB::tx(function () use ($in, $id, $args, $card, $phrase, $result, $cid) {
+            'record_saved' => $executed, 'safe_propose_only' => !$executed, 'erp_state' => AgentState::snapshot($cid)]
+            + ($phrase ? ['voice_confirmation' => $phrase] : []);
+        return DB::tx(function () use ($in, $id, $args, $card, $phrase, $result, $cid, $clientSeq) {
             $s = self::activeTalk($in);
             $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
-            if (isset($calls[$id])) return $calls[$id]['response'];
+            if (isset($calls[$id]) && empty($calls[$id]['pending']) && isset($calls[$id]['response'])) {
+                return $calls[$id]['response'];
+            }
+            $seqNo = count(array_filter($calls, fn($c, $k) => $k !== $id && empty($c['pending']), ARRAY_FILTER_USE_BOTH)) + 1;
             $response = ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $card, 'voice_confirmation' => $phrase,
-                'sequence' => count($calls) + 1, 'workflow' => in_array($card['type'] ?? null, ['confirm', 'purchase_question'], true), 'screen' => null];
+                'sequence' => $seqNo, 'workflow' => in_array($card['type'] ?? null, ['confirm', 'purchase_question'], true), 'screen' => null];
             $calls[$id] = ['name' => 'ask_erp', 'args' => $args, 'response' => $response, 'tool' => 'ask_erp'];
             DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
-            self::event($s['id'], 'tool_call', ['id' => $id, 'name' => 'ask_erp', 'status' => $result['status'], 'card' => $card['type'] ?? null]);
+            self::event($s['id'], 'tool_call', ['id' => $id, 'name' => 'ask_erp', 'status' => $result['status'], 'card' => $card['type'] ?? null]
+                + ($clientSeq !== null ? ['client_seq' => $clientSeq] : []));
             return $response;
         });
     }
@@ -748,21 +1003,28 @@ final class LiveVoice
     /** Kinds of event the browser may record (the server records tool calls, confirmations and refusals itself). */
     private const BROWSER_EVENTS = ['user_turn', 'agent_turn', 'update', 'interrupted', 'barge_in', 'claim', 'error', 'reconnect', 'go_away', 'turn_fallback'];
 
-    /** Records one Live event as it happens. Never fails the call it describes. */
-    private static function event(?string $sessionId, string $kind, array $data, string $source = 'server', ?string $clientAt = null): void
+    /** Records one Live event as it happens. Returns true only when a new row was inserted. */
+    private static function event(?string $sessionId, string $kind, array $data, string $source = 'server', ?string $clientAt = null, ?string $eventId = null, ?int $seq = null): bool
     {
-        if ($sessionId === null) return;
+        if ($sessionId === null) return false;
         // Inside a transaction, a failed insert must not abort the work around it.
         $nested = DB::pdo()->inTransaction();
         try {
             if ($nested) DB::exec('SAVEPOINT live_event');
-            DB::exec("INSERT INTO ai_live_events (session_id, kind, data, source, client_at)
-                SELECT id, ?, ?, ?, ? FROM ai_live_sessions WHERE id = ?",
-                [$kind, json_encode($data, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE), $source, $clientAt, $sessionId]);
+            $sql = $eventId !== null
+                ? "INSERT INTO ai_live_events (session_id, kind, data, source, client_at, event_id, seq)
+                   SELECT id, ?, ?, ?, ?, ?, ? FROM ai_live_sessions WHERE id = ?
+                   ON CONFLICT (session_id, event_id) WHERE event_id IS NOT NULL DO NOTHING"
+                : "INSERT INTO ai_live_events (session_id, kind, data, source, client_at, event_id, seq)
+                   SELECT id, ?, ?, ?, ?, ?, ? FROM ai_live_sessions WHERE id = ?";
+            $rows = DB::exec($sql,
+                [$kind, json_encode($data, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE), $source, $clientAt, $eventId, $seq, $sessionId]);
             if ($nested) DB::exec('RELEASE SAVEPOINT live_event');
+            return $rows > 0;
         } catch (\PDOException $e) {
             if ($nested) DB::exec('ROLLBACK TO SAVEPOINT live_event');
             error_log('[live voice] event not recorded: ' . $kind);
+            return false;
         }
     }
 
@@ -773,12 +1035,13 @@ final class LiveVoice
         if (!is_array($events) || !array_is_list($events) || count($events) > 60) throw new HttpError('Live voice events could not be read.', 422);
         return DB::tx(function () use ($in, $events) {
             $s = self::lock($in);
-            if ($s['ended_at'] && strtotime($s['ended_at']) < time() - 600) return ['saved' => 0];
+            if ($s['ended_at'] && strtotime($s['ended_at']) < time() - 600) return ['saved' => 0, 'acknowledged' => 0];
             $masker = new Masker((int)$s['conversation_id']);
-            // Align browser timestamps to the server clock when client_now is supplied, so phone clock skew never misorders events.
+            // Align browser timestamps to the server clock when client_now is supplied, so phone clock skew never misorders legacy events.
             $clientNow = is_string($in['client_now'] ?? null) ? self::parseIsoTime($in['client_now']) : null;
             $skew = $clientNow !== null ? (microtime(true) - $clientNow) : 0.0;
             $saved = 0;
+            $acknowledged = 0;
             foreach ($events as $e) {
                 $kind = $e['kind'] ?? null;
                 $data = $e['data'] ?? [];
@@ -787,10 +1050,16 @@ final class LiveVoice
                 if (strlen(json_encode($data, JSON_INVALID_UTF8_SUBSTITUTE)) > 6000) $data = ['truncated' => true];
                 $ts = is_string($e['at'] ?? null) ? self::parseIsoTime($e['at']) : null;
                 $at = $ts !== null ? self::formatIsoTime($ts + $skew) : null;
-                self::event($s['id'], $kind, $data, 'browser', $at);
-                $saved++;
+                $eventId = is_string($e['event_id'] ?? null) && preg_match('/^[\w.:-]{1,128}$/D', $e['event_id']) ? $e['event_id'] : null;
+                $seq = isset($e['seq']) && is_int($e['seq']) && $e['seq'] >= 0 ? $e['seq'] : null;
+                if (self::event($s['id'], $kind, $data, 'browser', $at, $eventId, $seq)) {
+                    $saved++;
+                    $acknowledged++;
+                } elseif ($eventId !== null && DB::value('SELECT 1 FROM ai_live_events WHERE session_id = ? AND event_id = ?', [$s['id'], $eventId])) {
+                    $acknowledged++;
+                }
             }
-            return ['saved' => $saved];
+            return ['saved' => $saved, 'acknowledged' => $acknowledged];
         });
     }
 
