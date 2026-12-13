@@ -5,5 +5,10 @@ export let handler: Handler = () => ({})
 export function setHandler(h: Handler) { handler = h }
 export async function api<T>(path: string, options?: { body?: any }): Promise<T> {
   calls.push({ path, body: options?.body })
-  return handler(path, options?.body) as T
+  try {
+    return await handler(path, options?.body) as T
+  } catch (e) {
+    const err = e as { message: string; status?: number }
+    throw new ApiError(err.message, err.status ?? 500)
+  }
 }

@@ -257,6 +257,13 @@ TXT;
     /** @return array{0: array, 1: ?array, 2: bool} result for the model, card for the user, is-action */
     public static function runTool(string $name, array $a, int $cid, string $source = 'agent', string $words = ''): array
     {
+        // Every tool's result and card pass the money guard, so a role that does not see money never gets rupees.
+        [$result, $card, $action] = self::dispatchTool($name, $a, $cid, $source, $words);
+        return [MoneyGuard::strip($result), MoneyGuard::strip($card), $action];
+    }
+
+    private static function dispatchTool(string $name, array $a, int $cid, string $source, string $words): array
+    {
         if ($name === PurchaseConversation::FOLLOW_UP_TOOL) return self::followUpReply($cid);
         $action = $name === Meta::ACTION_TOOL ? (string)($a['action'] ?? '') : (Meta::action($name) ?? $name);
         if (Meta::roles($action) !== null && !self::allowed($action)) {
@@ -416,6 +423,12 @@ TXT;
 
     /** The owner pressed the card's button. The token must be theirs, unused, unexpired. Edited fields are re-validated by the domain code. */
     public static function execute(string $token, array $edits = []): array
+    {
+        // The confirmation's receipt and card pass the money guard too.
+        return MoneyGuard::strip(self::executeToken($token, $edits));
+    }
+
+    private static function executeToken(string $token, array $edits): array
     {
         $t = DB::one('SELECT * FROM ai_confirm_tokens WHERE token = ?', [$token]) ?? throw new HttpError('This card has expired. Ask again.', 410);
         if (Meta::isWorkflowAction($t['action'])) {

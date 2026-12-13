@@ -149,6 +149,28 @@ it, so Talk still starts.
 `npm run check:live` (in `frontend/`) drives the real session code against a fake Google socket, microphone and
 speaker and checks all of the above.
 
+**Outcomes and claims.** Every Live tool reply carries `status` (`awaiting_confirmation`, `question`,
+`draft_updated`, `read`); a failed call goes back to the model as `status: failed` with the words to say ("Nothing
+was saved"); a confirmation result is `saved` or `declined`; a failed confirmation and a card from a call Google
+cancelled are both reported as ERP updates. `glossary.json` → `claims` lists how the agent says work was done
+("saved" phrases, "changed" phrases, and "not" words that make a sentence a question, future or denial;
+`Meta::claims`, `claims()` in the browser). When the agent says "saved" in a turn where nothing was saved, the
+screen shows "Not saved yet" and the model is told to correct itself. After the call, the server checks the ordered
+transcript against its own record of confirmations: each unbacked "saved" is recorded and marked in the saved chat
+("[ERP: nothing was saved at this point.]") so later replies do not trust it.
+
+**Event log.** `ai_live_events` records every call as it happens: the server writes tool calls (with status and any
+unheard figure), confirmations and refusals (even when the call's transaction rolled back); the browser sends turns,
+ERP updates, interruptions, barge-ins, reconnects, goAway, errors (with the close code) and claims to
+`POST /agent/live/events`. Text is stored masked. `php backend/scripts/live_report.php [days|session]` lists each
+call: counts, unbacked claims, refusals, errors, and confirmations whose figures were not heard.
+
+**Google errors** are classified (`GeminiLive::classify`): refused key, model not offered, limit used up, setup
+refused, or not answering; each has its own message, and only a refused setup is retried with a simpler one.
+
+**Money guard.** `MoneyGuard::strip` runs on every agent tool result, card and confirmation receipt: for a role that
+does not see money it removes rupee fields and card lines showing rupees.
+
 ## Measuring the agent
 
 `php backend/scripts/agent_eval.php` sends each sentence in `agent_utterances.json` with its ERP state to the

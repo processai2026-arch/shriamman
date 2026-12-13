@@ -417,6 +417,29 @@ final class Meta
         return $reach[count($tokens)] === true;
     }
 
+    /**
+     * The sentences of an agent turn that claim work was done: "saved" (needs a saved confirmation in that turn) and
+     * "changed" (needs a tool call). A sentence with a "not" word (a question, future, "not yet", "illa") claims nothing.
+     * The browser's claims() in liveVoice.ts applies the same rule.
+     * @return array{saved: string[], changed: string[]}
+     */
+    public static function claims(string $text): array
+    {
+        $g = self::glossary()['claims'];
+        $out = ['saved' => [], 'changed' => []];
+        foreach (preg_split('/(?<=[.!?।\n])\s*/u', $text, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $sentence) {
+            $flat = ' ' . trim(preg_replace("/[^\\pL\\pN\\pM']+/u", ' ', mb_strtolower($sentence))) . ' ';
+            foreach ($g['not'] as $word) {
+                $word = mb_strtolower(trim((string)$word));
+                if ($word === '?' ? str_contains($sentence, '?') : ($word !== '' && str_contains($flat, " $word "))) continue 2;
+            }
+            foreach (['saved', 'changed'] as $kind) foreach ($g[$kind] as $word) {
+                if (str_contains($flat, ' ' . mb_strtolower((string)$word) . ' ')) { $out[$kind][] = trim($sentence); continue 3; }
+            }
+        }
+        return $out;
+    }
+
     /** True when the whole reply only says to skip. */
     public static function isSkip(string $words): bool
     {

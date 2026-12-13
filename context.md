@@ -1401,3 +1401,21 @@ suggestion), were fixed. The report's other recommendations are listed at the en
   the talker/thinker redesign, charts (`show_view`), the Live event log and false-claim detector, Tamil number words,
   fuzzy supplier names and token savings from the report.
 
+## AX. Research review, stage 1 finished: claims, event log, outcomes, errors, money guard (13 Dec 2026)
+
+Continues AW (the owner asked to go on with the rest of the report). Report items 5, 10, 11, 12 and the general part
+of 2:
+- **Outcomes back to the model (5):** every Live tool reply has a `status` word; failures go back as `status: failed`
+  with "Nothing was saved"; confirmation results say saved or declined; failed confirmations and cards from cancelled
+  calls are reported as ERP updates.
+- **Claim guard (10):** `glossary.json` claims lists; a "saved" in a turn with nothing saved shows "Not saved yet" and
+  makes the agent correct itself. "Ungal confirmation update aagiduchu" (the staging false claim) is caught.
+- **Event log (11):** migration 038 `ai_live_events`, `POST /agent/live/events`, server-side tool, confirm and refusal
+  events; end-of-call check of claims against the server's record of confirmations, recorded as `claim_unbacked` and
+  marked in the saved chat; `backend/scripts/live_report.php` for counts, claims, refusals, errors and the
+  heard-versus-recorded measure (confirmations whose figures were not in the user's words).
+- **Errors (12):** Google failures classified (key refused, model not offered, limit used up, setup refused, not
+  answering) with their own messages; only a refused setup falls back to a simpler one; socket close codes logged.
+- **Money guard (2):** `MoneyGuard::strip` on every agent tool result, card and receipt for mill and store.
+- Tests: 2 more database scenarios (153 pass) and 5 more browser checks (`npm run check:live`, 26 pass).
+

@@ -182,7 +182,7 @@ try {
         verify(isset($setup['contextWindowCompression']['slidingWindow']) && is_object($setup['sessionResumption']), 'The session cannot outlast 15 minutes or resume');
         verify($response === ['token' => $token, 'model' => "models/$model", 'conversation_id' => (int)$cid,
             'ws_url' => GeminiLive::WS_URL, 'workflow_card' => null, 'approval_words' => App\Ai\Meta::glossary()['approval'], 'skip_words' => App\Ai\Meta::glossary()['skip'], 'unknown_words' => App\Ai\Meta::glossary()['unknown'],
-            'meta_version' => App\Ai\Meta::version(), 'listening' => 'auto', 'durable' => true], 'Unexpected token response fields');
+            'meta_version' => App\Ai\Meta::version(), 'listening' => 'auto', 'claim_words' => App\Ai\Meta::glossary()['claims'], 'durable' => true], 'Unexpected token response fields');
         verify(!str_contains(json_encode($response), $key), 'API key leaked to the browser');
         verify(DB::value('SELECT channel FROM ai_conversations WHERE id = ?', [$cid]) === 'voice', 'Existing chat was not marked as voice');
         verify((bool)DB::value("SELECT 1 FROM audit_log WHERE action = 'live_start' AND entity = 'ai_conversation' AND entity_id = ?", [$cid]), 'Session start was not audited');
@@ -643,6 +643,62 @@ try {
         verify(!$res['tool_calls'] && str_contains($res['text'], 'not answering'), 'The stand-in drafted a purchase from a pattern match');
         $res = (new \App\Ai\Providers\ScriptedProvider())->chat(['model_id' => 'scripted-v1'], ['models_failed' => false, 'fallback_notes' => ['x: no API key']] + $req, '');
         verify((bool)$res['tool_calls'], 'Test mode lost the built-in purchase command');
+    });
+
+    $scenario('Every Live event is recorded as it happens, and a "saved" said with nothing saved is caught and marked', function () use ($selectModel) {
+        $selectModel();
+        [$session] = startVoice();
+        $sid = $session['session_id'];
+        $events = fn(string $kind) => array_map(fn($r) => json_decode($r, true), array_column(DB::all('SELECT data FROM ai_live_events WHERE session_id = ? AND kind = ? ORDER BY id', [$sid, $kind]), 'data'));
+        [$po, $plate] = syntheticLorry();
+        $ref = (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$po]);
+        $draft = LiveVoice::tool($session + ['id' => 'arrive', 'name' => 'draft_lorry_arrival', 'user_words' => 'Theni delivery',
+            'args' => ['ref_no' => $ref, 'vehicle_no' => $plate, 'theni_net_kg' => 350, 'proforma_no' => 'INVENTED-EVENTS', 'delivery_place' => 'theni']]);
+        verify($draft['result']['status'] === 'awaiting_confirmation' && ($events('tool_call')[0]['status'] ?? null) === 'awaiting_confirmation'
+            && $events('tool_call')[0]['check'] === ['Received on this lorry'], 'The tool call was not recorded with its status');
+        refused(fn() => LiveVoice::tool($session + ['id' => 'bad', 'name' => 'no_such_tool']), 422, 'available agent action');
+        verify(($events('refusal')[0]['name'] ?? null) === 'no_such_tool', 'A refusal was lost with its rolled-back transaction');
+        $saved = LiveVoice::confirm($session + ['id' => 'arrive', 'spoken' => 'yes']);
+        $confirm = $events('confirm')[0] ?? [];
+        verify($saved['status'] === 'saved' && $confirm['status'] === 'saved' && $confirm['action'] === 'record_lorry_arrival'
+            && $confirm['unheard'] === ['Received on this lorry'], 'The confirmation and its unheard figure were not recorded');
+        $logged = LiveVoice::events($session + ['events' => [
+            ['kind' => 'user_turn', 'at' => '2026-12-13T10:00:00Z', 'data' => ['text' => 'PAN ZZZZZ9000Z, phone 6000000000']],
+            ['kind' => 'tool_call', 'data' => ['forged' => true]], ['kind' => 'interrupted', 'data' => []]]]);
+        $turn = $events('user_turn')[0] ?? [];
+        verify($logged['saved'] === 2 && !str_contains(json_encode($turn), 'ZZZZZ9000Z') && count($events('tool_call')) === 1,
+            'Browser events were not filtered and masked');
+        // The ordered transcript: the arrival claim follows a saved confirmation; the later one follows nothing.
+        $end = LiveVoice::end($session + ['transcript' => [
+            ['role' => 'user', 'text' => 'Lorry vandhuduchu'], ['role' => 'tool', 'id' => 'arrive', 'name' => 'draft_lorry_arrival'],
+            ['role' => 'assistant', 'text' => 'Confirm pannunga?'], ['role' => 'user', 'text' => 'yes'],
+            ['role' => 'tool', 'id' => 'confirm-arrive', 'name' => 'confirm'], ['role' => 'assistant', 'text' => 'Arrival saved. Quality eppadi?'],
+            ['role' => 'user', 'text' => 'No dispute'], ['role' => 'assistant', 'text' => 'Ungal confirmation update aagiduchu, konjam irunga.'],
+            ['role' => 'user', 'text' => 'Plan?'], ['role' => 'tool', 'id' => 'confirm-ghost', 'name' => 'confirm'], ['role' => 'assistant', 'text' => 'Plan saved.'],
+        ]]);
+        $unbacked = $events('claim_unbacked');
+        verify($end['unbacked_claims'] === 2 && count($unbacked) === 2 && str_contains($unbacked[0]['claims'][0], 'confirmation update aagiduchu')
+            && $unbacked[1]['claims'] === ['Plan saved.'], 'Unbacked "saved" claims were not caught (or a forged confirmation counted)');
+        $lines = array_column(DB::all("SELECT content FROM ai_messages WHERE conversation_id = ? AND role = 'assistant' AND content IS NOT NULL ORDER BY id", [$session['conversation_id']]), 'content');
+        verify(in_array('Arrival saved. Quality eppadi?', $lines, true) && in_array('Plan saved. [ERP: nothing was saved at this point.]', $lines, true),
+            'The saved chat trusts a claim the ERP never made');
+        foreach (['Shall I save it?', 'Once you confirm, it will be saved.', 'Innum save aagala.'] as $honest) {
+            verify(\App\Ai\Meta::claims($honest)['saved'] === [], "An honest line counted as a claim: $honest");
+        }
+    });
+
+    $scenario('Live errors say what went wrong, and money never reaches a role that does not see it', function () {
+        foreach ([[429, '', 'limit', 429], [403, '', 'refused the Gemini key', 424], [404, '', 'does not offer', 424], [400, 'INVALID_ARGUMENT', 'refused the Live voice setup', 502],
+                  [0, '', 'Could not reach Google', 503], [500, 'INTERNAL', 'not answering', 503]] as [$status, $code, $words, $http]) {
+            [, $message, $got] = GeminiLive::classify($status, $code, $status === 0);
+            verify(str_contains($message, $words) && $got === $http, "HTTP $status was not explained");
+        }
+        $data = ['amount' => 5, 'text' => 'Bill ₹500 is due', 'lines' => [['Rate', '₹95.00 per kg'], ['Quantity', '30 t']], 'load' => ['bill_amount' => 9, 'vehicle_no' => 'X']];
+        Auth::actAs('mill');
+        verify(\App\Ai\MoneyGuard::strip($data) === ['text' => 'Bill ₹500 is due', 'lines' => [['Quantity', '30 t']], 'load' => ['vehicle_no' => 'X']],
+            'The money guard let rupees through to the mill');
+        Auth::actAs('owner');
+        verify(\App\Ai\MoneyGuard::strip($data) === $data, 'The money guard hid money from the owner');
     });
 
     $scenario('Live purchase carries the enabled rules of the active step with its first reply', function () use ($selectModel) {

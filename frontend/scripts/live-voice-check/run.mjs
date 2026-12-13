@@ -32,7 +32,7 @@ const msg = (sock, m) => sock.onmessage({ data: JSON.stringify(m) })
 const audioSent = (sock) => sock.sent.filter((m) => m.realtimeInput?.audio).map((m) => m.realtimeInput.audio.data)
 const updates = (sock) => sock.sent.filter((m) => m.clientContent).map((m) => m.clientContent.turns[0].parts[0].text)
 let listening = 'auto'
-setHandler((path, body) => {
+const handlerRef = (path, body) => {
   if (path === '/agent/live/session') return { token: 't', model: 'models/x', conversation_id: 9, ws_url: 'wss://example.test/ws', listening,
     approval_words: { yes: ['yes', 'seri', 'ok', 'correct'], no: ['no', 'illa'], filler: ['please'] }, skip_words: ['skip'], unknown_words: ['unknown'], durable: true }
   if (path === '/agent/live/tool') return { result: { prepared: true }, card: { type: 'confirm', token: 'T1', title: 'Arrival' }, voice_confirmation: 'confirm arrival', sequence: 1, workflow: true, screen: null }
@@ -41,7 +41,8 @@ setHandler((path, body) => {
   if (path === '/agent/live/confirm') return { text: 'Documents attached.', card: { type: 'lorry' }, declined: false, follow_up: { load_id: 5, stage: 'evidence', card: { type: 'purchase_question', text: 'Quality?' } } }
   if (path === '/agent/live/usage') return { can_continue: true }
   return {}
-})
+}
+setHandler(handlerRef)
 let state
 const s = new VoiceSession({ state: (v) => { state = v }, done() {}, userTurn() {} })
 await s.start(null, 'manual'); await sleep(5)
@@ -87,6 +88,25 @@ check(confirm2?.body.id === 'attach-x' && confirm2.body.token === 'T2', '"yes pl
 await sleep(20)
 check(state.followUp?.card.text === 'Quality?', 'the quality question follows the attach')
 
+// Claim guard: the agent says "saved" in a turn where nothing was saved.
+msg(ws, { serverContent: { turnComplete: true } })
+msg(ws, { serverContent: { inputTranscription: { text: 'Plan eppadi?', finished: true } } })
+msg(ws, { serverContent: { outputTranscription: { text: 'Plan saved. ' } } })
+msg(ws, { serverContent: { turnComplete: true } }); await sleep(1300)
+check(state.claimWarning?.startsWith('Not saved yet') && updates(ws).some((u) => u.includes('the ERP saved nothing in this turn')),
+  'a "saved" with nothing saved shows Not saved yet and makes the agent correct itself')
+msg(ws, { serverContent: { inputTranscription: { text: 'sari', finished: true } } })
+check(!state.claimWarning, 'the warning clears when the user speaks again')
+// A failed tool goes back to the model as a failure, never as silence or success.
+setHandler(((base) => (path, body) => path === '/agent/live/tool' ? Promise.reject(Object.assign(new Error('That claim is no longer open.'), { status: 404 })) : base(path, body))(handlerRef))
+msg(ws, { toolCall: { functionCalls: [{ id: 'f1', name: 'draft_erp_action', args: {} }] } }); await sleep(30)
+const failed = ws.sent.filter((m) => m.toolResponse).at(-1)?.toolResponse.functionResponses[0]?.response
+check(failed?.status === 'failed' && failed.record_saved === false && String(failed.say).includes('Nothing was saved'), 'a failed tool is reported to the model with status failed')
+setHandler(handlerRef)
+await sleep(1600)
+const logged = calls.filter((c) => c.path === '/agent/live/events').flatMap((c) => c.body.events.map((e) => e.kind))
+check(['user_turn', 'agent_turn', 'claim', 'update', 'barge_in'].every((k) => logged.includes(k)), 'turns, updates, barge-in and claims are sent to the event log')
+
 msg(ws, { sessionResumptionUpdate: { resumable: true, newHandle: 'h1' } })
 s['liveSince'] = Date.now() - 61_000; s['reconnects'] = 3
 ws.onclose({ code: 1006 }); await sleep(20)
@@ -97,7 +117,9 @@ msg(ws2, { goAway: { timeLeft: '10s' } }); await sleep(20)
 check(sockets.length === 3 && calls.some((c) => c.body?.resume_handle === 'h2'), 'goAway reconnects at once when the call is quiet')
 const ws3 = sockets[2]; msg(ws3, { setupComplete: {} })
 await sleep(1300)
-check(updates(ws3).some((u) => u.includes('Documents attached')), 'news held while the user was speaking is sent once they have been quiet a moment')
+check(sockets.flatMap(updates).some((u) => u.includes('Documents attached')), 'news held while the user was speaking is sent once they have been quiet a moment')
+s['erpUpdate']('probe news'); await sleep(50)
+check(updates(ws3).some((u) => u.includes('probe news')), 'news goes as clientContent on the resumed connection')
 ws3.onclose({ code: 1007 }); await sleep(20)
 const ws4 = sockets[3]; msg(ws4, { setupComplete: {} })
 s['erpUpdate']('later news'); await sleep(50)

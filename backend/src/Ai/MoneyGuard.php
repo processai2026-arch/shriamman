@@ -1,0 +1,38 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Ai;
+
+use App\Core\Auth;
+
+/**
+ * The last check on everything the agent hands to the model or the screen: for a role that does not see money (mill,
+ * store), rupee fields and card lines showing rupees are removed, whichever tool or screen they came from. Individual
+ * datasets already leave money out for these roles; this catches anything that slips through (a total, a card line).
+ */
+final class MoneyGuard
+{
+    /** Keys that hold rupee amounts anywhere in agent results and cards. */
+    private const KEYS = ['value', 'amount', 'balance', 'rate', 'rate_per_kg', 'rate_input', 'avg_rate', 'bill_amount', 'billed', 'paid',
+        'payable', 'tds', 'freight', 'freight_amount', 'cost', 'price', 'total_inr', 'amount_inr', 'balance_inr', 'charge_inr',
+        'debit_notes', 'freight_recovered', 'cash_cutting', 'net_payable', 'to_pay'];
+
+    public static function strip(mixed $data): mixed
+    {
+        if (Auth::seesMoney() || !is_array($data)) return $data;
+        return self::clean($data);
+    }
+
+    private static function clean(array $a): array
+    {
+        $list = array_is_list($a);
+        foreach ($a as $k => $v) {
+            if (is_string($k) && in_array($k, self::KEYS, true)) { unset($a[$k]); continue; }
+            // A card line [label, value] that shows rupees.
+            if (is_array($v) && array_is_list($v) && count($v) === 2 && is_string($v[1] ?? null) && str_contains($v[1], '₹')) { unset($a[$k]); continue; }
+            if (is_string($v) && $k === 'text') continue;
+            if (is_array($v)) $a[$k] = self::clean($v);
+        }
+        return $list ? array_values($a) : $a;
+    }
+}

@@ -514,9 +514,13 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
         voice?.holding ? 'bg-primary text-primary-foreground' : 'bg-muted text-foreground hover:bg-muted/80')}>
       <Mic className="mr-1 inline h-4 w-4" />{voice?.holding ? 'Listening…' : 'Hold to talk'}
     </button>
-  const confirmHint = voice?.confirmation
+  const confirmPrompt = voice?.confirmation
     ? <p className="text-sm">Say <strong>“Yes”</strong> or <strong>“{voice.confirmation}”</strong> to confirm, or <strong>“No”</strong> to decline.</p>
     : voice?.confirmationMessage ? <p role="status" className="text-sm">{voice.confirmationMessage}</p> : null
+  // The agent said "saved" when nothing was saved: the screen says so, whatever was spoken.
+  const confirmHint = voice?.claimWarning
+    ? <>{confirmPrompt}<p role="alert" className="flex items-start gap-1.5 text-sm font-medium text-destructive"><ShieldOff className="mt-0.5 h-4 w-4 shrink-0" />{voice.claimWarning}</p></>
+    : confirmPrompt
   const liveEvidenceDialog = chooseLiveEvidence && <DocumentUploadDialog title="Attach evidence in Live Talk" accept={DOCUMENT_FILES} multiple submitLabel="Upload evidence"
     allowedCategories={['general', 'rc', 'store_only']}
     onClose={() => setChooseLiveEvidence(null)} onSubmit={(attachments) => chooseLiveEvidence.attachEvidence(attachments)} />

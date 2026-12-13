@@ -38,7 +38,9 @@ type Session = {
   approval_words?: ApprovalLists; skip_words?: string[]; unknown_words?: string[]; durable?: boolean; resumed?: boolean
   /** "hold" when the user holds a button while speaking; "auto" when Google detects turns with the owner's profile. */
   listening?: 'hold' | 'auto' | null
+  claim_words?: ClaimLists
 }
+type ClaimLists = { saved: string[]; changed: string[]; not: string[] }
 type ApprovalLists = { yes: string[]; no: string[]; filler?: string[] }
 type VoiceProposal = { id: string; phrase: string; token: string }
 type ToolReply = { result: Record<string, unknown>; card?: Card; voice_confirmation: string | null; sequence: number; workflow: boolean; screen?: string | null }
@@ -78,10 +80,30 @@ export type VoiceState = {
   /** Hold to talk: the user holds a button (or the space bar) while speaking. */
   listening?: 'hold' | 'auto' | null
   holding?: boolean
+  /** The agent said something was saved in a turn where nothing was saved. */
+  claimWarning?: string
 }
 
 // Approval words come from the server's glossary (English, Tamil, Tanglish) when the session starts.
 let approvalLists: ApprovalLists = { yes: ['yes'], no: ['no'] }
+
+// How the agent says work was done, for the claim guard (glossary.json claims).
+let claimLists: ClaimLists = { saved: ['saved'], changed: [], not: ['?'] }
+
+/**
+ * The sentences of an agent turn that claim work was done: "saved" (needs a saved confirmation in that turn) or
+ * "changed" (needs a tool call). The same rule as Meta::claims on the server.
+ */
+export function claims(text: string, lists: ClaimLists = claimLists) {
+  const out = { saved: [] as string[], changed: [] as string[] }
+  for (const sentence of text.split(/(?<=[.!?।\n])\s*/u).filter(Boolean)) {
+    const flat = ` ${sentence.toLowerCase().replace(/[^\p{L}\p{N}\p{M}']+/gu, ' ').trim()} `
+    if (lists.not.some((word) => { const w = word.toLowerCase().trim(); return w === '?' ? sentence.includes('?') : !!w && flat.includes(` ${w} `) })) continue
+    const kind = (['saved', 'changed'] as const).find((k) => lists[k].some((word) => flat.includes(` ${word.toLowerCase()} `)))
+    if (kind) out[kind].push(sentence.trim())
+  }
+  return out
+}
 
 // Skip and "don't know" words come from the same glossary.
 let skipList: string[] = ['skip']
@@ -200,6 +222,11 @@ export class VoiceSession {
   private updateTimer?: number
   private updatesAsText = false
   private lastClientContent = 0
+  /** What happened since the user's last turn, for the claim guard. */
+  private turnSaved = false
+  private turnTool = false
+  private eventLog: { kind: string; at: string; data: Record<string, unknown> }[] = []
+  private eventTimer?: number
 
   constructor(private readonly events: {
     state: (state: VoiceState) => void
@@ -232,6 +259,7 @@ export class VoiceSession {
       this.conversationId = session.conversation_id
       this.durable = !!session.durable
       if (session.approval_words) approvalLists = session.approval_words
+      if (session.claim_words) claimLists = session.claim_words
       this.listening = session.listening ?? null
       if (session.skip_words) skipList = session.skip_words.map(normalWords)
       if (session.unknown_words) unknownList = session.unknown_words.map(normalWords)
@@ -286,9 +314,10 @@ export class VoiceSession {
     socket.onerror = () => {
       if (!this.resume()) this.stop('Could not reach Google for Live voice. Check the connection and try again.')
     }
-    socket.onclose = ({ code }: CloseEvent) => {
+    socket.onclose = ({ code, reason }: CloseEvent) => {
       // A model that refuses mid-call content closes the call: send ERP news as plain text after reconnecting.
       if (code === 1007 && Date.now() - this.lastClientContent < 3000) this.updatesAsText = true
+      if (!this.stopping) this.log('error', { close_code: code, reason: String(reason ?? '').slice(0, 200) })
       if (this.stopping) void this.finish()
       else if (!this.resume()) this.stop('The Live voice connection ended. Tap Talk to reconnect.')
     }
@@ -302,6 +331,7 @@ export class VoiceSession {
     if (this.resuming) return true
     this.resuming = true
     this.reconnects++
+    this.log('reconnect', { attempt: this.reconnects })
     this.liveSince = 0
     this.goAwayPending = false
     this.modelTurnOpen = false
@@ -340,6 +370,7 @@ export class VoiceSession {
     }
     this.stopping = true
     this.error = message
+    if (message) this.log('error', { message })
     this.mic?.getTracks().forEach((track) => track.stop())
     this.playback?.port.postMessage('clear')
     this.playback?.disconnect()
@@ -429,6 +460,7 @@ export class VoiceSession {
     this.stopped = true
     window.clearTimeout(this.drainTimeout)
     window.removeEventListener('pagehide', this.leave)
+    await this.flushEvents(leaving)
     if (this.socket) {
       this.socket.onopen = this.socket.onmessage = this.socket.onclose = this.socket.onerror = null
       this.socket.close()
@@ -484,6 +516,23 @@ export class VoiceSession {
     if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(message))
   }
 
+  /** Records what happens in the call (turns, updates, interruptions, claims, errors) on the server as it happens. */
+  private log(kind: string, data: Record<string, unknown> = {}) {
+    if (this.purpose !== 'talk' || !this.conversationId) return
+    this.eventLog.push({ kind, at: new Date().toISOString(), data })
+    if (this.eventLog.length >= 40) void this.flushEvents()
+    else if (!this.eventTimer) this.eventTimer = window.setTimeout(() => void this.flushEvents(), 1500)
+  }
+
+  private async flushEvents(keepalive = false) {
+    window.clearTimeout(this.eventTimer)
+    this.eventTimer = undefined
+    if (!this.eventLog.length || !this.conversationId) return
+    const events = this.eventLog.splice(0, 60)
+    // The log is for diagnosis: a failed send never disturbs the call.
+    try { await post('events', this.body({ events }), keepalive) } catch { /* not recorded */ }
+  }
+
   /**
    * ERP news for the model, marked so it is never taken as the user's words or approval. It waits until nobody is
    * speaking and no ERP work is running, then goes as one merged turn, so it never cuts across the user.
@@ -503,6 +552,7 @@ export class VoiceSession {
       return
     }
     const text = `[ERP update] ${this.updates.splice(0).join('\n[ERP update] ')}`.slice(0, 12000)
+    this.log('update', { text: text.slice(0, 1500) })
     if (this.updatesAsText) this.send({ realtimeInput: { text } })
     else {
       this.lastClientContent = Date.now()
@@ -548,6 +598,7 @@ export class VoiceSession {
       return
     }
     this.bargedIn = true
+    this.log('barge_in')
     this.playback?.port.postMessage('clear')
     this.update({ speaking: 0 })
     for (const chunk of this.heldBack.splice(0)) send(chunk)
@@ -578,6 +629,7 @@ export class VoiceSession {
   private goingAway(timeLeft?: string) {
     if (this.goAwayPending || !this.handle) return
     this.goAwayPending = true
+    this.log('go_away', { time_left: timeLeft ?? null })
     const left = Math.max(0, (parseFloat(timeLeft ?? '') || 10) * 1000 - 1500)
     this.goAwayTimer = window.setTimeout(() => this.reconnectNow(true), left)
     if (!this.agentAudible && this.toolsRunning === 0 && !this.confirming) this.reconnectNow()
@@ -663,6 +715,7 @@ export class VoiceSession {
     if (content?.interrupted) {
       this.playback?.port.postMessage('clear')
       this.audible(false)
+      this.log('interrupted', { text: this.lastLine.assistant?.text.slice(0, 500) ?? '' })
     }
     this.caption('user', content?.inputTranscription?.text)
     // A new reply from the agent is Google's sign that the user's turn ended (its voice detection, not a browser
@@ -685,6 +738,7 @@ export class VoiceSession {
     // Interruption stops assistant playback. The user's approval transcript can
     // still be arriving, including in the same frame as the interruption.
     if (content?.inputTranscription?.finished || content?.turnComplete) this.endUserTurn()
+    if (content?.turnComplete && this.lastLine.assistant) this.agentTurn(this.lastLine.assistant.text)
     if (content?.turnComplete || content?.interrupted) delete this.lastLine.assistant
     if (content?.interrupted && this.state.speaking) this.update({ speaking: 0 })
     if (content?.turnComplete) this.reconnectNow()
@@ -707,6 +761,23 @@ export class VoiceSession {
   private lastLine: Partial<Record<Line['role'], Line & { proposal?: VoiceProposal; question?: Card }>> = {}
   private lastUserTurn?: NonNullable<typeof this.lastLine.user>
 
+  /**
+   * The agent finished a turn. If it said something was saved and nothing was saved since the user last spoke, the
+   * screen says "Not saved yet" and the agent is told to correct itself; a draft change claimed with no tool call is
+   * only recorded. Audio cannot be unsaid, so this backs up the design rather than replacing it.
+   */
+  private agentTurn(text: string) {
+    this.log('agent_turn', { text })
+    const found = claims(text)
+    if (found.saved.length && !this.turnSaved) {
+      this.log('claim', { kind: 'saved', claims: found.saved })
+      this.update({ claimWarning: 'Not saved yet. The agent said it was saved, but the ERP has saved nothing in this turn.' })
+      this.erpUpdate(`You said: "${found.saved.join(' ')}" But the ERP saved nothing in this turn. Correct it now: tell the user it is not saved yet and what is still needed.`)
+    } else if (found.changed.length && !this.turnTool && !this.turnSaved) {
+      this.log('claim', { kind: 'changed', claims: found.changed })
+    }
+  }
+
   /** The user's turn ended: act on it once, then start a new line for the next words. */
   private endUserTurn() {
     const line = this.lastLine.user
@@ -718,6 +789,11 @@ export class VoiceSession {
     window.clearTimeout(this.userTurnTimeout)
     const line = this.lastLine.user
     if (!line || this.stopping) return
+    if (line !== this.lastUserTurn) {
+      this.log('user_turn', { text: line.text })
+      this.turnSaved = this.turnTool = false
+      if (this.state.claimWarning) this.update({ claimWarning: undefined })
+    }
     const spoken = approvalWords(line.text)
     const proposal = this.proposal
     if (!this.confirming && proposal && line.proposal?.token === proposal.token
@@ -767,7 +843,9 @@ export class VoiceSession {
       // session that never says so; it is longer than any listening profile's pause, so it never cuts the user off.
       window.clearTimeout(this.userTurnTimeout)
       this.userTurnTimeout = window.setTimeout(() => {
-        if (this.lastLine.user === line) this.endUserTurn()
+        if (this.lastLine.user !== line) return
+        this.log('turn_fallback')
+        this.endUserTurn()
       }, TURN_FALLBACK_MS)
     }
   }
@@ -801,10 +879,17 @@ export class VoiceSession {
         const reply = await post<ToolReply>('tool', this.body({ id, name, args: args ?? {}, user_words: this.recentWords() }))
         if (reply.screen && reply.card?.type !== 'open_screen') this.events.follow?.(reply.screen)
         this.showTool(id, reply)
+        this.turnTool = true
         response = reply.result
+        // Google cancelled the call, but the ERP already put a card on screen: the model must still know about it.
+        if (this.cancelled.has(id) && reply.card) {
+          this.erpUpdate(`A card from a request you cancelled is on screen: ${String(reply.card.title ?? reply.card.text ?? reply.card.type)}. Ask the user about it, or say it is not needed. Nothing was saved.`)
+        }
       } catch (e) {
-        response = { error: e instanceof ApiError && e.status < 500 ? e.message : 'Could not finish that action. Try again in the ERP.' }
-        this.update({ workflowError: String(response.error) })
+        const message = e instanceof ApiError && e.status < 500 ? e.message : 'Could not finish that action. Try again in the ERP.'
+        // Every failure goes back to the model with a status and the words to say, so it never reports success.
+        response = { status: 'failed', error: message, record_saved: false, say: `Tell the user: ${message} Nothing was saved.` }
+        this.update({ workflowError: message })
       }
       return this.cancelled.has(id) ? null : { id, name, response }
     })()) } finally { this.toolsRunning-- }
@@ -858,12 +943,17 @@ export class VoiceSession {
     } catch (e) {
       const message = e instanceof Error ? e.message : 'Could not save the confirmation. Try again.'
       this.update({ confirmation: this.proposal?.phrase ?? undefined, confirmationMessage: message })
+      this.erpUpdate(`Confirmation failed: ${message} Nothing was saved. Tell the user and ask them to try again.`)
     } finally {
       this.confirming = false
     }
   }
 
   private showApproval(id: string, result: ApprovalResult) {
+    // A marker the server checks against its own record of the call, for the end-of-call claim check.
+    this.transcript.push({ role: 'tool', id: `confirm-${id}`, name: 'confirm' })
+    if (!result.declined) this.turnSaved = true
+    this.turnTool = true
     const cards = this.state.cards.filter((entry) => entry.id !== id)
     if (result.card) cards.push({ id, card: result.card })
     if (this.proposal?.id === id) this.proposal = undefined
@@ -873,7 +963,7 @@ export class VoiceSession {
     if (!result.declined) this.events.savedRecord?.(result.destination)
     const followUp = result.resume_purchase ? ' Continue the pending purchase by calling draft_purchase_order with no new terms.' : ''
     const question = result.follow_up ? ` Next ERP question for lorry ${result.follow_up.load_id}: ${result.follow_up.card.text}` : ''
-    this.erpUpdate(`Confirmation result: ${result.text}${followUp}${question} ${JSON.stringify({ erp_state: result.erp_state ?? null })}`)
+    this.erpUpdate(`Confirmation result (${result.declined ? 'declined, nothing saved' : 'saved'}): ${result.text}${followUp}${question} ${JSON.stringify({ erp_state: result.erp_state ?? null })}`)
     if (result.attach_call && !result.declined && !this.stopping) {
       // Documents uploaded before this arrival: their attach card is now the card to answer, by tap or by voice.
       const { id: attachId, ...reply } = result.attach_call

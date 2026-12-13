@@ -70,6 +70,24 @@ final class GeminiLive
         return $token;
     }
 
+    /**
+     * What a failed Google call means for the user: a refused key, a missing model, a used-up limit, a refused setup
+     * (the caller then tries a simpler one) or Google not answering.
+     * @return array{0: string, 1: string, 2: int} class, message, HTTP status for the browser
+     */
+    public static function classify(int $status, string $code = '', bool $network = false): array
+    {
+        return match (true) {
+            $network || $status === 0 => ['network', 'Could not reach Google for Live voice. Check the server connection and try again.', 503],
+            $status === 401 || $status === 403 || $code === 'PERMISSION_DENIED' || $code === 'UNAUTHENTICATED'
+                => ['key refused', 'Google refused the Gemini key for Live voice. Check the key in Settings under AI assistant.', 424],
+            $status === 404 || $code === 'NOT_FOUND' => ['model not found', 'Google does not offer the chosen Live voice model to this key. Choose another model in Settings under AI assistant.', 424],
+            $status === 429 || $code === 'RESOURCE_EXHAUSTED' => ['limit reached', 'Google’s Live voice limit for this key is used up for now. Try again in a minute, or use chat.', 429],
+            $status === 400 || $code === 'INVALID_ARGUMENT' || $code === 'FAILED_PRECONDITION' => ['setup refused', 'Google refused the Live voice setup for this model. Choose another model in Settings under AI assistant.', 502],
+            default => ['not answering', 'Google’s Live voice service is not answering. Try again shortly, or use chat.', 503],
+        };
+    }
+
     /** The locked setup for one Live call. */
     public static function setup(string $model, string $instruction, array $tools, ?array $listening = null, bool $blocking = false): array
     {
@@ -108,11 +126,16 @@ final class GeminiLive
         }
         $raw = curl_exec($ch);
         $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        $network = curl_errno($ch);
         curl_close($ch);
         $data = is_string($raw) ? json_decode($raw, true) : null;
         if ($status < 200 || $status >= 300 || !is_array($data)) {
-            // Provider errors or curl diagnostics can echo request credentials. Do not send or log them.
-            throw new HttpError('Google could not answer. Check the Gemini key and Live voice model in AI settings, then try again.', 502);
+            // Provider bodies or curl diagnostics can echo request credentials: only the status and Google's error code
+            // (for example RESOURCE_EXHAUSTED) are logged.
+            $code = is_array($data) && is_string($data['error']['status'] ?? null) ? preg_replace('/[^A-Z_]/', '', $data['error']['status']) : '';
+            [$class, $message, $http] = self::classify($status, $code, $network !== 0);
+            error_log("[live voice] Google $class (HTTP $status" . ($code !== '' ? " $code" : '') . ')');
+            throw new HttpError($message, $http);
         }
         return $data;
     }

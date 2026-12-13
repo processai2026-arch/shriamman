@@ -167,7 +167,7 @@ final class LiveVoice
             return ['token' => $token, 'model' => 'models/' . $m['model_id'], 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL,
                 'workflow_card' => $correction ? null : PurchaseConversation::currentCard($cid),
                 'approval_words' => Meta::glossary()['approval'], 'skip_words' => Meta::glossary()['skip'], 'unknown_words' => Meta::glossary()['unknown'], 'meta_version' => Meta::version(),
-                'listening' => $listening] + ($durable ? ['durable' => true] : []);
+                'listening' => $listening, 'claim_words' => Meta::glossary()['claims']] + ($durable ? ['durable' => true] : []);
         });
     }
 
@@ -205,6 +205,8 @@ final class LiveVoice
                     'resumption' => $keep && !$resumable, 'chosen voice' => $voice !== null && $chosen === null]))));
                 return [$token, $resumable, $listening === null ? null : (!empty($listening['manual']) ? 'hold' : 'auto')];
             } catch (HttpError $e) {
+                // Only a refused setup can succeed with a simpler one; a refused key, missing model or limit cannot.
+                if ($e->status !== 502) throw $e;
                 $error = $e;
                 if ($i + 1 < count($attempts)) error_log('[live voice] Google refused a session setup; trying a simpler one');
             }
@@ -243,7 +245,7 @@ final class LiveVoice
             Audit::log('live_resume', 'ai_conversation', $cid, null, null, 'agent');
             return ['token' => $token, 'model' => 'models/' . $m['model_id'], 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL,
                 'workflow_card' => PurchaseConversation::currentCard($cid), 'approval_words' => Meta::glossary()['approval'], 'skip_words' => Meta::glossary()['skip'], 'unknown_words' => Meta::glossary()['unknown'],
-                'meta_version' => Meta::version(), 'resumed' => true, 'durable' => true, 'listening' => $listening];
+                'meta_version' => Meta::version(), 'resumed' => true, 'durable' => true, 'listening' => $listening, 'claim_words' => Meta::glossary()['claims']];
         });
     }
 
@@ -310,6 +312,17 @@ final class LiveVoice
 
     public static function tool(array $in): array
     {
+        try {
+            return self::runToolCall($in);
+        } catch (HttpError $e) {
+            // A refusal is recorded even though the call's own transaction rolled back.
+            self::event(self::sessionId($in), 'refusal', ['id' => $in['id'] ?? null, 'name' => $in['name'] ?? null, 'message' => $e->getMessage()]);
+            throw $e;
+        }
+    }
+
+    private static function runToolCall(array $in): array
+    {
         $id = self::eventId($in, 'id');
         $name = V::str($in, 'name', true, 60);
         // purchase_answer is the card's own answer box or button; every other call is the model's tool call.
@@ -349,6 +362,9 @@ final class LiveVoice
                 $result['draft_updated'] = !$action;
                 $result['record_saved'] = false;
             }
+            // One word for what happened, so the model never has to infer it: nothing here is ever "saved".
+            $result['status'] = $action ? 'awaiting_confirmation' : (($card['type'] ?? null) === 'purchase_question' ? 'question'
+                : ($workflow ? 'draft_updated' : 'read'));
             // The owner's rules for a step travel with the first reply in that step.
             $lastRuleStep = array_values(array_filter(array_column(array_reverse($calls), 'rule_stage')))[0] ?? null;
             if ($step && $step !== $lastRuleStep && ($rules = PurchaseRules::forStage($step))) $result['rules'] = $rules;
@@ -368,11 +384,23 @@ final class LiveVoice
             $calls[$id] = ['name' => $name, 'args' => $args, 'response' => $response, 'rule_stage' => $step, 'tool' => $tool]
                 + ($typed || $privateReply ? ['answer' => $typed ? $words : $latest, 'private_answer' => $privateReply] : []);
             DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
+            self::event($s['id'], 'tool_call', ['id' => $id, 'name' => $name, 'tool' => $tool, 'status' => $result['status'],
+                'card' => $card['type'] ?? null, 'title' => $card['title'] ?? $card['field'] ?? null, 'check' => $card['check'] ?? null]);
             return $response;
         });
     }
 
     public static function confirm(array $in): array
+    {
+        try {
+            return self::confirmCall($in);
+        } catch (HttpError $e) {
+            self::event(self::sessionId($in), 'refusal', ['id' => $in['id'] ?? null, 'confirm' => true, 'message' => $e->getMessage()]);
+            throw $e;
+        }
+    }
+
+    private static function confirmCall(array $in): array
     {
         $id = self::eventId($in, 'id');
         $words = Agent::approvalWords(V::str($in, 'spoken', true, 120));
@@ -403,6 +431,8 @@ final class LiveVoice
                 'destination' => $saved['destination'] ?? null, 'declined' => $saved['declined'] ?? false, 'resume_purchase' => $saved['resume_purchase'] ?? false];
             $changed = !isset($calls[$id]['confirmed']);
             $calls[$id]['confirmed'] = true;
+            $calls[$id]['saved'] = !$response['declined'];
+            $response['status'] = $response['declined'] ? 'declined' : 'saved';
             // Documents uploaded before the arrival: the ERP offered their attach card with the saved arrival. It becomes a
             // call of its own, so a tap or a spoken yes confirms the attach and never replays the arrival's card.
             $attach = $saved['attach'] ?? null;
@@ -430,6 +460,9 @@ final class LiveVoice
                 $response['follow_up'] = ['load_id' => $next['load_id'], 'stage' => $next['stage'], 'card' => $next['card']];
             }
             $response['erp_state'] = (new Masker($cid))->maskDeep(AgentState::snapshot($cid), true);
+            // A figure that was not in the user's words when they confirmed is the heard-versus-recorded measure.
+            if ($changed) self::event($s['id'], 'confirm', ['id' => $id, 'status' => $response['status'], 'action' => Agent::tokenAction($proposal['card']['token']),
+                'spoken' => (new Masker($cid))->mask((string)($in['spoken'] ?? '')), 'unheard' => $proposal['card']['check'] ?? [], 'text' => $saved['text']]);
             return $response;
         });
     }
@@ -462,12 +495,14 @@ final class LiveVoice
             $masker = new Masker($cid);
             $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
             $privateAnswers = array_column(array_filter($calls, fn($call) => $call['private_answer'] ?? false), 'private_answer', 'answer');
+            $notes = self::unbackedClaims($s['id'], $transcript, $calls);
             $title = null;
             $shown = [];
-            foreach ($transcript as $entry) {
+            foreach ($transcript as $index => $entry) {
                 $role = $entry['role'] ?? null;
                 if ($role === 'tool') {
                     $id = self::eventId($entry, 'id');
+                    if (str_starts_with($id, 'confirm-')) continue; // a marker for the claim check, not a tool call
                     if (isset($shown[$id])) continue;
                     $shown[$id] = true;
                     if (isset($calls[$id])) {
@@ -489,14 +524,15 @@ final class LiveVoice
                 if ($text === '') continue;
                 $private = $privateAnswers[$text] ?? null;
                 $masked = $masker->mask($private === true ? PurchaseConversation::VENDOR_POSTAL_REPLY_MASK : ($private ?? $text));
-                DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => $role, 'content' => $text, 'masked_content' => $masked]);
+                $note = $notes[$index] ?? '';
+                DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => $role, 'content' => $text . $note, 'masked_content' => $masked . $note]);
                 if ($role === 'user') $title ??= mb_substr($text, 0, 60);
             }
             // Keep tool cards that arrived after the browser started stopping the session.
             foreach ($calls as $id => $call) self::saveTool($cid, (string)$id, $call, $masker);
             DB::exec("UPDATE ai_live_sessions SET ended_at = now(), tool_calls = '{}' WHERE id = ?", [$s['id']]);
             DB::exec("UPDATE ai_conversations SET updated_at = now(), title = CASE WHEN title = 'Live voice' THEN COALESCE(?, title) ELSE title END WHERE id = ?", [$title, $cid]);
-            return ['ok' => true];
+            return ['ok' => true, 'unbacked_claims' => count($notes)];
         });
     }
 
@@ -519,6 +555,82 @@ final class LiveVoice
             $charge = Wallet::charge($call, $cost, 'Live voice - ' . $prices['label']);
             return ['charge_inr' => $charge, 'can_continue' => Wallet::canSpend()];
         });
+    }
+
+    /** Kinds of event the browser may record (the server records tool calls, confirmations and refusals itself). */
+    private const BROWSER_EVENTS = ['user_turn', 'agent_turn', 'update', 'interrupted', 'barge_in', 'claim', 'error', 'reconnect', 'go_away', 'turn_fallback'];
+
+    /** Records one Live event as it happens. Never fails the call it describes. */
+    private static function event(?string $sessionId, string $kind, array $data, string $source = 'server', ?string $clientAt = null): void
+    {
+        if ($sessionId === null) return;
+        // Inside a transaction, a failed insert must not abort the work around it.
+        $nested = DB::pdo()->inTransaction();
+        try {
+            if ($nested) DB::exec('SAVEPOINT live_event');
+            DB::exec("INSERT INTO ai_live_events (session_id, kind, data, source, client_at)
+                SELECT id, ?, ?, ?, ? FROM ai_live_sessions WHERE id = ?",
+                [$kind, json_encode($data, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE), $source, $clientAt, $sessionId]);
+            if ($nested) DB::exec('RELEASE SAVEPOINT live_event');
+        } catch (\PDOException $e) {
+            if ($nested) DB::exec('ROLLBACK TO SAVEPOINT live_event');
+            error_log('[live voice] event not recorded: ' . $kind);
+        }
+    }
+
+    /** The browser's events for its own call, sent in small batches as they happen. Text is stored masked. */
+    public static function events(array $in): array
+    {
+        $events = $in['events'] ?? null;
+        if (!is_array($events) || !array_is_list($events) || count($events) > 60) throw new HttpError('Live voice events could not be read.', 422);
+        return DB::tx(function () use ($in, $events) {
+            $s = self::lock($in);
+            if ($s['ended_at'] && strtotime($s['ended_at']) < time() - 600) return ['saved' => 0];
+            $masker = new Masker((int)$s['conversation_id']);
+            $saved = 0;
+            foreach ($events as $e) {
+                $kind = $e['kind'] ?? null;
+                $data = $e['data'] ?? [];
+                if (!in_array($kind, self::BROWSER_EVENTS, true) || !is_array($data)) continue;
+                if (isset($data['text']) && is_string($data['text'])) $data['text'] = $masker->mask(mb_substr($data['text'], 0, 2000));
+                if (strlen(json_encode($data, JSON_INVALID_UTF8_SUBSTITUTE)) > 6000) $data = ['truncated' => true];
+                $at = is_string($e['at'] ?? null) && strtotime($e['at']) ? date('c', strtotime($e['at'])) : null;
+                self::event($s['id'], $kind, $data, 'browser', $at);
+                $saved++;
+            }
+            return ['saved' => $saved];
+        });
+    }
+
+    /**
+     * After the call: every agent line that claims a save with no saved confirmation since the user's last line (or a
+     * change with no tool call) is recorded as claim_unbacked, and marked in the saved chat so later replies do not
+     * trust it. Confirmations come from the server's own record of the call, never from the browser.
+     * @param array $transcript the browser's ordered lines and tool markers ("confirm-<call id>" after a confirmation)
+     * @return array<int, string> transcript index => note for an unbacked claim
+     */
+    private static function unbackedClaims(string $sessionId, array $transcript, array $calls): array
+    {
+        $notes = [];
+        $saved = false;
+        $tool = false;
+        foreach ($transcript as $i => $entry) {
+            $role = $entry['role'] ?? null;
+            if ($role === 'user') { $saved = $tool = false; continue; }
+            if ($role === 'tool') {
+                $id = (string)($entry['id'] ?? '');
+                if (str_starts_with($id, 'confirm-') && ($calls[substr($id, 8)]['saved'] ?? false)) $saved = true;
+                $tool = true;
+                continue;
+            }
+            if ($role !== 'assistant' || !is_string($entry['text'] ?? null)) continue;
+            $claims = Meta::claims($entry['text']);
+            $kind = $claims['saved'] && !$saved ? 'saved' : ($claims['changed'] && !$tool && !$saved ? 'changed' : null);
+            if ($kind === null) continue;
+            self::event($sessionId, 'claim_unbacked', ['kind' => $kind, 'claims' => $claims[$kind]]);
+            if ($kind === 'saved') $notes[$i] = ' [ERP: nothing was saved at this point.]';
+        }
+        return $notes;
     }
 
     private static function lock(array $in): array

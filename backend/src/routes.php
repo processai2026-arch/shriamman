@@ -565,6 +565,7 @@ $router->post('/agent/live/documents', fn() => Response::json(LiveVoice::registe
 $router->post('/agent/live/confirm', fn() => Response::json(LiveVoice::confirm(Request::body())));
 $router->post('/agent/live/end', fn() => Response::json(LiveVoice::end(Request::body())));
 $router->post('/agent/live/usage', fn() => Response::json(LiveVoice::usage(Request::body())));
+$router->post('/agent/live/events', fn() => Response::json(LiveVoice::events(Request::body())));
 $router->get('/agent/corrections', fn() => Response::json(CorrectionFlow::list()), OWNER);
 $router->post('/agent/corrections', fn() => Response::json(CorrectionFlow::create(Request::body()), 201), OWNER);
 $router->post('/agent/corrections/{id}/answer', fn($p) => Response::json(CorrectionFlow::answer((int)$p['id'], Request::body())), OWNER);
