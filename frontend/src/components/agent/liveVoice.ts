@@ -34,11 +34,13 @@ type ToolReply = { result: Record<string, unknown>; card?: Card; voice_confirmat
 type ArrivalFollowUp = { load_id: number; stage: 'evidence' | 'planning'; card: Card }
 type ApprovalResult = {
   text: string; destination?: string | null; card?: Card | null; declined?: boolean; resume_purchase?: boolean; follow_up?: ArrivalFollowUp
-  erp_state?: Record<string, unknown>
+  erp_state?: Record<string, unknown>; attach?: AttachSuggestion
 }
+/** Uploaded documents waiting for one lorry: Live Talk asks for the attach card itself instead of waiting on the model. */
+type AttachSuggestion = { load_id: number; document_ids: number[]; count: number }
 type EvidenceReply = {
   documents: { id: number; parent_id: number | null; type: string; status: string; load_id: number | null; match_status: string | null }[]
-  arrival_load_id: number | null
+  arrival_load_id: number | null; attach?: AttachSuggestion
 }
 type EvidenceUpload = { attachment: Attachment; id?: number }
 export type VoiceState = {
@@ -338,6 +340,7 @@ export class VoiceSession {
           return true
         })
         if (!this.stopping) this.erpUpdate(`Evidence status: ${JSON.stringify(result)}`)
+        if (result.attach && !this.stopping) this.track(this.proposeAttach(result.attach))
       } catch (e) {
         status = e instanceof ApiError && e.status < 500 ? e.message : 'Could not attach the uploaded files. Retry to register them.'
       }
@@ -670,6 +673,23 @@ export class VoiceSession {
     const followUp = result.resume_purchase ? ' Continue the pending purchase by calling draft_purchase_order with no new terms.' : ''
     const question = result.follow_up ? ` Next ERP question for lorry ${result.follow_up.load_id}: ${result.follow_up.card.text}` : ''
     this.erpUpdate(`Confirmation result: ${result.text}${followUp}${question} ${JSON.stringify({ erp_state: result.erp_state ?? null })}`)
+    if (result.attach && !result.declined && !this.stopping) this.track(this.proposeAttach(result.attach))
+  }
+
+  /** Ask the ERP for the card that attaches waiting uploads to the lorry; it is confirmed like any card, by tap or by voice. */
+  private async proposeAttach(attach: AttachSuggestion) {
+    const id = `attach-${crypto.randomUUID()}`
+    const name = 'draft_attach_lorry_documents'
+    this.transcript.push({ role: 'tool', id, name })
+    try {
+      const reply = await post<ToolReply>('tool', this.body({ id, name, args: { load_id: attach.load_id, document_ids: attach.document_ids },
+        user_words: this.recentWords() }))
+      this.showTool(id, reply)
+      this.erpUpdate(`An attach card for ${attach.count} uploaded documents is on screen for lorry ${attach.load_id}. `
+        + 'Ask the user to confirm it with yes; do not say they are attached until the ERP confirms. ' + JSON.stringify(reply.result))
+    } catch (e) {
+      this.update({ workflowError: e instanceof ApiError && e.status < 500 ? e.message : 'Could not prepare the attach card. Ask the agent to attach the documents.' })
+    }
   }
 
   private async bill(id: string, usageMetadata: Record<string, unknown>) {

@@ -184,6 +184,22 @@ final class PurchaseConversation
         self::save($cid, $state);
     }
 
+    /**
+     * Documents uploaded in this conversation that were read but are not attached to a lorry (for example uploaded in
+     * Live Talk before the arrival was saved). Offered for one lorry in a single attach card.
+     * @return array{load_id: int, document_ids: int[], count: int}|null
+     */
+    public static function waitingDocuments(int $cid, int $loadId): ?array
+    {
+        $ids = [];
+        foreach (PurchaseAssistant::attachments($cid) as $doc) {
+            if ($doc['status'] !== 'read' || $doc['load_id'] !== null) continue;
+            if (in_array($doc['type'], ['voice_note', 'bank_statement', 'bank_page', 'purchase_register', 'supplier_payment_voucher'], true)) continue;
+            $ids[] = (int)$doc['id'];
+        }
+        return $ids ? ['load_id' => $loadId, 'document_ids' => array_slice(array_values(array_unique($ids)), 0, 12), 'count' => count(array_unique($ids))] : null;
+    }
+
     /** "Later" on the payment question: stop asking for this lorry; the checklist keeps the balance to pay. */
     public static function paymentLater(int $cid): string
     {
@@ -214,6 +230,17 @@ final class PurchaseConversation
         if ($action === 'record_lorry_arrival') {
             if (!$load || in_array($load['status'], ['posted', 'rejected'], true)) return $result;
             self::setFollowUp($cid, ['load_id' => $id]);
+            // Photos uploaded earlier in this conversation, before the lorry existed: offer them all in one attach card.
+            if ($waiting = self::waitingDocuments($cid, $id)) {
+                [, $attach] = Agent::runTool('draft_attach_lorry_documents', ['load_id' => $id, 'document_ids' => $waiting['document_ids']], $cid);
+                if (!empty($attach['token'])) {
+                    $result['text'] = "Arrival recorded for {$load['vehicle_no']} on Ref {$load['ref_no']}. You uploaded {$waiting['count']} documents earlier in this chat. "
+                        . 'Confirm the card to attach them to this lorry so they are checked against each other.';
+                    $result['card'] = $attach;
+                    $result['attach'] = $waiting;
+                    return $result;
+                }
+            }
         }
         // The last verified document posts the lorry: then ask about the supplier payment.
         if (in_array($action, $posting, true) && DB::value('SELECT status FROM loads WHERE id = ?', [$id]) === 'posted') {
@@ -224,6 +251,11 @@ final class PurchaseConversation
         $status = DB::value('SELECT status FROM loads WHERE id = ?', [$id]);
         $pending = $status !== null && !in_array($status, ['posted', 'rejected'], true) && $action !== 'record_lorry_arrival'
             ? \App\Domain\LoadEvidence::pendingText($id) : '';
+        $waitingNow = $status !== null && !in_array($status, ['posted', 'rejected'], true) ? self::waitingDocuments($cid, $id) : null;
+        if ($waitingNow) {
+            $pending = "{$waitingNow['count']} uploaded documents are waiting to be attached" . ($pending !== '' ? "; $pending" : '');
+            $result['attach'] = $waitingNow;
+        }
         if ($pending !== '') {
             $vehicle = (string)DB::value('SELECT vehicle_no FROM loads WHERE id = ?', [$id]);
             $result['text'] = trim(($result['text'] ?? '') . ' ' . strtr(Meta::agent()['documents_pending'], ['{vehicle}' => $vehicle, '{list}' => $pending]));

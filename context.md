@@ -1344,3 +1344,27 @@ posting, payment). The reminder only said "N documents to resolve".
   `documents_pending`.
 - 143 database scenarios pass (new: pending documents named in the reminder and when moving on).
 
+## AV. Work in progress, paused by the owner (13 Dec 2026): documents uploaded before the arrival, later quality disputes
+
+Committed but NOT deployed, and without its own tests yet. The owner paused agent work to research the architecture.
+- Problem seen on staging (Live session "Live voice", Ref 3788, lorry TN30BS3659): 8 photos were uploaded in Live
+  Talk before the arrival was saved. All were read, but nothing attached them when the lorry was created. The agent
+  then said "not uploaded", and later attached only 6 of the 8 (the proforma and GPS photo stayed unmatched). In Live
+  Talk, attaching depends on the model calling `draft_attach_lorry_documents` with the right ids.
+- Change (untested beyond the existing suite):
+  - `PurchaseConversation::waitingDocuments()`: read, unattached documents from this conversation.
+  - After `record_lorry_arrival`, the agent proposes one attach card for all of them before the quality question.
+  - The pending-documents note says "N uploaded documents are waiting to be attached".
+  - `LiveVoice::registerEvidence` returns an `attach` suggestion while a lorry is open.
+  - `liveVoice.ts` `proposeAttach()` makes the attach tool call itself (as a spoken skip does) so the card can be
+    confirmed by tap or by "yes".
+- Quality disputes later: `draft_arrival_quality` now says it can be used after arrival or posting
+  (`Claims::reviewArrival` already allowed it). The arrival question adds "If you find one later, tell me then and I
+  will raise it."
+- Still to do when resumed:
+  - scenarios for the attach-after-arrival card (chat and Live) and for a later quality claim;
+  - a browser check of the Live attach card;
+  - a staging deploy.
+- Checks at commit: PHP lint, metadata check, TypeScript, and the existing 143 database scenarios pass.
+- Staging test data at pause: Ref 3788 (created by the owner in Live Talk), with lorry TN30BS3659 and its documents.
+

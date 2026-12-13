@@ -687,7 +687,7 @@
         "manager",
         "accountant"
       ],
-      "description": "Record that a received lorry had no quality dispute, or raise a quality claim with its type, what happened and an estimated amount. A claim does not book a deduction.",
+      "description": "Record that a received lorry had no quality dispute, or raise a quality claim with its type, what happened and an estimated amount. A claim does not book a deduction. Also use it later, days after arrival, during milling or after the lorry is posted, when the owner finds a quality problem: it opens a quality claim against the supplier even if no dispute was recorded at arrival. Find the lorry first (find_lorry or its purchase Ref).",
       "required": [
         "load_id",
         "outcome"
@@ -706,7 +706,7 @@
             "claim"
           ],
           "description": "no_dispute or claim.",
-          "ask": "Was there a quality dispute with this lorry? If there was, describe it."
+          "ask": "Was there a quality dispute with this lorry? If there was, describe it. If you find one later, tell me then and I will raise it."
         },
         "reason": {
           "type": "string",
