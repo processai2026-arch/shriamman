@@ -823,6 +823,30 @@ try {
         verify($stock['unit'] === 'kg' && !str_contains(json_encode($stock), '₹'), 'The mill chart carried rupees');
     });
 
+    $scenario('Notes, settings, the deal checklist and one document can be read instead of guessed', function () {
+        [$po, $plate] = syntheticLorry();
+        $ref = (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$po]);
+        DB::exec("UPDATE purchase_orders SET note = 'Broker Kannan agreed cash cutting one percent for prompt payment' WHERE id = ?", [$po]);
+        DB::insert('po_revisions', ['po_id' => $po, 'field' => 'rate', 'old_value' => '92', 'new_value' => '91', 'reason' => 'Market fell after the rains', 'by_user' => Auth::id()]);
+        $load = DB::insert('loads', ['po_id' => $po, 'load_no' => 1, 'vehicle_no' => $plate]);
+        DB::exec("INSERT INTO purchase_load_plans (load_id, disposition, notes, updated_by) VALUES (?, 'storage', 'Keep in godown two until the dal price rises', ?)", [$load, Auth::id()]);
+        $read = fn(array $f) => App\Ai\DataSets::read('notes', $f)['result']['matches'];
+        verify(array_column($read(['q' => 'cash cutting', 'ref_no' => $ref]), 'source') === ['Deal note'], 'A deal note was not found by its words');
+        verify(str_starts_with($read(['q' => 'markt fel', 'ref_no' => $ref])[0]['source'] ?? '', 'Change: rate 92 → 91'), 'A misspelt search missed the change reason');
+        verify(count($read(['ref_no' => $ref])) === 3, 'A Ref did not list all its notes');
+        refused(fn() => App\Ai\DataSets::read('notes', []), 422, 'Say what to look for');
+        Auth::actAs('mill');
+        verify(array_column($read(['ref_no' => $ref]), 'source') === ['Material plan'], 'The mill could read notes that carry rates');
+        Auth::actAs('owner');
+        $points = App\Ai\DataSets::read('checklist_template', [])['result']['points'];
+        verify(count($points) >= 10 && isset($points[0]['label']), 'The deal checklist points could not be read');
+        $rules = App\Ai\EntityReader::read('business_rules', [])['result'];
+        verify(($rules['total_rows'] ?? 0) > 0 && !str_contains(json_encode($rules), 'live_voice_enabled'), 'Business settings could not be read');
+        $doc = DB::insert('documents', ['file_path' => 'invented/doc.pdf', 'mime' => 'application/pdf', 'sha256' => bin2hex(random_bytes(32)), 'uploaded_by' => Auth::id(),
+            'status' => 'read', 'doc_type' => 'lorry_receipt', 'fields' => ['vehicle_no' => $plate]]);
+        verify((App\Ai\EntityReader::read('document', ['id' => $doc])['result']['record']['doc_type'] ?? null) === 'lorry_receipt', 'One document could not be read by id');
+    });
+
     $scenario('Live purchase carries the enabled rules of the active step with its first reply', function () use ($selectModel) {
         $selectModel();
         [$session] = startVoice();

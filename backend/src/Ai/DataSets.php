@@ -21,7 +21,7 @@ final class DataSets
 {
     /** Datasets computed here. Every other catalogued dataset reads its screen's API route (EntityReader). */
     public const BUILTIN = ['needs_you', 'open_deals', 'deal', 'stock', 'party_balances', 'lorries_recent', 'unit_cost', 'buyer_dues',
-        'sales_recent', 'bank_open', 'books_summary', 'monthly_review', 'purchase_checklist', 'purchase_insights', 'briefing'];
+        'sales_recent', 'bank_open', 'books_summary', 'monthly_review', 'purchase_checklist', 'purchase_insights', 'briefing', 'notes', 'checklist_template'];
 
     public static function read(string $set, array $f): array
     {
@@ -43,8 +43,56 @@ final class DataSets
             'monthly_review' => $money ? self::monthlyReview((string)($f['month'] ?? '')) : throw new HttpError('Accounts are visible to owner, manager and accountant only', 403),
             'purchase_checklist' => $money ? self::purchaseChecklist($f) : throw new HttpError('Ask the owner or accounts staff for the purchase checklist.', 403),
             'purchase_insights' => $money ? self::purchaseInsights((string)($f['month'] ?? '')) : throw new HttpError('Ask the owner or accounts staff for purchase insights.', 403),
+            'notes' => self::notes($f, $money),
+            'checklist_template' => self::checklistTemplate(),
             default => throw new HttpError("Unknown dataset $set", 422),
         };
+    }
+
+    /**
+     * Notes search: words in any spelling (full text plus trigram likeness), narrowed by Ref, party and dates. Deal
+     * notes, revision reasons, claim notes and visit notes can carry rates and amounts, so they are for money roles;
+     * material plan notes are for every purchase role.
+     */
+    private static function notes(array $f, bool $money): array
+    {
+        $q = trim((string)($f['q'] ?? ''));
+        $ref = (int)($f['ref_no'] ?? 0);
+        $name = trim((string)($f['name'] ?? ''));
+        $from = is_string($f['from'] ?? null) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $f['from']) ? $f['from'] : '1900-01-01';
+        $to = is_string($f['to'] ?? null) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $f['to']) ? $f['to'] : '2999-12-31';
+        if ($q === '' && !$ref && $name === '') throw new HttpError('Say what to look for in the notes: words, a Ref or a party.', 422);
+        $sources = ["SELECT 'Material plan' AS source, pl.updated_at AS at, p.ref_no, l.name AS party, pl.notes AS text, '/purchase/lorries/' || ld.id AS link
+              FROM purchase_load_plans pl JOIN loads ld ON ld.id = pl.load_id JOIN purchase_orders p ON p.id = ld.po_id JOIN ledgers l ON l.id = p.party_ledger_id
+              WHERE pl.notes IS NOT NULL"];
+        if ($money) {
+            $sources[] = "SELECT 'Deal note', p.created_at, p.ref_no, l.name, p.note, '/purchase/deals/' || p.id FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id WHERE p.note IS NOT NULL";
+            $sources[] = "SELECT 'Change: ' || r.field || ' ' || coalesce(r.old_value, '') || ' → ' || coalesce(r.new_value, ''), r.at, p.ref_no, l.name, r.reason, '/purchase/deals/' || p.id
+                FROM po_revisions r JOIN purchase_orders p ON p.id = r.po_id JOIN ledgers l ON l.id = p.party_ledger_id WHERE r.reason IS NOT NULL";
+            $sources[] = "SELECT 'Claim ' || x.kind || ': ' || e.action, e.at, p.ref_no, l.name, e.note, '/needs-you?claim=' || x.id
+                FROM exception_events e JOIN exceptions x ON x.id = e.exception_id JOIN loads ld ON ld.id = x.load_id JOIN purchase_orders p ON p.id = ld.po_id
+                JOIN ledgers l ON l.id = p.party_ledger_id WHERE e.note IS NOT NULL";
+            $sources[] = "SELECT 'Customer visit', v.visit_date::timestamptz, NULL::integer, l.name, v.note, '/sales' FROM customer_visits v JOIN ledgers l ON l.id = v.customer_ledger_id";
+        }
+        $rows = DB::all('SELECT source, at::date AS date, ref_no, party, text, link,
+                (CASE WHEN ? = \'\' THEN 0 ELSE ts_rank(to_tsvector(\'simple\', text), websearch_to_tsquery(\'simple\', ?)) + word_similarity(lower(?), lower(text)) END) AS score
+            FROM (' . implode(' UNION ALL ', $sources) . ') n
+            WHERE btrim(text) <> \'\' AND at::date BETWEEN ? AND ? AND (? = 0 OR ref_no = ?) AND (? = \'\' OR party ILIKE \'%\' || ? || \'%\')
+              AND (? = \'\' OR to_tsvector(\'simple\', text) @@ websearch_to_tsquery(\'simple\', ?) OR word_similarity(lower(?), lower(text)) > 0.4)
+            ORDER BY score DESC, at DESC LIMIT 20', [$q, $q, $q, $from, $to, $ref, $ref, $name, $name, $q, $q, $q]);
+        $rows = array_map(fn($r) => ['source' => $r['source'], 'date' => $r['date'], 'ref_no' => $r['ref_no'], 'party' => $r['party'],
+            'text' => mb_substr((string)$r['text'], 0, 600), 'link' => $r['link']], $rows);
+        return ['result' => ['matches' => $rows, 'count' => count($rows)] + ($rows ? [] : ['note' => 'Nothing written down matches.']),
+            'card' => ['type' => 'table', 'title' => 'Notes · ' . ($q !== '' ? "“$q”" : ($ref ? "Ref $ref" : $name)), 'columns' => ['Date', 'Ref', 'Note'],
+                'rows' => array_map(fn($r) => [$r['date'], $r['ref_no'] ?? '', $r['source'] . ': ' . mb_substr($r['text'], 0, 140)], $rows)]];
+    }
+
+    /** The permanent checklist points every deal carries. */
+    private static function checklistTemplate(): array
+    {
+        $rows = DB::all('SELECT key, label, hint FROM checklist_templates WHERE is_active ORDER BY sort');
+        return ['result' => ['points' => $rows], 'card' => ['type' => 'table', 'title' => 'Deal checklist points', 'link' => '/purchase/checklist',
+            'columns' => ['Point', 'Means'], 'rows' => array_map(fn($r) => [$r['label'], (string)($r['hint'] ?? '')], $rows)]];
     }
 
     private static function purchaseChecklist(array $f): array

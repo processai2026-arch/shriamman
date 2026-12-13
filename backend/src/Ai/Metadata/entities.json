@@ -739,6 +739,40 @@
       "route": "/notifications",
       "link": "/",
       "description": "Recent alerts and reminders for this user."
+    },
+    "notes": {
+      "builtin": true,
+      "label": "Notes search",
+      "link": "/purchase/deals",
+      "params": [
+        "q",
+        "ref_no",
+        "name",
+        "from",
+        "to"
+      ],
+      "description": "Search what was written down: deal notes, rate and quantity change reasons, claim notes, material plan notes and customer visit notes, by words (any spelling), Ref, party and dates. Use it for \"what did we agree\" or \"why did the rate change\" instead of guessing."
+    },
+    "business_rules": {
+      "label": "Business settings",
+      "route": "/rules",
+      "link": "/settings/rules",
+      "description": "The mill's own settings and limits (shortage tolerance, TDS, cash cutting, reminders and the rest). Read it when asked what a setting is; never guess one."
+    },
+    "checklist_template": {
+      "builtin": true,
+      "label": "Deal checklist points",
+      "link": "/purchase/checklist",
+      "description": "The permanent checklist points every deal carries, in order, with what each one means."
+    },
+    "document": {
+      "label": "One document",
+      "route": "/documents/{id}",
+      "params": [
+        "id"
+      ],
+      "link": "/purchase/lorries",
+      "description": "One uploaded document or bundle by its id: type, reading status, the fields read and, for a bundle, its pages. Find the id first with find_records."
     }
   }
 }

@@ -203,7 +203,7 @@ try {
             'purchase_settlement' => 'purchase_orders', 'purchase_delivery_schedule' => 'purchase_orders', 'lorry' => 'loads',
             'lorry_material_report' => 'loads', 'lorry_plan' => 'loads', 'claim_history' => 'exceptions', 'ledger_statement' => 'ledgers',
             'stock_item' => 'stock_items', 'stock_item_ledger' => 'stock_items', 'milling_batch' => 'milling_batches', 'voucher' => 'vouchers',
-            'sales_order' => 'sales_orders'];
+            'sales_order' => 'sales_orders', 'document' => 'documents'];
         foreach (Meta::datasets() as $key => $d) {
             if (!empty($d['builtin'])) continue;
             $filters = [];
