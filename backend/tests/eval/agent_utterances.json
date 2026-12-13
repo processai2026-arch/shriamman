@@ -665,6 +665,161 @@
           "action": "request_capability"
         }
       }
+    },
+    {
+      "id": "po-new-tanglish",
+      "lang": "tanglish",
+      "state": "none",
+      "say": "Company Z kitta muppathu ton FAQ ulundu vaanganum, kilo-ku thonnooru anju rubai",
+      "expect": {
+        "tool": "draft_purchase_order",
+        "args": {
+          "party": "Company Z"
+        }
+      },
+      "never": [
+        "read_data"
+      ]
+    },
+    {
+      "id": "po-rate-answer-tanglish",
+      "lang": "tanglish",
+      "state": "purchase_draft",
+      "say": "Rate kilo-ku 92 rubai",
+      "expect": {
+        "tool": "draft_purchase_order",
+        "args": {
+          "rate_input": 92,
+          "rate_unit": "kg"
+        }
+      }
+    },
+    {
+      "id": "arrival-words-tanglish",
+      "lang": "tanglish",
+      "state": "none",
+      "say": "Irupathu ton FAQ urad lorry vandhuduchu",
+      "expect": {
+        "tool": "draft_lorry_arrival",
+        "args": {
+          "theni_net_kg": 20000
+        }
+      },
+      "never": [
+        "draft_purchase_order"
+      ]
+    },
+    {
+      "id": "quality-none-tanglish",
+      "lang": "tanglish",
+      "state": "arrival_quality",
+      "say": "Quality problem edhuvum illa",
+      "expect": {
+        "tool": "draft_arrival_quality",
+        "args": {
+          "load_id": 41,
+          "outcome": "no_dispute"
+        }
+      }
+    },
+    {
+      "id": "quality-claim-tanglish",
+      "lang": "tanglish",
+      "state": "arrival_quality",
+      "say": "Moisture jaasthi, claim podunga",
+      "expect": {
+        "tool": "draft_arrival_quality",
+        "args": {
+          "load_id": 41,
+          "outcome": "claim"
+        }
+      }
+    },
+    {
+      "id": "claim-recover-tanglish",
+      "lang": "tanglish",
+      "state": "claim_open",
+      "say": "Andha shortage claim supplier kitta recover pannunga",
+      "expect": {
+        "tool": "decide_exception",
+        "args": {
+          "exception_id": 77,
+          "decision": "yes"
+        }
+      }
+    },
+    {
+      "id": "find-supplier-tanglish",
+      "lang": "tanglish",
+      "state": "none",
+      "say": "Company Z nu supplier namma kitta irukkangala?",
+      "expect": {
+        "tool": "find_records",
+        "args": {
+          "kind": "suppliers"
+        }
+      }
+    },
+    {
+      "id": "payment-advance-tanglish",
+      "lang": "tanglish",
+      "state": "none",
+      "say": "Mach Impex-ku Ref 3777-ku nethu anju lakh advance kuduthom",
+      "expect": {
+        "tool": "draft_purchase_payment",
+        "args": {
+          "amount": 500000,
+          "payment_kind": "advance"
+        }
+      }
+    },
+    {
+      "id": "open-deals-tanglish",
+      "lang": "tanglish",
+      "state": "none",
+      "say": "Open deals enna enna irukku?",
+      "expect": {
+        "tool": "read_data",
+        "args": {
+          "dataset": "open_deals"
+        }
+      }
+    },
+    {
+      "id": "notes-why-rate-tanglish",
+      "lang": "tanglish",
+      "state": "none",
+      "say": "Ref 3777 rate yen kammi pannom? Ezhudhi vachadha paarunga",
+      "expect": {
+        "tool": "read_data",
+        "args": {
+          "dataset": "notes"
+        }
+      }
+    },
+    {
+      "id": "chart-deals-tanglish",
+      "lang": "tanglish",
+      "state": "none",
+      "say": "Open deals-ai chart-a kaattunga, received evlo nu",
+      "expect": {
+        "tool": "read_data",
+        "args": {
+          "dataset": "open_deals"
+        }
+      }
+    },
+    {
+      "id": "rule-tolerance-tanglish",
+      "lang": "tanglish",
+      "state": "none",
+      "say": "Namma shortage tolerance setting enna?",
+      "expect": {
+        "tool": "read_data",
+        "args": {
+          "dataset": "business_rules"
+        }
+      }
     }
   ]
 }

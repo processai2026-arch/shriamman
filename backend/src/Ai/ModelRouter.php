@@ -27,6 +27,11 @@ final class ModelRouter
         $longAudio = !empty($req['long_audio']);
         $route = DB::one('SELECT * FROM ai_routes WHERE task = ?', [$task]) ?? throw new HttpError("No AI route for $task", 500);
         $ids = array_map('intval', explode(',', trim($route['model_ids'], '{}')));
+        // An eval pinned to one model: only that model answers, so a pass rate is that model's, never a fallback's.
+        if (!empty($req['pin_model'])) {
+            $ids = [(int)(DB::value('SELECT id FROM ai_models WHERE model_id = ? AND is_active', [$req['pin_model']])
+                ?? throw new HttpError("No active model {$req['pin_model']}.", 422))];
+        }
         $req['task'] = $task;
         $req['max_tokens'] ??= (int)$route['max_tokens'];
         $req['effort'] ??= $route['effort'] ?? null;

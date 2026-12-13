@@ -52,22 +52,28 @@ final class AgentEval
     }
 
     /** One model turn per case with its ERP state. Calls are made as the signed-in user; wrap in a transaction to discard their logs. */
-    public static function run(array $set, ?string $only = null): array
+    /**
+     * Runs each case $repeat times with the request chat really sends (stable instruction, the turn's ERP context at
+     * the start of the user turn). With $model the run is pinned to that model and nothing falls back silently; any
+     * answer from another model is reported.
+     */
+    public static function run(array $set, ?string $only = null, ?string $model = null, int $repeat = 1): array
     {
         $results = [];
         foreach ($set['cases'] as $case) {
             if ($only !== null && $case['id'] !== $only) continue;
-            $system = [
-                ['text' => Agent::systemPrompt(), 'cache' => true],
-                ['text' => 'Today: ' . date('l, j M Y, g:i A') . '. User role: ' . Auth::user()['role'] . ".\nERP state: "
-                    . json_encode($set['states'][$case['state']], JSON_UNESCAPED_UNICODE), 'cache' => false],
-            ];
-            try {
-                $res = ModelRouter::call('agent_chat', ['system' => $system, 'messages' => [['role' => 'user', 'parts' => [['text' => $case['say']]]]],
-                    'tools' => Agent::tools()], [], null, Auth::id());
-                $results[] = ['id' => $case['id'], 'lang' => $case['lang'] ?? '', 'model' => $res['model']['label'] ?? '?'] + self::score($case, $res['tool_calls'] ?? []);
-            } catch (\Throwable $e) {
-                $results[] = ['id' => $case['id'], 'lang' => $case['lang'] ?? '', 'model' => '?', 'pass' => false, 'got' => 'error', 'why' => $e->getMessage()];
+            $system = [['text' => Agent::systemPrompt() . "\n\nToday: " . date('l, j M Y') . '. User role: ' . Auth::user()['role'] . '.', 'cache' => true]];
+            $context = "[ERP context]\nTime: " . date('g:i A') . ".\nERP state: " . json_encode($set['states'][$case['state']], JSON_UNESCAPED_UNICODE) . "\n[User]";
+            for ($run = 1; $run <= max(1, $repeat); $run++) {
+                try {
+                    $res = ModelRouter::call('agent_chat', ['system' => $system, 'messages' => [['role' => 'user', 'parts' => [['text' => $context], ['text' => $case['say']]]]],
+                        'tools' => Agent::tools(), 'pin_model' => $model], [], null, Auth::id());
+                    $results[] = ['id' => $case['id'], 'lang' => $case['lang'] ?? '', 'run' => $run, 'model' => $res['model']['label'] ?? '?',
+                        'fallback' => (bool)($res['fallback_notes'] ?? [])] + self::score($case, $res['tool_calls'] ?? []);
+                } catch (\Throwable $e) {
+                    $results[] = ['id' => $case['id'], 'lang' => $case['lang'] ?? '', 'run' => $run, 'model' => '?', 'fallback' => false,
+                        'pass' => false, 'got' => 'error', 'why' => $e->getMessage()];
+                }
             }
         }
         $passed = count(array_filter($results, fn($r) => $r['pass']));

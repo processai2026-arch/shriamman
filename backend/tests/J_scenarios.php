@@ -868,6 +868,26 @@ try {
         verify(($q['type'] ?? null) === 'purchase_question' && $turn('skip')['decided'] === (empty($q['skip']) ? null : 'answer'), 'Skip was decided against the card');
     });
 
+    $scenario('The eval sends what chat sends, pinned to one model, each case repeated for a rate', function () {
+        $model = DB::insert('ai_models', ['provider_id' => DB::value("SELECT id FROM ai_providers WHERE key = 'j_voice_scenario'"), 'model_id' => 'gemini-3.8-flash-eval',
+            'label' => 'Invented eval model', 'tools' => true, 'context_tokens' => 1000000, 'is_active' => true]);
+        $bodies = [];
+        App\Ai\Providers\Http::setTransport(function (string $url, array $body) use (&$bodies) {
+            $bodies[] = $body;
+            return ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [['functionCall' => ['name' => 'read_data', 'args' => ['dataset' => 'stock']]]]]]], 'usageMetadata' => []];
+        });
+        try {
+            $set = App\Ai\AgentEval::load();
+            $report = App\Ai\AgentEval::run($set, 'stock-tanglish', 'gemini-3.8-flash-eval', 3);
+            verify(count($report['results']) === 3 && $report['passed'] === 3 && !$report['results'][0]['fallback'] && $report['results'][2]['run'] === 3,
+                'The eval did not repeat the case on the pinned model');
+            verify(str_starts_with(end($bodies[0]['contents'])['parts'][0]['text'], '[ERP context]'), 'The eval does not send what chat sends');
+            refused(fn() => App\Ai\ModelRouter::call('agent_chat', ['messages' => [], 'pin_model' => 'invented-missing-model']), 422, 'No active model');
+        } finally {
+            App\Ai\Providers\Http::setTransport(null);
+        }
+    });
+
     $scenario('Live purchase carries the enabled rules of the active step with its first reply', function () use ($selectModel) {
         $selectModel();
         [$session] = startVoice();

@@ -6,12 +6,31 @@ declare(strict_types=1);
  * interruptions, reconnects and errors, every "saved" the agent said with nothing saved (claim_unbacked), and every
  * confirmed card whose quantity, rate or weight was not in the user's words (heard versus recorded). Read-only.
  * Usage: php scripts/live_report.php [days=7]   or   php scripts/live_report.php <session uuid>
+ *        php scripts/live_report.php 7 --cases   draft eval cases from real calls: each user turn and the tool call it
+ *        led to, text already masked, as JSON for tests/eval/agent_utterances.json. Review every one before adding it.
  */
 require __DIR__ . '/../src/bootstrap.php';
 
 use App\Core\DB;
 
 $arg = $argv[1] ?? '7';
+if (in_array('--cases', $argv, true)) {
+    $events = DB::all("SELECT e.session_id, e.kind, e.data FROM ai_live_events e JOIN ai_live_sessions s ON s.id = e.session_id
+        WHERE s.started_at > now() - make_interval(days => ?) AND e.kind IN ('user_turn', 'tool_call') ORDER BY e.session_id, e.id", [max(1, (int)$arg)]);
+    $cases = [];
+    $said = null;
+    foreach ($events as $e) {
+        $d = json_decode($e['data'], true) ?: [];
+        if ($e['kind'] === 'user_turn') { $said = ['text' => (string)($d['text'] ?? ''), 'session' => $e['session_id']]; continue; }
+        if ($said === null || $said['session'] !== $e['session_id'] || trim($said['text']) === '' || ($d['name'] ?? '') === 'purchase_answer') continue;
+        $lang = preg_match('/\p{Tamil}/u', $said['text']) ? 'ta' : (preg_match('/\b(enna|evlo|irukku|pannunga|vandh|kudu|illa|sollunga|vaang)/i', $said['text']) ? 'tanglish' : 'en');
+        $cases[] = ['id' => 'live-' . substr(md5($said['text']), 0, 8), 'lang' => $lang, 'state' => 'none', 'say' => $said['text'],
+            'expect' => ['tool' => $d['name']], 'from' => 'Live call ' . substr($said['session'], 0, 8) . ', check the state and the expected tool'];
+        $said = null;
+    }
+    echo json_encode(array_values(array_column($cases, null, 'id')), JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE), "\n";
+    exit(0);
+}
 $uuid = preg_match('/^[0-9a-f-]{36}$/', $arg) ? $arg : null;
 $sessions = $uuid
     ? DB::all('SELECT s.id, s.started_at, s.ended_at, s.user_role, s.conversation_id FROM ai_live_sessions s WHERE s.id = ?', [$uuid])
