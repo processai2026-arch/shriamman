@@ -309,6 +309,81 @@ final class Stock
         });
     }
 
+    /** Atomically reverse a running or completed milling batch, its stock vouchers, expense allocations, lots, and yield exceptions. */
+    public static function cancelMillingBatch(int $batchId, string $reason, string $via = 'screen'): array
+    {
+        if (!Auth::seesMoney()) {
+            throw new HttpError('Ask the owner or accounts team to cancel this milling batch.', 403);
+        }
+        $reason = V::str(['reason' => $reason], 'reason', true, 500);
+        return DB::tx(function () use ($batchId, $reason, $via) {
+            self::lockMilling();
+            $b = DB::one('SELECT * FROM milling_batches WHERE id = ? FOR UPDATE', [$batchId]) ?? throw new HttpError('Batch not found.', 404);
+            if ($b['status'] === 'cancelled') {
+                throw new HttpError('This milling batch is already cancelled.', 409);
+            }
+            $outputId = $b['output_voucher_id'] ? (int)$b['output_voucher_id'] : null;
+            $issueId = $b['issue_voucher_id'] ? (int)$b['issue_voucher_id'] : null;
+            $outputActive = $outputId && DB::value('SELECT status FROM vouchers WHERE id = ? FOR UPDATE', [$outputId]) === 'active';
+            $issueActive = $issueId && DB::value('SELECT status FROM vouchers WHERE id = ? FOR UPDATE', [$issueId]) === 'active';
+
+            if ($outputActive) {
+                $produced = DB::all(
+                    'SELECT item_id, godown_id, state, SUM(bags) AS bags, SUM(kg) AS kg
+                     FROM stock_moves WHERE voucher_id = ? AND direction = 1
+                     GROUP BY item_id, godown_id, state ORDER BY item_id, godown_id, state',
+                    [$outputId]
+                );
+                foreach ($produced as $m) {
+                    $bal = DB::one(
+                        'SELECT bags, kg FROM stock_balances WHERE item_id = ? AND godown_id = ? AND state = ? FOR UPDATE',
+                        [$m['item_id'], $m['godown_id'], $m['state']]
+                    );
+                    if (!$bal || (float)$bal['kg'] + 0.0001 < (float)$m['kg'] || (float)$bal['bags'] + 0.0001 < (float)$m['bags']) {
+                        throw new HttpError('Cannot cancel this milling batch because its output stock has already been sold, dispatched, or moved.', 409);
+                    }
+                }
+                Books::cancel($outputId, $reason, true);
+            }
+            if ($issueActive) {
+                $wip = DB::all(
+                    "SELECT item_id, godown_id, state, SUM(bags) AS bags, SUM(kg) AS kg
+                     FROM stock_moves WHERE voucher_id = ? AND direction = 1 AND state = 'wip'
+                     GROUP BY item_id, godown_id, state ORDER BY item_id, godown_id, state",
+                    [$issueId]
+                );
+                foreach ($wip as $m) {
+                    $bal = DB::one(
+                        'SELECT bags, kg FROM stock_balances WHERE item_id = ? AND godown_id = ? AND state = ? FOR UPDATE',
+                        [$m['item_id'], $m['godown_id'], $m['state']]
+                    );
+                    if (!$bal || (float)$bal['kg'] + 0.0001 < (float)$m['kg'] || (float)$bal['bags'] + 0.0001 < (float)$m['bags']) {
+                        throw new HttpError('Cannot cancel this milling batch because its work-in-progress stock changed.', 409);
+                    }
+                }
+                Books::cancel($issueId, $reason, true);
+            }
+
+            DB::exec('DELETE FROM milling_expense_allocations WHERE batch_id = ?', [$batchId]);
+            DB::exec('DELETE FROM milling_batch_lots WHERE batch_id = ?', [$batchId]);
+            DB::exec('DELETE FROM milling_outputs WHERE batch_id = ?', [$batchId]);
+
+            foreach (DB::all("SELECT * FROM exceptions WHERE kind = 'yield' AND detail->>'batch_id' = ? AND status <> 'cleared' FOR UPDATE", [(string)$batchId]) as $ex) {
+                DB::update('exceptions', (int)$ex['id'], [
+                    'status' => 'cleared', 'decided_at' => date('c'), 'decision_note' => "Batch cancelled: $reason",
+                ]);
+                Claims::event((int)$ex['id'], 'clear', "Batch cancelled: $reason", $ex, ['status' => 'cleared']);
+            }
+
+            DB::update('milling_batches', $batchId, [
+                'status' => 'cancelled', 'ended_at' => null, 'expense_value' => null, 'cost_per_kg_dal' => null,
+            ]);
+            $after = DB::one('SELECT * FROM milling_batches WHERE id = ?', [$batchId]);
+            Audit::log('cancel', 'milling_batch', $batchId, $b, ['status' => 'cancelled'], $via, $reason);
+            return $after;
+        });
+    }
+
     /** Deduct frozen shares before splitting a dated expense among the remaining eligible batches. */
     private static function allocateExpenses(array $batch, string $day): float
     {

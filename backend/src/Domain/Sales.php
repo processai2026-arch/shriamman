@@ -61,17 +61,52 @@ final class Sales
             $taxable = round($kg * $rate, 2);
             $g = (float)$item['gst_rate'];
             $tax = round($taxable * $g / 100, 2);
-            $cost = 0;
-            if ($dispatchId === null) {
-                $have = DB::one("SELECT kg, value FROM stock_balances WHERE item_id = ? AND godown_id = ? AND state = 'finished'", [$item['id'], $fg]);
-                if (!$have || (float)$have['kg'] < $kg) throw new HttpError(sprintf('Only %s kg of %s in FG store', number_format((float)($have['kg'] ?? 0)), $item['name']), 422);
-                $cost = round((float)$have['value'] / (float)$have['kg'] * $kg, 2);
-            }
             $rows[] = ['item' => $item, 'bags' => $bags, 'kg' => $kg, 'rate' => $rate, 'taxable' => $taxable, 'gst' => $g,
-                       'cgst' => $intra ? round($tax / 2, 2) : 0, 'sgst' => $intra ? $tax - round($tax / 2, 2) : 0, 'igst' => $intra ? 0 : $tax, 'cost' => $cost, 'sort' => $i];
+                       'cgst' => $intra ? round($tax / 2, 2) : 0, 'sgst' => $intra ? $tax - round($tax / 2, 2) : 0, 'igst' => $intra ? 0 : $tax, 'sort' => $i];
         }
 
         return DB::tx(function () use ($rows, $party, $date, $in, $fg, $via, $dispatchId) {
+            $moves = [];
+            if ($dispatchId === null) {
+                if (!$fg) throw new HttpError('Ask the owner to set up the FG store before invoicing.', 409);
+                $needed = [];
+                foreach ($rows as $r) {
+                    $iid = (int)$r['item']['id'];
+                    $needed[$iid] ??= ['name' => $r['item']['name'], 'kg' => 0.0, 'bags' => 0.0];
+                    $needed[$iid]['kg'] = round($needed[$iid]['kg'] + $r['kg'], 3);
+                    $needed[$iid]['bags'] = round($needed[$iid]['bags'] + $r['bags'], 3);
+                }
+                ksort($needed, SORT_NUMERIC);
+                $balances = [];
+                foreach ($needed as $iid => $req) {
+                    $have = DB::one(
+                        "SELECT bags, kg, value FROM stock_balances
+                         WHERE item_id = ? AND godown_id = ? AND state = 'finished' FOR UPDATE",
+                        [$iid, $fg]
+                    );
+                    $haveKg = (float)($have['kg'] ?? 0);
+                    $haveBags = (float)($have['bags'] ?? 0);
+                    if (!$have || $req['kg'] > $haveKg) {
+                        throw new HttpError(sprintf('Only %s kg of %s in FG store', number_format($haveKg), $req['name']), 422);
+                    }
+                    if ($req['bags'] > $haveBags) {
+                        throw new HttpError(sprintf('Only %s bags of %s in FG store', number_format($haveBags, 3), $req['name']), 422);
+                    }
+                    $balances[$iid] = $have;
+                }
+                $seenKg = [];
+                $seenVal = [];
+                foreach ($rows as $r) {
+                    $iid = (int)$r['item']['id'];
+                    $have = $balances[$iid];
+                    $avgCost = (float)$have['value'] / (float)$have['kg'];
+                    $seenKg[$iid] = ($seenKg[$iid] ?? 0.0) + $r['kg'];
+                    $cumVal = round($avgCost * $seenKg[$iid], 2);
+                    $cost = round($cumVal - ($seenVal[$iid] ?? 0.0), 2);
+                    $seenVal[$iid] = $cumVal;
+                    $moves[] = [$iid, $fg, 'finished', -1, $r['bags'], $r['kg'], round($avgCost, 4), $cost];
+                }
+            }
             $typeId = Books::voucherTypeId('GST SALES');
             $no = Books::nextNo($typeId);
             $entries = [];
@@ -90,9 +125,6 @@ final class Sales
             if ($sgst) $entries[] = [Books::ledgerId('Output SGST', 'Duties & Taxes'), -$sgst];
             if ($igst) $entries[] = [Books::ledgerId('Output IGST', 'Duties & Taxes'), -$igst];
             if ($round) $entries[] = [Books::ledgerId('Round Off', 'Indirect Expenses'), -$round];
-            $moves = $dispatchId === null
-                ? array_map(fn($r) => [(int)$r['item']['id'], $fg, 'finished', -1, $r['bags'], $r['kg'], round($r['rate'], 4), $r['cost']], $rows)
-                : []; // Stock was issued by the dispatch's Delivery Note.
             $vid = Books::post(['type' => 'GST SALES', 'voucher_no' => $no, 'date' => $date, 'party_ledger_id' => $party, 'created_by' => Auth::id(),
                                 'narration' => V::str($in, 'narration', false, 300)], $entries, $moves, $via);
             DB::exec('UPDATE vouchers SET vehicle_no = ?, due_date = ?, dispatch_id = ? WHERE id = ?', [

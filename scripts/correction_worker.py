@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -52,6 +53,10 @@ class EndpointError(WorkerError):
         self.code = code
 
 
+class LeaseLost(WorkerError):
+    pass
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *_args, **_kwargs):
         return None
@@ -60,9 +65,11 @@ class NoRedirect(HTTPRedirectHandler):
 HTTP = build_opener(NoRedirect())
 GIT_OPTIONS = ("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false")
 STAGED_REF = "refs/heads/corrections-staging"
+CANDIDATE_REF_PREFIX = "refs/heads/corrections-candidate-"
 PRODUCTION_HOST = "amman.kynetropo.com"
 DEPLOY_TIMEOUT = 240
 ACCOUNT_LIMIT_RETRY = 300
+HEARTBEAT_INTERVAL = 600
 REPAIR_ROUNDS = 1
 CODEX_TIMEOUT = 2400
 # Corrections change a live ERP, so Codex reasons carefully; "none" made quick but shallow fixes.
@@ -119,12 +126,97 @@ def clean_env():
     return {name: value for name, value in os.environ.items() if name in keep}
 
 
-def run(args, *, cwd, capture=False, stdin=None, timeout=60, log=None, env=None):
-    options = {"cwd": cwd, "check": True, "text": True, "timeout": timeout, "env": env or clean_env()}
-    if log is not None:
-        with log.open("a", encoding="utf-8") as handle:
-            return subprocess.run(args, input=stdin, stdout=handle, stderr=subprocess.STDOUT, **options)
-    return subprocess.run(args, input=stdin, capture_output=capture, **options)
+def run(args, *, cwd, capture=False, stdin=None, timeout=60, log=None, env=None, stop_event=None):
+    options = {"cwd": cwd, "text": True, "env": env or clean_env()}
+    if stop_event is None:
+        if log is not None:
+            with log.open("a", encoding="utf-8") as handle:
+                return subprocess.run(args, input=stdin, stdout=handle, stderr=subprocess.STDOUT, check=True, timeout=timeout, **options)
+        return subprocess.run(args, input=stdin, capture_output=capture, check=True, timeout=timeout, **options)
+
+    if stop_event.is_set():
+        raise LeaseLost("This correction's lease was lost while running.")
+    stdin_arg = subprocess.PIPE if stdin is not None else None
+    stdout_arg = subprocess.PIPE if capture else (subprocess.DEVNULL if log is None else None)
+    stderr_arg = subprocess.PIPE if capture else (subprocess.STDOUT if log is not None else None)
+    log_handle = log.open("a", encoding="utf-8") if log is not None else None
+    try:
+        if log_handle is not None:
+            stdout_arg = log_handle
+            stderr_arg = subprocess.STDOUT
+        proc = subprocess.Popen(args, stdin=stdin_arg, stdout=stdout_arg, stderr=stderr_arg, **options)
+        if stdin is not None:
+            try:
+                proc.stdin.write(stdin)
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+        deadline = time.monotonic() + timeout
+        while True:
+            if stop_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                raise LeaseLost("This correction's lease was lost while running.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                raise subprocess.TimeoutExpired(args, timeout)
+            try:
+                returncode = proc.wait(timeout=min(0.25, remaining))
+                out = proc.stdout.read() if capture and proc.stdout else None
+                err = proc.stderr.read() if capture and proc.stderr else None
+                if returncode:
+                    raise subprocess.CalledProcessError(returncode, args, output=out, stderr=err)
+                return subprocess.CompletedProcess(args, returncode, stdout=out, stderr=err)
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if log_handle is not None:
+            log_handle.close()
+
+
+class LeaseHeartbeat:
+    def __init__(self, cfg, job, lease, interval=HEARTBEAT_INTERVAL):
+        self.cfg = cfg
+        self.job = job
+        self.lease = lease
+        self.interval = interval
+        self.stop_event = threading.Event()
+        self.lost = threading.Event()
+        self.lost_reason = None
+        self._thread = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name=f"lease-heartbeat-{self.job}", daemon=True)
+        self._thread.start()
+        return self
+
+    def _run(self):
+        while not self.stop_event.wait(self.interval):
+            try:
+                call(self.cfg, f"{self.job}/renew", self.lease)
+            except EndpointError as error:
+                if error.code in (401, 403, 404, 409):
+                    self.lost_reason = str(error)
+                    self.lost.set()
+                    return
+            except WorkerError:
+                if self.stop_event.wait(min(30, self.interval)):
+                    return
+
+    def stop(self):
+        self.stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
 
 
 def git(cwd, *args):
@@ -272,7 +364,7 @@ def initialize_history(cfg, root):
     return history
 
 
-def draft(cfg, folder, checkout, report, spec, repair=None):
+def draft(cfg, folder, checkout, report, spec, repair=None, stop_event=None):
     notice = {
         key: report[key] for key in ("kind", "title", "source", "screen", "observed", "expected", "diagnostics", "notes")
         if key in report
@@ -332,7 +424,7 @@ Product requirements
     require_terminal(cfg)
     log = folder / "codex.log"
     try:
-        run(cmd, cwd=checkout, stdin=prompt, timeout=CODEX_TIMEOUT, log=log)
+        run(cmd, cwd=checkout, stdin=prompt, timeout=CODEX_TIMEOUT, log=log, stop_event=stop_event)
     except subprocess.CalledProcessError as error:
         with log.open("rb") as handle:
             handle.seek(max(0, log.stat().st_size - 16384))
@@ -379,31 +471,65 @@ def validate_diff(checkout, base):
     return paths
 
 
-def database_tests(cfg, checkout, log):
+def database_tests(cfg, checkout, log, stop_event=None):
+    if stop_event is not None and stop_event.is_set():
+        raise LeaseLost("This correction's lease was lost before database tests ran.")
     try:
-        return run_suite(checkout, log, cfg.test_support)
+        return run_suite(checkout, log, cfg.test_support, stop_event=stop_event)
     except SuiteError as error:
+        if stop_event is not None and stop_event.is_set():
+            raise LeaseLost("This correction's lease was lost while database tests ran.") from error
         raise WorkerError("The database tests could not run, so nothing was deployed. " + str(error)) from error
 
 
-def verify(cfg, folder, checkout, paths, baseline, subject):
+def run_immutable_baseline(cfg, folder, checkout, base, baseline, stop_event=None):
+    """Extract unmodified baseline backend/tests from base and run them against the candidate backend/src."""
+    imm_dir = folder / "immutable-baseline"
+    shutil.rmtree(imm_dir, ignore_errors=True)
+    imm_dir.mkdir(mode=0o700)
+    try:
+        run(("git", *GIT_OPTIONS, "checkout-index", "-a", "-f", f"--prefix={imm_dir}/"),
+            cwd=checkout, timeout=60, log=folder / "verify.log", stop_event=stop_event)
+        shutil.rmtree(imm_dir / "backend/tests", ignore_errors=True)
+        archive_proc = subprocess.run(
+            ("git", *GIT_OPTIONS, "archive", base, "backend/tests"),
+            cwd=checkout, env=clean_env(), check=True, capture_output=True, timeout=60,
+        )
+        subprocess.run(
+            ("tar", "-x", "-C", str(imm_dir)),
+            cwd=imm_dir, env=clean_env(), input=archive_proc.stdout, check=True, capture_output=True, timeout=60,
+        )
+        imm_tests = database_tests(cfg, imm_dir, folder / "immutable-baseline-tests.log", stop_event=stop_event)
+        imm_problems = compare(imm_tests, baseline)
+        if imm_problems:
+            raise TestsFailed(["Immutable baseline suite failed: " + p for p in imm_problems])
+        return imm_tests
+    finally:
+        shutil.rmtree(imm_dir, ignore_errors=True)
+
+
+def verify(cfg, folder, checkout, paths, baseline, subject, base=None, stop_event=None):
     log = folder / "verify.log"
     for name in paths:
         target = checkout / name
         if target.is_file() and target.suffix == ".php":
-            run(("php", "-l", str(target)), cwd=checkout, timeout=15, log=log)
+            run(("php", "-l", str(target)), cwd=checkout, timeout=15, log=log, stop_event=stop_event)
     web = checkout / "frontend"
-    run(("npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"), cwd=web, timeout=240, log=log)
+    run(("npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"), cwd=web, timeout=240, log=log, stop_event=stop_event)
     if (web / "tsconfig.app.json").is_file():
-        run(("npx", "tsc", "--noEmit", "-p", "tsconfig.app.json"), cwd=web, timeout=180, log=log)
+        run(("npx", "tsc", "--noEmit", "-p", "tsconfig.app.json"), cwd=web, timeout=180, log=log, stop_event=stop_event)
     pkg = json.loads((web / "package.json").read_text(encoding="utf-8")) if (web / "package.json").is_file() else {}
     if "check:live" in pkg.get("scripts", {}):
-        run(("npm", "run", "check:live"), cwd=web, timeout=120, log=log)
-    run(("npm", "run", "build"), cwd=web, timeout=180, log=log)
+        run(("npm", "run", "check:live"), cwd=web, timeout=120, log=log, stop_event=stop_event)
+    run(("npm", "run", "build"), cwd=web, timeout=180, log=log, stop_event=stop_event)
     if cfg.verify_command:
-        run(cfg.verify_command, cwd=checkout, timeout=240, log=log)
-    # Compulsory: every scenario on a fresh database, and no fewer passing scenarios than the base release.
-    tests = database_tests(cfg, checkout, folder / "tests.log")
+        run(cfg.verify_command, cwd=checkout, timeout=240, log=log, stop_event=stop_event)
+    # H34: Never trust candidate-modified tests alone; verify unmodified base tests against candidate code first.
+    if any(p.startswith("backend/tests/") for p in paths):
+        base_rev = base or git(checkout, "rev-parse", "HEAD")
+        run_immutable_baseline(cfg, folder, checkout, base_rev, baseline, stop_event=stop_event)
+    # Compulsory: every scenario on a fresh database, and exact baseline scenario names preserved.
+    tests = database_tests(cfg, checkout, folder / "tests.log", stop_event=stop_event)
     problems = compare(tests, baseline)
     if problems:
         raise TestsFailed(problems)
@@ -419,12 +545,21 @@ def call(cfg, path, payload):
     return request(cfg.api_url + "/api/agent/correction-worker/" + path, token=cfg.token, payload=payload)
 
 
-def staged_release(cfg, release):
+def staging_health(cfg):
     state = request(cfg.stage_url + "/api/health")
     if not isinstance(state, dict) or state.get("db") is not True:
         raise WorkerError("Staging did not report a healthy database.")
-    reported = state.get("release")
-    return isinstance(reported, str) and len(reported) >= 7 and release.startswith(reported)
+    return state, state.get("release")
+
+
+def release_matches(expected_sha, reported):
+    return (isinstance(expected_sha, str) and isinstance(reported, str)
+            and len(reported) >= 7 and expected_sha.lower().startswith(reported.lower()))
+
+
+def staged_release(cfg, release):
+    _, reported = staging_health(cfg)
+    return release_matches(release, reported)
 
 
 def is_ancestor(cwd, older, newer):
@@ -433,7 +568,7 @@ def is_ancestor(cwd, older, newer):
 
 
 def sync_base(cfg, history):
-    """Start the job from the app branch when it already holds what staging runs, so the deploy carries all committed work."""
+    """Advance STAGED_REF to app_branch only when staging actually confirms it is running that release."""
     if not cfg.app_branch:
         return
     try:
@@ -446,10 +581,16 @@ def sync_base(cfg, history):
         return
     git(history, "fetch", "--no-tags", "--quiet", str(cfg.repo), head)
     if is_ancestor(history, staged, head):
-        git(history, "update-ref", STAGED_REF, head, staged)
-        print(f"Building on {cfg.app_branch} at {head[:7]}, which includes the staging release.", flush=True)
+        try:
+            if staged_release(cfg, head):
+                git(history, "update-ref", STAGED_REF, head, staged)
+                print(f"Synced staging history to {cfg.app_branch} at {head[:7]} (confirmed live on staging).", flush=True)
+                return
+        except WorkerError:
+            pass
+        print(f"{cfg.app_branch} at {head[:7]} is not deployed to staging; keeping {STAGED_REF} at {staged[:7]}.", flush=True)
     elif not is_ancestor(history, head, staged):
-        print(f"{cfg.app_branch} and the staging history have diverged; merge them so Codex builds on all the work.", flush=True)
+        print(f"{cfg.app_branch} and the staging history have diverged; keeping {STAGED_REF} at {staged[:7]}.", flush=True)
 
 
 def sync_branch(cfg, history, release):
@@ -469,9 +610,33 @@ def sync_branch(cfg, history, release):
         return f" Not added to {cfg.app_branch}: it moved on meanwhile. Merge it by hand."
 
 
+def candidate_ref(job):
+    return f"{CANDIDATE_REF_PREFIX}{job}"
+
+
+def record_candidate(history, checkout, job, release):
+    ref = candidate_ref(job)
+    git(history, "fetch", "--no-tags", str(checkout), release)
+    git(history, "update-ref", ref, release)
+    return ref
+
+
 def record_staging(history, checkout, release):
     git(history, "fetch", "--no-tags", str(checkout), release)
     git(history, "update-ref", STAGED_REF, release)
+
+
+def archive_conflict(folder, source_path, suffix="", stamp=None):
+    if not source_path.is_file():
+        return None
+    stamp = stamp or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    dest = folder / f"conflict-{stamp}{suffix}.json"
+    idx = 1
+    while dest.exists():
+        dest = folder / f"conflict-{stamp}{suffix}-{idx}.json"
+        idx += 1
+    source_path.replace(dest)
+    return dest
 
 
 def flush_outcomes(cfg, root, history):
@@ -487,11 +652,17 @@ def flush_outcomes(cfg, root, history):
                 record_staging(history, folder / "checkout", payload["release_id"])
                 deploying.replace(pending)
             else:
-                base = git(history, "rev-parse", STAGED_REF)
+                base = payload.get("expected_prior") or git(history, "rev-parse", STAGED_REF)
                 if time.time() - deploying.stat().st_mtime < DEPLOY_TIMEOUT or not staged_release(cfg, base):
                     raise WorkerError("Waiting to confirm the interrupted staging deployment.")
-                release_claim(cfg, job, {"lease_token": payload["lease_token"]})
-                deploying.unlink()
+                try:
+                    call(cfg, f"{job}/release", {"lease_token": payload["lease_token"]})
+                    deploying.unlink()
+                except EndpointError as error:
+                    if error.code != 409:
+                        raise
+                    archive_conflict(folder, deploying)
+                    print(f"Correction {job}: stage release conflict (HTTP 409); saved for reconciliation.", flush=True)
         if not pending.is_file():
             continue
         payload = json.loads(pending.read_text(encoding="utf-8"))
@@ -500,18 +671,40 @@ def flush_outcomes(cfg, root, history):
         except EndpointError as error:
             if error.code != 409:
                 raise
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            archive_conflict(folder, pending, "", stamp)
+            archive_conflict(folder, deploying, "-stage", stamp)
+            print(f"Correction {job}: finish conflict (HTTP 409); preserved conflict-{stamp}.json for reconciliation.", flush=True)
+            continue
         deploying.unlink(missing_ok=True)
         pending.unlink()
         print(f"Correction {job}: {payload['status']}", flush=True)
 
 
-def stage(cfg, history, folder, checkout, job, lease, outcome):
+def stage(cfg, history, folder, checkout, job, lease, outcome, expected_prior=None, heartbeat=None):
+    if heartbeat is not None and heartbeat.lost.is_set():
+        raise LeaseLost(heartbeat.lost_reason or "Lease lost before staging.")
     release = outcome["release_id"]
+    prior = expected_prior or git(history, "rev-parse", STAGED_REF)
+    local_staged = git(history, "rev-parse", STAGED_REF)
+    if prior != local_staged:
+        raise WorkerError(
+            f"Staging history moved locally from {prior[:7]} to {local_staged[:7]} since cloning base; aborting deploy."
+        )
+    _, reported = staging_health(cfg)
+    if not release_matches(prior, reported):
+        raise WorkerError(
+            f"Staging release moved from expected prior {prior[:7]} to {reported or 'unknown'}; aborting deploy."
+        )
     call(cfg, f"{job}/renew", lease)
-    env = clean_env() | {"AMMAN_STAGING_URL": cfg.stage_url, "AMMAN_STAGING_RELEASE": release,
-                         "AMMAN_STAGING_CHECKOUT": str(checkout)}
+    env = clean_env() | {
+        "AMMAN_STAGING_URL": cfg.stage_url,
+        "AMMAN_STAGING_RELEASE": release,
+        "AMMAN_STAGING_CHECKOUT": str(checkout),
+        "AMMAN_STAGING_EXPECTED_PRIOR": prior,
+    }
     require_terminal(cfg)
-    save_outcome(folder, "stage.json", lease | outcome)
+    save_outcome(folder, "stage.json", lease | outcome | {"expected_prior": prior})
     require_terminal(cfg)
     run(cfg.stage_command, cwd=checkout, timeout=DEPLOY_TIMEOUT, log=folder / "stage.log", env=env)
     for attempt in range(6):
@@ -557,12 +750,13 @@ def commit_subject(report, job):
     return f"Fix Agent correction {job}"
 
 
-def handle(cfg, root, history, report, spec):
+def handle(cfg, root, history, report, spec, heartbeat_interval=HEARTBEAT_INTERVAL):
     job = int(report["id"])
     lease = {"lease_token": report["lease_token"]}
     folder = root / f"{job}-{report['lease_token']}"
     folder.mkdir(mode=0o700)
     checkout = folder / "checkout"
+    heartbeat = LeaseHeartbeat(cfg, job, lease, interval=heartbeat_interval).start()
     try:
         require_terminal(cfg)
         sync_base(cfg, history)
@@ -570,8 +764,10 @@ def handle(cfg, root, history, report, spec):
         git(checkout, "remote", "remove", "origin")
         base = git(checkout, "rev-parse", "HEAD")
         # The untouched staging release sets the bar: a fix may not drop or skip a scenario that ran before.
-        baseline = database_tests(cfg, checkout, folder / "baseline-tests.log")
-        result = draft(cfg, folder, checkout, report, spec)
+        baseline = database_tests(cfg, checkout, folder / "baseline-tests.log", stop_event=heartbeat.lost)
+        result = draft(cfg, folder, checkout, report, spec, stop_event=heartbeat.lost)
+        if heartbeat.lost.is_set():
+            raise LeaseLost(heartbeat.lost_reason or "Lease lost during drafting.")
         # A careful draft can take a while; keep the correction assigned to this terminal while it is verified.
         call(cfg, f"{job}/renew", lease)
         for attempt in range(REPAIR_ROUNDS + 1):
@@ -580,14 +776,22 @@ def handle(cfg, root, history, report, spec):
             paths = validate_diff(checkout, base)
             require_terminal(cfg)
             try:
-                release, tests = verify(cfg, folder, checkout, paths, baseline, commit_subject(report, job))
+                release, tests = verify(
+                    cfg, folder, checkout, paths, baseline, commit_subject(report, job),
+                    base=base, stop_event=heartbeat.lost,
+                )
                 break
             except TestsFailed as failure:
                 if attempt == REPAIR_ROUNDS:
                     raise
+                if heartbeat.lost.is_set():
+                    raise LeaseLost(heartbeat.lost_reason or "Lease lost during verification.")
                 call(cfg, f"{job}/renew", lease)
                 result = draft(cfg, folder, checkout, report, spec,
-                               repair={"summary": result["summary"], "problems": failure.problems})
+                               repair={"summary": result["summary"], "problems": failure.problems},
+                               stop_event=heartbeat.lost)
+        if heartbeat.lost.is_set():
+            raise LeaseLost(heartbeat.lost_reason or "Lease lost before finalizing.")
         status = result["status"]
         if status == "needs_input":
             question = result.get("question")
@@ -599,26 +803,33 @@ def handle(cfg, root, history, report, spec):
         else:
             checked = f" Database tests: {tests['passed']} scenarios passed on a fresh database."
             if cfg.no_deploy:
-                record_staging(history, checkout, release)
-                note = f" Verified locally as {release[:7]} (not deployed: --no-deploy)."
+                ref = record_candidate(history, checkout, job, release)
+                note = f" Verified locally on {ref} as {release[:7]} (not deployed: --no-deploy)."
                 outcome = {"status": "needs_input",
                            "question": f"Release {release[:7]} passed all checks. Review and deploy to staging?",
                            "summary": result["summary"][:1800 - len(checked) - len(note)] + checked + note}
             else:
                 outcome = {"status": "staged", "summary": result["summary"][:1800 - len(checked)] + checked,
                            "staging_url": cfg.stage_url, "release_id": release}
-                stage(cfg, history, folder, checkout, job, lease, outcome)
+                stage(cfg, history, folder, checkout, job, lease, outcome, expected_prior=base, heartbeat=heartbeat)
                 note = sync_branch(cfg, history, release)
                 print(f"Job {job}:{note}", flush=True)
                 outcome["summary"] = outcome["summary"][:1800 - len(note)] + note
     except AccountUsageLimit:
         raise
+    except LeaseLost as error:
+        with (folder / "worker.log").open("a", encoding="utf-8") as handle_log:
+            print("LeaseLost", str(error), file=handle_log)
+        print(f"Correction {job}: aborted after losing lease ({error}).", flush=True)
+        return
     except (OSError, WorkerError, ValueError, subprocess.SubprocessError) as error:
         require_terminal(cfg)
-        with (folder / "worker.log").open("a", encoding="utf-8") as handle:
-            print(type(error).__name__, str(error), file=handle)
+        with (folder / "worker.log").open("a", encoding="utf-8") as handle_log:
+            print(type(error).__name__, str(error), file=handle_log)
         message = str(error) if isinstance(error, WorkerError) else "The local correction or verification failed. Check its worker logs."
         outcome = {"status": "failed", "summary": message}
+    finally:
+        heartbeat.stop()
     save_outcome(folder, "finish.json", lease | outcome)
     flush_outcomes(cfg, root, history)
 

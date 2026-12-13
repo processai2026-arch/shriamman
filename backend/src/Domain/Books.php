@@ -186,8 +186,23 @@ final class Books
     }
 
     /** Cancel: stock comes back exactly (moves deleted → balances reversed by trigger), entries kept for history. */
-    public static function cancel(int $voucherId, string $reason): void
+    public static function cancel(int $voucherId, string $reason, bool $allowMilling = false): void
     {
+        if (!$allowMilling) {
+            $batch = DB::one(
+                "SELECT id, batch_no FROM milling_batches
+                 WHERE (issue_voucher_id = ? OR output_voucher_id = ?) AND status <> 'cancelled'
+                 ORDER BY id LIMIT 1",
+                [$voucherId, $voucherId]
+            );
+            if ($batch) {
+                throw new HttpError(
+                    "This voucher belongs to milling batch {$batch['batch_no']}: cancel the milling batch instead.",
+                    409,
+                    ['extra' => ['link' => "/milling/{$batch['id']}"]]
+                );
+            }
+        }
         $count = DB::one("SELECT * FROM stock_counts WHERE status = 'approved' AND (stock_voucher_id = ? OR journal_voucher_id = ?) FOR UPDATE",
             [$voucherId, $voucherId]);
         if ($count) {

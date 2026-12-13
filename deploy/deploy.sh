@@ -14,63 +14,97 @@ HOST="${VPS_HOST:-$(tr -d '[:space:]' < "$(dirname "$KNOWN")/host" 2>/dev/null |
 [ -n "$HOST" ] || { echo "Set VPS_HOST=user@address, or save it in $(dirname "$KNOWN")/host (outside the repository)." >&2; exit 1; }
 SSH_OPTS=(-i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$KNOWN")
 
-[ -z "$(git status --porcelain)" ] || { echo "Commit your changes first (deploy ships the committed code only)." >&2; exit 1; }
-# Production ships the production line, and only what GitHub already has, so the live release can always be found.
+[ -z "$(git status --porcelain --untracked-files=all)" ] || { echo "Commit or remove uncommitted/untracked changes first (deploy ships the exact committed code only)." >&2; exit 1; }
+# Production ships the production line, and only what exactly matches origin, so the live release is reproducible.
 BRANCH=$(git rev-parse --abbrev-ref HEAD)
-[ "$BRANCH" = "${DEPLOY_BRANCH:-build/erp-v1}" ] || { echo "Deploy from ${DEPLOY_BRANCH:-build/erp-v1} (this is $BRANCH). Set DEPLOY_BRANCH to deploy another line on purpose." >&2; exit 1; }
+DEPLOY_TARGET="${DEPLOY_BRANCH:-build/erp-v1}"
+[ "$BRANCH" = "$DEPLOY_TARGET" ] || { echo "Deploy from $DEPLOY_TARGET (this is $BRANCH). Set DEPLOY_BRANCH to deploy another line on purpose." >&2; exit 1; }
 git fetch -q origin "$BRANCH" || { echo "Could not reach GitHub to check the branch." >&2; exit 1; }
-git merge-base --is-ancestor HEAD "origin/$BRANCH" || { echo "Push $BRANCH to GitHub first; the live release must be a pushed commit." >&2; exit 1; }
-SHA=$(git rev-parse --short HEAD)
+LOCAL_SHA=$(git rev-parse --verify HEAD^{commit})
+REMOTE_SHA=$(git rev-parse --verify "origin/$BRANCH^{commit}")
+[ "$LOCAL_SHA" = "$REMOTE_SHA" ] || { echo "HEAD ($LOCAL_SHA) must exactly match origin/$BRANCH ($REMOTE_SHA). Pull or push before deploying." >&2; exit 1; }
+SHA=$(git rev-parse --short "$LOCAL_SHA")
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 
-echo "== build web app ($SHA)"
-npm --prefix frontend run build >/dev/null
+echo "== build web app from committed archive ($SHA)"
+mkdir -p "$TMP/src-web" "$TMP/rel/app" "$TMP/rel/public_html/api" "$TMP/rel/database"
+git archive "$LOCAL_SHA" frontend | tar -x -C "$TMP/src-web" --strip-components=1
+npm --prefix "$TMP/src-web" ci --ignore-scripts --no-audit --no-fund --prefer-offline >/dev/null
+npm --prefix "$TMP/src-web" run build >/dev/null
 
-echo "== pack"
-mkdir -p "$TMP/rel/app" "$TMP/rel/public_html/api" "$TMP/rel/database"
-git archive HEAD backend | tar -x -C "$TMP/rel/app" --strip-components=1
-git archive HEAD database | tar -x -C "$TMP/rel"
-cp -r backend/vendor "$TMP/rel/app/vendor"
+echo "== pack ($SHA)"
+git archive "$LOCAL_SHA" backend | tar -x -C "$TMP/rel/app" --strip-components=1
+git archive "$LOCAL_SHA" database | tar -x -C "$TMP/rel"
+if command -v composer >/dev/null 2>&1 && [ -f "$TMP/rel/app/composer.lock" ]; then
+  composer install --working-dir="$TMP/rel/app" --no-dev --no-interaction --no-scripts --prefer-dist -q || cp -r backend/vendor "$TMP/rel/app/vendor"
+elif [ -d backend/vendor ]; then
+  cp -r backend/vendor "$TMP/rel/app/vendor"
+else
+  echo "backend/vendor is missing and composer is unavailable." >&2
+  exit 1
+fi
 rm -rf "$TMP/rel/app/storage" "$TMP/rel/app/.env" "$TMP/rel/app/.env.example"
-cp -r frontend/dist/. "$TMP/rel/public_html/"
+cp -r "$TMP/src-web/dist/." "$TMP/rel/public_html/"
 printf '%s\n' '<?php' "require dirname(__DIR__, 2) . '/app/public/index.php';" > "$TMP/rel/public_html/api/index.php"
-echo "$SHA" > "$TMP/rel/app/RELEASE"
+echo "$LOCAL_SHA" > "$TMP/rel/app/RELEASE"
 tar czf "$TMP/rel.tgz" -C "$TMP/rel" .
 
 echo "== upload"
 scp -q "${SSH_OPTS[@]}" "$TMP/rel.tgz" "$HOST:/root/amman-rel-$SHA.tgz"
 
 echo "== release on the server"
-ssh "${SSH_OPTS[@]}" "$HOST" "SHA=$SHA D=$D bash -s" <<'REMOTE'
+ssh "${SSH_OPTS[@]}" "$HOST" "SHA=$SHA LOCAL_SHA=$LOCAL_SHA D=$D EXPECTED_PRIOR=${AMMAN_DEPLOY_EXPECTED_PRIOR:-} bash -s" <<'REMOTE'
 set -euo pipefail
+mkdir -p "$D/backups"
+exec 9>"$D/.deploy.lock"
+flock -n 9 || { echo "!! another deployment is already in progress" >&2; exit 1; }
+if [ -n "${EXPECTED_PRIOR:-}" ] && [ -f "$D/app/RELEASE" ]; then
+  CURRENT=$(tr -d '[:space:]' < "$D/app/RELEASE")
+  case "$CURRENT" in
+    "$EXPECTED_PRIOR"*) ;;
+    *) echo "!! live release ($CURRENT) does not match expected prior ($EXPECTED_PRIOR); aborting" >&2; exit 1 ;;
+  esac
+fi
 TS=$(date +%Y%m%d-%H%M%S); NEW=$(mktemp -d /root/amman-new-XXXX)
-tar xzf /root/amman-rel-$SHA.tgz -C $NEW
+cleanup_failed() {
+  rm -rf "$NEW" "/root/amman-rel-$SHA.tgz"
+}
+tar xzf "/root/amman-rel-$SHA.tgz" -C "$NEW"
 # keep the live copy (and its .env) before touching anything; newest 5 kept
-tar czf $D/backups/pre-deploy-$TS.tgz -C $D app public_html database 2>/dev/null || tar czf $D/backups/pre-deploy-$TS.tgz -C $D app public_html
-chmod 600 $D/backups/pre-deploy-$TS.tgz
-ls -t $D/backups/pre-deploy-*.tgz | tail -n +6 | xargs -r rm -f
+tar czf "$D/backups/pre-deploy-$TS.tgz" -C "$D" app public_html database 2>/dev/null || tar czf "$D/backups/pre-deploy-$TS.tgz" -C "$D" app public_html
+chmod 600 "$D/backups/pre-deploy-$TS.tgz"
+ls -t "$D/backups"/pre-deploy-*.tgz | tail -n +6 | xargs -r rm -f
 # and the live database, before any migration runs: no dump, no deploy. Newest 5 kept.
-DBN=$(sed -n 's/^DB_NAME=//p' $D/app/.env | head -1)
-[ -n "$DBN" ] || { echo "!! DB_NAME not found in the live .env; nothing changed" >&2; exit 1; }
-sudo -u postgres pg_dump --no-owner --no-privileges -Fc "$DBN" > $D/backups/pre-deploy-$TS.dump || { echo "!! database backup failed; nothing changed" >&2; rm -f $D/backups/pre-deploy-$TS.dump; exit 1; }
-chmod 600 $D/backups/pre-deploy-$TS.dump
-ls -t $D/backups/pre-deploy-*.dump | tail -n +6 | xargs -r rm -f
-cp -p $D/app/.env $NEW/app/.env
-chown -R root:site_amman $NEW/app $NEW/public_html $NEW/database
-chmod -R u=rwX,g=rX,o=rX $NEW/public_html; chmod -R u=rwX,g=rX,o= $NEW/app $NEW/database; chmod 640 $NEW/app/.env
+[ -f "$D/app/.env" ] || { echo "!! live .env missing; nothing changed" >&2; cleanup_failed; exit 1; }
+DBN=$(sed -n 's/^DB_NAME=//p' "$D/app/.env" | head -1)
+[ -n "$DBN" ] || { echo "!! DB_NAME not found in the live .env; nothing changed" >&2; cleanup_failed; exit 1; }
+sudo -u postgres pg_dump --no-owner --no-privileges -Fc "$DBN" > "$D/backups/pre-deploy-$TS.dump" || { echo "!! database backup failed; nothing changed" >&2; rm -f "$D/backups/pre-deploy-$TS.dump"; cleanup_failed; exit 1; }
+chmod 600 "$D/backups/pre-deploy-$TS.dump"
+ls -t "$D/backups"/pre-deploy-*.dump | tail -n +6 | xargs -r rm -f
+cp -p "$D/app/.env" "$NEW/app/.env"
+chown -R root:site_amman "$NEW/app" "$NEW/public_html" "$NEW/database"
+chmod -R u=rwX,g=rX,o=rX "$NEW/public_html"; chmod -R u=rwX,g=rX,o= "$NEW/app" "$NEW/database"; chmod 640 "$NEW/app/.env"
+# Run migrations against the staged release BEFORE swapping live directories.
+if ! sudo -u site_amman php "$NEW/app/scripts/migrate.php"; then
+  echo "!! migration failed before switching directories; live code is untouched" >&2
+  echo "!! pre-deploy database dump is $D/backups/pre-deploy-$TS.dump (check schema_migrations before restoring)" >&2
+  cleanup_failed
+  exit 1
+fi
 rollback() {
   echo "!! health check failed, rolling back the code" >&2
-  rm -rf $D/app $D/public_html $D/database; tar xzf $D/backups/pre-deploy-$TS.tgz -C $D
+  rm -rf "$D/app" "$D/public_html" "$D/database"; tar xzf "$D/backups/pre-deploy-$TS.tgz" -C "$D"
   systemctl reload php8.5-fpm
   echo "!! if a migration ran, the database from before this deploy is $D/backups/pre-deploy-$TS.dump (restore with pg_restore --clean, after checking what changed since)" >&2
   exit 1
 }
-for x in app public_html database; do rm -rf $D/$x.old; [ -e $D/$x ] && mv $D/$x $D/$x.old; mv $NEW/$x $D/$x; done
-rm -rf $NEW /root/amman-rel-$SHA.tgz
-sudo -u site_amman php $D/app/scripts/migrate.php || rollback
+for x in app public_html database; do rm -rf "$D/$x.old"; [ -e "$D/$x" ] && mv "$D/$x" "$D/$x.old"; mv "$NEW/$x" "$D/$x"; done
+rm -rf "$NEW" "/root/amman-rel-$SHA.tgz"
 systemctl reload php8.5-fpm
 sleep 1
-curl -fsS --resolve amman.kynetropo.com:443:127.0.0.1 https://amman.kynetropo.com/api/health | grep -q '"db":true' || rollback
-rm -rf $D/app.old $D/public_html.old $D/database.old
-echo "live: $(cat $D/app/RELEASE)"
+HEALTH=$(curl -fsS --resolve amman.kynetropo.com:443:127.0.0.1 https://amman.kynetropo.com/api/health) || rollback
+echo "$HEALTH" | grep -q '"db":true' || rollback
+echo "$HEALTH" | grep -q "\"release\":\"$LOCAL_SHA\"" || rollback
+rm -rf "$D/app.old" "$D/public_html.old" "$D/database.old"
+echo "live: $(cat "$D/app/RELEASE")"
 REMOTE

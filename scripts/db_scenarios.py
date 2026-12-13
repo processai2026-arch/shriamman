@@ -98,8 +98,8 @@ def scenario_files(checkout):
     return sorted((checkout / "backend/tests").glob("*_scenarios.php"))
 
 
-def run_suite(checkout, log, support=DEFAULT_SUPPORT):
-    """Return {"ok", "passed", "failed", "files": {name: {"passed", "failures", "exit"}}}. Raises SuiteError."""
+def run_suite(checkout, log, support=DEFAULT_SUPPORT, stop_event=None):
+    """Return {"ok", "passed", "failed", "files": {name: {"passed", "scenarios", "failures", "exit"}}}. Raises SuiteError."""
     checkout = Path(checkout).resolve()
     backend = checkout / "backend"
     files = scenario_files(checkout)
@@ -112,9 +112,10 @@ def run_suite(checkout, log, support=DEFAULT_SUPPORT):
     log.write_text("", encoding="utf-8")
     # A short private path keeps the socket under the 107-byte Unix limit.
     work = Path(tempfile.mkdtemp(prefix="amman-db-"))
-    data, socket_dir, storage = work / "pg", work / "s", work / "storage"
+    data, socket_dir, storage, isolated_home = work / "pg", work / "s", work / "storage", work / "home"
     socket_dir.mkdir()
     storage.mkdir()
+    isolated_home.mkdir(mode=0o700)
     started = False
     pg_env = base_env()
     try:
@@ -130,6 +131,7 @@ def run_suite(checkout, log, support=DEFAULT_SUPPORT):
         step((str(bin_dir / "psql"), "-h", str(socket_dir), "-U", "amman", "-d", "amman_test", "-v", "ON_ERROR_STOP=1",
               "-qc", "CREATE ROLE amman_ai_ro LOGIN"), cwd=work, env=pg_env, log=log, what="create read-only role")
         env = base_env() | {
+            "HOME": str(isolated_home),
             "APP_ENV": "development", "DB_HOST": str(socket_dir), "DB_PORT": "5432", "DB_NAME": "amman_test",
             "DB_USER": "amman", "DB_PASSWORD": "", "DB_AI_RO_USER": "amman_ai_ro", "DB_AI_RO_PASSWORD": "",
             "STORAGE_DIR": str(storage), "JWT_SECRET": secrets.token_hex(32),
@@ -140,6 +142,8 @@ def run_suite(checkout, log, support=DEFAULT_SUPPORT):
         step((*php, "scripts/seed_dev.php"), cwd=backend, env=env, log=log, what="seed test logins")
         results = {}
         for path in files:
+            if stop_event is not None and stop_event.is_set():
+                raise SuiteError("Test suite aborted after lease loss.")
             with log.open("a", encoding="utf-8") as handle:
                 handle.write(f"\n$ {path.name}\n")
             try:
@@ -153,14 +157,20 @@ def run_suite(checkout, log, support=DEFAULT_SUPPORT):
                 code = -1
             with log.open("a", encoding="utf-8") as handle:
                 handle.write(output)
-            passed = len(re.findall(r"^PASS\b", output, re.MULTILINE))
+            scenarios = []
+            for raw_line in output.splitlines():
+                match = re.match(r"^PASS(?:\s+(.*))?$", raw_line.strip())
+                if match:
+                    scenario_name = (match.group(1) or "").strip()
+                    scenarios.append(scenario_name if scenario_name else f"<unnamed #{len(scenarios) + 1}>")
+            passed = len(scenarios)
             failures = [line.strip() for line in output.splitlines() if FAILURE_LINE.match(line.strip())]
             if code and not failures:
                 tail = [line.strip() for line in output.strip().splitlines()[-3:] if line.strip()]
                 failures = [f"{path.name} exited with code {code}"] + tail
             if not passed and not failures:
                 failures = [f"{path.name} reported no passing scenario"]
-            results[path.name] = {"passed": passed, "failures": failures, "exit": code}
+            results[path.name] = {"passed": passed, "scenarios": scenarios, "failures": failures, "exit": code}
         passed = sum(r["passed"] for r in results.values())
         failed = sum(1 for r in results.values() if r["failures"])
         return {"ok": failed == 0, "passed": passed, "failed": failed, "files": results}
@@ -182,7 +192,20 @@ def compare(result, baseline):
             mine = result["files"].get(name)
             if mine is None:
                 problems.append(f"{name} was removed; the base release had {entry['passed']} passing scenarios.")
-            elif mine["passed"] < entry["passed"]:
+                continue
+            base_scenarios = entry.get("scenarios")
+            if base_scenarios is not None:
+                remaining = list(mine.get("scenarios") or [])
+                missing = []
+                for sc in base_scenarios:
+                    if sc in remaining:
+                        remaining.remove(sc)
+                    else:
+                        missing.append(sc)
+                if missing:
+                    preview = ", ".join(missing[:3]) + (f" (+{len(missing) - 3} more)" if len(missing) > 3 else "")
+                    problems.append(f"{name} dropped, renamed, or skipped baseline scenarios: {preview}.")
+            if mine["passed"] < entry["passed"]:
                 problems.append(f"{name} ran {mine['passed']} passing scenarios; the base release had {entry['passed']}.")
     return problems
 

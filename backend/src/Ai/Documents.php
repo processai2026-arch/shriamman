@@ -27,6 +27,16 @@ final class Documents
     private const MAX_DOCUMENT_BYTES = 15 * 1024 * 1024;
     private const MAX_AUDIO_BYTES = 100 * 1024 * 1024;
     private const UPLOAD_CATEGORIES = ['general', 'bank_page', 'rc', 'purchase_register', 'store_only', 'bank_statement'];
+    public const COMMERCIAL_TYPES = [
+        'tax_invoice', 'bill_of_supply', 'proforma', 'lorry_receipt',
+        'supplier_payment_voucher', 'bank_page', 'bank_statement',
+        'purchase_register', 'settlement_sheet', 'voice_note',
+    ];
+    public const COMMERCIAL_CATEGORIES = ['bank_page', 'bank_statement', 'purchase_register'];
+    private const PRIVATE_COMMERCIAL_TYPES = [
+        'supplier_payment_voucher', 'bank_page', 'bank_statement',
+        'purchase_register', 'settlement_sheet', 'voice_note',
+    ];
 
     public static function upload(array $file, ?int $loadId, ?int $poId, string $source = 'upload', ?string $category = null, bool $sendOnce = false, ?int $liveConversationId = null): array
     {
@@ -37,6 +47,9 @@ final class Documents
         }
         if (!in_array($source, ['upload', 'share', 'camera', 'email', 'agent'], true)) throw new HttpError('Upload this file again from the Documents screen.', 422);
         $audio = str_starts_with($mime, 'audio/');
+        if (!Auth::seesMoney() && ($audio || in_array($category, self::COMMERCIAL_CATEGORIES, true))) {
+            throw new HttpError('Ask the accounts team to upload this file.', 403);
+        }
         if ($liveConversationId !== null && ($audio || !in_array($category, ['general', 'rc', 'store_only'], true))) {
             throw new HttpError('Choose a supplier or lorry photo or PDF for Live Talk.', 422);
         }
@@ -151,6 +164,7 @@ TXT;
     /** Voice note or call recording to text (Gemini hears Tamil). The transcript and the deal line are kept on the document. */
     public static function transcribe(int $id): array
     {
+        if (!Auth::seesMoney()) throw new HttpError('Ask the accounts team to transcribe this recording.', 403);
         $doc = DB::one('SELECT * FROM documents WHERE id = ?', [$id]) ?? throw new HttpError('Not found', 404);
         self::bankAccess($doc['doc_type']);
         if (!str_starts_with((string)$doc['mime'], 'audio/')) throw new HttpError('Not a voice note', 422);
@@ -200,30 +214,58 @@ TXT;
         };
     }
 
-    public static function get(int $id): array
+    public static function isCommercialRow(array $d): bool
+    {
+        return in_array($d['doc_type'] ?? null, self::COMMERCIAL_TYPES, true)
+            || in_array($d['upload_category'] ?? null, self::COMMERCIAL_CATEGORIES, true);
+    }
+
+    public static function hasCommercialAccessRestriction(array $d): bool
+    {
+        if (Auth::seesMoney()) return false;
+        if (self::isCommercialRow($d)) return true;
+        $root = (int)($d['parent_id'] ?? $d['id']);
+        return (bool)DB::value(
+            'SELECT 1 FROM documents
+             WHERE (id = ? OR parent_id = ? OR (sha256 = ? AND file_path = ?))
+               AND (doc_type = ANY(?::text[]) OR upload_category = ANY(?::text[]))
+             LIMIT 1',
+            [$root, $root, (string)$d['sha256'], (string)$d['file_path'], DB::arr(self::COMMERCIAL_TYPES), DB::arr(self::COMMERCIAL_CATEGORIES)]
+        );
+    }
+
+    public static function get(int $id, bool $strictCommercial = false): array
     {
         $d = DB::one('SELECT id, po_id, load_id, doc_type, original_name, mime, status, fields, confidence, error, page_no, parent_id, created_at,
-            match_status, match_reason, upload_category FROM documents WHERE id = ?', [$id])
+            match_status, match_reason, upload_category, file_path, sha256 FROM documents WHERE id = ?', [$id])
             ?? throw new HttpError('Document not found', 404);
-        self::bankAccess($d['doc_type']);
+        if (!Auth::seesMoney()) {
+            if ($strictCommercial ? self::hasCommercialAccessRestriction($d)
+                : (in_array($d['doc_type'], self::PRIVATE_COMMERCIAL_TYPES, true)
+                    || in_array($d['upload_category'], self::COMMERCIAL_CATEGORIES, true))) {
+                throw new HttpError('Ask the accounts team to open this document.', 403);
+            }
+        }
+        unset($d['file_path'], $d['sha256']);
         $d['fields'] = $d['fields'] ? json_decode($d['fields'], true) : null;
         if ($d['doc_type'] === 'other') {
-            $d['children'] = DB::all('SELECT id, doc_type, page_no, item_no, load_id FROM documents WHERE parent_id = ? ORDER BY page_no, item_no, id', [$id]);
+            $d['children'] = Auth::seesMoney()
+                ? DB::all('SELECT id, doc_type, page_no, item_no, load_id FROM documents WHERE parent_id = ? ORDER BY page_no, item_no, id', [$id])
+                : DB::all('SELECT id, doc_type, page_no, item_no, load_id FROM documents
+                    WHERE parent_id = ? AND NOT (doc_type = ANY(?::text[]))
+                      AND (upload_category IS NULL OR NOT (upload_category = ANY(?::text[])))
+                    ORDER BY page_no, item_no, id', [$id, DB::arr(self::COMMERCIAL_TYPES), DB::arr(self::COMMERCIAL_CATEGORIES)]);
         }
         return Auth::seesMoney() ? $d : Purchase::withoutMoney($d);
     }
 
     public static function path(int $id): array
     {
-        $d = DB::one('SELECT file_path, mime, original_name, doc_type, upload_category FROM documents WHERE id = ?', [$id])
+        $d = DB::one('SELECT id, parent_id, file_path, sha256, mime, original_name, doc_type, upload_category FROM documents WHERE id = ?', [$id])
             ?? throw new HttpError('Document not found', 404);
-        if (!Auth::seesMoney() && (in_array($d['doc_type'], ['voice_note', 'purchase_register'], true) || $d['upload_category'] === 'purchase_register')) {
+        if (self::hasCommercialAccessRestriction($d)) {
             throw new HttpError('Ask the accounts team to open this file.', 403);
         }
-        if (!Auth::seesMoney() && DB::value("SELECT 1 FROM documents WHERE file_path = ? AND doc_type = 'supplier_payment_voucher' LIMIT 1", [$d['file_path']])) {
-            throw new HttpError('Ask the accounts team to open this file.', 403);
-        }
-        self::bankAccess($d['doc_type']);
         return [storage_path($d['file_path']), $d['mime'], $d['original_name']];
     }
 
@@ -231,6 +273,11 @@ TXT;
     public static function read(int $id, ?string $category = null, bool $sendOnce = false): array
     {
         $doc = DB::one('SELECT * FROM documents WHERE id = ?', [$id]) ?? throw new HttpError('Document not found', 404);
+        if (!Auth::seesMoney() && (in_array($doc['doc_type'], self::PRIVATE_COMMERCIAL_TYPES, true)
+            || in_array($doc['upload_category'], self::COMMERCIAL_CATEGORIES, true)
+            || in_array($category, self::COMMERCIAL_CATEGORIES, true))) {
+            throw new HttpError('Ask the accounts team to read this document.', 403);
+        }
         self::bankAccess($doc['doc_type']);
         if ($doc['doc_type'] === 'bank_statement') return self::readBankStatement($doc, $sendOnce);
         if (str_starts_with((string)$doc['mime'], 'audio/')) return self::transcribe($id);
@@ -648,8 +695,14 @@ TXT;
 
     public static function unmatched(): array
     {
-        $rows = DB::all("SELECT id, po_id, doc_type, original_name, page_no, match_reason, fields FROM documents
-            WHERE match_status = 'unmatched' ORDER BY id DESC LIMIT 100");
+        $rows = Auth::seesMoney()
+            ? DB::all("SELECT id, po_id, doc_type, original_name, page_no, match_reason, fields FROM documents
+                WHERE match_status = 'unmatched' ORDER BY id DESC LIMIT 100")
+            : DB::all("SELECT id, po_id, doc_type, original_name, page_no, match_reason, fields FROM documents
+                WHERE match_status = 'unmatched'
+                  AND NOT (doc_type = ANY(?::text[]))
+                  AND (upload_category IS NULL OR NOT (upload_category = ANY(?::text[])))
+                ORDER BY id DESC LIMIT 100", [DB::arr(self::PRIVATE_COMMERCIAL_TYPES), DB::arr(self::COMMERCIAL_CATEGORIES)]);
         foreach ($rows as &$row) {
             $row['vehicle_no'] = self::vehicle(json_decode((string)$row['fields'], true) ?: []);
             unset($row['fields']);

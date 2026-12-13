@@ -11,16 +11,33 @@ final class Reports
 {
     public static function dailyProfit(string $from, string $to): array
     {
+        $scopeNote = 'Operating margin = sales_revenue - cogs - direct_freight - indirect_expenses + cash_discount_income + claim_recoveries. '
+            . 'Milling direct expenses (power, labour, oil) are allocated into finished stock COGS; '
+            . 'unbilled raw stock movements, GST taxes, and supplier/customer settlements without P&L impact are excluded.';
         return DB::all("WITH activity AS (
                   SELECT v.id, v.voucher_date, t.base_type, v.dispatch_id
                     FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
                    WHERE v.status = 'active' AND v.voucher_date BETWEEN ?::date AND ?::date
               ), posted AS (
-                  SELECT v.voucher_date, -SUM(e.amount) FILTER (WHERE g.name = 'Sales Accounts' AND v.base_type = 'Sales') AS sales,
-                         SUM(e.amount) FILTER (WHERE g.name = 'Indirect Expenses') AS indirect_expenses
+                  SELECT v.voucher_date,
+                         COALESCE(-SUM(e.amount) FILTER (WHERE g.name = 'Sales Accounts' AND v.base_type = 'Sales'), 0) AS sales,
+                         COALESCE(SUM(e.amount) FILTER (WHERE g.name = 'Direct Expenses' AND (
+                             EXISTS (SELECT 1 FROM freight_bookings f WHERE f.voucher_id = v.id AND f.status = 'active' AND f.paid_by = 'mill_cost')
+                             OR l.name = 'Lorry Freight Inward'
+                         )), 0) AS direct_freight,
+                         COALESCE(SUM(e.amount) FILTER (WHERE g.name = 'Indirect Expenses'), 0) AS indirect_expenses,
+                         COALESCE(-SUM(e.amount) FILTER (WHERE g.name = 'Indirect Incomes' AND l.name IN ('Cash Cutting Received', 'Cash Discount Received')), 0) AS cash_discount_income,
+                         COALESCE(-SUM(e.amount) FILTER (WHERE g.name = 'Purchase Accounts' AND v.base_type IN ('Debit Note', 'Credit Note')), 0) AS claim_recoveries
                     FROM activity v JOIN voucher_entries e ON e.voucher_id = v.id
                     JOIN ledgers l ON l.id = e.ledger_id JOIN ledger_groups g ON g.id = l.group_id
-                   WHERE g.name = 'Indirect Expenses' OR (g.name = 'Sales Accounts' AND v.base_type = 'Sales')
+                   WHERE g.name = 'Indirect Expenses'
+                      OR (g.name = 'Sales Accounts' AND v.base_type = 'Sales')
+                      OR (g.name = 'Direct Expenses' AND (
+                          EXISTS (SELECT 1 FROM freight_bookings f WHERE f.voucher_id = v.id AND f.status = 'active' AND f.paid_by = 'mill_cost')
+                          OR l.name = 'Lorry Freight Inward'
+                      ))
+                      OR (g.name = 'Indirect Incomes' AND l.name IN ('Cash Cutting Received', 'Cash Discount Received'))
+                      OR (g.name = 'Purchase Accounts' AND v.base_type IN ('Debit Note', 'Credit Note'))
                    GROUP BY v.voucher_date
               ), costs AS (
                   SELECT v.voucher_date, SUM(m.value) AS cogs FROM activity v
@@ -28,11 +45,28 @@ final class Reports
                     JOIN stock_moves m ON m.voucher_id = COALESCE(d.stock_voucher_id, v.id)
                    WHERE v.base_type = 'Sales' AND m.direction = -1 GROUP BY v.voucher_date
               ), daily AS (
-                  SELECT voucher_date, COALESCE(p.sales, 0) AS sales, COALESCE(c.cogs, 0) AS cogs,
-                         COALESCE(p.indirect_expenses, 0) AS indirect_expenses FROM posted p FULL JOIN costs c USING (voucher_date)
+                  SELECT voucher_date,
+                         COALESCE(p.sales, 0) AS sales,
+                         COALESCE(c.cogs, 0) AS cogs,
+                         COALESCE(p.direct_freight, 0) AS direct_freight,
+                         COALESCE(p.indirect_expenses, 0) AS indirect_expenses,
+                         COALESCE(p.cash_discount_income, 0) AS cash_discount_income,
+                         COALESCE(p.claim_recoveries, 0) AS claim_recoveries
+                    FROM posted p FULL JOIN costs c USING (voucher_date)
               )
-              SELECT voucher_date AS day, sales, cogs, sales - cogs AS gross_margin, indirect_expenses,
-                     sales - cogs - indirect_expenses AS net FROM daily ORDER BY voucher_date", [$from, $to]);
+              SELECT voucher_date AS day,
+                     sales,
+                     sales AS sales_revenue,
+                     cogs,
+                     sales - cogs AS gross_margin,
+                     direct_freight,
+                     indirect_expenses,
+                     cash_discount_income,
+                     claim_recoveries,
+                     sales - cogs - direct_freight - indirect_expenses + cash_discount_income + claim_recoveries AS operating_margin,
+                     sales - cogs - direct_freight - indirect_expenses + cash_discount_income + claim_recoveries AS net,
+                     ?::text AS scope_note
+                FROM daily ORDER BY voucher_date", [$from, $to, $scopeNote]);
     }
 
     public static function unitCosts(?string $from = null, ?string $to = null, ?int $limit = null): array

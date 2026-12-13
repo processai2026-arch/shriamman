@@ -178,12 +178,18 @@ $router->get('/dashboard', function () {
 // ── Masters (Tally terms) ────────────────────────────────────────────────────
 $router->get('/masters/ledgers', function () {
     $group = Request::query('group'); $q = Request::query('q', '');
-    // Mill and store staff pick parties by name; balances are for owner, manager and accountant only.
-    $hide = fn(array $rows, bool $money) => $money ? $rows : array_map(fn($r) => array_diff_key($r, ['balance' => 1]), $rows);
-    Response::json($hide(DB::all("SELECT l.id, l.name, l.place, l.party_name, g.name AS group_name, l.gstin, l.pan, l.phone, l.is_broker, COALESCE(b.balance,0) AS balance
-                              FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id LEFT JOIN ledger_balances b ON b.ledger_id = l.id
+    // Mill and store staff pick parties by name; commercial identifiers and balances stay restricted to money roles.
+    if (Auth::seesMoney()) {
+        Response::json(DB::all("SELECT l.id, l.name, l.place, l.party_name, g.name AS group_name, l.gstin, l.pan, l.phone, l.is_broker, COALESCE(b.balance,0) AS balance
+                                  FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id LEFT JOIN ledger_balances b ON b.ledger_id = l.id
+                                 WHERE l.is_active AND (?::text IS NULL OR g.name = ?::text) AND (?::text = '' OR l.name ILIKE '%' || ? || '%')
+                                 ORDER BY l.name LIMIT 500", [$group, $group, $q, $q]));
+        return;
+    }
+    Response::json(DB::all("SELECT l.id, l.name, l.place, l.party_name, g.name AS group_name, l.is_broker
+                              FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
                              WHERE l.is_active AND (?::text IS NULL OR g.name = ?::text) AND (?::text = '' OR l.name ILIKE '%' || ? || '%')
-                             ORDER BY l.name LIMIT 500", [$group, $group, $q, $q]), Auth::seesMoney()));
+                             ORDER BY l.name LIMIT 500", [$group, $group, $q, $q]));
 });
 $router->post('/masters/ledgers', fn() => Response::json(Ledgers::create(Request::body()), 201), MONEY);
 $router->get('/masters/ledger-groups', fn() => Response::json(DB::all('SELECT id, name, nature FROM ledger_groups ORDER BY name')));
@@ -282,7 +288,18 @@ $router->post('/exceptions/{id}/reopen', fn($p) => Response::json(Claims::reopen
 $router->post('/exceptions/{id}/note', fn($p) => Response::json(Claims::reply((int)$p['id'], V::str(Request::body(), 'note', true, 3000))), MONEY);
 $router->post('/exceptions/{id}/letter/draft', fn($p) => Response::json(Claims::draftLetter((int)$p['id'])), MONEY);
 $router->put('/exceptions/{id}/letter/draft', fn($p) => Response::json(Claims::draftLetter((int)$p['id'], V::str(Request::body(), 'text', true, 12000))), OWNER);
-$router->post('/exceptions/{id}/letter/send', fn($p) => Response::json(Claims::sendLetter((int)$p['id'], V::int(Request::body(), 'draft_id'))), OWNER);
+$router->post('/exceptions/{id}/letter/send', function ($p) {
+    $in = Request::body();
+    Response::json(Claims::sendLetter((int)$p['id'], V::int($in, 'draft_id'), V::str($in, 'expected_supplier_email', false, 254)));
+}, OWNER);
+$router->get('/exceptions/{id}/letter/pdf', function ($p) {
+    $id = (int)$p['id'];
+    $pdf = Claims::letterPdf($id);
+    header('Content-Type: application/pdf');
+    header("Content-Disposition: attachment; filename=\"claim-letter-$id.pdf\"");
+    header('Cache-Control: private, no-store');
+    echo $pdf;
+}, MONEY);
 $router->get('/purchase/checklist', fn() => Response::json(PurchaseChecklist::read()), MONEY);
 $router->get('/purchase/insights', fn() => Response::json(PurchaseInsights::summary(
     Request::query('month') ?? (new \DateTimeImmutable('first day of next month'))->format('Y-m'))), MONEY);
@@ -335,15 +352,32 @@ $router->post('/documents/draft-duplicates', function () {
     if (!is_array($rows)) throw new HttpError('Choose register rows to check for duplicates.', 422);
     Response::json(array_map(fn($row) => is_array($row) ? Drafts::duplicate($row) : null, $rows));
 }, MONEY);
-$router->get('/documents', fn() => Response::json(DB::all("SELECT d.id, d.doc_type, d.original_name, d.mime, d.status, d.source, d.created_at, d.load_id,
-        d.page_no, d.upload_category, ld.vehicle_no, p.ref_no
-        FROM documents d LEFT JOIN loads ld ON ld.id = d.load_id LEFT JOIN purchase_orders p ON p.id = COALESCE(d.po_id, ld.po_id)
-        WHERE CASE WHEN ? = 'purchase_register' THEN (d.doc_type = 'purchase_register' OR d.upload_category = 'purchase_register')
-                   ELSE d.parent_id IS NULL AND d.doc_type IS DISTINCT FROM 'bank_statement' END
-            AND (?::boolean OR d.doc_type <> 'supplier_payment_voucher')
-        ORDER BY d.id DESC LIMIT 100", [Request::query('kind') ?? '', Auth::seesMoney() ? 'true' : 'false'])), PURCHASE_ROLES);
+$router->get('/documents', function () {
+    $kind = Request::query('kind') ?? '';
+    $money = Auth::seesMoney();
+    if (!$money && $kind === 'purchase_register') {
+        throw new HttpError('Ask the accounts team to view purchase registers.', 403);
+    }
+    $commercialTypes = DB::arr(Documents::COMMERCIAL_TYPES);
+    $commercialCats = DB::arr(Documents::COMMERCIAL_CATEGORIES);
+    Response::json(DB::all("SELECT d.id, d.doc_type, d.original_name, d.mime, d.status, d.source, d.created_at, d.load_id,
+            d.page_no, d.upload_category, ld.vehicle_no, p.ref_no
+            FROM documents d LEFT JOIN loads ld ON ld.id = d.load_id LEFT JOIN purchase_orders p ON p.id = COALESCE(d.po_id, ld.po_id)
+            WHERE CASE WHEN ? = 'purchase_register' THEN (d.doc_type = 'purchase_register' OR d.upload_category = 'purchase_register')
+                       ELSE d.parent_id IS NULL AND d.doc_type IS DISTINCT FROM 'bank_statement' END
+                AND (?::boolean OR (
+                    NOT (d.doc_type = ANY(?::text[]))
+                    AND (d.upload_category IS NULL OR NOT (d.upload_category = ANY(?::text[])))
+                    AND NOT EXISTS (
+                        SELECT 1 FROM documents x
+                        WHERE (x.parent_id = d.id OR (x.sha256 = d.sha256 AND x.file_path = d.file_path))
+                          AND (x.doc_type = ANY(?::text[]) OR x.upload_category = ANY(?::text[]))
+                    )
+                ))
+            ORDER BY d.id DESC LIMIT 100", [$kind, $money ? 'true' : 'false', $commercialTypes, $commercialCats, $commercialTypes, $commercialCats]));
+}, PURCHASE_ROLES);
 $router->get('/documents/unmatched', fn() => Response::json(Documents::unmatched()), PURCHASE_ROLES);
-$router->get('/documents/{id}', fn($p) => Response::json(Documents::get((int)$p['id'])), PURCHASE_ROLES);
+$router->get('/documents/{id}', fn($p) => Response::json(Documents::get((int)$p['id'], true)), PURCHASE_ROLES);
 $router->post('/documents/{id}/assign', function ($p) {
     $in = Request::body();
     Response::json(Documents::assign((int)$p['id'], V::int($in, 'po_id'), V::int($in, 'load_id', false)));
@@ -419,6 +453,10 @@ $router->post('/stock/milling/{id}/finish', function ($p) use ($millingForRole) 
     $result['batch'] = $millingForRole($result['batch']);
     Response::json($result);
 }, ['manager', 'mill']);
+$router->post('/stock/milling/{id}/cancel', function ($p) use ($millingForRole) {
+    $reason = (string)(Request::body()['reason'] ?? '');
+    Response::json($millingForRole(Stock::cancelMillingBatch((int)$p['id'], $reason)));
+}, MONEY);
 $router->post('/stock/repack', function () {
     $in = Request::body();
     Response::json(Stock::repack(V::int($in, 'from_item_id'), V::num($in, 'from_bags', true, 0.01), V::int($in, 'to_item_id')), 201);
