@@ -1419,3 +1419,36 @@ of 2:
 - **Money guard (2):** `MoneyGuard::strip` on every agent tool result, card and receipt for mill and store.
 - Tests: 2 more database scenarios (153 pass) and 5 more browser checks (`npm run check:live`, 26 pass).
 
+## AY. Research review, stages 2 and 3 (13 Dec 2026)
+
+Continues AX, on the owner's "go ahead and fix in the core". Report items 13 to 24, and the code side of 3 and 4.
+- **Numbers and words (14):** a real Tamil/Tanglish number reader, glossary units, negation after the word, case
+  endings, "camp" as spot.
+- **Short Live prompt (15):** `Agent::LIVE`, 3.8k characters against 8.6k, the claim rule stated once; one
+  reply-language rule; the chat card line follows the reply language.
+- **Did-you-mean names (18):** `NameMatch`, `Ledgers::candidates`, `ledger_aliases` (migration 039).
+- **Screens and dock (16):** reports link to their own page and period; the Live dock shows the latest result; table
+  cards put the telling columns first.
+- **Tokens (19):** stable cached instruction, turn context last, role-filtered tools, thinking level per task
+  (migration 040), finish-reason retry, token measures, history summarised before it leaves the window, Live context
+  compression at 25k keeping 12k (accepted by Google's gemini-4-live).
+- **Charts (17):** `read_data` with show, `Views`, `ai_views` (migration 041), `ViewCard` (checked in light and dark),
+  numbers check.
+- **Notes and settings (23):** notes search, business_rules, checklist_template, document datasets.
+- **Deploy (24):** `deploy.sh` checks the branch and that it is pushed, and dumps the database before migrations.
+  Staging stays open without a login (owner's choice, 12 Dec).
+- **One decider (20):** `POST /agent/live/turn`; the browser's word matching (`spokenAnswer.ts`) is gone.
+- **Talker and thinker (21):** a trial setting (migration 042), direct stays the default.
+- **Evals (22):** pinned model, repeats and rates, chat's own request, 19 of 54 cases Tanglish, cases drafted from
+  real calls.
+- **Spending (3, code side):** daily Live cap per user (migration 043) and refused oversized usage reports.
+- **Repository (4, code side):** demo seed identities replaced with synthetic ones (company address, FSSAI, GSTINs,
+  PAN, phones, GPS location).
+- **Also:** document text fenced as data against prompt injection; the owner's step rules capped at 15 per turn.
+- **Tests:** 163 database scenarios; 27 browser checks (`npm run check:live`).
+- **Still the owner's:** Live Talk on a paid key; changing passwords, making the repository private and cleaning its
+  history (the old values are still in git history); real Tamil and Tanglish audio clips for an audio test; a
+  second model family for an LLM judge.
+- **Not done (larger, or needs a live trial):** replaying in-flight tool replies after a reconnect; the server writing
+  the transcript from the event log instead of the browser's; a simulated-user harness.
+

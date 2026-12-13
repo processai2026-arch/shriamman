@@ -106,9 +106,13 @@ refused.
 A reply is Yes or No to the card on screen when it is made **only** of words from `glossary.json` → `approval`
 (`yes` or `no` phrases, in any order and repeated, plus `filler` words such as "please"), at most six words:
 "seri", "ok seri", "yes correct please", "aama" are Yes; "thappu", "no no" are No; "aama illa", "yes but change the
-rate" are neither and go to the model. `Meta::approval` (chat, Live confirm) and `approvalWords` in `liveVoice.ts`
-(the browser) apply the same rule. A Live confirmation also carries the card's token; the server refuses it if the
-call's card is not that token.
+rate" are neither and go to the model. `Meta::approval` applies this in chat and in Live Talk.
+
+**One decider for spoken answers.** In Live Talk every finished user turn goes to `POST /agent/live/turn`; the server
+alone decides, against the card it has on screen, whether the words answer it (Yes/No or the phrase to an approval,
+Yes/No to a phone number on its card, skip or "don't know" to a question) and applies the answer. A Yes to a card no
+longer on screen is refused. The browser matches no words itself; the model's tool calls for that turn wait for the
+decision, and a call on a turn the ERP handled gets `handled_by_erp`.
 
 ## Figures checked against the user's words
 
@@ -171,10 +175,39 @@ refused, or not answering; each has its own message, and only a refused setup is
 **Money guard.** `MoneyGuard::strip` runs on every agent tool result, card and confirmation receipt: for a role that
 does not see money it removes rupee fields and card lines showing rupees.
 
+**Spending caps.** `live_daily_cap_inr` (Settings → Checks & limits, ₹500 by default, 0 = off) stops a user's Live
+Talk for the day once the server has charged that much; a usage report larger than the call could use is refused.
+
+**Talker and thinker (trial).** Settings → AI assistant → Live Talk design. Direct (default): the voice model calls
+the ERP tools. Talker and thinker: the voice model has one tool, `ask_erp`, and a short instruction; the chat agent
+(`Agent::message`) does the work on the same conversation and returns what to say; its card is recorded as a call, so
+it is confirmed by voice or tap like any other.
+
+## Reading what is there instead of guessing
+
+- **Words:** `Meta::spoken` reads Tamil and Tanglish numbers (irupathu anju, rendu aayiram, onnara lakh, thonnooru
+  point anju; `glossary.json` → spoken_tens, spoken_numbers); digits said one by one and written figures stay as they
+  are. Units come from `glossary.json` → units (mootai, kilo, டன்). Negation after the word (advance illa, spot vendam;
+  `glossary.json` → negation) cancels that term only; case endings (thenila, credit-la, தேனியில்) are understood.
+- **Names:** a supplier, broker or customer said differently gets up to three "did you mean" candidates
+  (`NameMatch`: Tamil script in Latin letters, sounds written alike folded, every word must resemble one), never picked
+  without asking; the name said is learned for the party picked (`ledger_aliases`).
+- **Notes, settings, checklist, documents:** `read_data` notes (deal notes, change reasons, claim, plan and visit
+  notes; plan notes only for mill and store), business_rules, checklist_template and document.
+- **Charts:** `read_data` with `show` {kind, measure, compare_with, top, highlight}, or `view_id` to change one on
+  screen. The datasets that can be shown, with their measures and kinds, are `entities.json` → `view`. The ERP reads
+  with the user's role rules and computes every figure; the model gets facts to say, never rows. Rupee measures only
+  for money roles; compare only in one unit. A figure in a chat reply that is not on the chart is flagged.
+- **Tokens:** the chat instruction is byte-identical through the day and the turn's ERP context travels at the start
+  of the latest user turn; each role is sent only its tools and actions; the route's effort is the thinking level;
+  `ai_model_calls` records thinking tokens, tools sent and hop.
+
 ## Measuring the agent
 
 `php backend/scripts/agent_eval.php` sends each sentence in `agent_utterances.json` with its ERP state to the
-configured `agent_chat` route and checks the first tool call. It reports a pass rate per case and language. It runs
+configured `agent_chat` route, exactly as chat sends it, and checks the first tool call. `--model=<id>` pins one model
+(no fallback), `--repeat=N` runs each case N times and reports rates by language and unreliable cases.
+`php backend/scripts/live_report.php 7 --cases` drafts cases from real Live calls to review. It reports a pass rate per case and language. It runs
 inside a rolled-back transaction, so it leaves no logs or wallet charges. Use synthetic names only; run it on staging
 with the free Gemini key, or with a paid key before go-live. The built-in test model scores about 20%; a real model
 should score far higher, and any drop after a change is a regression.
