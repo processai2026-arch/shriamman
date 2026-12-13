@@ -49,7 +49,7 @@ try {
         VALUES (?, 'gemini-4-live', 'Gemini 4 Live', 131072, true, true, true, true)
         ON CONFLICT (provider_id, model_id) DO UPDATE SET audio = true, tools = true, is_active = true RETURNING id", [$provider]);
     DB::exec("UPDATE ai_routes SET model_ids = ? WHERE task = 'voice_live'", [DB::arr([$modelId])]);
-    $encKey = App\Core\Crypto::encrypt(json_encode(['live-sim-fake-key']));
+    $encKey = App\Core\Fmt::crypt(json_encode(['live-sim-fake-key']));
     DB::exec('UPDATE ai_providers SET api_keys_enc = ?, is_active = true WHERE id = ?', [$encKey, $provider]);
     DB::exec('UPDATE wallet SET balance_inr = GREATEST(balance_inr, 500), low_alert_inr = 0 WHERE id = 1');
 
