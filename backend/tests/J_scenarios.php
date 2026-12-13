@@ -181,7 +181,7 @@ try {
         verify(($response['listening'] ?? null) === 'auto', 'The browser was not told how Google listens');
         verify(isset($setup['contextWindowCompression']['slidingWindow']) && is_object($setup['sessionResumption']), 'The session cannot outlast 15 minutes or resume');
         verify($response === ['token' => $token, 'model' => "models/$model", 'conversation_id' => (int)$cid,
-            'ws_url' => GeminiLive::WS_URL, 'workflow_card' => null, 'approval_words' => App\Ai\Meta::glossary()['approval'], 'skip_words' => App\Ai\Meta::glossary()['skip'], 'unknown_words' => App\Ai\Meta::glossary()['unknown'],
+            'ws_url' => GeminiLive::WS_URL, 'workflow_card' => null,
             'meta_version' => App\Ai\Meta::version(), 'listening' => 'auto', 'claim_words' => App\Ai\Meta::glossary()['claims'], 'durable' => true], 'Unexpected token response fields');
         verify(!str_contains(json_encode($response), $key), 'API key leaked to the browser');
         verify(DB::value('SELECT channel FROM ai_conversations WHERE id = ?', [$cid]) === 'voice', 'Existing chat was not marked as voice');
@@ -847,6 +847,27 @@ try {
         verify((App\Ai\EntityReader::read('document', ['id' => $doc])['result']['record']['doc_type'] ?? null) === 'lorry_receipt', 'One document could not be read by id');
     });
 
+    $scenario('The ERP alone decides whether a spoken turn answers the card on screen', function () use ($selectModel) {
+        $selectModel();
+        [$session] = startVoice();
+        [$po, $plate] = syntheticLorry();
+        $ref = (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$po]);
+        $turn = fn(string $text, ?string $card = null) => LiveVoice::turn($session + ['turn_id' => bin2hex(random_bytes(6)), 'text' => $text, 'card_token' => $card]);
+        verify($turn('yes')['decided'] === null, 'A yes with no card on screen was taken as an approval');
+        $draft = LiveVoice::tool($session + ['id' => 'arrive', 'name' => 'draft_lorry_arrival', 'user_words' => 'Theni delivery, 350 kg',
+            'args' => ['ref_no' => $ref, 'vehicle_no' => $plate, 'theni_net_kg' => 350, 'proforma_no' => 'INVENTED-TURN', 'delivery_place' => 'theni']]);
+        $token = $draft['card']['token'];
+        verify($turn('yes but change the weight', $token)['decided'] === null, 'A mixed reply was applied to the card');
+        refused(fn() => $turn('yes', 'invented-older-card'), 409, 'latest draft');
+        verify(!DB::value('SELECT 1 FROM loads WHERE vehicle_no = ?', [$plate]), 'A reply to another card saved this one');
+        $saved = $turn('seri', $token);
+        verify($saved['decided'] === 'confirm' && $saved['call_id'] === 'arrive' && $saved['result']['status'] === 'saved'
+            && (bool)DB::value('SELECT 1 FROM loads WHERE vehicle_no = ?', [$plate]), 'A spoken "seri" did not confirm the card on screen');
+        // The quality question follows; "skip" is not offered there, but a skippable question takes it.
+        $q = PurchaseConversation::currentCard($session['conversation_id']);
+        verify(($q['type'] ?? null) === 'purchase_question' && $turn('skip')['decided'] === (empty($q['skip']) ? null : 'answer'), 'Skip was decided against the card');
+    });
+
     $scenario('Live purchase carries the enabled rules of the active step with its first reply', function () use ($selectModel) {
         $selectModel();
         [$session] = startVoice();
@@ -884,9 +905,8 @@ try {
     $scenario('Live Talk outlasts the 15-minute limit, resumes a dropped connection and falls back to a plain session', function () use ($selectModel, &$requests, &$rejectDurable) {
         $selectModel();
         [$session, $started] = startVoice();
-        verify($started['approval_words'] === App\Ai\Meta::glossary()['approval'], 'Approval words did not come from the glossary.');
-        verify($started['skip_words'] === App\Ai\Meta::glossary()['skip'] && $started['unknown_words'] === App\Ai\Meta::glossary()['unknown'],
-            'Skip and "don\'t know" words did not come from the glossary.');
+        // The browser no longer decides answers itself (the ERP's turn decider does), so it gets no word lists.
+        verify(!isset($started['approval_words'], $started['skip_words'], $started['unknown_words']), 'The browser still gets its own answer word lists.');
         $resumed = LiveVoice::start($session + ['resume_handle' => 'invented-resume-handle']);
         [, , $body] = end($requests);
         verify($resumed['resumed'] === true && $resumed['conversation_id'] === $session['conversation_id']

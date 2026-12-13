@@ -153,8 +153,7 @@ final class LiveVoice
             Audit::log('live_start', 'ai_conversation', $cid, null, ['model_id' => (int)$m['id'], 'approval_mode' => $mode, 'purpose' => $purpose], 'agent');
             return ['token' => $token, 'model' => 'models/' . $m['model_id'], 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL,
                 'workflow_card' => $correction ? null : PurchaseConversation::currentCard($cid),
-                'approval_words' => Meta::glossary()['approval'], 'skip_words' => Meta::glossary()['skip'], 'unknown_words' => Meta::glossary()['unknown'], 'meta_version' => Meta::version(),
-                'listening' => $listening, 'claim_words' => Meta::glossary()['claims']] + ($durable ? ['durable' => true] : []);
+                'meta_version' => Meta::version(), 'listening' => $listening, 'claim_words' => Meta::glossary()['claims']] + ($durable ? ['durable' => true] : []);
         });
     }
 
@@ -231,7 +230,7 @@ final class LiveVoice
             DB::exec('UPDATE ai_live_sessions SET expires_at = ? WHERE id = ?', [date('c', $now + 900), $s['id']]);
             Audit::log('live_resume', 'ai_conversation', $cid, null, null, 'agent');
             return ['token' => $token, 'model' => 'models/' . $m['model_id'], 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL,
-                'workflow_card' => PurchaseConversation::currentCard($cid), 'approval_words' => Meta::glossary()['approval'], 'skip_words' => Meta::glossary()['skip'], 'unknown_words' => Meta::glossary()['unknown'],
+                'workflow_card' => PurchaseConversation::currentCard($cid),
                 'meta_version' => Meta::version(), 'resumed' => true, 'durable' => true, 'listening' => $listening, 'claim_words' => Meta::glossary()['claims']];
         });
     }
@@ -543,6 +542,66 @@ final class LiveVoice
             $charge = Wallet::charge($call, $cost, 'Live voice - ' . $prices['label']);
             return ['charge_inr' => $charge, 'can_continue' => Wallet::canSpend()];
         });
+    }
+
+    /**
+     * The one decider for a spoken turn. The browser sends every finished user turn here; the server decides once,
+     * against the card it has on screen for this conversation, whether the words answer that card: Yes or No (or the
+     * confirmation phrase) to an approval, Yes or No to a phone number waiting on its card, or skip / "don't know" to
+     * the question. If so it applies the answer and returns the result; otherwise the turn is the model's.
+     * @return array{decided: ?string, call_id?: string, result?: array, reply?: array}
+     */
+    public static function turn(array $in): array
+    {
+        $text = V::str($in, 'text', true, 600);
+        $turnId = self::eventId($in, 'turn_id');
+        $shown = V::str($in, 'card_token', false, 200);
+        $s = DB::tx(fn() => self::activeTalk($in));
+        $cid = (int)$s['conversation_id'];
+        $card = PurchaseConversation::currentCard($cid);
+        $words = Agent::approvalWords($text);
+        $token = $card['token'] ?? null;
+        // A Yes or No said to a card that is no longer the one on screen is refused, not passed to the model.
+        if ($token && $shown !== null && $shown !== $token && in_array($words, ['yes', 'no'], true)) {
+            throw new HttpError('Review the latest draft before confirming.', 409);
+        }
+        // An approval: only for the card the user was looking at, and only for the latest recorded call with that card.
+        if ($token && ($card['type'] ?? null) === 'confirm' && ($shown === null || $shown === $token)) {
+            $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
+            $call = null;
+            foreach ($calls as $id => $c) {
+                if (($c['response']['card']['token'] ?? null) === $token && ($c['response']['voice_confirmation'] ?? null) !== null) $call = (string)$id;
+            }
+            $phrase = $call !== null ? $calls[$call]['response']['voice_confirmation'] : null;
+            if ($call !== null && in_array($words, ['yes', 'no', $phrase], true)) {
+                return ['decided' => 'confirm', 'call_id' => $call,
+                    'result' => self::confirm(['id' => $call, 'spoken' => $text, 'token' => $token] + array_intersect_key($in, array_flip(['session_id', 'conversation_id'])))];
+            }
+        }
+        $answer = self::cardAnswer($text, $card, $words);
+        if ($answer === null) return ['decided' => null];
+        $id = 'turn-' . $turnId;
+        return ['decided' => 'answer', 'call_id' => $id, 'answer' => $answer,
+            'reply' => self::tool(['id' => $id, 'name' => 'purchase_answer', 'user_words' => $answer, 'question_step' => $card['step_id'] ?? null]
+                + array_intersect_key($in, array_flip(['session_id', 'conversation_id'])))];
+    }
+
+    /** The answer a whole spoken reply gives to the question card on screen, as if tapped; null when it is not one. */
+    private static function cardAnswer(string $text, ?array $card, string $approval): ?string
+    {
+        if (!empty($card['phone_review']) && in_array($approval, ['yes', 'no'], true)) {
+            return 'Phone: ' . ($approval === 'yes' ? 'Use this number' : 'Enter a different number');
+        }
+        if (($card['type'] ?? null) !== 'purchase_question') return null;
+        $normal = fn(string $w) => mb_strtolower(preg_replace('/\s+/u', ' ', trim(rtrim(trim($w), '.!?,'))));
+        $words = $normal($text);
+        $label = (string)($card['reply_label'] ?? $card['field'] ?? '');
+        if ($label === '' || $words === '') return null;
+        $list = fn(string $key) => array_map(fn($w) => $normal((string)$w), Meta::glossary()[$key] ?? []);
+        if (!empty($card['skip']) && in_array($words, $list('skip'), true)) return "$label: skip";
+        $unknown = array_values(array_filter($card['choices'] ?? [], fn($c) => preg_match('/^(unknown|date undecided|undecided)$/i', (string)$c)))[0] ?? null;
+        if ($unknown !== null && in_array($words, $list('unknown'), true)) return "$label: $unknown";
+        return null;
     }
 
     /** Kinds of event the browser may record (the server records tool calls, confirmations and refusals itself). */

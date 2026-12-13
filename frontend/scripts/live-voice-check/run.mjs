@@ -34,7 +34,14 @@ const updates = (sock) => sock.sent.filter((m) => m.clientContent).map((m) => m.
 let listening = 'auto'
 const handlerRef = (path, body) => {
   if (path === '/agent/live/session') return { token: 't', model: 'models/x', conversation_id: 9, ws_url: 'wss://example.test/ws', listening,
-    approval_words: { yes: ['yes', 'seri', 'ok', 'correct'], no: ['no', 'illa'], filler: ['please'] }, skip_words: ['skip'], unknown_words: ['unknown'], durable: true }
+    durable: true }
+  // A stand-in for the ERP's turn decider: an approval to the card the user saw is confirmed there.
+  if (path === '/agent/live/turn') {
+    const yes = ['seri', 'yes please', 'yes'].includes(body.text.trim().toLowerCase())
+    if (yes && body.card_token === 'T1') return { decided: 'confirm', call_id: 'c1', result: handlerRef('/agent/live/confirm', { id: 'c1' }) }
+    if (yes && body.card_token === 'T2') return { decided: 'confirm', call_id: 'attach-x', result: handlerRef('/agent/live/confirm', { id: 'attach-x' }) }
+    return { decided: null }
+  }
   if (path === '/agent/live/tool') return { result: { prepared: true }, card: { type: 'confirm', token: 'T1', title: 'Arrival' }, voice_confirmation: 'confirm arrival', sequence: 1, workflow: true, screen: null }
   if (path === '/agent/live/confirm' && body.id === 'c1') return { text: 'Arrival recorded.', card: { type: 'lorry' }, declined: false,
     attach_call: { id: 'attach-x', result: { prepared: true }, card: { type: 'confirm', token: 'T2', title: 'Attach documents to lorry' }, voice_confirmation: 'confirm lorry documents', sequence: 2, workflow: true, screen: null } }
@@ -75,16 +82,21 @@ check(state.confirmation === 'confirm arrival' && state.workflowCard?.token === 
 msg(ws, { serverContent: { turnComplete: true } })
 msg(ws, { serverContent: { inputTranscription: { text: 'seri' } } })
 await sleep(1800)
-check(!calls.some((c) => c.path === '/agent/live/confirm'), 'no 1.6 s timer: a pause alone does not end the turn')
+check(!calls.some((c) => c.path === '/agent/live/turn'), 'no 1.6 s timer: a pause alone does not end the turn')
 msg(ws, { serverContent: { outputTranscription: { text: 'Sari' } } }); await sleep(20)
-const confirm1 = calls.find((c) => c.path === '/agent/live/confirm')
-check(confirm1?.body.id === 'c1' && confirm1.body.token === 'T1' && confirm1.body.spoken === 'seri', 'the agent answering ends the turn; "seri" confirms that exact card by token')
-await sleep(20)
+const turn1 = calls.find((c) => c.path === '/agent/live/turn')
+check(turn1?.body.text === 'seri' && turn1.body.card_token === 'T1' && !calls.some((c) => c.path === '/agent/live/confirm'),
+  'the agent answering ends the turn; the ERP decides "seri" against the card on screen (the browser decides nothing)')
+// The model also tries to act on the "seri" the ERP already handled: its call is answered, not run.
+msg(ws, { toolCall: { functionCalls: [{ id: 'dup', name: 'draft_lorry_arrival', args: {} }] } }); await sleep(30)
+const dup = ws.sent.filter((m) => m.toolResponse).flatMap((m) => m.toolResponse.functionResponses).find((r) => r.id === 'dup')
+check(dup?.response.status === 'handled_by_erp' && calls.filter((c) => c.path === '/agent/live/tool').length === 1,
+  'a tool call on a turn the ERP already handled is not run again')
 check(state.workflowCard?.token === 'T2' && state.confirmation === 'confirm lorry documents' && !state.followUp, 'the attach card from the confirm becomes the card to answer')
 msg(ws, { serverContent: { turnComplete: true } })
 msg(ws, { serverContent: { inputTranscription: { text: 'yes please', finished: true } } }); await sleep(20)
-const confirm2 = calls.filter((c) => c.path === '/agent/live/confirm')[1]
-check(confirm2?.body.id === 'attach-x' && confirm2.body.token === 'T2', '"yes please" confirms the attach card itself, not the arrival')
+const turn2 = calls.filter((c) => c.path === '/agent/live/turn')[1]
+check(turn2?.body.text === 'yes please' && turn2.body.card_token === 'T2', '"yes please" goes to the ERP against the attach card, not the arrival')
 await sleep(20)
 check(state.followUp?.card.text === 'Quality?', 'the quality question follows the attach')
 

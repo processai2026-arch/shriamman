@@ -1,7 +1,6 @@
 import { api, ApiError } from '@/lib/api'
 import { uploadDocument, type Attachment } from '@/components/DocumentUploadDialog'
 import type { Card } from './Cards'
-import { normalWords, spokenCardAnswer } from './spokenAnswer'
 
 const FIFTEEN_MINUTES = 15 * 60 * 1000
 const SIXTY_MINUTES = 60 * 60 * 1000
@@ -35,15 +34,17 @@ type LiveMessage = {
 }
 type Session = {
   token: string; model: string; conversation_id: number; ws_url: string; workflow_card?: Card | null
-  approval_words?: ApprovalLists; skip_words?: string[]; unknown_words?: string[]; durable?: boolean; resumed?: boolean
+  durable?: boolean; resumed?: boolean
   /** "hold" when the user holds a button while speaking; "auto" when Google detects turns with the owner's profile. */
   listening?: 'hold' | 'auto' | null
   claim_words?: ClaimLists
 }
 type ClaimLists = { saved: string[]; changed: string[]; not: string[] }
-type ApprovalLists = { yes: string[]; no: string[]; filler?: string[] }
+
 type VoiceProposal = { id: string; phrase: string; token: string }
 type ToolReply = { result: Record<string, unknown>; card?: Card; voice_confirmation: string | null; sequence: number; workflow: boolean; screen?: string | null }
+/** The ERP's decision on a spoken turn (POST /agent/live/turn). */
+type TurnDecision = { decided: 'confirm' | 'answer' | null; call_id?: string; answer?: string; result?: ApprovalResult; reply?: ToolReply }
 type ArrivalFollowUp = { load_id: number; stage: 'evidence' | 'planning'; card: Card }
 type ApprovalResult = {
   text: string; destination?: string | null; card?: Card | null; declined?: boolean; resume_purchase?: boolean; follow_up?: ArrivalFollowUp
@@ -84,9 +85,6 @@ export type VoiceState = {
   claimWarning?: string
 }
 
-// Approval words come from the server's glossary (English, Tamil, Tanglish) when the session starts.
-let approvalLists: ApprovalLists = { yes: ['yes'], no: ['no'] }
-
 // How the agent says work was done, for the claim guard (glossary.json claims).
 let claimLists: ClaimLists = { saved: ['saved'], changed: [], not: ['?'] }
 
@@ -103,38 +101,6 @@ export function claims(text: string, lists: ClaimLists = claimLists) {
     if (kind) out[kind].push(sentence.trim())
   }
   return out
-}
-
-// Skip and "don't know" words come from the same glossary.
-let skipList: string[] = ['skip']
-let unknownList: string[] = ['unknown']
-
-/**
- * "yes" or "no" for a reply made only of approval words ("seri", "yes correct", "ok seri please"), otherwise the
- * normalised words. The same rule as Meta::approval on the server. Only an approval is decided here; the model reads
- * everything else.
- */
-export function approvalWords(text: string, lists: ApprovalLists = approvalLists) {
-  const words = normalWords(text)
-  for (const answer of ['yes', 'no'] as const) if (madeOf(words, lists[answer], lists.filler ?? [])) return answer
-  return words
-}
-
-function madeOf(words: string, phrases: string[], filler: string[]) {
-  const tokens = words.split(/[\s,.!?]+/).filter(Boolean)
-  if (!tokens.length || tokens.length > 6) return false
-  const lists = phrases.map((phrase) => phrase.toLowerCase().trim().split(/\s+/).filter(Boolean))
-  // reach[i]: null when the first i words cannot be split, otherwise whether a real phrase was used.
-  const reach: (boolean | null)[] = Array(tokens.length + 1).fill(null)
-  reach[0] = false
-  tokens.forEach((token, i) => {
-    if (reach[i] === null) return
-    if (filler.includes(token)) reach[i + 1] = reach[i + 1] || reach[i]
-    for (const list of lists) {
-      if (list.length && list.every((word, k) => tokens[i + k] === word)) reach[i + list.length] = true
-    }
-  })
-  return reach[tokens.length] === true
 }
 
 function encode(pcm: ArrayBuffer) {
@@ -224,6 +190,9 @@ export class VoiceSession {
   private lastClientContent = 0
   /** What happened since the user's last turn, for the claim guard. */
   private turnSaved = false
+  /** The ERP's decision on the latest user turn, and which model turn was current when it was made. */
+  private turnDecision?: { line: Line; modelTurn: number; decided: Promise<boolean> }
+  private modelTurns = 0
   private turnTool = false
   private eventLog: { kind: string; at: string; data: Record<string, unknown> }[] = []
   private eventTimer?: number
@@ -258,11 +227,8 @@ export class VoiceSession {
       const session = await this.opening
       this.conversationId = session.conversation_id
       this.durable = !!session.durable
-      if (session.approval_words) approvalLists = session.approval_words
       if (session.claim_words) claimLists = session.claim_words
       this.listening = session.listening ?? null
-      if (session.skip_words) skipList = session.skip_words.map(normalWords)
-      if (session.unknown_words) unknownList = session.unknown_words.map(normalWords)
       if (this.stopping) return
       this.update({ conversationId: this.conversationId, workflowCard: session.workflow_card ?? undefined, listening: this.listening })
       await context.audioWorklet.addModule(`${import.meta.env.BASE_URL}live-voice-audio.js`)
@@ -723,6 +689,7 @@ export class VoiceSession {
     const output = !!(content?.outputTranscription?.text || content?.modelTurn?.parts?.length)
     if (output && !this.modelTurnOpen && !content?.interrupted) {
       this.modelTurnOpen = true
+      this.modelTurns++
       this.bargedIn = false
       if (this.lastLine.user) this.endUserTurn()
     }
@@ -747,6 +714,10 @@ export class VoiceSession {
     if (update?.resumable && update.newHandle) this.handle = update.newHandle
     // Google closes the connection soon after goAway: reconnect first, at a quiet moment.
     if (message.goAway && this.purpose === 'talk') this.goingAway(message.goAway.timeLeft)
+    if (message.toolCall && !this.modelTurnOpen) {
+      this.modelTurnOpen = true
+      this.modelTurns++
+    }
     if (message.toolCall && !this.stopping && this.purpose === 'talk') this.track(this.tools(message.toolCall.functionCalls))
     if (message.usageMetadata) {
       const id = String(++this.report)
@@ -758,7 +729,7 @@ export class VoiceSession {
     }
   }
 
-  private lastLine: Partial<Record<Line['role'], Line & { proposal?: VoiceProposal; question?: Card }>> = {}
+  private lastLine: Partial<Record<Line['role'], Line>> = {}
   private lastUserTurn?: NonNullable<typeof this.lastLine.user>
 
   /**
@@ -794,42 +765,65 @@ export class VoiceSession {
       this.turnSaved = this.turnTool = false
       if (this.state.claimWarning) this.update({ claimWarning: undefined })
     }
-    const spoken = approvalWords(line.text)
-    const proposal = this.proposal
-    if (!this.confirming && proposal && line.proposal?.token === proposal.token
-      && (spoken === proposal.phrase || spoken === 'yes' || spoken === 'no')) {
-      this.lastUserTurn = line
-      delete this.lastLine.user
-      this.track(this.confirm(proposal, line.text))
-      return
-    }
     if (line === this.lastUserTurn) return
     this.lastUserTurn = line
-    // A yes or no to a phone number shown for confirmation is an answer to that card, like an approval word.
-    const card = this.state.workflowCard
-    if (this.purpose === 'talk' && card?.phone_review && !this.state.answering && !this.confirming) {
-      const said = approvalWords(line.text)
-      if (said === 'yes' || said === 'no') {
-        this.track(this.answerQuestion(`Phone: ${said === 'yes' ? 'Use this number' : 'Enter a different number'}`, card.step_id, true))
-        return
-      }
-    }
-    // "Skip" or "don't know" to the question on screen is applied like tapping it; the model then hears an [ERP update].
-    const answer = this.purpose === 'talk' && !this.state.answering && !this.confirming
-      ? spokenCardAnswer(line.text, card, { skip: skipList, unknown: unknownList }) : null
-    if (answer) {
-      this.track(this.answerQuestion(answer, card?.step_id, true))
+    if (this.purpose !== 'talk') {
+      this.events.userTurn?.(line.text, this.state, this.conversationId)
       return
     }
+    // The server decides, once, whether these words answer the card on screen (Yes/No, a phone number, skip,
+    // "don't know"). The model's tool calls for this turn wait for that decision.
+    const decision = { line, modelTurn: this.modelTurns, decided: this.decideTurn(line) }
+    this.turnDecision = decision
+    this.track(decision.decided)
+  }
+
+  /** Sends a finished user turn to the ERP's decider; true when the ERP handled it (the model must not act on it). */
+  private async decideTurn(line: Line): Promise<boolean> {
+    const card = this.state.workflowCard
+    const approval = card?.type === 'confirm'
+    if (approval) {
+      this.confirming = true
+      this.update({ confirmation: undefined, confirmationMessage: undefined })
+    }
+    try {
+      const decision = await post<TurnDecision>('turn', this.body({ turn_id: crypto.randomUUID(), text: line.text, card_token: card?.token ?? null }))
+      if (decision.decided === 'confirm' && decision.result) {
+        if (this.proposal?.id === decision.call_id) this.proposal = undefined
+        this.showApproval(decision.call_id!, decision.result)
+        return true
+      }
+      if (decision.decided === 'answer' && decision.reply) {
+        this.transcript.push({ role: 'tool', id: decision.call_id!, name: 'purchase_answer' })
+        this.showTool(decision.call_id!, decision.reply)
+        this.turnTool = true
+        this.erpUpdate(`The user answered aloud: "${line.text}" (${decision.answer}). ${decision.reply.result.phone_confirmation_pending
+          ? 'Ask the user to check the number shown on the card and say yes or no.' : 'A draft update does not save a record.'} ${JSON.stringify(decision.reply.result)}`)
+        return true
+      }
+    } catch (e) {
+      // A refused answer to the card on screen (it changed, it expired) is still the ERP's to report, not the model's.
+      if (e instanceof ApiError && e.status < 500) {
+        this.update(approval ? { confirmation: this.proposal?.phrase ?? undefined, confirmationMessage: e.message } : { workflowError: e.message })
+        this.erpUpdate(`The user's reply could not be applied: ${e.message} Nothing was saved. Tell the user.`)
+        return true
+      }
+    } finally {
+      if (approval) {
+        this.confirming = false
+        if (!this.proposal && this.state.confirmation) this.update({ confirmation: undefined })
+        else if (this.proposal && !this.state.confirmationMessage) this.update({ confirmation: this.proposal.phrase })
+      }
+    }
     this.events.userTurn?.(line.text, this.state, this.conversationId)
+    return false
   }
 
   private caption(role: Line['role'], text?: string) {
     if (!text) return
     let line = this.lastLine[role]
     if (!line) {
-      line = { role, text: '', proposal: role === 'user' ? this.proposal : undefined,
-        question: role === 'user' ? this.state.workflowCard : undefined }
+      line = { role, text: '' }
       this.transcript.push(line)
       this.lastLine[role] = line
     }
@@ -851,19 +845,21 @@ export class VoiceSession {
   }
 
   private async tools(calls: ToolCall[]) {
-    const userLine = this.lastLine.user ?? this.lastUserTurn
-    const currentLine = this.lastLine.user
-    const utterance = currentLine && approvalWords(currentLine.text)
-    const saving = this.confirming || (!!this.proposal?.phrase && currentLine?.proposal?.token === this.proposal.token
-      && (utterance === this.proposal.phrase || utterance === 'yes' || utterance === 'no'))
+    // A tool call means the user's turn is over: let the ERP decide it first.
+    if (this.lastLine.user) this.endUserTurn()
+    const userLine = this.lastUserTurn
+    const decision = this.turnDecision
+    // The model's reply to a turn the ERP already handled (an approval, a skip) must not act on it again.
+    const saving = this.confirming || (!!decision && decision.line === this.lastUserTurn && this.modelTurns <= decision.modelTurn + 1
+      && await decision.decided)
     this.toolsRunning++
     // One at a time, in Google's order: two drafts in parallel would race for the same card.
     const replies: ({ id: string; name: string; response: Record<string, unknown> } | null)[] = []
     try { for (const { id, name, args } of calls) replies.push(await (async () => {
       if (this.calls.has(id) || this.cancelled.has(id)) return null
       this.calls.add(id)
-      if (saving) return { id, name, response: { status: 'confirmation_in_progress',
-        note: 'The ERP is saving the user’s spoken reply to the approval on screen. An [ERP update] with the result follows. Do not repeat or confirm it yourself.' } }
+      if (saving) return { id, name, response: { status: 'handled_by_erp',
+        note: 'The ERP applied the user’s reply to the card on screen itself. An [ERP update] with the result follows. Do not repeat it or claim it yourself.' } }
       this.transcript.push({ role: 'tool', id, name, args })
       delete this.lastLine.assistant
       let response: Record<string, unknown>
@@ -933,21 +929,6 @@ export class VoiceSession {
       // A redrawn chart (same view_id) replaces the one on screen instead of stacking a copy.
       const others = card.view_id ? this.state.cards.filter((entry) => entry.card.view_id !== card.view_id) : this.state.cards
       this.update({ cards: [...others, { id, card }] })
-    }
-  }
-
-  private async confirm(proposal: VoiceProposal, spoken: string) {
-    this.confirming = true
-    this.update({ confirmation: undefined, confirmationMessage: 'Saving your confirmation…' })
-    try {
-      const result = await post<ApprovalResult>('confirm', this.body({ id: proposal.id, spoken, token: proposal.token }))
-      this.showApproval(proposal.id, result)
-    } catch (e) {
-      const message = e instanceof Error ? e.message : 'Could not save the confirmation. Try again.'
-      this.update({ confirmation: this.proposal?.phrase ?? undefined, confirmationMessage: message })
-      this.erpUpdate(`Confirmation failed: ${message} Nothing was saved. Tell the user and ask them to try again.`)
-    } finally {
-      this.confirming = false
     }
   }
 
