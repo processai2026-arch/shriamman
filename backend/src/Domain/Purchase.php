@@ -113,6 +113,14 @@ final class Purchase
             $draft = $po['status'] === 'draft' && $po['capture_document_id'];
             $row = self::clean($draft ? self::captureTerms($in) : $in, true);
             if (!$draft) unset($row['cash_discount_mode']);
+            $hasPosted = (bool)DB::value("SELECT 1 FROM vouchers WHERE po_id = ? AND status = 'active' LIMIT 1", [$id])
+                || (bool)DB::value("SELECT 1 FROM loads WHERE po_id = ? AND status = 'posted' LIMIT 1", [$id])
+                || (bool)DB::value("SELECT 1 FROM stock_moves m JOIN loads l ON l.id = m.load_id JOIN vouchers v ON v.id = m.voucher_id
+                    WHERE l.po_id = ? AND v.status = 'active' LIMIT 1", [$id]);
+            if ($hasPosted && ((array_key_exists('party_ledger_id', $row) && (int)$row['party_ledger_id'] !== (int)$po['party_ledger_id'])
+                || (array_key_exists('item_id', $row) && (int)$row['item_id'] !== (int)$po['item_id']))) {
+                throw new HttpError('Cannot change the supplier or commodity after vouchers or stock have been posted on this deal. Cancel the active postings first.', 409);
+            }
             if (array_key_exists('order_date', $row) && $row['order_date'] === null) throw new HttpError('Enter the deal date.', 422);
             $terms = $row + $po;
             if ($terms['delivery_from'] && $terms['delivery_to'] && $terms['delivery_to'] < $terms['delivery_from']) {
@@ -125,14 +133,91 @@ final class Purchase
                 DB::insert('po_revisions', ['po_id' => $id, 'field' => $k, 'old_value' => $po[$k], 'new_value' => $v, 'reason' => $reason, 'by_user' => Auth::id()]);
             }
             if ($row) {
+                if (isset($row['qty_kg']) && (float)$row['qty_kg'] > (float)$po['qty_kg'] && !empty($po['short_closed_at'])) {
+                    $row += ['short_closed_at' => null, 'short_closed_by' => null, 'short_close_reason' => null];
+                }
                 $row['last_activity_at'] = date('c');
                 DB::update('purchase_orders', $id, $row);
                 self::buildChecklist($id);
+                self::recomputeStatus($id, true);
                 Audit::log('update', 'purchase_order', $id, $po, $row, $via, $reason);
             }
             if (array_key_exists('delivery_plans', $in)) PurchaseDeliverySchedule::addPlans($id, $in['delivery_plans'], $via);
             return self::get($id);
         });
+    }
+
+    /** Explicitly close a partially delivered deal when remaining quantity will not arrive. */
+    public static function shortClose(int $id, string $reason, string $via = 'screen'): array
+    {
+        if (!Auth::is('owner')) throw new HttpError('Only the owner can short-close a purchase deal.', 403);
+        $reason = V::str(['reason' => $reason], 'reason', true, 1000);
+        return DB::tx(function () use ($id, $reason, $via) {
+            $po = DB::one('SELECT * FROM purchase_orders WHERE id = ? FOR UPDATE', [$id]) ?? throw new HttpError('Deal not found', 404);
+            if (!in_array($po['status'], ['open', 'complete'], true)) {
+                throw new HttpError('Only an open deal can be short-closed.', 409);
+            }
+            $p = DB::one('SELECT qty_kg, billed_kg, pending_loads FROM po_progress WHERE po_id = ?', [$id]);
+            if ((int)($p['pending_loads'] ?? 0) > 0) {
+                throw new HttpError('Post or reject all pending lorries before short-closing this deal.', 409);
+            }
+            $patch = ['short_closed_at' => date('c'), 'short_closed_by' => Auth::id(), 'short_close_reason' => $reason, 'last_activity_at' => date('c')];
+            DB::update('purchase_orders', $id, $patch);
+            DB::insert('po_revisions', ['po_id' => $id, 'field' => 'status', 'old_value' => $po['status'],
+                'new_value' => 'complete (short-closed)', 'reason' => $reason, 'by_user' => Auth::id()]);
+            self::recomputeStatus($id, true);
+            Audit::log('short_close', 'purchase_order', $id, ['status' => $po['status']], $patch, $via, $reason);
+            return self::get($id);
+        });
+    }
+
+    /** Recompute open / complete / settled lifecycle state from quantities, arrivals, disputes, and financial balance. */
+    public static function recomputeStatus(int $id, bool $deliveryRecompute = true): string
+    {
+        $po = DB::one('SELECT * FROM purchase_orders WHERE id = ? FOR UPDATE', [$id]) ?? throw new HttpError('Deal not found', 404);
+        if (in_array($po['status'], ['draft', 'cancelled'], true)) return $po['status'];
+        $p = DB::one('SELECT qty_kg, billed_kg, pending_loads FROM po_progress WHERE po_id = ?', [$id]);
+        $pendingLoads = (int)($p['pending_loads'] ?? 0);
+        $deliveryComplete = $pendingLoads === 0
+            && (round((float)($p['billed_kg'] ?? 0), 3) >= round((float)$p['qty_kg'], 3) || !empty($po['short_closed_at']));
+
+        $status = $po['status'];
+        if ($deliveryRecompute) {
+            if (!$deliveryComplete && in_array($status, ['complete', 'settled'], true)) {
+                DB::update('purchase_orders', $id, ['status' => 'open', 'settled_at' => null]);
+                Audit::log('reopen', 'purchase_order', $id, ['status' => $status], ['status' => 'open']);
+                return 'open';
+            }
+            if ($deliveryComplete && $status === 'open') {
+                DB::update('purchase_orders', $id, ['status' => 'complete']);
+                Audit::log('complete', 'purchase_order', $id, ['status' => 'open'], ['status' => 'complete']);
+                $po['status'] = $status = 'complete';
+            }
+        }
+
+        if (in_array($status, ['complete', 'settled'], true)) {
+            $values = Settlement::bookValues($po);
+            $openClaim = (bool)DB::value("SELECT 1 FROM exceptions e LEFT JOIN loads l ON l.id = e.load_id
+                WHERE COALESCE(e.po_id, l.po_id) = ? AND e.status IN ('open','deferred') LIMIT 1", [$id]);
+            $cdExpected = (float)($values['cash_discount_expected'] ?? 0);
+            $cdClear = $cdExpected <= 0 || $values['cash_discount_status'] !== 'pending'
+                || (bool)DB::value("SELECT 1 FROM deduction_charts WHERE po_id = ? AND status = 'approved' LIMIT 1", [$id]);
+            $financiallySettled = $pendingLoads === 0 && (float)$values['billed'] > 0
+                && abs((float)$values['balance_payable']) < 0.01 && (float)$values['freight_pending'] <= 0
+                && !$openClaim && $cdClear;
+            if ($status === 'complete' && $financiallySettled) {
+                DB::update('purchase_orders', $id, ['status' => 'settled', 'settled_at' => $po['settled_at'] ?: date('c')]);
+                Audit::log('settle', 'purchase_order', $id, ['status' => 'complete'], ['status' => 'settled']);
+                return 'settled';
+            }
+            if ($status === 'settled' && !$financiallySettled) {
+                $target = (!$deliveryRecompute || $deliveryComplete) ? 'complete' : 'open';
+                DB::update('purchase_orders', $id, ['status' => $target, 'settled_at' => null]);
+                Audit::log('reopen_settled', 'purchase_order', $id, ['status' => 'settled'], ['status' => $target]);
+                return $target;
+            }
+        }
+        return $status;
     }
 
     public static function buildChecklist(int $poId): void

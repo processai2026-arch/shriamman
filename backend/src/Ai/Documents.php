@@ -208,7 +208,7 @@ TXT;
         self::bankAccess($d['doc_type']);
         $d['fields'] = $d['fields'] ? json_decode($d['fields'], true) : null;
         if ($d['doc_type'] === 'other') {
-            $d['children'] = DB::all('SELECT id, doc_type, page_no, load_id FROM documents WHERE parent_id = ? ORDER BY page_no', [$id]);
+            $d['children'] = DB::all('SELECT id, doc_type, page_no, item_no, load_id FROM documents WHERE parent_id = ? ORDER BY page_no, item_no, id', [$id]);
         }
         return Auth::seesMoney() ? $d : Purchase::withoutMoney($d);
     }
@@ -305,17 +305,27 @@ TXT;
     private static function changeReadState(array $doc, callable $change): mixed
     {
         return DB::tx(function () use ($doc, $change) {
-            $loadId = (int)$doc['load_id'];
-            $tracked = $loadId && DB::value('SELECT evidence_started_at FROM loads WHERE id = ?', [$loadId]);
-            if ($tracked) {
-                Loads::lockDeal($loadId);
-                $used = DB::value("SELECT 1 FROM loads l JOIN load_evidence e ON e.load_id = l.id
-                    JOIN documents d ON d.id = e.document_id WHERE l.id = ? AND l.status = 'posted'
-                    AND (d.id = ? OR d.parent_id = ?) LIMIT 1", [$loadId, $doc['id'], $doc['id']]);
-                if ($used) throw new HttpError('Cancel the posting before changing evidence used by this lorry.', 409);
-            }
+            $id = (int)$doc['id'];
+            $loadRows = DB::all("SELECT DISTINCT l.id, l.status, l.evidence_started_at
+                FROM loads l
+                WHERE l.id IN (SELECT load_id FROM documents WHERE (id = ? OR parent_id = ?) AND load_id IS NOT NULL)
+                   OR EXISTS (SELECT 1 FROM load_evidence e JOIN documents d ON d.id = e.document_id
+                       WHERE e.load_id = l.id AND (d.id = ? OR d.parent_id = ?))
+                ORDER BY l.id", [$id, $id, $id, $id]);
+            foreach ($loadRows as $row) Loads::lockDeal((int)$row['id']);
+            // Re-read after deal lock to prevent concurrent posting or assignment races.
+            $posted = DB::value("SELECT 1 FROM loads l
+                WHERE (l.id IN (SELECT load_id FROM documents WHERE (id = ? OR parent_id = ?) AND load_id IS NOT NULL)
+                    OR EXISTS (SELECT 1 FROM load_evidence e JOIN documents d ON d.id = e.document_id
+                        WHERE e.load_id = l.id AND (d.id = ? OR d.parent_id = ?)))
+                  AND l.status = 'posted' LIMIT 1", [$id, $id, $id, $id]);
+            if ($posted) throw new HttpError('Cancel the posting before changing evidence used by this lorry.', 409);
             $changed = $change();
-            if ($tracked && $changed) Loads::crossCheck($loadId, false);
+            if ($changed) {
+                foreach ($loadRows as $row) {
+                    if ($row['evidence_started_at']) Loads::crossCheck((int)$row['id'], false);
+                }
+            }
             return $changed;
         });
     }
@@ -389,9 +399,21 @@ TXT;
     private static function saveRead(array $doc, array $docs, ?string $model): array
     {
         $id = (int)$doc['id'];
-        if ($doc['load_id']) Loads::lockDeal((int)$doc['load_id']);
+        // H12: Lock and validate every affected lorry (parent OR any individually assigned child) before mutating.
+        $affectedLoads = array_map(fn($r) => (int)$r['load_id'], DB::all(
+            'SELECT DISTINCT load_id FROM documents WHERE (id = ? OR parent_id = ?) AND load_id IS NOT NULL ORDER BY load_id', [$id, $id]
+        ));
+        foreach ($affectedLoads as $lid) Loads::lockDeal($lid);
+        $posted = DB::value("SELECT 1 FROM loads l
+            WHERE (l.id IN (SELECT load_id FROM documents WHERE (id = ? OR parent_id = ?) AND load_id IS NOT NULL)
+                OR EXISTS (SELECT 1 FROM load_evidence e JOIN documents d ON d.id = e.document_id
+                    WHERE e.load_id = l.id AND (d.id = ? OR d.parent_id = ?)))
+              AND l.status = 'posted' LIMIT 1", [$id, $id, $id, $id]);
+        if ($posted) throw new HttpError('Cancel the posting before changing evidence used by this lorry.', 409);
+
         $first = true;
         $pages = [];
+        $seenOnPage = [];
         $hasChildren = (bool)DB::value('SELECT 1 FROM documents WHERE parent_id = ? LIMIT 1', [$id]);
         foreach ($docs as $i => $d) {
             $type = in_array($d['doc_type'] ?? '', self::DOC_TYPES, true) ? $d['doc_type'] : 'other';
@@ -408,16 +430,18 @@ TXT;
                     [$type, json_encode($fields, JSON_UNESCAPED_UNICODE), $confidence, $id]);
                 $targetId = $id;
             } else {
-                    if ($first) DB::exec("UPDATE documents SET status = 'read', doc_type = 'other', fields = NULL, error = NULL, match_status = NULL, match_reason = NULL WHERE id = ?", [$id]);
-                $page = (int)($d['page'] ?? $i + 1);
-                $targetId = DB::value('SELECT id FROM documents WHERE parent_id = ? AND page_no = ?', [$id, $page]);
+                if ($first) DB::exec("UPDATE documents SET status = 'read', doc_type = 'other', fields = NULL, error = NULL, match_status = NULL, match_reason = NULL WHERE id = ?", [$id]);
+                $page = is_numeric($d['page'] ?? null) && (int)$d['page'] > 0 ? (int)$d['page'] : ($i + 1);
+                $seenOnPage[$page] = ($seenOnPage[$page] ?? 0) + 1;
+                $itemNo = $seenOnPage[$page];
+                $targetId = DB::value('SELECT id FROM documents WHERE parent_id = ? AND page_no = ? AND item_no = ?', [$id, $page, $itemNo]);
                 $row = ['doc_type' => $type, 'status' => 'read', 'fields' => $fields, 'confidence' => $confidence, 'error' => null, 'evidence_superseded_at' => null];
                 if ($targetId) {
                     DB::update('documents', (int)$targetId, $row);
                 } else {
                     $targetId = DB::insert('documents', $row + ['parent_id' => $id, 'load_id' => $doc['load_id'], 'po_id' => $doc['po_id'],
                         'file_path' => $doc['file_path'], 'original_name' => $doc['original_name'], 'mime' => $doc['mime'], 'sha256' => $doc['sha256'],
-                        'page_no' => $page, 'uploaded_by' => $doc['uploaded_by']]);
+                        'page_no' => $page, 'item_no' => $itemNo, 'uploaded_by' => $doc['uploaded_by']]);
                 }
             }
             $first = false;
@@ -432,6 +456,7 @@ TXT;
         $priority = ['bill_of_supply' => 0, 'tax_invoice' => 0, 'proforma' => 1];
         usort($pages, fn($a, $b) => ($priority[$a['type']] ?? 2) <=> ($priority[$b['type']] ?? 2));
         $liveEvidence = self::isLiveEvidence([$id]);
+        $manualMode = self::hasManualConversation([$id]);
         $touched = [];
         foreach ($pages as $page) {
             if ($page['type'] === 'purchase_register') continue;
@@ -440,9 +465,10 @@ TXT;
             if ($page['type'] === 'material_report' && (!$liveEvidence || $loadId)) self::saveQuality($page['fields'], $loadId, $page['id']);
         }
         foreach (array_keys($touched) as $lid) {
-            Loads::crossCheck($lid, !$liveEvidence);
+            if ($manualMode) Loads::requireManualPost($lid, 'agent');
+            Loads::crossCheck($lid, !$liveEvidence && !$manualMode);
         }
-        return self::get($id) + ['children' => DB::all('SELECT id, doc_type, page_no, load_id FROM documents WHERE parent_id = ? ORDER BY page_no', [$id]),
+        return self::get($id) + ['children' => DB::all('SELECT id, doc_type, page_no, item_no, load_id FROM documents WHERE parent_id = ? ORDER BY page_no, item_no, id', [$id]),
                                  'loads' => array_keys($touched), 'model' => $model];
     }
 
@@ -458,7 +484,8 @@ TXT;
                 Loads::lockDeal((int)$doc['load_id']);
                 $load = DB::one('SELECT id, po_id FROM loads WHERE id = ? FOR UPDATE', [$doc['load_id']]);
                 self::link($id, (int)$load['po_id'], (int)$load['id'], 'auto');
-                if (in_array($doc['doc_type'], ['proforma','tax_invoice'], true)) LoadEvidence::startFromRead((int)$load['id']);
+                if (in_array($doc['doc_type'], ['proforma', 'tax_invoice', 'bill_of_supply'], true)) LoadEvidence::startFromRead((int)$load['id']);
+                if (self::hasManualConversation([$id])) Loads::requireManualPost((int)$load['id'], 'agent');
                 return (int)$load['id'];
             }
             if (!$allowAutoMatch) {
@@ -473,7 +500,8 @@ TXT;
                     [$loadId, DB::arr(Loads::CHECKABLE)]);
                 if ($arrival) {
                     self::link($id, (int)$arrival['po_id'], $loadId, 'auto');
-                    if (in_array($doc['doc_type'], ['proforma','tax_invoice'], true)) LoadEvidence::startFromRead($loadId);
+                    if (in_array($doc['doc_type'], ['proforma', 'tax_invoice', 'bill_of_supply'], true)) LoadEvidence::startFromRead($loadId);
+                    if (self::hasManualConversation([$id])) Loads::requireManualPost($loadId, 'agent');
                     return $loadId;
                 }
                 $reason = 'This lorry closed while the document was being read. Review the purchase evidence.';
@@ -592,11 +620,24 @@ TXT;
                 }
             }
             self::link($id, $poId, $loadId, 'screen');
-            if (in_array($d['doc_type'], ['proforma','tax_invoice'], true)) LoadEvidence::startFromRead($loadId);
+            if (in_array($d['doc_type'], ['proforma', 'tax_invoice', 'bill_of_supply'], true)) LoadEvidence::startFromRead($loadId);
+            $manualMode = self::hasManualConversation([$id]);
+            if ($manualMode) Loads::requireManualPost($loadId, 'agent');
             if ($liveEvidence && $d['doc_type'] === 'material_report') self::saveQuality(json_decode($d['fields'] ?? 'null', true) ?? [], $loadId, $id);
-            if ($check) Loads::crossCheck($loadId, !$liveEvidence);
+            if ($check) Loads::crossCheck($loadId, !$liveEvidence && !$manualMode);
             return self::get($id);
         });
+    }
+
+    public static function hasManualConversation(array $ids): bool
+    {
+        if (!$ids) return false;
+        return (bool)DB::value("SELECT 1 FROM documents d LEFT JOIN documents root ON root.id = COALESCE(d.parent_id, d.id)
+            WHERE d.id = ANY(?::bigint[]) AND (
+                EXISTS (SELECT 1 FROM ai_conversations c WHERE c.id = root.live_conversation_id AND c.approval_mode = 'manual')
+                OR EXISTS (SELECT 1 FROM ai_messages m JOIN ai_conversations c ON c.id = m.conversation_id
+                    WHERE c.approval_mode = 'manual' AND (d.id = ANY(m.attachments) OR root.id = ANY(m.attachments)))
+            ) LIMIT 1", [DB::arr($ids)]);
     }
 
     public static function isLiveEvidence(array $ids): bool
@@ -674,7 +715,7 @@ Use field_confidence to flag individual values when their reading is uncertain (
 doc_type and fields:
 For bills and proformas, include seller, seller_gstin, broker, grade, and buyer's purchase Ref as po_ref only if shown.
 - bill_of_supply / tax_invoice: bill_no, bill_date (YYYY-MM-DD), seller, seller_gstin, vehicle_no, item, hsn, bags, kg, rate_per_kg, amount, proforma_no, taxable_amount, tax_amount, round_off.
-  For a tax invoice include is_original=true only if it explicitly says Original or Original for Recipient, false for copies, and omit if uncertain.
+  For a bill of supply or tax invoice include is_original=true only if it explicitly says Original or Original for Recipient, false for copies, and omit if uncertain.
   Keep Bill of Supply and Tax Invoice as separate document types.
 - proforma: proforma_no, date, vehicle_no (often in "Marks"), item, bags, qty, qty_unit (qtl|kg|mt), rate, rate_unit, amount, handwritten_kg, handwritten_amount
 - origin_weighbridge (outside Theni, e.g. Chennai): vehicle_no, material, gross, tare, net, at (YYYY-MM-DD HH:MM), bags, bridge

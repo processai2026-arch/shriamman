@@ -6,6 +6,7 @@ namespace App\Domain;
 use App\Core\Audit;
 use App\Core\Auth;
 use App\Core\DB;
+use App\Core\Fmt;
 use App\Core\HttpError;
 use App\Core\Notify;
 use App\Core\Rules;
@@ -44,8 +45,12 @@ final class Loads
             $po = DB::one('SELECT status, delivery_place FROM purchase_orders WHERE id = ? FOR UPDATE', [$poId]) ?? throw new HttpError('Deal not found', 404);
             if (!in_array($po['status'], ['open', 'draft'], true)) throw new HttpError('Choose an open deal to add a lorry', 409);
             $no = (int)DB::value('SELECT COALESCE(MAX(load_no),0)+1 FROM loads WHERE po_id = ?', [$poId]);
-            $tracked = $via === 'agent';
-            $delivery = $tracked ? V::oneOf($in, 'arrival_delivery_place', ['theni', 'spot']) : null;
+            // Start full evidence checklist for every operational channel; preserve legacy pre-tracking only for opening imports.
+            $tracked = $via !== 'import';
+            $delivery = V::oneOf($in, 'arrival_delivery_place', ['theni', 'spot']);
+            $policy = V::oneOf($in, 'approval_policy', ['auto', 'manual']);
+            $manualPost = !empty($in['require_manual_post']) || $policy === 'manual';
+            $policy = $policy ?? ($manualPost ? 'manual' : null);
             $id = DB::insert('loads', ['po_id' => $poId, 'load_no' => $no, 'vehicle_no' => $vehicle,
                 'proforma_no' => V::str($in, 'proforma_no', false, 120),
                 'arrival_delivery_place' => $delivery,
@@ -53,10 +58,12 @@ final class Loads
                 'theni_net_kg' => V::num($in, 'theni_net_kg', false, 0), 'bill_no' => V::str($in, 'bill_no', false),
                 'bill_rate_per_kg' => V::num($in, 'bill_rate_per_kg', false, 0), 'bill_amount' => V::num($in, 'bill_amount', false, 0),
                 'evidence_started_at' => $tracked ? date('c') : null,
-                'evidence_derived' => $via === 'auto' && isset($in['origin_net_kg']) ? ['origin_net_kg' => true] : '{}']);
+                'require_manual_post' => $manualPost,
+                'approval_policy' => $policy,
+                'evidence_derived' => $via === 'auto' && isset($in['origin_net_kg']) ? ['origin_net_kg' => 'auto'] : '{}']);
             DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$poId]);
             DB::exec('INSERT INTO vehicles (regn_no) VALUES (?) ON CONFLICT DO NOTHING', [$vehicle]);
-            Audit::log('create', 'load', $id, null, ['po_id' => $poId, 'vehicle_no' => $vehicle], $via);
+            Audit::log('create', 'load', $id, null, ['po_id' => $poId, 'vehicle_no' => $vehicle, 'require_manual_post' => $manualPost], $via);
             if ($delivery !== null) self::auditArrivalDelivery($id, null, $po['delivery_place'], $delivery);
             return $tracked ? self::crossCheck($id, false) : self::get($id);
         });
@@ -163,8 +170,18 @@ final class Loads
 
     private static function checkEditPermissions(array $input, bool $screen = true): void
     {
-        if ($screen && !Auth::seesMoney() && array_filter(array_keys($input), [Purchase::class, 'isMoneyField'])) {
+        if ($screen && !Auth::seesMoney() && (array_filter(array_keys($input), [Purchase::class, 'isMoneyField'])
+            || array_key_exists('require_manual_post', $input) || array_key_exists('approval_policy', $input))) {
             throw new HttpError('Only the owner, manager or accountant can change amounts', 403);
+        }
+    }
+
+    /** Persist manual posting requirement on the lorry so later checks never auto-post it. */
+    public static function requireManualPost(int $loadId, string $via = 'auto'): void
+    {
+        if (DB::exec("UPDATE loads SET require_manual_post = true, approval_policy = 'manual'
+            WHERE id = ? AND (NOT require_manual_post OR approval_policy IS DISTINCT FROM 'manual')", [$loadId])) {
+            Audit::log('require_manual_post', 'load', $loadId, null, ['require_manual_post' => true, 'approval_policy' => 'manual'], $via);
         }
     }
 
@@ -176,6 +193,17 @@ final class Loads
             'bill_rate_per_kg' => V::num($in, 'bill_rate_per_kg', false, 0), 'bill_amount' => V::num($in, 'bill_amount', false, 0),
             'freight_amount' => V::num($in, 'freight_amount', false, 0), 'lr_no' => V::str($in, 'lr_no', false),
             'proforma_no' => V::str($in, 'proforma_no', false), 'bill_date' => V::date($in, 'bill_date', false)], fn($v) => $v !== null);
+        if (array_key_exists('approval_policy', $in)) {
+            $policy = V::oneOf($in, 'approval_policy', ['auto', 'manual']);
+            if ($policy !== null) {
+                $row['approval_policy'] = $policy;
+                $row['require_manual_post'] = $policy === 'manual';
+            }
+        } elseif (array_key_exists('require_manual_post', $in)) {
+            $manual = (bool)$in['require_manual_post'];
+            $row['require_manual_post'] = $manual;
+            $row['approval_policy'] = $manual ? 'manual' : 'auto';
+        }
         foreach (['origin_at', 'theni_at'] as $field) {
             if (empty($in[$field])) continue;
             if (self::timestamp($in[$field]) === null) throw new HttpError('Enter a weighment date and time (YYYY-MM-DD HH:MM).', 422);
@@ -365,13 +393,17 @@ final class Loads
 
         $conditions = [];
         if ($short > 0) {
-            $rate = (float)($load['bill_rate_per_kg'] ?: $load['po_rate']);
-            $conditions['weight_shortage'] = ['amount' => round($short * $rate, 2), 'detail' => ['short_kg' => $short, 'rate' => $rate]];
+            $agreedRate = (float)$load['po_rate'];
+            $billedRate = (float)($load['bill_rate_per_kg'] ?: $agreedRate);
+            $rate = ($billedRate > 0 && $billedRate < $agreedRate) ? $billedRate : $agreedRate;
+            $conditions['weight_shortage'] = ['amount' => round($short * $rate, 2),
+                'detail' => ['short_kg' => $short, 'rate' => $rate, 'agreed_rate' => $agreedRate, 'billed_rate' => $billedRate]];
         }
         if ($checks['rate'][0] === 'mismatch') {
             $diff = $checks['rate'][2]['diff_per_kg'];
-            $conditions['rate_difference'] = ['amount' => round($diff * (float)$load['origin_net_kg'], 2),
-                'detail' => ['diff_per_kg' => $diff, 'billed' => (float)$load['bill_rate_per_kg'], 'agreed' => (float)$load['po_rate']]];
+            $billedKg = (float)$load['origin_net_kg'];
+            $conditions['rate_difference'] = ['amount' => round($diff * $billedKg, 2),
+                'detail' => ['diff_per_kg' => $diff, 'billed' => (float)$load['bill_rate_per_kg'], 'agreed' => (float)$load['po_rate'], 'kg' => $billedKg]];
         }
         if ($checks['gps_photo'][0] !== 'match') {
             $conditions['gps_missing'] = ['amount' => null, 'detail' => ['why' => $checks['gps_photo'][1]]];
@@ -402,7 +434,8 @@ final class Loads
         DB::update('loads', $loadId, ['status' => $status, 'accepted_by' => $status === 'accepted' ? 'auto' : null, 'posting_error' => null]);
         DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$load['po_id']]);
         Audit::log('check', 'load', $loadId, ['status' => $load['status']], ['status' => $status, 'checks' => array_column($results, 'result', 'check_key')]);
-        if ($status === 'accepted' && $allowAuto && Rules::get('auto_accept_when_all_match', true)) {
+        $manualRequired = !empty($load['require_manual_post']) || ($load['approval_policy'] ?? null) === 'manual';
+        if ($status === 'accepted' && $allowAuto && !$manualRequired && Rules::get('auto_accept_when_all_match', true)) {
             DB::exec('SAVEPOINT auto_post_load');
             try {
                 $posted = self::post($loadId, 'auto');
@@ -451,18 +484,23 @@ final class Loads
         return ['match', "Photo shows $plate at " . date('d/m g:i A', $at)];
     }
 
-    /** Keep the open row and its history. Previously decided conditions stay decided. */
+    /** Keep the open row and its history. Clear disappeared conditions and void any unbooked earlier approvals. */
     private static function syncExceptions(array $load, array $conditions): void
     {
-        $existing = DB::all("SELECT id, kind, status FROM exceptions WHERE load_id = ?
+        $existing = DB::all("SELECT id, kind, status, amount, voucher_id FROM exceptions WHERE load_id = ?
             AND kind IN ('weight_shortage', 'rate_difference', 'gps_missing') AND status <> 'cleared' FOR UPDATE", [$load['id']]);
         foreach ($existing as $e) {
-            if ($e['status'] !== 'open') continue;
             if (isset($conditions[$e['kind']])) {
-                DB::update('exceptions', (int)$e['id'], $conditions[$e['kind']]);
-            } else {
-                DB::exec("UPDATE exceptions SET status = 'cleared', decided_at = now(), decision_note = 'No longer applies after re-check' WHERE id = ?", [$e['id']]);
-                Audit::log('clear', 'exception', (int)$e['id'], $e, ['status' => 'cleared']);
+                if ($e['status'] === 'open') DB::update('exceptions', (int)$e['id'], $conditions[$e['kind']]);
+                continue;
+            }
+            if (in_array($e['status'], ['open', 'deferred', 'yes', 'alter'], true)) {
+                if ($e['voucher_id'] && DB::value("SELECT status FROM vouchers WHERE id = ?", [$e['voucher_id']]) === 'active') {
+                    throw new HttpError('Cancel the posted recovery Debit Note before clearing this resolved claim.', 409);
+                }
+                $note = $e['status'] === 'open' ? 'No longer applies after re-check' : 'Superseded: underlying discrepancy no longer applies after re-check';
+                DB::exec("UPDATE exceptions SET status = 'cleared', decided_at = now(), decision_note = ?, alter_values = NULL, follow_up_on = NULL, follow_up_note = NULL WHERE id = ?", [$note, $e['id']]);
+                Audit::log('clear', 'exception', (int)$e['id'], $e, ['status' => 'cleared'], 'auto', $note);
             }
         }
         foreach (array_diff_key($conditions, array_column($existing, 'id', 'kind')) as $kind => $row) {
@@ -472,7 +510,7 @@ final class Loads
 
     private static function syncEvidenceExceptions(array $load, array $conditions): void
     {
-        $existing = DB::all("SELECT id, kind, status, detail FROM exceptions WHERE load_id = ? AND status <> 'cleared'
+        $existing = DB::all("SELECT id, kind, status, amount, voucher_id, detail FROM exceptions WHERE load_id = ? AND status <> 'cleared'
             AND (kind IN ('weight_shortage','rate_difference','gps_missing') OR (kind = 'other' AND detail->>'evidence_financial' = 'true'))
             ORDER BY id FOR UPDATE", [$load['id']]);
         $latest = array_column($existing, null, 'kind');
@@ -493,12 +531,26 @@ final class Loads
                 Claims::event((int)$prior['id'], 'reopen', 'The evidence changed after the decision.', $prior, $change);
             }
         }
-        // A corrected GPS document resolves the evidence exception. Financial claims stay with the owner.
-        $gps = $latest['gps_missing'] ?? null;
-        if (($gps['status'] ?? null) === 'open' && !isset($conditions['gps_missing']) && DB::value(
-            "SELECT 1 FROM load_evidence WHERE load_id = ? AND kind = 'gps_photo' AND status IN ('verified', 'waived')", [$load['id']])) {
-            DB::exec("UPDATE exceptions SET status = 'cleared', decided_at = now(), decision_note = 'GPS evidence resolved' WHERE id = ?", [$gps['id']]);
-            Claims::event((int)$gps['id'], 'clear', 'GPS evidence resolved', $gps, ['status' => 'cleared']);
+        // Reconcile any previously active exception whose originating discrepancy disappeared after evidence update.
+        foreach ($existing as $e) {
+            if (isset($conditions[$e['kind']])) continue;
+            if ($e['kind'] === 'gps_missing') {
+                if (in_array($e['status'], ['open', 'deferred'], true) && DB::value(
+                    "SELECT 1 FROM load_evidence WHERE load_id = ? AND kind = 'gps_photo' AND status IN ('verified', 'waived')", [$load['id']])) {
+                    DB::exec("UPDATE exceptions SET status = 'cleared', decided_at = now(), decision_note = 'GPS evidence resolved', follow_up_on = NULL, follow_up_note = NULL WHERE id = ?", [$e['id']]);
+                    Claims::event((int)$e['id'], 'clear', 'GPS evidence resolved', $e, ['status' => 'cleared']);
+                }
+                continue;
+            }
+            if ($e['voucher_id'] && DB::value('SELECT status FROM vouchers WHERE id = ?', [$e['voucher_id']]) === 'active') {
+                throw new HttpError('Cancel the posted recovery Debit Note before clearing this resolved claim.', 409);
+            }
+            $note = 'Superseded: underlying discrepancy disappeared after updated evidence.';
+            DB::update('exceptions', (int)$e['id'], ['status' => 'cleared', 'decided_at' => date('c'), 'decision_note' => $note,
+                'alter_values' => null, 'follow_up_on' => null, 'follow_up_note' => null]);
+            $after = DB::one('SELECT * FROM exceptions WHERE id = ?', [$e['id']]);
+            Claims::event((int)$e['id'], 'supersede', $note, $e, $after);
+            Audit::log('supersede', 'exception', (int)$e['id'], ['status' => $e['status'], 'amount' => $e['amount']], ['status' => 'cleared'], 'auto', $note);
         }
     }
 
@@ -582,18 +634,43 @@ final class Loads
         $purchaseLedger = Books::ledgerId('Purchase - ' . DB::value('SELECT commodity FROM stock_items WHERE id = ?', [$po['item_id']]), 'Purchase Accounts');
         $godown = (int)DB::value("SELECT id FROM godowns WHERE name = 'Raw store'");
         $amount = round((float)$l['bill_amount'], 2);
+        $billFields = LoadEvidence::verifiedBillFields($loadId);
+        $taxAmount = round((float)($billFields['tax_amount'] ?? $l['bill_tax_amount'] ?? 0), 2);
+        if ($taxAmount > 0) {
+            $taxableAmount = round($amount - $taxAmount, 2);
+            if ($taxableAmount <= 0) throw new HttpError('Invoice tax amount must be smaller than the bill total.', 422);
+            $supplier = DB::one('SELECT gstin, state_name FROM ledgers WHERE id = ?', [$party]) ?? [];
+            $home = (string)DB::value('SELECT state_code FROM company WHERE id = 1') ?: '33';
+            $interState = Gst::stateCode($supplier['gstin'] ?? null, $supplier['state_name'] ?? null, $home) !== $home;
+            $entries = [[$purchaseLedger, $taxableAmount]];
+            if ($interState) {
+                $entries[] = [Books::ledgerId('Input IGST', 'Duties & Taxes'), $taxAmount];
+            } else {
+                $cgst = round($taxAmount / 2, 2);
+                $sgst = round($taxAmount - $cgst, 2);
+                if ($cgst > 0) $entries[] = [Books::ledgerId('Input CGST', 'Duties & Taxes'), $cgst];
+                if ($sgst > 0) $entries[] = [Books::ledgerId('Input SGST', 'Duties & Taxes'), $sgst];
+            }
+            $entries[] = [$party, -$amount, 'new', $l['bill_no']];
+            $stockValue = $taxableAmount;
+            $stockRate = (float)$l['theni_net_kg'] > 0 ? round($taxableAmount / (float)$l['theni_net_kg'], 4) : (float)$l['bill_rate_per_kg'];
+        } else {
+            $entries = [[$purchaseLedger, $amount], [$party, -$amount, 'new', $l['bill_no']]];
+            $stockValue = $amount;
+            $stockRate = (float)$l['bill_rate_per_kg'];
+        }
         $vid = Books::post(
             ['type' => 'GST PURCHASE', 'date' => $date, 'party_ledger_id' => $party, 'po_id' => $po['id'], 'load_id' => $loadId,
              'supplier_inv_no' => $l['bill_no'], 'supplier_inv_date' => $l['bill_date'], 'created_by' => Auth::id(),
              'narration' => "Ref {$po['ref_no']} - Load {$l['load_no']} - {$l['vehicle_no']}"],
-            [[$purchaseLedger, $amount], [$party, -$amount, 'new', $l['bill_no']]],
-            [[(int)$po['item_id'], $godown, 'raw', 1, (float)$l['bags'], (float)$l['theni_net_kg'], (float)$l['bill_rate_per_kg'], $amount]],
+            $entries,
+            [[(int)$po['item_id'], $godown, 'raw', 1, (float)$l['bags'], (float)$l['theni_net_kg'], $stockRate, $stockValue]],
             $via
         );
         $tds = self::tds194q($party, $vid, $amount, $date, $l['bill_no']);
         if ((float)$l['freight_amount'] > 0) self::bookFreight($po, $l, $via);
-        $changed = DB::exec("UPDATE loads SET status = 'posted', godown_id = ?, purchase_voucher_id = ?, posting_error = NULL
-            WHERE id = ? AND status = ? AND purchase_voucher_id IS NULL", [$godown, $vid, $loadId, $l['status']]);
+        $changed = DB::exec("UPDATE loads SET status = 'posted', godown_id = ?, purchase_voucher_id = ?, bill_tax_amount = COALESCE(bill_tax_amount, ?), posting_error = NULL
+            WHERE id = ? AND status = ? AND purchase_voucher_id IS NULL", [$godown, $vid, $taxAmount > 0 ? $taxAmount : null, $loadId, $l['status']]);
         if ($changed !== 1) throw new HttpError('The lorry status changed. Refresh it before posting.', 409);
         foreach (DB::all("SELECT id FROM exceptions WHERE load_id = ? AND status IN ('yes','alter') AND voucher_id IS NULL", [$loadId]) as $e) {
             self::bookRecovery((int)$e['id'], $via);
@@ -622,17 +699,28 @@ final class Loads
                     AND e.bill_ref_kind = 'agst' AND e.bill_ref_no IS NOT DISTINCT FROM p.supplier_inv_no
                 WHERE p.id = ? LIMIT 1", [$l['purchase_voucher_id']]);
             if ($unlinkedTds) throw new HttpError('An older TDS Journal could belong to this lorry. Check its Voucher links before cancelling.', 409);
+            // H18: Atomically reverse any active settlement approval & adjustment vouchers before cancelling load vouchers.
+            if (DB::value("SELECT 1 FROM deduction_charts WHERE po_id = ? AND status = 'approved' LIMIT 1", [$l['po_id']])) {
+                Settlement::cancel((int)$l['po_id'], "Cancelled with lorry {$l['vehicle_no']} posting: $reason");
+            }
             $ids = DB::all("SELECT v.id FROM vouchers v
                 WHERE v.status = 'active' AND (v.id = ? OR EXISTS (
                     SELECT 1 FROM tds_entries t WHERE t.voucher_id = v.id AND (t.source_voucher_id = ? OR v.load_id = ?)
                 ) OR (v.load_id = ? AND EXISTS (SELECT 1 FROM freight_bookings f WHERE f.voucher_id = v.id AND f.load_id = ?))
-                OR EXISTS (SELECT 1 FROM exceptions e WHERE e.load_id = ? AND e.voucher_id = v.id))
-                ORDER BY v.id", [$l['purchase_voucher_id'], $l['purchase_voucher_id'], $loadId, $loadId, $loadId, $loadId]);
+                OR EXISTS (SELECT 1 FROM exceptions e WHERE e.load_id = ? AND e.voucher_id = v.id)
+                OR EXISTS (SELECT 1 FROM deduction_lines dl JOIN deduction_charts dc ON dc.id = dl.chart_id
+                    WHERE dc.status = 'approved' AND dl.approval_voucher_id = v.id
+                      AND ((dl.source_ref->>'exception_id') IN (SELECT id::text FROM exceptions WHERE load_id = ?)
+                        OR (dl.source_ref->>'freight_id') IN (SELECT id::text FROM freight_bookings WHERE load_id = ?)
+                        OR (dl.source_ref->>'voucher_id') = ?::text)))
+                ORDER BY v.id", [$l['purchase_voucher_id'], $l['purchase_voucher_id'], $loadId, $loadId, $loadId, $loadId,
+                    $loadId, $loadId, $l['purchase_voucher_id']]);
             foreach ($ids as $v) Books::cancel((int)$v['id'], $reason);
+            PurchaseTax::onCancelPurchase((int)$l['purchase_voucher_id'], $reason);
             DB::exec('UPDATE exceptions SET voucher_id = NULL WHERE load_id = ? AND voucher_id IS NOT NULL', [$loadId]);
             DB::update('loads', $loadId, ['status' => 'needs_you', 'purchase_voucher_id' => null, 'godown_id' => null,
                 'accepted_by' => null, 'approved_by' => null, 'approved_at' => null, 'approval_note' => null, 'posting_error' => null]);
-            DB::exec("UPDATE purchase_orders SET status = 'open' WHERE id = ? AND status = 'complete'", [$l['po_id']]);
+            Purchase::recomputeStatus((int)$l['po_id'], true);
             self::runChecks(self::row($loadId), false, true);
             Audit::log('cancel posting', 'load', $loadId, ['purchase_voucher_id' => $l['purchase_voucher_id'], 'status' => 'posted'],
                 ['status' => 'needs_you', 'cancelled_vouchers' => array_column($ids, 'id')], 'screen', $reason);
@@ -659,6 +747,44 @@ final class Loads
             if ($load && $load['status'] !== 'posted') return null;
             if (!$load && ($approvedAmount === null || !$ex['po_id'])) return null;
             $po = DB::one('SELECT * FROM purchase_orders WHERE id = ?', [$load['po_id'] ?? $ex['po_id']]);
+            // C4: Verify the originating condition still exists on the load before booking any recovery Debit Note.
+            if ($load && in_array($ex['kind'], ['weight_shortage', 'rate_difference'], true)) {
+                $stillExists = $ex['kind'] === 'weight_shortage'
+                    ? ((float)$load['origin_net_kg'] > 0 && (float)$load['theni_net_kg'] > 0 && round((float)$load['origin_net_kg'] - (float)$load['theni_net_kg'], 3) > 0)
+                    : ((float)$load['bill_rate_per_kg'] > 0 && abs(round((float)$load['bill_rate_per_kg'] - (float)$po['rate_per_kg'], 4)) > Rules::num('rate_tolerance_per_kg', 0));
+                if (!$stillExists) {
+                    $note = 'Superseded at posting: underlying discrepancy no longer exists.';
+                    DB::update('exceptions', $exceptionId, ['status' => 'cleared', 'decided_at' => date('c'), 'decision_note' => $note,
+                        'alter_values' => null, 'follow_up_on' => null, 'follow_up_note' => null]);
+                    Claims::event($exceptionId, 'supersede', $note, $ex, DB::one('SELECT * FROM exceptions WHERE id = ?', [$exceptionId]));
+                    return null;
+                }
+                // C5: Enforce non-double-counting reconciliation identity when both shortage & rate_difference recover on the same load.
+                $otherKind = $ex['kind'] === 'weight_shortage' ? 'rate_difference' : 'weight_shortage';
+                $sibling = DB::one("SELECT id, status, amount FROM exceptions WHERE load_id = ? AND kind = ? AND status IN ('yes','alter') AND id <> ? FOR UPDATE",
+                    [$load['id'], $otherKind, $exceptionId]);
+                if ($sibling && (float)$load['theni_net_kg'] > 0 && (float)$load['origin_net_kg'] > 0 && (float)$load['bill_rate_per_kg'] > 0) {
+                    $billFields = LoadEvidence::verifiedBillFields((int)$load['id']);
+                    $billedKg = (float)($billFields['kg'] ?? $load['origin_net_kg']);
+                    $billedRate = (float)$load['bill_rate_per_kg'];
+                    $agreedRate = (float)$po['rate_per_kg'];
+                    $receivedKg = (float)$load['theni_net_kg'];
+                    if ($billedKg > 0 && $billedRate > $agreedRate && $agreedRate > 0) {
+                        $billedExTax = round($billedKg * $billedRate, 2);
+                        $receivedAgreed = round($receivedKg * $agreedRate, 2);
+                        $combined = round($amount + (float)$sibling['amount'], 2);
+                        $expectedMax = max(0.0, round($billedExTax - $receivedAgreed, 2));
+                        if ($combined > $expectedMax + 0.05) {
+                            throw new HttpError('Shortage and rate recoveries exceed reconciled net liability (' . Fmt::inr($receivedAgreed, 2) . '); recheck exceptions before posting.', 409);
+                        }
+                        if ($ex['status'] === 'yes' && $sibling['status'] === 'yes'
+                            && round((float)$billedKg, 3) === round((float)$load['origin_net_kg'], 3)
+                            && abs(($billedExTax - $combined) - $receivedAgreed) > 0.05) {
+                            throw new HttpError('Shortage and rate recoveries fail the net reconciliation check; recheck exceptions before posting.', 409);
+                        }
+                    }
+                }
+            }
             if (!DB::value("SELECT 1 FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
                             WHERE v.po_id = ? AND v.status = 'active' AND t.base_type = 'Purchase'
                               AND (?::bigint IS NULL OR v.load_id = ?) LIMIT 1", [$po['id'], $load['id'] ?? null, $load['id'] ?? null])) return null;
@@ -704,10 +830,7 @@ final class Loads
 
     public static function maybeComplete(int $poId): void
     {
-        $p = DB::one('SELECT qty_kg, billed_kg, pending_kg, pending_loads FROM po_progress WHERE po_id = ?', [$poId]);
-        if ($p && (float)$p['billed_kg'] + (float)$p['pending_kg'] >= (float)$p['qty_kg'] * 0.98 && (int)$p['pending_loads'] === 0) {
-            DB::exec("UPDATE purchase_orders SET status = 'complete' WHERE id = ? AND status = 'open'", [$poId]);
-        }
+        Purchase::recomputeStatus($poId, true);
     }
 
     /** Yes / No / Alter on an exception (FR-2.2). Alter = new values, e.g. split a shortage 50/50. */
@@ -717,7 +840,13 @@ final class Loads
         return DB::tx(function () use ($exceptionId, $decision, $alter, $note) {
             $ex = Claims::lock($exceptionId);
             if (!in_array($ex['status'], ['open', 'deferred'], true)) throw new HttpError('Reopen this claim before deciding it again.', 409);
+            if ($decision === 'yes' && ($ex['amount'] === null || (float)$ex['amount'] <= 0)) {
+                throw new HttpError('This claim has no agreed positive recovery amount yet. Use Alter to enter an agreed amount first.', 422);
+            }
             $amount = $decision === 'alter' ? Settlement::money($alter ?? [], 'amount') : $ex['amount'];
+            if ($decision === 'alter' && ($amount === null || $amount <= 0)) {
+                throw new HttpError('Enter a positive recovery amount greater than zero.', 422);
+            }
             DB::update('exceptions', $exceptionId, ['status' => $decision, 'decided_by' => Auth::id(), 'decided_at' => date('c'),
                 'decision_note' => $note, 'alter_values' => $alter ?: null, 'amount' => $amount, 'follow_up_on' => null, 'follow_up_note' => null]);
             Claims::event($exceptionId, 'decide', $note, $ex, DB::one('SELECT * FROM exceptions WHERE id = ?', [$exceptionId]));

@@ -71,7 +71,7 @@ function DispatchInvoiceForm({ id, draft }: { id: string; draft: DispatchDraft }
       {error && <ErrorBox>{error}</ErrorBox>}
       <div data-form-actions="" className="flex justify-end gap-2">
         <Button type="button" variant="outline" onClick={() => nav(back)}>Cancel</Button>
-        <Button type="submit" disabled={busy || !day}><BusyLabel busy={busy}>Save &amp; print</BusyLabel></Button>
+        <Button type="submit" disabled={busy || !day || !draft.lines.length || draft.lines.some((l) => !(Number(l.kg) > 0) || !(Number(l.rate_per_kg) > 0))}><BusyLabel busy={busy}>Save &amp; print</BusyLabel></Button>
       </div>
     </form>
   </RecordFormPage>
@@ -100,12 +100,28 @@ function DirectInvoice() {
     if (k === 'bags' && it?.pack_kg) n.kg = v ? String(Number(v) * Number(it.pack_kg)) : ''
     return n
   }))
+  const activeLines = lines.filter((l) => l.item_id || l.bags.trim() || l.kg.trim() || l.rate.trim())
+  const lineErrors = (l: Line) => {
+    const it = byId(l.item_id)
+    const kgNum = Number(l.kg)
+    const bagsNum = Number(l.bags)
+    const rateNum = Number(l.rate)
+    const pack = Number(it?.pack_kg ?? 0)
+    const itemErr = !l.item_id ? 'Choose an item' : null
+    const kgErr = !(kgNum > 0) ? 'Enter positive kg' : it && kgNum > Number(it.kg) ? `Only ${num(it.kg)} kg in stock` : null
+    const bagsErr = l.bags.trim() !== '' && (!(bagsNum >= 0) || (pack > 0 && kgNum > 0 && Math.abs(bagsNum * pack - kgNum) > 0.05))
+      ? `Bags must match ${pack} kg pack` : null
+    const rateErr = l.rate.trim() === '' || !(rateNum > 0) ? 'Rate must be > 0' : null
+    return { itemErr, kgErr, bagsErr, rateErr, valid: !itemErr && !kgErr && !bagsErr && !rateErr }
+  }
+  const allValid = activeLines.length > 0 && activeLines.every((l) => lineErrors(l).valid)
   const taxable = lines.reduce((s, l) => s + Number(l.kg || 0) * Number(l.rate || 0), 0)
   const save = async () => {
+    if (!allValid) { setErr('Enter positive quantity and rate greater than zero for every selected line.'); return }
     setBusy(true); setErr(null)
     try {
       const r = await api<any>('/sales/invoices', { body: { party_ledger_id: Number(party), date: d, vehicle_no: vehicle || null, narration: narration || null,
-        lines: lines.filter((l) => l.item_id).map((l) => ({ item_id: Number(l.item_id), bags: Number(l.bags || 0), kg: Number(l.kg || 0), rate_per_kg: Number(l.rate) })) } })
+        lines: activeLines.map((l) => ({ item_id: Number(l.item_id), bags: Number(l.bags || 0), kg: Number(l.kg), rate_per_kg: Number(l.rate) })) } })
       toast.success(`Invoice ${r.invoice_no} saved · ${inr(r.total)}`)
       window.open(`/vouchers/${r.voucher_id}/print`, '_blank')
       nav('/sales')
@@ -128,15 +144,16 @@ function DirectInvoice() {
         action={<Button type="button" variant="outline" onClick={() => setLines((ls) => [...ls, { item_id: '', bags: '', kg: '', rate: '' }])}><Plus className="h-4 w-4" />Add item</Button>}>
         <div className="space-y-3">
           {lines.map((l, i) => {
-            const it = byId(l.item_id)
+            const touched = !!(l.item_id || l.bags.trim() || l.kg.trim() || l.rate.trim())
+            const le = touched ? lineErrors(l) : { itemErr: null, kgErr: null, bagsErr: null, rateErr: null }
             return (
               <div key={i} className="grid items-end gap-3 md:grid-cols-12">
-                <Field label="Item (FG store stock)" className="md:col-span-5">
+                <Field label="Item (FG store stock)" className="md:col-span-5" error={le.itemErr}>
                   <Choice value={l.item_id} onChange={(v) => set(i, 'item_id', v)} placeholder="Choose…" options={items.map((r: any) => ({ value: r.id, label: r.name, meta: `${num(r.kg)} kg` }))} />
                 </Field>
-                <Field label="Bags" className="md:col-span-2"><Input inputMode="decimal" value={l.bags} onChange={(e) => set(i, 'bags', e.target.value)} /></Field>
-                <Field label="Kg" className="md:col-span-2" error={it && Number(l.kg) > Number(it.kg) ? `Only ${num(it.kg)} kg in stock` : null}><Input inputMode="decimal" value={l.kg} onChange={(e) => set(i, 'kg', e.target.value)} /></Field>
-                <Field label="Rate ₹ / kg" className="md:col-span-2"><Input inputMode="decimal" value={l.rate} onChange={(e) => set(i, 'rate', e.target.value)} /></Field>
+                <Field label="Bags" className="md:col-span-2" error={le.bagsErr}><Input inputMode="decimal" value={l.bags} onChange={(e) => set(i, 'bags', e.target.value)} /></Field>
+                <Field label="Kg" className="md:col-span-2" error={le.kgErr}><Input inputMode="decimal" value={l.kg} onChange={(e) => set(i, 'kg', e.target.value)} /></Field>
+                <Field label="Rate ₹ / kg" className="md:col-span-2" error={le.rateErr}><Input inputMode="decimal" value={l.rate} onChange={(e) => set(i, 'rate', e.target.value)} /></Field>
                 <div className="flex h-10 items-center justify-between gap-2 md:col-span-1 md:justify-end">
                   <span className="text-xs tabular-nums text-muted-foreground md:hidden">{inr(Number(l.kg || 0) * Number(l.rate || 0))}</span>
                   <Button type="button" size="icon" variant="ghost" className="text-muted-foreground hover:text-destructive" onClick={() => setLines((ls) => ls.filter((_, j) => j !== i))} aria-label="Remove item"><Trash2 className="h-4 w-4" /></Button>
@@ -149,7 +166,7 @@ function DirectInvoice() {
         </div>
       </FormSectionCard>
       {err && <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{err}</p>}
-      <div data-form-actions="" className="flex justify-end gap-2"><Button variant="outline" onClick={() => nav('/sales')}>Cancel</Button><Button onClick={save} disabled={busy || !party || !lines.some((l) => l.item_id && Number(l.kg) > 0 && l.rate !== '')}><BusyLabel busy={busy}>Save & print</BusyLabel></Button></div>
+      <div data-form-actions="" className="flex justify-end gap-2"><Button variant="outline" onClick={() => nav('/sales')}>Cancel</Button><Button onClick={save} disabled={busy || !party || !allValid}><BusyLabel busy={busy}>Save & print</BusyLabel></Button></div>
     </RecordFormPage>
   )
 }

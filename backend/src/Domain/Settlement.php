@@ -30,7 +30,9 @@ final class Settlement
                 array_map(fn($l) => $l + ['id' => 'voucher-' . $l['voucher_id'], 'editable' => false, 'waiver_note' => null], $transfers));
         }
         $chart['totals'] = self::totals($chart['lines']);
-        $chart['stale'] = $approved && !self::isCurrent($chart, $live);
+        $openDisputes = self::unresolvedDisputes($poId);
+        $chart['open_disputes'] = $openDisputes;
+        $chart['stale'] = $approved && !self::isCurrent($chart, $live, $poId);
         return $chart;
     }
 
@@ -93,8 +95,9 @@ final class Settlement
                 if ($vid) DB::update('deduction_lines', (int)$line['id'], ['voucher_id' => $vid, 'approval_voucher_id' => $vid]);
             }
             DB::update('deduction_charts', $id, ['status' => 'approved', 'approved_by' => Auth::id(),
-                'approved_at' => date('c'), 'approval_basis' => self::basis(self::sources($po))]);
+                'approved_at' => date('c'), 'approval_basis' => self::approvalFingerprint($poId, self::sources($po))]);
             Audit::log('settlement_approved', 'purchase_order', $poId, $chart, ['settlement_id' => $id, 'status' => 'approved']);
+            Purchase::recomputeStatus($poId, false);
             return self::get($poId);
         });
     }
@@ -121,6 +124,7 @@ final class Settlement
                 }
             }
             DB::update('deduction_charts', (int)$chart['id'], ['status' => 'cancelled']);
+            Purchase::recomputeStatus($poId, false);
             Audit::log('settlement_cancelled', 'purchase_order', $poId, $chart, ['status' => 'cancelled'], 'screen', $reason);
         });
     }
@@ -133,12 +137,14 @@ final class Settlement
             $sources = self::sources($po);
             $values = self::bookValues($po, $sources);
             $chart = self::current((int)$po['id']);
+            $openDisputes = self::unresolvedDisputes((int)$po['id']);
             return ['id' => $po['id'], 'ref_no' => $po['ref_no'], 'date' => $po['order_date'], 'item' => $po['item'],
-                'qty_kg' => $po['qty_kg'], 'balance' => $values['balance_payable'],
+                'status' => $po['status'], 'qty_kg' => $po['qty_kg'], 'balance' => $values['balance_payable'],
                 'cash_discount_mode' => $po['cash_discount_mode'],
                 'cash_cutting_rate' => $po['payment_terms'] === 'credit' ? 0.0 : (float)$po['cd_percent'],
                 'advance_available' => self::advanceAvailable($po, $values),
-                'settlement_approved' => $chart && $chart['status'] === 'approved' && self::isCurrent($chart, $sources)];
+                'open_disputes' => count($openDisputes),
+                'settlement_approved' => $chart && $chart['status'] === 'approved' && self::isCurrent($chart, $sources, (int)$po['id'])];
         }, $deals);
     }
 
@@ -185,11 +191,23 @@ final class Settlement
                         throw new HttpError('The cash cutting basis exceeds the agreed amount being paid immediately.', 422);
                     }
                 }
+                $disputeOverride = null;
+                if (!$payment && $amount > max(0.0, (float)$values['paid']) && (float)$values['balance_payable'] >= 0) {
+                    throw new HttpError('Supplier refund exceeds the payments recorded on this deal.', 422);
+                }
                 if ($kind === 'final') {
                     $chart = self::current($poId);
                     if (!$chart || $chart['status'] !== 'approved') throw new HttpError('Ask the owner to approve the settlement before posting a final payment.', 409);
                     $live = self::sources($po);
-                    if (!self::isCurrent($chart, $live)) throw new HttpError('The books changed after approval. Ask the owner to cancel the approval and approve a fresh settlement.', 409);
+                    if (!self::isCurrent($chart, $live, $poId)) throw new HttpError('The books or disputes changed after approval. Ask the owner to cancel the approval and approve a fresh settlement.', 409);
+                    $openDisputes = self::unresolvedDisputes($poId);
+                    if ($openDisputes) {
+                        $disputeReason = V::str($in, 'dispute_override_reason', false) ?? V::str($in, 'override_reason', false);
+                        if (!Auth::is('owner') || !$disputeReason) {
+                            throw new HttpError('Unresolved disputes exist on this deal. Resolve them first, or ask the owner to enter an override reason to release final payment despite open disputes.', 409);
+                        }
+                        $disputeOverride = ['reason' => $disputeReason, 'disputes' => $openDisputes];
+                    }
                     $balance = max(0, $values['balance_payable']);
                 } elseif ($payment && $kind === 'advance') {
                     $balance = self::advanceAvailable($po, $values);
@@ -198,7 +216,8 @@ final class Settlement
                 if (isset($balance) && $applied > $balance) {
                     $reason = V::str($in, 'override_reason', false);
                     if (!Auth::is('owner') || !$reason) {
-                        $limit = $kind === 'final' ? 'balance to pay' : 'remaining value of the order';
+                        $limit = $kind === 'final' ? 'balance to pay'
+                            : ($po['status'] === 'complete' ? 'net balance payable on this completed deal' : 'net prepayment exposure of the order');
                         throw new HttpError("This payment exceeds the $limit. Reduce the amount or ask the owner to enter an override reason.", 422);
                     }
                     $override = ['reason' => $reason, 'amount' => $applied, 'balance_to_pay' => $balance, 'kind' => $kind];
@@ -218,7 +237,15 @@ final class Settlement
                 foreach ($entries as $entry) if ((int)$entry[0] === $party && ($entry[2] ?? null) === 'agst') $bill = $entry[3] ?? null;
                 PurchaseDiscounts::record($vid, $po, $voucher['date'], $discount, $bill);
             }
-            if ($poId) DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$poId]);
+            if ($poId) {
+                DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$poId]);
+                Purchase::recomputeStatus($poId, false);
+            }
+            if (!empty($disputeOverride)) {
+                Audit::log('final_payment_open_dispute_override', 'voucher', $vid,
+                    ['po_id' => $poId, 'open_disputes' => $disputeOverride['disputes']],
+                    ['amount' => round($amount + ($discount['amount'] ?? 0), 2)], 'screen', $disputeOverride['reason']);
+            }
             if ($override) Audit::log($override['kind'] . '_payment_override', 'voucher', $vid, ['po_id' => $poId, 'balance_to_pay' => $override['balance_to_pay']],
                 ['amount' => $override['amount']], 'screen', $override['reason']);
             return $vid;
@@ -236,15 +263,29 @@ final class Settlement
         $cd = PurchaseDiscounts::preview($po, $values, $paid, $in);
         $tax = PurchaseTax::position((int)$po['party_ledger_id'], $day);
         unset($tax['pan'], $tax['supplier_key']);
+        $openDisputes = self::unresolvedDisputes($poId);
         return ['cash_discount' => $cd, 'purchase_tds' => $tax, 'cash_discount_mode' => $po['cash_discount_mode'],
+            'po_status' => $po['status'], 'open_disputes' => $openDisputes,
             'balance' => $values['balance_payable'], 'available' => $kind === 'final'
                 ? max(0, $values['balance_payable']) : self::advanceAvailable($po, $values)];
     }
 
+    /**
+     * C6: On completed deals, cap all payments (including advances) at net balance_payable after recoveries.
+     * On partially delivered open deals, allow net balance_payable plus undelivered order exposure.
+     */
     private static function advanceAvailable(array $po, array $values): float
     {
-        $value = (float)$po['qty_kg'] * (float)$po['rate_per_kg'];
-        return max(0.0, round(max($value, $values['billed']) - $values['paid'] - $values['cash_discount'] - $values['tds'], 2));
+        if (($po['status'] ?? null) === 'complete') {
+            return max(0.0, round((float)$values['balance_payable'], 2));
+        }
+        $poValue = round((float)$po['qty_kg'] * (float)$po['rate_per_kg'], 2);
+        $billedKg = (float)DB::value('SELECT COALESCE(billed_kg, 0) FROM po_progress WHERE po_id = ?', [$po['id']]);
+        $deliveredBasis = $billedKg > 0
+            ? round($billedKg * (float)$po['rate_per_kg'], 2)
+            : min($poValue, round((float)$values['billed'], 2));
+        $undeliveredExposure = max(0.0, round($poValue - $deliveredBasis, 2));
+        return max(0.0, round((float)$values['balance_payable'] + $undeliveredExposure, 2));
     }
 
     /**
@@ -297,7 +338,7 @@ final class Settlement
         }
         $chart = self::current((int)$po['id']);
         if ($chart && $chart['status'] === 'approved') {
-            $current = self::isCurrent($chart, $sources);
+            $current = self::isCurrent($chart, $sources, (int)$po['id']);
             if ($current && !$discount && $po['cash_discount_mode'] === 'deal') $discountStatus = 'waived';
             foreach (self::lines((int)$chart['id']) as $line) {
                 if ($current && $line['kind'] === 'lorry_freight' && !$line['applied']) {
@@ -421,8 +462,11 @@ final class Settlement
             $offset = Books::ledgerId('Purchase - ' . DB::value('SELECT commodity FROM stock_items WHERE id = ?', [$po['item_id']]), 'Purchase Accounts');
         }
         $bill = $exceptionId ? DB::one('SELECT l.id, l.bill_no FROM exceptions e JOIN loads l ON l.id = e.load_id WHERE e.id = ?', [$exceptionId]) : null;
+        $freightLoadId = !empty($line['source_ref']['freight_id'])
+            ? DB::value('SELECT load_id FROM freight_bookings WHERE id = ?', [(int)$line['source_ref']['freight_id']])
+            : null;
         $vid = Books::post(['type' => $type, 'date' => date('Y-m-d'), 'party_ledger_id' => $party, 'po_id' => $po['id'],
-            'load_id' => $bill['id'] ?? null, 'supplier_inv_no' => $bill['bill_no'] ?? null, 'created_by' => Auth::id(),
+            'load_id' => $bill['id'] ?? ($freightLoadId ? (int)$freightLoadId : null), 'supplier_inv_no' => $bill['bill_no'] ?? null, 'created_by' => Auth::id(),
             'narration' => "Ref {$po['ref_no']} - {$line['label']} - {$line['basis']}"],
             [[$party, $delta, $bill && $bill['bill_no'] ? 'agst' : null, $bill['bill_no'] ?? null], [$offset, -$delta]]);
         if ($exceptionId) Claims::event((int)$exceptionId, 'settlement_adjusted', $line['waiver_note'], null, ['voucher_id' => $vid, 'amount' => $delta]);
@@ -475,9 +519,41 @@ final class Settlement
         return $line['kind'] . ':' . $id;
     }
 
-    private static function isCurrent(array $chart, array $sources): bool
+    private static function unresolvedDisputes(int $poId): array
     {
-        if (json_decode((string)$chart['approval_basis'], true) != self::basis($sources)) return false;
+        return DB::all("SELECT e.id, e.kind, e.status, e.amount, e.reopened_count, e.follow_up_on,
+                e.detail->>'reason_label' AS reason_label
+            FROM exceptions e LEFT JOIN loads l ON l.id = e.load_id
+            WHERE COALESCE(e.po_id, l.po_id) = ? AND e.status IN ('open', 'deferred')
+            ORDER BY e.id", [$poId]);
+    }
+
+    private static function disputeBasis(int $poId): array
+    {
+        return array_map(fn($d) => [
+            'id' => (int)$d['id'],
+            'kind' => (string)$d['kind'],
+            'status' => (string)$d['status'],
+            'amount' => $d['amount'] === null ? null : number_format((float)$d['amount'], 2, '.', ''),
+            'reopened_count' => (int)$d['reopened_count'],
+            'follow_up_on' => $d['follow_up_on'],
+        ], self::unresolvedDisputes($poId));
+    }
+
+    private static function approvalFingerprint(int $poId, array $sources): array
+    {
+        return ['sources' => self::basis($sources), 'disputes' => self::disputeBasis($poId)];
+    }
+
+    private static function isCurrent(array $chart, array $sources, int $poId): bool
+    {
+        $stored = json_decode((string)$chart['approval_basis'], true);
+        $expected = self::approvalFingerprint($poId, $sources);
+        if (is_array($stored) && array_key_exists('disputes', $stored)) {
+            if ($stored != $expected) return false;
+        } elseif ($stored != $expected['sources']) {
+            return false;
+        }
         return !DB::value("SELECT 1 FROM deduction_lines l JOIN vouchers v ON v.id = l.approval_voucher_id
                             WHERE l.chart_id = ? AND v.status <> 'active' LIMIT 1", [$chart['id']]);
     }

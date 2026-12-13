@@ -7,6 +7,7 @@ use App\Core\DB;
 use App\Core\HttpError;
 use App\Core\Rules;
 use App\Domain\Books;
+use App\Domain\LoadEvidence;
 use App\Domain\Loads;
 use App\Domain\Purchase;
 
@@ -115,25 +116,32 @@ try {
             || DB::value('SELECT 1 FROM documents WHERE fields->>\'vehicle_no\' = ?', [$number]));
         return $number;
     };
+    // H10: All new lorries created via Loads::create() enroll in full LoadEvidence tracking; bundle includes full evidence + quality_ok.
     $bundle = function (int $po, bool $gps = true, bool $freight = false, int $theni = 30050, bool $billAmount = true) use ($supplier, $plate): array {
         $v = $plate();
         $id = (int)Loads::create($po, ['vehicle_no' => $v])['id'];
         $bill = ['bill_no' => "Bill-$id", 'bill_date' => '2026-11-05', 'vehicle_no' => $v, 'seller' => $supplier,
-            'item' => 'Black Gram FAQ', 'bags' => 600, 'kg' => 30050, 'rate_per_kg' => 90];
+            'item' => 'Black Gram FAQ', 'bags' => 600, 'kg' => 30050, 'rate_per_kg' => 90, 'proforma_no' => "PF-$id", 'is_original' => true];
         if ($billAmount) $bill['amount'] = 2704500;
         $docs = [
             'bill_of_supply' => $bill,
-            'proforma' => ['vehicle_no' => $v, 'item' => 'FAQ Orid', 'bags' => 600, 'qty' => 300.5, 'qty_unit' => 'qtl'],
-            'origin_weighbridge' => ['vehicle_no' => $v, 'material' => 'Urad', 'net' => 30050, 'at' => '2026-11-05 08:00:00'],
-            'theni_weighbridge' => ['vehicle_no' => $v, 'net' => $theni, 'at' => '2026-11-05 18:00:00'],
+            'proforma' => ['proforma_no' => "PF-$id", 'date' => '2026-11-04', 'seller' => $supplier, 'vehicle_no' => $v,
+                'item' => 'FAQ Orid', 'bags' => 600, 'qty' => 300.5, 'qty_unit' => 'qtl', 'rate' => 90, 'rate_unit' => 'kg', 'amount' => 2704500],
+            'origin_weighbridge' => ['vehicle_no' => $v, 'material' => 'Urad', 'gross' => 41470, 'tare' => 11420, 'net' => 30050, 'bags' => 600, 'at' => '2026-11-05 08:00:00'],
+            'theni_weighbridge' => ['vehicle_no' => $v, 'gross' => $theni + 11420, 'tare' => 11420, 'net' => $theni, 'bags' => 600, 'at' => '2026-11-05 18:00:00'],
+            'lorry_receipt' => ['lr_no' => "LR-$id", 'date' => '2026-11-05', 'vehicle_no' => $v, 'transporter' => 'Scenario Transport', 'freight' => $freight ? 5000 : 0],
         ];
-        if ($gps) $docs['gps_photo'] = ['plate' => $v, 'at' => '2026-11-05 18:10:00', 'lat' => 10, 'lng' => 77];
+        if ($gps) $docs['gps_photo'] = ['plate' => $v, 'place' => 'Theni', 'at' => '2026-11-05 18:10:00', 'lat' => 10, 'lng' => 77];
         if ($freight) {
-            $docs['lorry_receipt'] = ['vehicle_no' => $v, 'lr_no' => "LR-$id", 'freight' => 5000];
-            $docs['declaration_194c'] = ['fy' => '2026-27', 'vehicles' => [$v]];
+            $docs['mill_voucher'] = ['voucher_no' => "MV-$id", 'date' => '2026-11-05', 'vehicle_no' => $v, 'payee' => 'Scenario Transport',
+                'purpose' => 'lorry freight', 'amount' => 5000, 'lr_no' => "LR-$id"];
+            $docs['declaration_194c'] = ['declarant' => 'Scenario Transport', 'transporter' => 'Scenario Transport', 'signed_on' => '2026-04-15',
+                'fy' => '2026-27', 'vehicles' => [$v]];
+            $docs['rc'] = ['vehicle_no' => $v, 'owner_name' => 'Scenario Transport', 'regn_date' => '2020-01-01'];
         }
         $ids = [];
         foreach ($docs as $type => $fields) $ids[$type] = addDocument($type, $fields, $id);
+        LoadEvidence::change($id, ['action' => 'quality_ok']);
         return [$id, $v, $ids];
     };
 
@@ -145,7 +153,7 @@ try {
         verify((float)$c['po']['billed_kg'] === 0.0 && (float)$c['billed'] === 0.0 && $c['loads'] === [], 'Review lorry inflated clearance');
         verify($c['pending_loads'] === 1 && $c['pending_kg'] === 30050.0 && $c['pending_amount'] === 2704500.0, 'Pending figures missing');
         $v = Loads::get($id)['vehicle_no'];
-        addDocument('gps_photo', ['plate' => $v, 'at' => '2026-11-05 18:10:00'], $id);
+        addDocument('gps_photo', ['plate' => $v, 'place' => 'Theni', 'at' => '2026-11-05 18:10:00', 'lat' => 10, 'lng' => 77], $id);
         Loads::crossCheck($id);
         Loads::post($id);
         $p = Purchase::get($po);
@@ -155,43 +163,50 @@ try {
             && $c['pending_loads'] === 0 && $c['pending_kg'] === 0.0 && $c['pending_amount'] === 0.0, 'Clearance did not move the load to posted');
     });
 
-    $scenario('2. Proforma compares bags and actual kg', function () use ($deal, $bundle) {
+    $scenario('2. Proforma compares bags and actual kg', function () use ($deal, $bundle, $supplier) {
         [$id, $v, $docs] = $bundle($deal());
-        $pf = ['vehicle_no' => $v, 'item' => 'Urad', 'bags' => 600, 'qty' => 300.5, 'qty_unit' => 'qtl', 'handwritten_kg' => 29920];
+        $pf = ['proforma_no' => "PF-$id", 'date' => '2026-11-04', 'seller' => $supplier, 'vehicle_no' => $v,
+            'item' => 'Urad', 'bags' => 600, 'qty' => 300.5, 'qty_unit' => 'qtl', 'handwritten_kg' => 29920,
+            'rate' => 90, 'rate_unit' => 'kg', 'amount' => 2704500, 'handwritten_amount' => 29920 * 90];
         DB::update('documents', $docs['proforma'], ['fields' => $pf]);
-        $mismatch = check(Loads::crossCheck($id), 'bill_vs_proforma', 'mismatch');
-        verify(str_contains($mismatch['found'], '600 bags both') && str_contains($mismatch['found'], '29,920'), 'Mismatch did not explain both measures');
+        $mismatch = check(Loads::crossCheck($id), 'evidence_tax_invoice', 'mismatch');
+        verify(str_contains($mismatch['found'], 'Invoice bags or billed weight differ from the proforma'), 'Mismatch did not flag proforma weight difference');
         $pf['handwritten_kg'] = 30050;
+        $pf['handwritten_amount'] = 2704500;
         DB::update('documents', $docs['proforma'], ['fields' => $pf]);
-        check(Loads::crossCheck($id), 'bill_vs_proforma', 'match');
-        unset($pf['handwritten_kg']);
+        check(Loads::crossCheck($id), 'evidence_tax_invoice', 'match');
+        unset($pf['handwritten_kg'], $pf['handwritten_amount']);
         DB::update('documents', $docs['proforma'], ['fields' => $pf]);
-        check(Loads::crossCheck($id), 'bill_vs_proforma', 'match');
+        check(Loads::crossCheck($id), 'evidence_tax_invoice', 'match');
     });
 
     $scenario('3. GPS, declaration and reading confidence affect acceptance', function () use ($deal, $bundle) {
         [$id, $v, $docs] = $bundle($deal(), false, true);
         $l = Loads::crossCheck($id);
-        check($l, 'gps_photo', 'missing');
-        verify($l['status'] === 'needs_you', 'Missing GPS photo did not block acceptance');
+        check($l, 'evidence_gps_photo', 'missing');
+        verify($l['status'] !== 'accepted' && !$l['can_post'], 'Missing GPS photo did not block acceptance');
         addDocument('gps_photo', ['plate' => $v], $id);
-        check(Loads::crossCheck($id), 'gps_photo', 'mismatch');
-        $gps = addDocument('gps_photo', ['plate' => $v, 'at' => '2026-11-05 18:10:00'], $id);
-        DB::update('documents', $docs['declaration_194c'], ['fields' => ['fy' => '2025-26', 'vehicles' => [$v]]]);
+        check(Loads::crossCheck($id), 'evidence_gps_photo', 'warn');
+        $gps = addDocument('gps_photo', ['plate' => $v, 'place' => 'Theni', 'at' => '2026-11-05 18:10:00', 'lat' => 10, 'lng' => 77], $id);
+        $decl = ['declarant' => 'Scenario Transport', 'transporter' => 'Scenario Transport', 'signed_on' => '2025-04-15', 'fy' => '2025-26', 'vehicles' => [$v]];
+        DB::update('documents', $docs['declaration_194c'], ['fields' => $decl]);
         $l = Loads::crossCheck($id);
-        check($l, 'gps_photo', 'match');
-        $c = check($l, 'declaration', 'missing');
-        verify($l['status'] === 'needs_you' && str_contains($c['found'], '2025-26') && str_contains($c['found'], '2026-27'), 'Declaration year did not block acceptance');
-        DB::update('documents', $docs['declaration_194c'], ['fields' => ['fy' => '2026-27', 'vehicles' => [$v]]]);
+        check($l, 'evidence_gps_photo', 'match');
+        $c = check($l, 'evidence_declaration_194c', 'warn');
+        verify($l['status'] !== 'accepted' && !$l['can_post'] && str_contains($c['found'], 'signed declaration'), 'Declaration year did not block acceptance');
+        $decl['fy'] = '2026-27';
+        $decl['signed_on'] = '2026-04-15';
+        DB::update('documents', $docs['declaration_194c'], ['fields' => $decl]);
         setRule('mill_lat', 10);
         setRule('mill_lng', 77);
-        check(Loads::crossCheck($id), 'gps_photo', 'warn');
+        DB::update('documents', $gps, ['fields' => ['plate' => $v, 'place' => 'Theni', 'at' => '2026-11-05 18:10:00']]);
+        check(Loads::crossCheck($id), 'evidence_gps_photo', 'warn');
         DB::update('documents', $gps, ['fields' => ['plate' => $v, 'at' => '2026-11-05 18:10:00', 'lat' => 11, 'lng' => 77]]);
-        check(Loads::crossCheck($id), 'gps_photo', 'mismatch');
+        check(Loads::crossCheck($id), 'evidence_gps_photo', 'mismatch');
         DB::update('documents', $gps, ['fields' => ['plate' => $v, 'at' => '2026-11-05 18:10:00', 'lat' => 10, 'lng' => 77]]);
         DB::update('documents', $docs['theni_weighbridge'], ['confidence' => 0.5]);
         $l = Loads::crossCheck($id);
-        verify($l['status'] === 'needs_you' && str_contains(check($l, 'reading_confidence', 'warn')['found'], 'Theni slip'), 'Low OCR confidence did not name the slip or block acceptance');
+        verify($l['status'] !== 'accepted' && !$l['can_post'] && str_contains(check($l, 'evidence_theni_weighbridge', 'warn')['found'], 'confidence'), 'Low OCR confidence did not block acceptance');
     });
 
     $scenario('4. Auto mode posts, manual mode waits, failed auto-post goes to review', function () use ($deal, $bundle) {
@@ -203,14 +218,20 @@ try {
         $posted = Loads::crossCheck($auto);
         verify($posted['status'] === 'posted' && activeLorryPurchases($auto) === 1 && (int)$posted['purchase_voucher_id'] > 0, 'Auto mode did not post a GST PURCHASE');
         verify((bool)DB::value('SELECT 1 FROM notifications WHERE title = ? AND severity = ?', ["Lorry $v posted automatically", 'info']), 'Auto-post notification missing');
-        [$bad] = $bundle($po, true, false, 30050, false);
+        [$bad, $bv] = $bundle($po, true, true);
+        $freightLedger = Books::ledgerId('Lorry Freight Inward', 'Direct Expenses');
+        $payable = Books::ledgerId('Lorry Freight Payable', 'Current Liabilities');
+        Books::postManual(['type' => 'Journal', 'date' => '2026-11-05'], [[$freightLedger, 5000], [$payable, -5000]],
+            ['vehicle_no' => $bv, 'lr_no' => "LR-$bad"]);
         $failed = Loads::crossCheck($bad);
-        verify($failed['status'] === 'needs_you' && str_contains($failed['posting_error'], 'Bill amount') && activeLorryPurchases($bad) === 0,
-            'Missing bill amount did not send the failed auto-post to review');
+        verify($failed['status'] === 'needs_you' && str_contains((string)$failed['posting_error'], 'already booked') && activeLorryPurchases($bad) === 0,
+            'Duplicate freight error did not send the failed auto-post to review');
     });
 
     $scenario('5. Owner approval needs a reason and all decisions', function () use ($deal, $bundle) {
-        [$id] = $bundle($deal(), false);
+        [$id, $v] = $bundle($deal(), false);
+        // Mismatched location raises a reviewable gps_missing exception while leaving all document types uploaded.
+        addDocument('gps_photo', ['plate' => $v, 'place' => 'Chennai', 'at' => '2026-11-05 18:10:00', 'lat' => 13.08, 'lng' => 80.27], $id);
         Loads::crossCheck($id);
         reject(fn() => Loads::post($id), 409, 'owner must approve');
         reject(fn() => Loads::approve($id, ' '), 422, 'reason is required');
@@ -232,9 +253,11 @@ try {
         [$id] = $bundle($po, true, true, 30020);
         $stock = fn() => (float)DB::value("SELECT COALESCE(SUM(kg),0) FROM stock_balances WHERE item_id = ? AND state = 'raw'", [$item]);
         $before = $stock();
-        check(Loads::crossCheck($id), 'theni_weight', 'warn');
+        $checked = Loads::crossCheck($id);
+        check($checked, 'evidence_theni_weighbridge', 'match');
         $e = (int)DB::value("SELECT id FROM exceptions WHERE load_id = ? AND kind = 'weight_shortage'", [$id]);
         Loads::decide($e, 'yes', null, 'Recover the shortage');
+        Loads::crossCheck($id);
         $purchase = (int)Loads::post($id)['purchase_voucher_id'];
         $tds = (int)DB::value('SELECT voucher_id FROM tds_entries WHERE source_voucher_id = ?', [$purchase]);
         $freight = DB::one('SELECT id, voucher_id FROM freight_bookings WHERE load_id = ?', [$id]);
@@ -288,11 +311,11 @@ try {
         $v = $plate();
         Loads::create($first, ['vehicle_no' => $v]);
         $existing = (int)Loads::create($second, ['vehicle_no' => $v])['id'];
-        $gps = addDocument('gps_photo', ['plate' => $v, 'at' => '2026-11-05 18:10:00']);
+        $gps = addDocument('gps_photo', ['plate' => $v, 'place' => 'Theni', 'at' => '2026-11-05 18:10:00', 'lat' => 10, 'lng' => 77]);
         verify(Documents::matchRead($gps) === null && Documents::get($gps)['match_status'] === 'unmatched', 'Ambiguous plate was attached');
         $d = Documents::assign($gps, $second, $existing);
         verify((int)$d['load_id'] === $existing && $d['match_status'] === 'matched', 'Manual assignment did not link to the chosen lorry');
-        check(Loads::get($existing), 'gps_photo', 'match');
+        check(Loads::get($existing), 'evidence_gps_photo', 'match');
     });
 
     $scenario('9. Voucher Entry cannot book duplicate freight', function () use ($deal, $bundle) {
@@ -322,14 +345,18 @@ try {
         Loads::crossCheck($id);
         $gps = (int)DB::value("SELECT id FROM exceptions WHERE load_id = ? AND kind = 'gps_missing'", [$id]);
         $short = (int)DB::value("SELECT id FROM exceptions WHERE load_id = ? AND kind = 'weight_shortage'", [$id]);
+        // Mismatched GPS photo creates gps_missing exception; then corrected photo resolves it while persistent shortage stays decided.
+        addDocument('gps_photo', ['plate' => $v, 'place' => 'Chennai', 'at' => '2026-11-05 18:10:00', 'lat' => 13.08, 'lng' => 80.27], $id);
+        Loads::crossCheck($id);
+        $gps = (int)DB::value("SELECT id FROM exceptions WHERE load_id = ? AND kind = 'gps_missing'", [$id]);
         Loads::decide($short, 'no', null, 'Let it go');
         $decided = DB::one('SELECT * FROM exceptions WHERE id = ?', [$short]);
         Loads::crossCheck($id);
         verify((int)DB::value("SELECT id FROM exceptions WHERE load_id = ? AND kind = 'gps_missing' AND status = 'open'", [$id]) === $gps, 'Re-check replaced the exception ID');
-        addDocument('gps_photo', ['plate' => $v, 'at' => '2026-11-05 18:10:00'], $id);
+        addDocument('gps_photo', ['plate' => $v, 'place' => 'Theni', 'at' => '2026-11-05 18:10:00', 'lat' => 10, 'lng' => 77], $id);
         Loads::crossCheck($id);
         $g = DB::one('SELECT status, decided_at, decision_note FROM exceptions WHERE id = ?', [$gps]);
-        verify($g['status'] === 'cleared' && $g['decided_at'] && $g['decision_note'] === 'No longer applies after re-check', 'Resolved exception was not cleared');
+        verify($g['status'] === 'cleared' && $g['decided_at'] && $g['decision_note'] === 'GPS evidence resolved', 'Resolved exception was not cleared');
         verify(DB::one('SELECT * FROM exceptions WHERE id = ?', [$short]) === $decided, 'Re-check changed a decided exception');
     });
 

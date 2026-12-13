@@ -19,7 +19,7 @@ final class Gst
         '35' => 'Andaman & Nicobar', '36' => 'Telangana', '37' => 'Andhra Pradesh', '38' => 'Ladakh', '97' => 'Other Territory'];
 
     /** State code from the GSTIN, else from the ledger's state name, else the mill's own state. */
-    private static function stateCode(?string $gstin, ?string $stateName, string $home): string
+    public static function stateCode(?string $gstin, ?string $stateName, string $home): string
     {
         $gstin = strtoupper(trim((string)$gstin));
         if (preg_match('/^\d{2}[A-Z0-9]{13}$/', $gstin)) return substr($gstin, 0, 2);
@@ -113,21 +113,39 @@ final class Gst
             foreach (['igst', 'cgst', 'sgst'] as $t) if (stripos($r['name'], $t) !== false) $itc[$t] += (float)$r['amt'];
         }
         // Inward supplies that carried no input tax (pulses at 0 %): exempt / nil inward, split by the supplier's state.
+        // Never include bills with explicit bill_tax_amount > 0 in inward_exempt; classify taxable purchases separately.
         $home = (string)DB::value('SELECT state_code FROM company WHERE id = 1') ?: '33';
         $inward = ['intra' => 0.0, 'inter' => 0.0];
-        foreach (DB::all("SELECT pl.gstin, pl.state_name, abs(e.amount) AS amt
-                            FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id JOIN voucher_entries e ON e.voucher_id = v.id AND e.ledger_id = v.party_ledger_id
+        $inwardTaxable = ['intra' => 0.0, 'inter' => 0.0];
+        $warnings = [];
+        foreach (DB::all("SELECT v.id, v.voucher_no, pl.gstin, pl.state_name, abs(e.amount) AS amt,
+                                 COALESCE(ld.bill_tax_amount, 0) AS bill_tax_amount,
+                                 COALESCE((SELECT SUM(i.amount) FROM voucher_entries i JOIN ledgers il ON il.id = i.ledger_id
+                                            WHERE i.voucher_id = v.id AND il.name ILIKE 'Input%'), 0) AS input_tax
+                            FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
+                            JOIN voucher_entries e ON e.voucher_id = v.id AND e.ledger_id = v.party_ledger_id
                             JOIN ledgers pl ON pl.id = v.party_ledger_id
-                           WHERE t.base_type = 'Purchase' AND v.status = 'active' AND v.voucher_date BETWEEN ?::date AND ?::date
-                             AND NOT EXISTS (SELECT 1 FROM voucher_entries i JOIN ledgers il ON il.id = i.ledger_id WHERE i.voucher_id = v.id AND il.name ILIKE 'Input%')",
+                            LEFT JOIN loads ld ON ld.id = v.load_id
+                           WHERE t.base_type = 'Purchase' AND v.status = 'active' AND v.voucher_date BETWEEN ?::date AND ?::date",
             [$from, $to]) as $p) {
-            $inward[self::stateCode($p['gstin'], $p['state_name'], $home) === $home ? 'intra' : 'inter'] += (float)$p['amt'];
+            $bucket = self::stateCode($p['gstin'], $p['state_name'], $home) === $home ? 'intra' : 'inter';
+            $inputTax = (float)$p['input_tax'];
+            $billTax = (float)$p['bill_tax_amount'];
+            if ($inputTax > 0 || $billTax > 0) {
+                $tax = $inputTax > 0 ? $inputTax : $billTax;
+                $inwardTaxable[$bucket] += max(0.0, (float)$p['amt'] - $tax);
+                if ($inputTax <= 0 && $billTax > 0) {
+                    $warnings[] = "Purchase voucher {$p['voucher_no']} carries tax without an Input GST ledger entry.";
+                }
+            } else {
+                $inward[$bucket] += (float)$p['amt'];
+            }
         }
         $pay = [];
         foreach (['igst', 'cgst', 'sgst'] as $t) $pay[$t] = round(max(0, $out[$t] - $itc[$t]), 2);
         $r2 = fn(array $a) => array_map(fn($x) => round($x, 2), $a);
         return ['from' => $from, 'to' => $to, 'outward_taxable' => $r2($out), 'outward_nil_exempt' => round($nilOut, 2), 'itc' => $r2($itc),
-                'inward_exempt' => $r2($inward),
+                'inward_exempt' => $r2($inward), 'inward_taxable' => $r2($inwardTaxable), 'warnings' => $warnings,
                 'tax_payable' => $pay, 'total_payable' => round(array_sum($pay), 2)];
     }
 }

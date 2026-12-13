@@ -34,6 +34,8 @@ export default function Milling() {
   const [openingKey, setOpeningKey] = useState('')
   const [openingKg, setOpeningKg] = useState('')
   const [out, setOut] = useState<Record<string, string>>({})
+  const [totalLossApproved, setTotalLossApproved] = useState(false)
+  const [lossReason, setLossReason] = useState('')
   const [busy, setBusy] = useState(false)
   const lots = sources.data?.lots ?? []
   const opening = sources.data?.opening ?? []
@@ -56,21 +58,41 @@ export default function Milling() {
     catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
   }
   const openFinish = (b: any) => {
-    const input = Number(b.input_kg)
-    setOut(Object.fromEntries((std.data ?? []).filter((s) => s.output_kind !== 'loss').map((s) => {
-      const pct = s.output_kind === 'dal' ? b.expected_dal_pct ?? s.pct : s.pct
-      return [s.output_kind, String(Math.round(input * Number(pct) / 100))]
-    })))
+    setOut(Object.fromEntries((std.data ?? []).map((s) => [s.output_kind, ''])))
+    setTotalLossApproved(false)
+    setLossReason('')
     setFinish(b)
   }
+  const enteredEntries = (std.data ?? [])
+    .map((s) => ({ ...s, raw: (out[s.output_kind] ?? '').trim() }))
+    .filter((s) => s.raw !== '')
+  const parsedValid = enteredEntries.every((s) => Number.isFinite(Number(s.raw)) && Number(s.raw) >= 0)
+  const lossEntered = (out.loss ?? '').trim() !== '' && Number.isFinite(Number(out.loss)) && Number(out.loss) >= 0
+  const saleable = enteredEntries.reduce((a, s) => a + (s.output_kind === 'loss' ? 0 : Number(s.raw)), 0)
+  const total = enteredEntries.reduce((a, s) => a + Number(s.raw), 0)
+  const finishInput = Number(finish?.input_kg ?? 0)
+  const unaccounted = Math.round((finishInput - total) * 1000) / 1000
+  const maxUnaccounted = Math.max(1, Math.round(finishInput * 0.005 * 1000) / 1000)
+  const needsTotalLossOverride = saleable <= 0
+  const canCloseBatch = !!finish && parsedValid && lossEntered
+    && total <= finishInput * 1.001
+    && (needsTotalLossOverride
+      ? (isOwner && totalLossApproved && lossReason.trim().length > 0)
+      : unaccounted <= maxUnaccounted)
   const doFinish = async () => {
+    if (!canCloseBatch) return
     setBusy(true)
     try {
-      const r = await api<any>(`/stock/milling/${finish.id}/finish`, { body: { outputs: Object.fromEntries(Object.entries(out).map(([k, v]) => [k, Number(v || 0)])) } })
+      const outputs = Object.fromEntries(enteredEntries.map((s) => [s.output_kind, Number(s.raw)]))
+      const body: Record<string, any> = { outputs }
+      if (needsTotalLossOverride) {
+        body.total_loss_approved = true
+        body.loss_reason = lossReason.trim()
+      }
+      const r = await api<any>(`/stock/milling/${finish.id}/finish`, { body })
       toast.success(`Batch closed · dal ${r.dal_pct ?? ''}%`); setFinish(null); q.reload(); sources.reload()
     } catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
   }
-  const total = Object.values(out).reduce((a, v) => a + Number(v || 0), 0)
 
   return (
     <Page>
@@ -142,14 +164,36 @@ export default function Milling() {
       <Dialog open={!!finish} onOpenChange={(o) => !o && setFinish(null)}>
         <DialogContent className="max-w-md">
           <DialogHeader><DialogTitle>Finish {finish?.batch_no}</DialogTitle></DialogHeader>
-          <p className="text-sm text-muted-foreground">Replace the expected quantities with the weighed outputs.</p>
+          <p className="text-sm text-muted-foreground">Enter the weighed output for each category and process loss. Expected yields are shown only as hints.</p>
           <div className="space-y-3">
-            {(std.data ?? []).filter((s) => s.output_kind !== 'loss').map((s) => (
-              <div key={s.output_kind} className="flex items-center gap-3"><Label className="w-40">{s.label}</Label><Input inputMode="decimal" value={out[s.output_kind] ?? ''} onChange={(e) => setOut({ ...out, [s.output_kind]: e.target.value })} /></div>
+            {(std.data ?? []).map((s) => {
+              const pct = s.output_kind === 'dal' ? finish?.expected_dal_pct ?? s.pct : s.pct
+              const expectedKg = Math.round(finishInput * Number(pct) / 100)
+              return (
+                <div key={s.output_kind} className="flex items-center gap-3">
+                  <Label className="w-40">{s.label}</Label>
+                  <Input inputMode="decimal" placeholder={`Expected ~${num(expectedKg)} kg`}
+                    value={out[s.output_kind] ?? ''} onChange={(e) => setOut({ ...out, [s.output_kind]: e.target.value })} />
+                </div>
+              )
+            })}
+            <p className="text-xs text-muted-foreground">Saleable {num(saleable, 3)} kg · Total weighed {num(total, 3)} of {num(finish?.input_kg, 3)} kg · Unaccounted {num(unaccounted, 3)} kg</p>
+            {lossEntered && saleable <= 0 && (isOwner ? (
+              <div className="space-y-2 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-xs">
+                <label className="flex items-center gap-2 font-medium text-amber-900">
+                  <input type="checkbox" checked={totalLossApproved} onChange={(e) => setTotalLossApproved(e.target.checked)} />
+                  Owner approval: close batch with zero saleable output (total loss)
+                </label>
+                {totalLossApproved && <Input value={lossReason} onChange={(e) => setLossReason(e.target.value)} placeholder="Reason for total loss…" maxLength={500} />}
+              </div>
+            ) : (
+              <p className="text-xs text-destructive">Measured saleable output must exceed 0 kg, or ask the owner to approve a total-loss exception.</p>
             ))}
-            <p className="text-xs text-muted-foreground">Total {num(total)} kg of {num(finish?.input_kg)} kg · loss {num(Number(finish?.input_kg ?? 0) - total)} kg</p>
+            {lossEntered && saleable > 0 && unaccounted > maxUnaccounted && (
+              <p className="text-xs text-destructive">Outputs and process loss leave {num(unaccounted, 3)} kg unaccounted. Enter all weighed outputs and process loss.</p>
+            )}
           </div>
-          <DialogFooter><Button variant="outline" onClick={() => setFinish(null)}>Cancel</Button><Button disabled={busy} onClick={doFinish}><BusyLabel busy={busy}>Close batch</BusyLabel></Button></DialogFooter>
+          <DialogFooter><Button variant="outline" onClick={() => setFinish(null)}>Cancel</Button><Button disabled={busy || !canCloseBatch} onClick={doFinish}><BusyLabel busy={busy}>Close batch</BusyLabel></Button></DialogFooter>
         </DialogContent>
       </Dialog>
     </Page>

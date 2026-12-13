@@ -73,7 +73,7 @@ final class OwnerReports
         $months = ['current' => $thisMonth->format('Y-m'), 'previous' => $prior->format('Y-m'), 'last_year' => $yearAgo->format('Y-m')];
         $start = fn(\DateTimeImmutable $day) => $day->format('Y-m-d');
         $rows = DB::all("WITH posted AS (
-             SELECT v.id, v.voucher_date, t.base_type, v.party_ledger_id, ld.origin_net_kg
+             SELECT v.id, v.voucher_date, t.base_type, v.party_ledger_id, v.dispatch_id, ld.origin_net_kg
                FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id LEFT JOIN loads ld ON ld.id = v.load_id
               WHERE v.status = 'active' AND t.base_type IN ('Purchase', 'Sales') AND v.voucher_date BETWEEN ? AND ?
             ), bought AS (
@@ -90,7 +90,9 @@ final class OwnerReports
               WHERE v.base_type = 'Sales' GROUP BY v.id, s.item_id
             ), costs AS (
              SELECT v.id, m.item_id, SUM(m.kg) AS kg, SUM(m.value) AS cost
-               FROM posted v JOIN stock_moves m ON m.voucher_id = v.id
+               FROM posted v
+               LEFT JOIN dispatches d ON d.id = v.dispatch_id
+               JOIN stock_moves m ON m.voucher_id = COALESCE(d.stock_voucher_id, v.id)
               WHERE v.base_type = 'Sales' AND m.direction = -1 GROUP BY v.id, m.item_id
             ), details AS (
              SELECT id, item_id, amount, kg, rate_amount, rate_kg, NULL::numeric AS cost FROM bought
@@ -113,7 +115,7 @@ final class OwnerReports
               ) total ON true
              ORDER BY v.voucher_date, v.id, i.name", [$start($yearAgo), $start($ends)]);
 
-        $rates = $totals = $comparisons = $soldCosts = [];
+        $rates = $totals = $comparisons = $soldCosts = $itemSales = [];
         $windows = [];
         foreach ([30, 60, 90] as $days) $windows[$days] = $start($ends->modify('-' . ($days - 1) . ' days'));
         $zero = ['amount' => 0, 'kg' => 0];
@@ -137,10 +139,13 @@ final class OwnerReports
                 $comparisons[$key][$item][$party][$period][$field] += (float)$r[$field];
                 $totals[$key][$period][$field] += (float)$r[$field];
             }
-            if ($key === 'sales' && $period === 'current' && $r['cost'] !== null && $r['amount'] > 0) {
-                $soldCosts[$item] ??= ['item' => $item, 'sales' => 0, 'cost' => 0];
-                $soldCosts[$item]['sales'] += (float)$r['amount'];
-                $soldCosts[$item]['cost'] += (float)$r['cost'];
+            if ($key === 'sales' && $period === 'current' && $r['amount'] > 0) {
+                $itemSales[$item] = ($itemSales[$item] ?? 0) + (float)$r['amount'];
+                if ($r['cost'] !== null) {
+                    $soldCosts[$item] ??= ['item' => $item, 'sales' => 0, 'cost' => 0];
+                    $soldCosts[$item]['sales'] += (float)$r['amount'];
+                    $soldCosts[$item]['cost'] += (float)$r['cost'];
+                }
             }
         }
         $round = fn(array $x) => ['amount' => round($x['amount'], 2), 'kg' => round($x['kg'], 3)];
@@ -164,21 +169,32 @@ final class OwnerReports
                 array_combine(array_keys($windows), array_keys($windows)))];
         }
         $margins = [];
+        $costedTotal = 0.0;
+        $salesTotal = (float)$totals['sales']['current']['amount'];
         foreach ($soldCosts as $item) {
             $margin = round($item['sales'] - $item['cost'], 2);
-            $margins[] = $item + ['margin' => $margin, 'percent' => round($margin * 100 / $item['sales'], 2)];
+            $itemTotal = (float)($itemSales[$item['item']] ?? $item['sales']);
+            $costedTotal += (float)$item['sales'];
+            $margins[] = $item + ['margin' => $margin, 'percent' => round($margin * 100 / $item['sales'], 2),
+                'total_sales' => round($itemTotal, 2), 'cost_coverage_pct' => $itemTotal > 0 ? round($item['sales'] * 100 / $itemTotal, 2) : 100.0];
         }
+        $coveragePct = $salesTotal > 0 ? round($costedTotal * 100 / $salesTotal, 2) : 100.0;
         usort($margins, fn($a, $b) => $b['percent'] <=> $a['percent'] ?: strcmp($a['item'], $b['item']));
         $best = $margins[0] ?? null;
         $worst = $margins ? end($margins) : null;
         if ($best) {
             $notes[] = $best['item'] . ' had the highest recorded gross margin at ' . $best['percent'] . '%.';
             if ($worst['item'] !== $best['item']) $notes[] = $worst['item'] . ' had the lowest at ' . $worst['percent'] . '%.';
+            if ($coveragePct < 100.0) {
+                $notes[] = "Stock cost coverage for current month sales is {$coveragePct}%.";
+            }
         } else {
             $notes[] = 'Gross margins will appear when sales have recorded stock costs.';
         }
         return ['months' => $months, 'totals' => $totals, 'buying_rates' => $buyingRates,
-            'best_margin' => $best, 'worst_margin' => $worst, 'margins' => $margins, 'notes' => $notes] + $tables;
+            'best_margin' => $best, 'worst_margin' => $worst, 'margins' => $margins,
+            'cost_coverage' => ['costed_sales' => round($costedTotal, 2), 'total_sales' => round($salesTotal, 2), 'percent' => $coveragePct],
+            'notes' => $notes] + $tables;
     }
 
     private static function comparisonNote(string $label, array $totals, string $period, string $description): string

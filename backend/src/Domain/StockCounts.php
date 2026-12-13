@@ -120,6 +120,7 @@ final class StockCounts
             $godown = (int)$c['godown_id'];
             $book = array_column(self::book($godown, true), null, 'item_id');
             $moves = [];
+            $lotAllocations = [];
             $net = 0.0;
             foreach (DB::all('SELECT * FROM stock_count_lines WHERE count_id = ? ORDER BY item_id', [$id]) as $line) {
                 $item = (int)$line['item_id'];
@@ -128,20 +129,33 @@ final class StockCounts
                     throw new HttpError('Stock changed since the count was saved. Record a new count before approving.', 409);
                 }
                 foreach ([-1, 1] as $direction) {
-                    $bags = max(0, $direction * (float)$line['diff_bags']);
-                    $kg = max(0, $direction * (float)$line['diff_kg']);
-                    if ($bags == 0 && $kg == 0) continue;
+                    $bags = round(max(0, $direction * (float)$line['diff_bags']), 3);
+                    $kg = round(max(0, $direction * (float)$line['diff_kg']), 3);
+                    if ($bags == 0.0 && $kg == 0.0) continue;
                     $rate = (float)$r['rate'];
                     if ($kg > 0 && (float)$r['book_kg'] == 0) {
                         $rate = (float)DB::value('SELECT SUM(value) / NULLIF(SUM(kg), 0) FROM stock_balances WHERE item_id = ? AND state = ?', [$item, $r['state']]);
                     }
                     $value = round($kg * $rate, 2);
-                    $moves[] = [$item, $godown, $r['state'], $direction, $bags, $kg, $rate, $value];
                     $net += $direction * $value;
+                    if ($r['state'] !== 'raw') {
+                        $moves[] = [$item, $godown, $r['state'], $direction, $bags, $kg, $rate, $value];
+                        continue;
+                    }
+                    // H24: Reconcile raw stock adjustments across active raw_lots so aggregate stock and lots stay aligned.
+                    $allocated = self::allocateRawLots($item, $godown, $direction, $bags, $kg, $rate, $value, (float)$r['book_kg']);
+                    foreach ($allocated as $chunk) {
+                        $moves[] = [$item, $godown, 'raw', $direction, $chunk['bags'], $chunk['kg'], $rate, $chunk['value'], $chunk['load_id']];
+                        if ($chunk['load_id'] !== null && $chunk['kg'] > 0) {
+                            $lotAllocations[] = ['count_id' => $id, 'item_id' => $item, 'load_id' => $chunk['load_id'],
+                                'direction' => $direction, 'bags' => $chunk['bags'], 'kg' => $chunk['kg']];
+                        }
+                    }
                 }
             }
             $voucher = ['date' => $c['count_date'], 'narration' => "Stock count {$id}", 'created_by' => $approver];
             $stockId = Books::post(['type' => 'Physical Stock', ...$voucher], [], $moves);
+            foreach ($lotAllocations as $la) DB::insert('stock_count_lot_allocations', $la);
             $journalId = null;
             $net = round($net, 2);
             if ($net != 0.0) {
@@ -174,6 +188,58 @@ final class StockCounts
             }
             return self::detail($id);
         });
+    }
+
+    /** Allocate raw stock count variances to raw lots FIFO (on decrease) or latest lot (on increase). */
+    private static function allocateRawLots(int $itemId, int $godownId, int $direction, float $bags, float $kg, float $rate, float $totalValue, float $bookKg): array
+    {
+        $lots = DB::all('SELECT load_id, kg_left, bags_left FROM raw_lots WHERE item_id = ? AND godown_id = ? AND kg_left > 0 ORDER BY received_date ' . ($direction > 0 ? 'DESC' : 'ASC') . ', load_id ' . ($direction > 0 ? 'DESC' : 'ASC'),
+            [$itemId, $godownId]);
+        if (!$lots) {
+            return [['load_id' => null, 'bags' => $bags, 'kg' => $kg, 'value' => $totalValue]];
+        }
+        $lotSum = round(array_sum(array_map(fn($l) => (float)$l['kg_left'], $lots)), 3);
+        $unassignedKg = max(0.0, round($bookKg - $lotSum, 3));
+        $out = [];
+        $remKg = $kg;
+        $remBags = $bags;
+        $remVal = $totalValue;
+
+        if ($direction < 0 && $unassignedKg > 0 && $remKg > 0) {
+            $takeKg = min($remKg, $unassignedKg);
+            $takeBags = $bags > 0 ? min($remBags, round($bags * $takeKg / max($kg, 0.001), 3)) : 0.0;
+            $takeVal = round($totalValue * $takeKg / max($kg, 0.001), 2);
+            $out[] = ['load_id' => null, 'bags' => $takeBags, 'kg' => $takeKg, 'value' => $takeVal];
+            $remKg = round($remKg - $takeKg, 3);
+            $remBags = round($remBags - $takeBags, 3);
+            $remVal = round($remVal - $takeVal, 2);
+        }
+        if ($direction > 0 && $remKg > 0) {
+            $targetLoad = (int)$lots[0]['load_id'];
+            $out[] = ['load_id' => $targetLoad, 'bags' => $remBags, 'kg' => $remKg, 'value' => $remVal];
+            return $out;
+        }
+        foreach ($lots as $idx => $lot) {
+            if ($remKg <= 0 && $remBags <= 0) break;
+            $lotKg = (float)$lot['kg_left'];
+            $lotBags = (float)$lot['bags_left'];
+            $takeKg = min($remKg, $lotKg);
+            if ($remBags > 0) {
+                $takeBags = $takeKg >= $remKg ? min($remBags, $lotBags) : min($remBags, $lotBags, round($bags * $takeKg / max($kg, 0.001), 3));
+            } else {
+                $takeBags = 0.0;
+            }
+            $isLast = ($remKg - $takeKg) <= 0.0005;
+            $takeVal = $isLast ? $remVal : round($totalValue * $takeKg / max($kg, 0.001), 2);
+            $out[] = ['load_id' => (int)$lot['load_id'], 'bags' => $takeBags, 'kg' => $takeKg, 'value' => $takeVal];
+            $remKg = round($remKg - $takeKg, 3);
+            $remBags = round($remBags - $takeBags, 3);
+            $remVal = round($remVal - $takeVal, 2);
+        }
+        if ($remKg > 0 || $remBags > 0) {
+            $out[] = ['load_id' => null, 'bags' => $remBags, 'kg' => $remKg, 'value' => $remVal];
+        }
+        return $out;
     }
 
     private static function lockCount(int $id): array

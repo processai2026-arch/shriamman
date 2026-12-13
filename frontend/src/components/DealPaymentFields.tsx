@@ -14,8 +14,8 @@ export function dealPaymentBody(value: DealPayment, key: string) {
     cash_discount_decision: value.cashCutting || null, cash_discount_basis: value.cashBasis ? Number(value.cashBasis) : null }
 }
 
-type Deal = { id: number; ref_no: number; date: string; item: string; qty_kg: number; balance: number; advance_available: number; settlement_approved: boolean
-  cash_discount_mode: 'deal' | 'payment' | 'off'; cash_cutting_rate: number }
+type Deal = { id: number; ref_no: number; date: string; item: string; status?: string; qty_kg: number; balance: number; advance_available: number; settlement_approved: boolean
+  open_disputes?: number; cash_discount_mode: 'deal' | 'payment' | 'off'; cash_cutting_rate: number }
 
 export function DealPaymentFields({ ledger, type, amount, value, onChange }: {
   ledger: number; type: 'Payment' | 'Receipt'; amount: number; value: DealPayment; onChange: (v: DealPayment) => void
@@ -33,7 +33,9 @@ export function DealPaymentFields({ ledger, type, amount, value, onChange }: {
   const basis = Number(selected.cashBasis || (amount * 100 / (100 - rate)).toFixed(2))
   const cut = canCut && selected.cashCutting === 'apply' ? Math.round(basis * rate) / 100 : 0
   const limit = deal ? (final ? Math.max(0, deal.balance) : deal.advance_available) : null
+  const hasOpenDisputes = final && !!deal && Number(deal.open_disputes ?? 0) > 0
   const exceeds = payment && limit !== null && amount + cut > limit
+  const needsOverride = exceeds || hasOpenDisputes
   return (
     <div className="space-y-3 rounded-lg border p-3">
       <div className="space-y-1.5">
@@ -73,10 +75,12 @@ export function DealPaymentFields({ ledger, type, amount, value, onChange }: {
         </>}
       </div>}
       {final && deal && !deal.settlement_approved && <p className="text-xs text-destructive">Ask the owner to approve the settlement before posting the final payment.</p>}
-      {exceeds && limit !== null && (isOwner ? <label className="block space-y-1.5 text-sm">
-        <span>Reason for paying more than {inr(limit, 2)}</span>
+      {hasOpenDisputes && <p className="text-xs text-destructive">Unresolved disputes exist on this deal. Resolve them or enter an owner override reason to release payment.</p>}
+      {limit !== null && <p className="text-xs text-muted-foreground">Allowed without override: {inr(limit, 2)}{deal?.status === 'complete' ? ' (completed deal net balance)' : ''}</p>}
+      {needsOverride && (isOwner ? <label className="block space-y-1.5 text-sm">
+        <span>{exceeds && limit !== null ? `Reason for paying more than ${inr(limit, 2)}` : 'Owner reason for releasing payment despite open disputes'}</span>
         <Input value={selected.reason} onChange={(e) => set({ reason: e.target.value })} maxLength={500} />
-      </label> : <p className="text-xs text-destructive">Reduce the payment or ask the owner to enter a reason for the difference.</p>)}
+      </label> : <p className="text-xs text-destructive">{hasOpenDisputes ? 'Ask the owner to resolve open disputes or enter an override reason.' : 'Reduce the payment or ask the owner to enter a reason for the difference.'}</p>)}
     </div>
   )
 }

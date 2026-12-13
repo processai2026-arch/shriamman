@@ -234,6 +234,7 @@ $router->get('/purchase/deals', function () {
 $router->post('/purchase/deals', fn() => Response::json(Purchase::create(Request::body(), (string)(Request::body()['source'] ?? 'form')), 201), MONEY);
 $router->get('/purchase/deals/{id}', fn($p) => Response::json(Purchase::get((int)$p['id'])), PURCHASE_ROLES);
 $router->put('/purchase/deals/{id}', fn($p) => Response::json(Purchase::update((int)$p['id'], Request::body(), Request::body()['reason'] ?? null)), MONEY);
+$router->post('/purchase/deals/{id}/short-close', fn($p) => Response::json(Purchase::shortClose((int)$p['id'], (string)(Request::body()['reason'] ?? ''))), OWNER);
 $router->get('/purchase/deals/{id}/clearance', fn($p) => Response::json(Purchase::clearance((int)$p['id'])), MONEY);
 $router->get('/purchase/deals/{id}/verification', fn($p) => Response::json(PurchaseVerification::read((int)$p['id'])), MONEY);
 $router->put('/purchase/deals/{id}/checklist/{key}', fn($p) => Response::json(Purchase::setChecklist((int)$p['id'], $p['key'],
@@ -412,7 +413,9 @@ $router->get('/stock/milling/{id}', function ($p) use ($millingForRole) {
 });
 $router->post('/stock/milling', fn() => Response::json($millingForRole(Stock::startMilling(Request::body())), 201), ['manager', 'mill']);
 $router->post('/stock/milling/{id}/finish', function ($p) use ($millingForRole) {
-    $result = Stock::finishMilling((int)$p['id'], (array)(Request::body()['outputs'] ?? []));
+    $body = Request::body();
+    $options = array_intersect_key($body, array_flip(['total_loss_approved', 'loss_reason']));
+    $result = Stock::finishMilling((int)$p['id'], (array)($body['outputs'] ?? []), 'screen', $options);
     $result['batch'] = $millingForRole($result['batch']);
     Response::json($result);
 }, ['manager', 'mill']);
