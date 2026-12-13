@@ -651,6 +651,14 @@ final class PurchaseConversation
         return round($n, $precision);
     }
 
+    /** The user picked this party for a name they had said that matched only by sound: remember that name for it. */
+    private static function learnSaid(array &$draft, string $field, array $party): void
+    {
+        $said = $draft['said'][$field] ?? null;
+        unset($draft['said'][$field]);
+        if ($said !== null && strcasecmp($said, $party['name']) !== 0) Ledgers::learnAlias((int)$party['id'], $said);
+    }
+
     private static function parties(?string $name, bool $broker = false): array
     {
         return Ledgers::findParties($broker ? 'broker' : 'supplier', $name);
@@ -692,11 +700,18 @@ final class PurchaseConversation
         $party = V::str($f, 'party', false, 120);
         $parties = self::parties($party);
         unset($draft['supplier']);
+        if ($party !== null && !$parties && ($near = Ledgers::candidates('supplier', $party))) {
+            // A name that sounds like one in the books: ask, never pick it. The pick teaches the name (learnAlias).
+            $draft['said']['party'] = $party;
+            return self::question('party', "I couldn’t find $party exactly. Did you mean one of these? If not, ask to add a supplier.",
+                self::choices($near), false, ['new_party' => $party]);
+        }
         if ($party === null || count($parties) !== 1) {
             $prompt = $party === null ? Meta::ask('draft_purchase_order', 'party') : ($parties
                 ? 'Which of these supplier ledgers should I use?' : "I couldn’t find $party in the active supplier master. Check the ledger name and its Sundry Creditors group, or ask to add a supplier.");
             return self::question('party', $prompt, self::choices($parties), false, ['new_party' => $parties ? null : $party]);
         }
+        self::learnSaid($draft, 'party', $parties[0]);
         $draft['fields']['party'] = $parties[0]['name'];
         $draft['supplier'] = ['id' => (int)$parties[0]['id'], 'name' => $parties[0]['name']];
         $items = self::items(V::str($f, 'commodity', false, 120), V::str($f, 'grade', false, 120));
@@ -738,8 +753,13 @@ final class PurchaseConversation
         }
         $broker = V::str($f, 'broker', false, 120);
         $brokers = $broker ? self::parties($broker, true) : [];
+        if ($broker && !$brokers && !isset($skip['broker']) && ($near = Ledgers::candidates('broker', $broker))) {
+            $draft['said']['broker'] = $broker;
+            return self::question('broker', "I couldn’t find the broker $broker exactly. Did you mean one of these? You can skip this.", self::choices($near), true);
+        }
         if (count($brokers) !== 1 && !isset($skip['broker'])) return self::question('broker', $broker
             ? 'Which active broker ledger should I use? You can skip this.' : Meta::ask('draft_purchase_order', 'broker'), self::choices($brokers), true);
+        if ($brokers) self::learnSaid($draft, 'broker', $brokers[0]);
         $note = V::str($f, 'note', false);
         if (!$note && !isset($skip['note'])) return self::question('note', Meta::ask('draft_purchase_order', 'note'), [], true);
 
@@ -917,7 +937,12 @@ final class PurchaseConversation
         $await = ($f['evidence'] ?? null) === 'await';
 
         if (($commodity || $grade) && !$items) return self::question('commodity', 'Which raw stock item and grade are you receiving? I couldn’t match the item you gave.');
+        if ($vendor && !$parties && ($near = Ledgers::candidates('supplier', $vendor))) {
+            $draft['said']['vendor'] = $vendor;
+            return self::question('vendor', "I couldn’t find $vendor exactly. Did you mean one of these? Or give the purchase Ref.", self::choices($near));
+        }
         if ($vendor && !$parties) return self::question('vendor', 'I couldn’t match that supplier. Give the supplier ledger name or the purchase Ref.');
+        if ($parties && count($parties) === 1) self::learnSaid($draft, 'vendor', $parties[0]);
         if (!$items && !$ref && !$vendor && !isset($draft['po_id'])) return self::question('commodity', 'Which raw stock item and grade are you receiving, or what is the purchase Ref?');
 
         $orders = self::openOrders($draft['po_id'] ?? null, $ref, array_column($items, 'id'), array_column($parties, 'id'));

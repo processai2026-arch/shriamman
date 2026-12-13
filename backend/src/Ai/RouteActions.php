@@ -35,6 +35,11 @@ final class RouteActions
             }
             if (isset($f['resolve'])) {
                 $found = self::resolve($f['resolve'], $raw);
+                if ($found && !empty($found[0]['fuzzy'])) {
+                    $missing[] = "{$f['label']}: \"$raw\" is not in the master; ask whether they meant one of these";
+                    $choices[$f['label']] = array_column($found, 'name');
+                    continue;
+                }
                 if (count($found) > 1) {
                     $missing[] = "{$f['label']}: more than one match";
                     $choices[$f['label']] = array_slice(array_column($found, 'name'), 0, 12);
@@ -120,6 +125,10 @@ final class RouteActions
             $rows = DB::all("SELECT l.id, l.name, coalesce(l.party_name, '') AS party FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
                 WHERE l.is_active AND g.name = ANY(?::text[]) $where ORDER BY l.name LIMIT 60", [DB::arr($spec['ledger']), ...$args]);
             $exact = array_values(array_filter($rows, fn($r) => strcasecmp($r['name'], $q) === 0 || strcasecmp($r['party'], $q) === 0));
+            if (!$rows && $q !== '') {
+                // Nothing by its words: names that sound alike (or a name the user taught), to ask about, never to pick.
+                return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name'], 'fuzzy' => true], \App\Domain\Ledgers::candidatesIn($spec['ledger'], $q));
+            }
             return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], $exact ?: $rows);
         }
         if (isset($spec['item'])) {

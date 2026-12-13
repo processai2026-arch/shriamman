@@ -723,6 +723,33 @@ try {
         }
     });
 
+    $scenario('A supplier name said differently is offered as "did you mean", never picked, and learned once chosen', function () use ($selectModel) {
+        $selectModel();
+        [$session] = startVoice();
+        $suffix = random_int(100, 999);
+        $ganesan = "Kovilpatti - Ganesan Traderz $suffix";
+        Books::ledgerId($ganesan, 'Sundry Creditors');
+        Books::ledgerId("Sivakasi - Muthaiah Agencies $suffix", 'Sundry Creditors');
+        $item = DB::insert('stock_items', ['name' => "Invented Alias Urad $suffix", 'kind' => 'raw', 'commodity' => 'urad', 'unit_id' => DB::value("SELECT id FROM units WHERE symbol = 'Bag'")]);
+        $itemName = DB::value('SELECT name FROM stock_items WHERE id = ?', [$item]);
+        $order = fn(string $id, string $party, string $words) => LiveVoice::tool($session + ['id' => $id, 'name' => 'draft_purchase_order', 'user_words' => $words,
+            'args' => ['party' => $party, 'commodity' => $itemName, 'qty_kg' => 1000, 'rate_input' => 90, 'rate_unit' => 'kg', 'delivery_place' => 'theni',
+                'payment_terms' => 'credit', 'credit_days' => 10, 'eta' => 'unknown', 'cd_percent' => 0, 'skip' => 'advance_terms,broker,note']]);
+        $said = "Ganeshan trading $suffix";
+        $asked = $order('near', $said, "$said, 1000 kg at 90 per kg, Theni delivery, 10 days credit, ETA unknown. Skip all optional fields.");
+        verify($asked['card']['field'] === 'party' && str_contains($asked['card']['text'], 'Did you mean') && $asked['card']['choices'] === [$ganesan]
+            && $asked['voice_confirmation'] === null, 'A sound-alike supplier was not offered, or was picked without asking');
+        $picked = $order('picked', $ganesan, "Supplier: $ganesan");
+        verify($picked['card']['field'] !== 'party', 'Picking the offered supplier did not move on');
+        verify((bool)DB::value('SELECT 1 FROM ledger_aliases a JOIN ledgers l ON l.id = a.ledger_id WHERE l.name = ? AND a.alias = ?', [$ganesan, $said]),
+            'The name the user said was not learned');
+        verify(array_column(App\Domain\Ledgers::findParties('supplier', $said), 'name') === [$ganesan], 'A learned name does not match exactly next time');
+        verify(array_column(App\Domain\Ledgers::candidates('supplier', "கணேசன் டிரேடர்ஸ் $suffix"), 'name') === [$ganesan], 'A name in Tamil script was not offered');
+        verify(App\Domain\Ledgers::candidates('supplier', 'Invented Xylophone Corporation') === [], 'An unrelated name produced candidates');
+        $route = App\Ai\RouteActions::resolve(['ledger' => ['Sundry Creditors']], "Muthaiya agency $suffix");
+        verify(count($route) === 1 && $route[0]['fuzzy'] === true && str_starts_with($route[0]['name'], 'Sivakasi - Muthaiah'), 'ERP actions do not offer sound-alike names');
+    });
+
     $scenario('Live purchase carries the enabled rules of the active step with its first reply', function () use ($selectModel) {
         $selectModel();
         [$session] = startVoice();

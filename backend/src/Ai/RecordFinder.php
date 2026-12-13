@@ -95,7 +95,12 @@ final class RecordFinder
     private static function parties(string $kind, ?string $query): array
     {
         $party = match ($kind) { 'suppliers' => 'supplier', 'brokers' => 'broker', 'customers' => 'customer' };
-        return array_map(fn($row) => $row + ['detail' => $row['place']], Ledgers::findParties($party, $query));
+        $rows = Ledgers::findParties($party, $query);
+        // Nothing by name: parties whose names sound alike, marked so the agent asks "did you mean" instead of assuming.
+        if (!$rows && $query !== null && trim($query) !== '') {
+            return array_map(fn($row) => $row + ['detail' => ($row['place'] ?? '') . ' · did you mean this?', 'did_you_mean' => true], Ledgers::candidates($party, $query));
+        }
+        return array_map(fn($row) => $row + ['detail' => $row['place']], $rows);
     }
 
     private static function records(string $kind, ?string $query): array

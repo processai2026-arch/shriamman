@@ -4,7 +4,9 @@ declare(strict_types=1);
 namespace App\Domain;
 
 use App\Core\Audit;
+use App\Core\Auth;
 use App\Core\DB;
+use App\Core\NameMatch;
 use App\Core\HttpError;
 use App\Core\V;
 
@@ -16,15 +18,11 @@ final class Ledgers
     /** Find active parties independently of orders, vouchers and balances. */
     public static function findParties(string $kind, ?string $name = null): array
     {
-        $where = match ($kind) {
-            'supplier' => "g.name = 'Sundry Creditors' AND NOT l.is_broker",
-            'customer' => "g.name = 'Sundry Debtors'",
-            'broker' => 'l.is_broker',
-            default => throw new HttpError('Choose a supplier, customer or broker.', 422),
-        };
-        $rows = DB::all("SELECT l.id, l.name, l.party_name, l.place FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
-            WHERE l.is_active AND $where ORDER BY l.name");
+        $rows = self::parties($kind);
         if ($name === null) return $rows;
+        // A name the user taught by picking it from "did you mean" candidates is exact.
+        $aliased = self::aliased($rows, $name);
+        if ($aliased) return $aliased;
         $key = self::nameKey($name);
         if ($key === '') return [];
 
@@ -35,6 +33,67 @@ final class Ledgers
         if ($named) return $named;
         if (mb_strlen($key) < 3) return [];
         return array_values(array_filter($rows, fn($row) => str_contains(' ' . self::nameKey($row['name']) . ' ', " $key ")));
+    }
+
+    /**
+     * "Did you mean" candidates for a name that matched nothing exactly: up to three parties whose names sound alike
+     * (NameMatch), best first, each with its score. Never used to pick a party without asking.
+     */
+    public static function candidates(string $kind, string $name): array
+    {
+        return self::similar(self::parties($kind), $name);
+    }
+
+    /** Candidates among ledgers of these groups (the ERP actions' name lookups). */
+    public static function candidatesIn(array $groups, string $name): array
+    {
+        $rows = DB::all('SELECT l.id, l.name, l.party_name, l.place FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
+            WHERE l.is_active AND g.name = ANY(?::text[]) ORDER BY l.name', [DB::arr($groups)]);
+        return self::similar(self::aliased($rows, $name) ?: $rows, $name);
+    }
+
+    /** Remember the name the user said for the party they picked, so it matches exactly next time. */
+    public static function learnAlias(int $ledgerId, string $said): void
+    {
+        $key = NameMatch::key($said);
+        $ledger = DB::one('SELECT name, party_name FROM ledgers WHERE id = ?', [$ledgerId]);
+        if ($key === '' || !$ledger || in_array($key, [NameMatch::key($ledger['name']), NameMatch::key($ledger['party_name'] ?? '')], true)) return;
+        if (DB::exec('INSERT INTO ledger_aliases (ledger_id, alias, alias_key, created_by) VALUES (?, ?, ?, ?) ON CONFLICT (ledger_id, alias_key) DO NOTHING',
+            [$ledgerId, mb_substr(trim($said), 0, 120), $key, Auth::id()])) {
+            Audit::log('learn_alias', 'ledger', $ledgerId, null, ['alias' => mb_substr(trim($said), 0, 120)], 'agent');
+        }
+    }
+
+    private static function parties(string $kind): array
+    {
+        $where = match ($kind) {
+            'supplier' => "g.name = 'Sundry Creditors' AND NOT l.is_broker",
+            'customer' => "g.name = 'Sundry Debtors'",
+            'broker' => 'l.is_broker',
+            default => throw new HttpError('Choose a supplier, customer or broker.', 422),
+        };
+        return DB::all("SELECT l.id, l.name, l.party_name, l.place FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
+            WHERE l.is_active AND $where ORDER BY l.name");
+    }
+
+    private static function aliased(array $rows, string $name): array
+    {
+        $key = NameMatch::key($name);
+        if ($key === '' || !$rows) return [];
+        $ids = array_map('intval', array_column(DB::all('SELECT DISTINCT ledger_id FROM ledger_aliases WHERE alias_key = ?', [$key]), 'ledger_id'));
+        return array_values(array_filter($rows, fn($row) => in_array((int)$row['id'], $ids, true)));
+    }
+
+    private static function similar(array $rows, string $name): array
+    {
+        $scored = [];
+        foreach ($rows as $row) {
+            $score = max(NameMatch::score($name, $row['name']), NameMatch::score($name, (string)($row['party_name'] ?? '')));
+            if ($score >= 0.35) $scored[] = $row + ['match' => round($score, 2)];
+        }
+        usort($scored, fn($a, $b) => $b['match'] <=> $a['match']);
+        $best = $scored[0]['match'] ?? 0;
+        return array_slice(array_values(array_filter($scored, fn($r) => $r['match'] >= $best - 0.15)), 0, 3);
     }
 
     private static function nameKey(string $name): string
