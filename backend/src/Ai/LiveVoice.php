@@ -16,6 +16,21 @@ final class LiveVoice
     private const PRICES = ['in_usd', 'out_usd', 'audio_in_usd', 'audio_out_usd'];
     private const CORRECTION_INSTRUCTION = 'The owner is dictating a software issue for a correction report. Let them speak. '
         . 'Do not answer their question, suggest changes, or take actions. If an acknowledgement is needed, keep it to one word.';
+    /**
+     * The most tokens a second of a Live call can plausibly use: audio both ways plus the context Google re-reads each
+     * turn (bounded by compression). A report beyond it is refused rather than charged.
+     */
+    private const TOKENS_PER_SECOND = 4000;
+
+    /** True when this user's Live charges today have reached the owner's daily limit (0 = no limit). */
+    private static function overDailyCap(): bool
+    {
+        $cap = (float)\App\Core\Rules::get('live_daily_cap_inr', 500);
+        if ($cap <= 0) return false;
+        return (float)DB::value("SELECT COALESCE(SUM(c.charge_inr), 0) FROM ai_model_calls c WHERE c.task = 'voice_live' AND c.user_id = ?
+            AND c.at >= date_trunc('day', now())", [Auth::id()]) >= $cap;
+    }
+
     /** A dropped Live call can resume with Google's handle within this time of starting. */
     private const RESUME_SECONDS = 7200;
 
@@ -109,6 +124,7 @@ final class LiveVoice
         if (!self::enabled()) throw new HttpError('Live voice is off. Ask the owner to turn it on in Settings under AI assistant.', 422);
         $wallet = Wallet::state();
         if ($wallet['available_inr'] <= 0) throw new HttpError('The AI wallet is empty. Top up to start Live voice.', 402);
+        if (self::overDailyCap()) throw new HttpError('Your Live voice limit for today is used up. Use chat, or ask the owner to raise the limit.', 402);
         if ($wallet['available_inr'] < (float)$wallet['low_alert_inr']) throw new HttpError('The AI wallet is below its low balance limit. Top up to start Live voice.', 402);
         $m = ModelRouter::liveModel() ?? throw new HttpError('Choose a Gemini Live voice model in Settings under AI assistant.', 422);
         $keys = ModelRouter::keys($m);
@@ -534,7 +550,14 @@ final class LiveVoice
         return DB::tx(function () use ($in, $reportId, $usage) {
             $s = self::lock($in);
             $previous = DB::one('SELECT charge_inr FROM ai_model_calls WHERE live_session_id = ? AND live_report_id = ?', [$s['id'], $reportId]);
-            if ($previous) return ['charge_inr' => (float)$previous['charge_inr'], 'can_continue' => Wallet::canSpend()];
+            if ($previous) return ['charge_inr' => (float)$previous['charge_inr'], 'can_continue' => Wallet::canSpend() && !self::overDailyCap()];
+            // The browser reports usage; the server only charges what the call's own length makes possible.
+            $charged = (int)DB::value('SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM ai_model_calls WHERE live_session_id = ?', [$s['id']]);
+            $seconds = max(0, time() - strtotime($s['started_at']));
+            if ($charged + $usage['in'] + $usage['out'] > self::TOKENS_PER_SECOND * ($seconds + 120)) {
+                self::event($s['id'], 'error', ['message' => 'usage report refused: more tokens than the call could use', 'tokens' => $usage['in'] + $usage['out']]);
+                throw new HttpError('This Live voice usage report is larger than the call could use. Start a new session.', 422);
+            }
             $prices = json_decode($s['prices'], true, flags: JSON_THROW_ON_ERROR);
             $cost = Wallet::costUsd($prices, $usage);
             $call = DB::insert('ai_model_calls', ['task' => 'voice_live', 'model_id' => $s['model_id'], 'conversation_id' => $s['conversation_id'],
@@ -542,7 +565,7 @@ final class LiveVoice
                 'audio_input_tokens' => $usage['audio_in'], 'audio_output_tokens' => $usage['audio_out'], 'cache_read_tokens' => $usage['cache_read'],
                 'cost_usd' => $cost, 'ok' => true, 'live_session_id' => $s['id'], 'live_report_id' => $reportId]);
             $charge = Wallet::charge($call, $cost, 'Live voice - ' . $prices['label']);
-            return ['charge_inr' => $charge, 'can_continue' => Wallet::canSpend()];
+            return ['charge_inr' => $charge, 'can_continue' => Wallet::canSpend() && !self::overDailyCap()];
         });
     }
 

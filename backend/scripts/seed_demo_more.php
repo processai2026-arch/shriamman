@@ -29,12 +29,12 @@ $mary = $id('Alangudi - Mary Dhall Mills');
 $okt = $id('Bangalore - OK Traders');
 $deccan = $id('Bangalore - Deccan Trading Co');
 $ayisha = $id('Pappinisseri - Ayisha Arikkada');
-DB::exec("UPDATE ledgers SET state_name = 'Karnataka', gstin = '29AAKFO1234C1Z5' WHERE id = ?", [$okt]);
+DB::exec("UPDATE ledgers SET state_name = 'Karnataka', gstin = '29ZZZZZ9004Z1Z4' WHERE id = ?", [$okt]);
 DB::exec("UPDATE ledgers SET state_name = 'Karnataka' WHERE id = ?", [$deccan]);
 DB::exec("UPDATE ledgers SET state_name = 'Kerala' WHERE id = ?", [$ayisha]);
-DB::exec("UPDATE ledgers SET gstin = '33AAGFD7788K1Z2', phone = '9842012345' WHERE id = ?", [$dena]);
-DB::exec("UPDATE ledgers SET phone = '9443011122' WHERE id = ?", [$mary]);
-DB::exec("UPDATE ledgers SET gstin = '33AAHFN5521Q1Z9', phone = '9840055511' WHERE id = ?", [$noor]);
+DB::exec("UPDATE ledgers SET gstin = '33ZZZZZ9005Z1Z5', phone = '6000000001' WHERE id = ?", [$dena]);
+DB::exec("UPDATE ledgers SET phone = '6000000002' WHERE id = ?", [$mary]);
+DB::exec("UPDATE ledgers SET gstin = '33ZZZZZ9006Z1Z6', phone = '6000000003' WHERE id = ?", [$noor]);
 $at = fn(string $table, int $rowId, array $cols) => DB::update($table, $rowId, $cols);
 
 // ── An old deal, fully settled: Bijainagar - Devraj Dulraj, Ref 3741, 10 t Nadu @ ₹121 ───────────────────────────

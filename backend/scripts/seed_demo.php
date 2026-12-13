@@ -45,14 +45,14 @@ if (!DB::value("SELECT 1 FROM users WHERE login = 'owner'")) { fwrite(STDERR, "C
 "); exit(1); }
 
 Auth::actAs('owner');
-DB::exec("UPDATE company SET address = 'Door No.336/1, Ward No.12, Unjampatti, Sukkuvadanpatti, Theni - 625531', gstin = '33AGIPS9108F1ZB', fssai = '12422022000056' WHERE id = 1");
+DB::exec("UPDATE company SET address = 'Door No. 1, Mill Road, Theni - 625531', gstin = '33ZZZZZ9001Z1Z1', fssai = '10000000000001' WHERE id = 1");
 
 $group = fn(string $g) => (int)DB::value('SELECT id FROM ledger_groups WHERE name = ?', [$g]);
 $ledger = function (string $name, string $g, array $extra = []) use ($group): int {
     [$place, $party] = str_contains($name, ' - ') ? array_map('trim', explode(' - ', $name, 2)) : [null, $name];
     return DB::insert('ledgers', ['name' => $name, 'group_id' => $group($g), 'place' => $place, 'party_name' => $party] + $extra);
 };
-$mach = $ledger('Chennai - Mach Impex', 'Sundry Creditors', ['gstin' => '33ABUFM4359D1Z1', 'bill_wise' => true]);
+$mach = $ledger('Chennai - Mach Impex', 'Sundry Creditors', ['gstin' => '33ZZZZZ9002Z1Z2', 'bill_wise' => true]);
 $devraj = $ledger('Bijainagar - Devraj Dulraj', 'Sundry Creditors', ['bill_wise' => true]);
 $ledger('Chennai - Noor Trading Inc', 'Sundry Creditors');
 $ledger('Vne - VN Traders', 'Sundry Creditors');
@@ -83,7 +83,7 @@ foreach (['dal' => $dal, 'split' => $split, 'husk' => $husk, 'kurunai' => $kurun
 }
 
 $sakthi = DB::insert('transporters', ['name' => 'Sakthi Transport', 'owner_name' => 'Lorry owner (Karur)']);
-DB::insert('tds_declarations_194c', ['transporter_id' => $sakthi, 'fy' => '2026-27', 'declarant' => 'Lorry owner (Karur)', 'pan' => 'XXXXX0000X',
+DB::insert('tds_declarations_194c', ['transporter_id' => $sakthi, 'fy' => '2026-27', 'declarant' => 'Lorry owner (Karur)', 'pan' => 'ZZZZZ9003Z',
     'vehicles' => DB::arr(['TN72BD8861', 'TN34U6457', 'TN30BS3659']), 'signed_on' => '2026-04-15']);
 
 // Earlier purchases from Mach Impex this year take them past ₹50 L, so 194Q applies to Ref 3777 in full (as in their Tally).
@@ -139,14 +139,14 @@ foreach ($loads as [$v, $bill, $date, $bags, $origin, $theni, $oat, $tat, $lr]) 
 $l4 = Loads::create((int)$po['id'], ['vehicle_no' => 'TN30BS3659'], 'import');
 DB::exec("UPDATE loads SET lr_no = '425', freight_amount = 57000 WHERE id = ?", [$l4['id']]);
 $fixtures = [
-    ['bill_of_supply', ['bill_no' => 'MI/1502/2026-27', 'bill_date' => '2026-11-28', 'seller' => 'Mach Impex', 'seller_gstin' => '33ABUFM4359D1Z1', 'vehicle_no' => 'TN30BS3659', 'item' => 'ORID', 'hsn' => '07133110', 'bags' => 600, 'kg' => 30050, 'rate_per_kg' => 90.60, 'amount' => 2722530]],
+    ['bill_of_supply', ['bill_no' => 'MI/1502/2026-27', 'bill_date' => '2026-11-28', 'seller' => 'Mach Impex', 'seller_gstin' => '33ZZZZZ9002Z1Z2', 'vehicle_no' => 'TN30BS3659', 'item' => 'ORID', 'hsn' => '07133110', 'bags' => 600, 'kg' => 30050, 'rate_per_kg' => 90.60, 'amount' => 2722530]],
     ['proforma', ['proforma_no' => '1633', 'date' => '2026-11-28', 'vehicle_no' => 'TN30BS3659', 'item' => 'Urad', 'bags' => 600, 'qty' => 300, 'qty_unit' => 'qtl', 'rate' => 9060, 'rate_unit' => 'qtl', 'amount' => 2718000, 'handwritten_kg' => 30050, 'handwritten_amount' => 2722530]],
     ['origin_weighbridge', ['vehicle_no' => 'TN30BS3659', 'material' => 'BLACK MATPE - FAQ', 'gross' => 41470, 'tare' => 11420, 'net' => 30050, 'at' => '2026-11-28 14:47', 'bags' => 600, 'bridge' => 'Hari & Co, Chennai']],
     ['lorry_receipt', ['lr_no' => '425', 'date' => '2026-11-28', 'vehicle_no' => 'TN30BS3659', 'transporter' => 'Sakthi Transport', 'from' => 'Chennai', 'to' => 'Theni', 'weight_ton' => 30, 'freight' => 57000, 'advance' => 0]],
-    ['declaration_194c', ['declarant' => 'Lorry owner (Karur)', 'pan' => 'XXXXX0000X', 'fy' => '2026-27', 'vehicles' => ['TN72BD8861', 'TN34U6457', 'TN30BS3659']]],
+    ['declaration_194c', ['declarant' => 'Lorry owner (Karur)', 'pan' => 'ZZZZZ9003Z', 'fy' => '2026-27', 'vehicles' => ['TN72BD8861', 'TN34U6457', 'TN30BS3659']]],
     ['rc', ['vehicle_no' => 'TN30BS3659', 'owner_name' => 'Lorry owner (Karur)', 'regn_date' => '2019-03-01']],
     ['theni_weighbridge', ['vehicle_no' => 'TN30BS3659', 'gross' => 41280, 'tare' => 11325, 'net' => 29955, 'at' => '2026-11-30 07:18', 'bridge' => 'Fores Bridges, Theni']],
-    ['gps_photo', ['plate' => 'TN33BP9938', 'place' => 'Unjampatti, Tamil Nadu', 'lat' => 10.040092, 'lng' => 77.482726, 'at' => '2026-11-28 15:45']],
+    ['gps_photo', ['plate' => 'TN33BP9938', 'place' => 'Theni, Tamil Nadu', 'lat' => 10.0104, 'lng' => 77.4768, 'at' => '2026-11-28 15:45']],
 ];
 foreach ($fixtures as $i => [$type, $fields]) {
     DB::insert('documents', ['load_id' => $l4['id'], 'po_id' => $po['id'], 'doc_type' => $type, 'file_path' => 'fixtures/none', 'original_name' => "$type.jpg",

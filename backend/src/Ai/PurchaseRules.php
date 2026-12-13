@@ -53,10 +53,13 @@ final class PurchaseRules
     }
 
     /** The owner's enabled rules for a step. They guide the agent for everyone who uses it; only the owner manages them. */
+    public const MAX_PER_STEP = 15;
+
     public static function forStage(string $stage): array
     {
         if (!in_array($stage, self::STAGES, true)) return [];
-        return DB::all('SELECT category, instruction FROM agent_purchase_rules WHERE stage = ? AND enabled ORDER BY id', [$stage]);
+        // A bounded number per turn, so the owner's rules never crowd out the work itself.
+        return DB::all('SELECT category, instruction FROM agent_purchase_rules WHERE stage = ? AND enabled ORDER BY id LIMIT ' . self::MAX_PER_STEP, [$stage]);
     }
 
     private static function requireOwner(): void

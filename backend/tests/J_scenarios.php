@@ -907,6 +907,26 @@ try {
             'The request did not reach the chat conversation once (a repeated call asked the thinker twice)');
     });
 
+    $scenario('Live charges are capped by the server: a daily limit per user and no report larger than the call', function () use ($selectModel) {
+        $selectModel();
+        [$session] = startVoice();
+        refused(fn() => LiveVoice::usage($session + ['report_id' => 'huge', 'usageMetadata' => ['promptTokenCount' => 2000000, 'responseTokenCount' => 10]]),
+            422, 'larger than the call');
+        $ok = LiveVoice::usage($session + ['report_id' => 'normal', 'usageMetadata' => ['promptTokenCount' => 3000, 'responseTokenCount' => 200]]);
+        verify($ok['can_continue'] === true, 'A normal report was refused');
+        DB::exec("UPDATE rules SET value = '1' WHERE key = 'live_daily_cap_inr'");
+        App\Core\Rules::forget();
+        DB::insert('ai_model_calls', ['task' => 'voice_live', 'model_id' => DB::value("SELECT model_id FROM ai_live_sessions WHERE id = ?", [$session['session_id']]),
+            'user_id' => Auth::id(), 'charge_inr' => 2, 'ok' => true]);
+        try {
+            verify(LiveVoice::usage($session + ['report_id' => 'later', 'usageMetadata' => ['promptTokenCount' => 10, 'responseTokenCount' => 1]])['can_continue'] === false,
+                'A running call was not told to stop at the daily limit');
+            refused(fn() => startVoice(), 402, 'limit for today');
+        } finally {
+            App\Core\Rules::forget();
+        }
+    });
+
     $scenario('Live purchase carries the enabled rules of the active step with its first reply', function () use ($selectModel) {
         $selectModel();
         [$session] = startVoice();
