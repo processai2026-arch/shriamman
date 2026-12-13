@@ -113,6 +113,19 @@ final class Meta
         return in_array($chosen, array_column(self::agent()['live_voices'], 'name'), true) ? $chosen : null;
     }
 
+    /**
+     * How Live Talk decides the user has finished speaking (agent.json live_listening): the owner's profile key and
+     * its settings. "hold" is hold-to-talk: the browser marks the start and end of each turn itself.
+     * @return array{0: string, 1: array}
+     */
+    public static function liveListening(): array
+    {
+        $profiles = self::agent()['live_listening'];
+        $chosen = (string)\App\Core\Rules::get('live_listening', self::agent()['default_live_listening']);
+        if (!isset($profiles[$chosen])) $chosen = self::agent()['default_live_listening'];
+        return [$chosen, $profiles[$chosen]];
+    }
+
     /** What the agent can and cannot do, from the tools it really has, so it never offers more. */
     public static function capabilities(): string
     {
@@ -375,9 +388,33 @@ final class Meta
     {
         $words = mb_strtolower(trim(rtrim(trim(preg_replace('/\s+/u', ' ', $words)), '.!?,')));
         $g = self::glossary()['approval'];
-        if (in_array($words, $g['yes'], true)) return 'yes';
-        if (in_array($words, $g['no'], true)) return 'no';
+        foreach (['yes', 'no'] as $answer) {
+            if (self::madeOf($words, $g[$answer], $g['filler'] ?? [])) return $answer;
+        }
         return $words;
+    }
+
+    /**
+     * True when a short reply is made only of phrases from the list ("seri", "yes correct", "ok seri please"), in any
+     * order and repeated, plus filler words. The browser's approvalWords() in liveVoice.ts applies the same rule.
+     */
+    private static function madeOf(string $words, array $phrases, array $filler): bool
+    {
+        $tokens = preg_split('/[\s,.!?]+/u', $words, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        if (!$tokens || count($tokens) > 6) return false;
+        $lists = array_map(fn($p) => preg_split('/\s+/u', mb_strtolower(trim((string)$p)), -1, PREG_SPLIT_NO_EMPTY), $phrases);
+        $filler = array_map('mb_strtolower', $filler);
+        // $reach[$i]: null when the first $i words cannot be split, otherwise whether a real phrase was used.
+        $reach = array_fill(0, count($tokens) + 1, null);
+        $reach[0] = false;
+        foreach ($tokens as $i => $token) {
+            if ($reach[$i] === null) continue;
+            if (in_array($token, $filler, true)) $reach[$i + 1] = $reach[$i + 1] || $reach[$i];
+            foreach ($lists as $list) {
+                if ($list && array_slice($tokens, $i, count($list)) === $list) $reach[$i + count($list)] = true;
+            }
+        }
+        return $reach[count($tokens)] === true;
     }
 
     /** True when the whole reply only says to skip. */

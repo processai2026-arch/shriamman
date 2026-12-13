@@ -193,9 +193,8 @@ final class PurchaseConversation
     {
         $ids = [];
         foreach (PurchaseAssistant::attachments($cid) as $doc) {
-            if ($doc['status'] !== 'read' || $doc['load_id'] !== null) continue;
-            if (in_array($doc['type'], ['voice_note', 'bank_statement', 'bank_page', 'purchase_register', 'supplier_payment_voucher'], true)) continue;
-            $ids[] = (int)$doc['id'];
+            // Exactly what the attach card accepts, so offering it can never fail on a bundle, an "other" page or a matched document.
+            if (PurchaseAssistant::attachable($doc)) $ids[] = (int)$doc['id'];
         }
         return $ids ? ['load_id' => $loadId, 'document_ids' => array_slice(array_values(array_unique($ids)), 0, 12), 'count' => count(array_unique($ids))] : null;
     }
@@ -232,10 +231,17 @@ final class PurchaseConversation
             self::setFollowUp($cid, ['load_id' => $id]);
             // Photos uploaded earlier in this conversation, before the lorry existed: offer them all in one attach card.
             if ($waiting = self::waitingDocuments($cid, $id)) {
-                [, $attach] = Agent::runTool('draft_attach_lorry_documents', ['load_id' => $id, 'document_ids' => $waiting['document_ids']], $cid);
+                // The arrival is already saved in this transaction: preparing the attach card must never undo it.
+                try {
+                    [, $attach] = Agent::runTool('draft_attach_lorry_documents', ['load_id' => $id, 'document_ids' => $waiting['document_ids']], $cid);
+                } catch (HttpError $e) {
+                    error_log('[agent] attach card after arrival not prepared: ' . $e->getMessage());
+                    $attach = null;
+                }
                 if (!empty($attach['token'])) {
                     $result['text'] = "Arrival recorded for {$load['vehicle_no']} on Ref {$load['ref_no']}. You uploaded {$waiting['count']} documents earlier in this chat. "
                         . 'Confirm the card to attach them to this lorry so they are checked against each other.';
+                    $result['arrival_card'] = $result['card'] ?? null;
                     $result['card'] = $attach;
                     $result['attach'] = $waiting;
                     return $result;
@@ -253,8 +259,8 @@ final class PurchaseConversation
             ? \App\Domain\LoadEvidence::pendingText($id) : '';
         $waitingNow = $status !== null && !in_array($status, ['posted', 'rejected'], true) ? self::waitingDocuments($cid, $id) : null;
         if ($waitingNow) {
-            $pending = "{$waitingNow['count']} uploaded documents are waiting to be attached" . ($pending !== '' ? "; $pending" : '');
-            $result['attach'] = $waitingNow;
+            // Named, not offered as a card: the open arrival question stays the card on screen. Asking "attach them" offers it.
+            $pending = "{$waitingNow['count']} uploaded documents are waiting to be attached (ask me to attach them)" . ($pending !== '' ? "; $pending" : '');
         }
         if ($pending !== '') {
             $vehicle = (string)DB::value('SELECT vehicle_no FROM loads WHERE id = ?', [$id]);
@@ -338,6 +344,19 @@ final class PurchaseConversation
                 $provided = self::spokenPurchaseTerms($provided, $words, $draft['question'] ?? null);
                 foreach (array_diff_key($before, $provided) as $key => $_) $notHeard[] = Meta::label($name, $key);
             }
+            // Quantity, rate and weight are never refused for not being heard (the figure may still be right), but one
+            // that is not in the user's own words stays highlighted on the card until it is said or typed.
+            $checkLines = self::CHECK_LINES[$name] ?? [];
+            if ($source === 'voice' && $checkLines) {
+                foreach ($checkLines as $key => $_) {
+                    if (!isset($provided[$key])) continue;
+                    if ($words !== '' && self::heardNumber((float)$provided[$key], $words)) unset($draft['unheard'][$key]);
+                    else $draft['unheard'][$key] = true;
+                }
+                foreach (['qty_input' => 'qty_kg', 'qty_kg' => 'qty_input'] as $key => $other) {
+                    if (isset($provided[$key])) unset($draft['unheard'][$other]);
+                }
+            }
             if (isset($provided['qty_input'])) unset($fields['qty_kg']);
             if (isset($provided['qty_kg'])) unset($fields['qty_input'], $fields['qty_unit']);
             if ($name === 'draft_lorry_arrival') {
@@ -410,6 +429,12 @@ final class PurchaseConversation
                 $proposal['result']['not_heard'] = $notHeard;
                 $proposal['result']['say'] = 'I did not catch ' . implode(' and ', $notHeard) . ' in what you said. Please say it again.';
             }
+            $check = array_values(array_unique(array_intersect_key($checkLines, $draft['unheard'] ?? [])));
+            if ($check && ($proposal['card']['type'] ?? null) === 'confirm') {
+                $proposal['result']['check_values'] = $check;
+                $proposal['result']['say'] = trim(($proposal['result']['say'] ?? '') . ' Read back ' . implode(' and ', $check)
+                    . ' from the card and ask the user to check it: that figure is not in their own words.');
+            }
             $card = $proposal['card'];
             $draft['question'] = $card['field'] ?? null;
             $draft['token'] = null;
@@ -421,7 +446,11 @@ final class PurchaseConversation
                 $card['token'] = $draft['token'];
             }
             $card['workflow'] = Meta::workflow($name)['label'];
-            if ($notHeard && $card['type'] === 'purchase_question') $card['note'] = 'Not heard: ' . implode(', ', $notHeard) . '.';
+            if ($notHeard) {
+                $card['note'] = $card['type'] === 'purchase_question' ? 'Not heard: ' . implode(', ', $notHeard) . '.'
+                    : 'Not added because I did not hear it: ' . implode(', ', $notHeard) . '.';
+            }
+            if ($check && $card['type'] === 'confirm') $card['check'] = $check;
             if ($card['type'] === 'purchase_question') {
                 $card['draft_lines'] = self::draftLines($name, $draft);
                 $card['skipped'] = array_map([self::class, 'replyLabel'], $draft['skip']);
@@ -440,6 +469,26 @@ final class PurchaseConversation
             $result = $proposal['result'];
             return [$result, $card, $payload !== null];
         });
+    }
+
+    /** Figures checked against the user's own words, by the card line that shows them. */
+    private const CHECK_LINES = [
+        'draft_purchase_order' => ['qty_input' => 'Order quantity', 'qty_kg' => 'Order quantity', 'rate_input' => 'Rate'],
+        'draft_purchase_revision' => ['qty_input' => 'Quantity', 'qty_kg' => 'Quantity', 'rate_input' => 'Rate'],
+        'draft_lorry_arrival' => ['theni_net_kg' => 'Received on this lorry'],
+    ];
+
+    /** True when the user's words hold this figure, as said or in tons, quintals or lakh (spoken digits count). */
+    private static function heardNumber(float $value, string $words): bool
+    {
+        preg_match_all('/\d[\d,]*(?:\.\d+)?/u', $words . ' ' . Meta::spoken($words), $m);
+        foreach ($m[0] as $said) {
+            $n = (float)str_replace(',', '', $said);
+            foreach ([1, 100, 1000, 100000] as $scale) {
+                if (abs($n * $scale - $value) < 0.0005) return true;
+            }
+        }
+        return false;
     }
 
     private static function spokenPurchaseTerms(array $provided, string $words, ?string $question): array

@@ -12,6 +12,32 @@ use App\Core\V;
 /** Stock summary, milling (Processing voucher) with 4-output yield, repacking (Stock Journal). */
 final class Stock
 {
+    /** Rupee keys of the stock summary: shown to money roles only. */
+    private const MONEY_KEYS = ['value', 'rate_per_kg', 'avg_rate'];
+
+    /**
+     * The stock summary as this user may see it: quantities for everyone, rupee values for money roles only. Every
+     * place that shows stock (screen, dashboard, agent) goes through here, so no total carries a value it should not.
+     */
+    public static function visible(bool $withEmpty = false): array
+    {
+        return self::forRole(self::summary($withEmpty));
+    }
+
+    /** Removes the rupee keys anywhere in stock data for a user who does not see money. */
+    public static function forRole(array $data): array
+    {
+        if (Auth::seesMoney()) return $data;
+        $strip = function (array $a) use (&$strip): array {
+            foreach ($a as $k => $v) {
+                if (is_string($k) && in_array($k, self::MONEY_KEYS, true)) unset($a[$k]);
+                elseif (is_array($v)) $a[$k] = $strip($v);
+            }
+            return $a;
+        };
+        return $strip($data);
+    }
+
     public static function summary(bool $withEmpty = false): array
     {
         $rows = DB::all("SELECT i.id, i.name, i.kind, i.commodity, i.brand, i.pack_kg, b.state, g.name AS godown,

@@ -10,6 +10,9 @@ namespace App\Ai;
  */
 final class AgentState
 {
+    /** How long the last confirmation's receipt stays in the ERP state. */
+    public const SAVED_SECONDS = 600;
+
     public static function snapshot(int $cid): array
     {
         $state = PurchaseConversation::state($cid);
@@ -60,7 +63,14 @@ final class AgentState
             $out['set_aside'] = ['tool' => $aside, 'name' => $w['label'],
                 'how' => 'The user closed this draft to do something else. Do not bring it up. Only if they ask to continue it, call its tool: it resumes with what was entered.'];
         }
-        if ($saved = $state['last_saved'] ?? null) $out['last_saved'] = $saved;
+        // The receipt of the last confirmation is the model's only licence to say "saved". It lapses after a while, and
+        // while another card is open it is marked as earlier work, so it is never read as the card on screen being saved.
+        if (($saved = $state['last_saved'] ?? null) && strtotime((string)($saved['at'] ?? '')) >= time() - self::SAVED_SECONDS) {
+            if (isset($out['approval']) || isset($out['question'])) {
+                $saved['note'] = 'Saved before the card now on screen. The card on screen is not saved yet.';
+            }
+            $out['last_saved'] = $saved;
+        }
         $stage = $tool ? Meta::stage($tool) : (isset($state['arrival_question']) ? 'planning' : null);
         if ($stage && ($rules = PurchaseRules::forStage($stage))) $out['rules'] = ['step' => $stage, 'apply' => $rules];
         return $out;

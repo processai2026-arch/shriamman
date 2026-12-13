@@ -28,8 +28,8 @@ Design and decisions: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
    php scripts/migrate.php
    php scripts/seed_dev.php
    ```
-   The seed refuses to run when `APP_ENV=production`. The demo logins are listed at the top of `scripts/seed_dev.php`
-   (local test values only; change them before any real use).
+   The seed refuses to run when `APP_ENV=production`. It creates the dev logins listed at the top of
+   `scripts/seed_dev.php` and prints a random password for each, or uses `SEED_PASSWORD` for all of them.
 4. API: `php -S 127.0.0.1:8047 -t public public/index.php` from `backend/`.
 5. Web: `npm install` then `npm run dev` from `frontend/`. Vite proxies `/api` to the API
    (set `AMMAN_API` to point elsewhere).

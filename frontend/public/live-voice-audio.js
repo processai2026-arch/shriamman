@@ -39,10 +39,13 @@ class VoiceCapture extends AudioWorkletProcessor {
   }
 }
 
+// Tells the page when the agent's voice starts and stops actually playing ({ playing }), so the page's "speaking"
+// state, mic hold-back and ERP updates follow what the user hears, not when audio arrived over the network.
 class VoicePlayback extends AudioWorkletProcessor {
   queue = []
   position = 0
   step = 24000 / sampleRate
+  playing = false
 
   constructor() {
     super()
@@ -50,10 +53,18 @@ class VoicePlayback extends AudioWorkletProcessor {
       if (data === 'clear') {
         this.queue = []
         this.position = 0
+        this.playingNow(false)
       } else if (data.byteLength >= 2) {
         this.queue.push(new DataView(data, 0, data.byteLength - data.byteLength % 2))
+        this.playingNow(true)
       }
     }
+  }
+
+  playingNow(playing) {
+    if (playing === this.playing) return
+    this.playing = playing
+    this.port.postMessage({ playing })
   }
 
   process(_, outputs) {
@@ -70,6 +81,7 @@ class VoicePlayback extends AudioWorkletProcessor {
       }
       if (!this.queue.length) this.position = 0
     }
+    if (!this.queue.length) this.playingNow(false)
     return true
   }
 }

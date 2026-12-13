@@ -30,6 +30,7 @@ final class ModelRouter
         $req['task'] = $task;
         $req['max_tokens'] ??= (int)$route['max_tokens'];
         $errors = [];
+        $failed = false;
         $acceptanceNeeded = false;
         $canTakeLongAudio = false;
         $walletOk = Wallet::canSpend();
@@ -44,7 +45,7 @@ final class ModelRouter
             if ($privacy && $privacy['mode'] === 'paid' && !self::isPaidModel($m)) continue;
             if ($longAudio && $m['kind'] !== 'gemini') continue;
             if ($acceptanceNeeded && $m['kind'] === 'scripted') continue;
-            if (DB::value('SELECT 1 FROM ai_cooldowns WHERE model_id = ? AND until_at > now()', [$mid])) { $errors[] = "{$m['label']}: resting after rate limit"; continue; }
+            if (DB::value('SELECT 1 FROM ai_cooldowns WHERE model_id = ? AND until_at > now()', [$mid])) { $errors[] = "{$m['label']}: resting after rate limit"; $failed = true; continue; }
             $paid = (float)$m['in_usd'] > 0 || (float)$m['out_usd'] > 0;
             if ($paid && !$walletOk) { $errors[] = "{$m['label']}: wallet empty"; continue; }
             $keys = self::keys($m);
@@ -55,7 +56,11 @@ final class ModelRouter
                 continue;
             }
 
-            if ($m['kind'] === 'scripted') $req['fallback_notes'] = $errors;
+            if ($m['kind'] === 'scripted') {
+                $req['fallback_notes'] = $errors;
+                // A real model was tried and failed (not just unconfigured): the built-in model is standing in for it.
+                $req['models_failed'] = $failed;
+            }
             foreach ($m['kind'] === 'scripted' ? [''] : $keys as $key) {
                 $t0 = microtime(true);
                 try {
@@ -80,6 +85,7 @@ final class ModelRouter
                     DB::insert('ai_model_calls', ['task' => $task, 'model_id' => $mid, 'conversation_id' => $conversationId, 'user_id' => $userId,
                         'ms' => (int)((microtime(true) - $t0) * 1000), 'ok' => false, 'error' => mb_substr($e->getMessage(), 0, 500)]);
                     $errors[] = "{$m['label']}: " . mb_substr($e->getMessage(), 0, 120);
+                    $failed = true;
                     if ($e->isRateLimit()) continue; // next key, same model
                     break; // other errors: next model
                 }

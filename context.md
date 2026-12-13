@@ -475,7 +475,7 @@ Nothing ever sends money by itself.
 ## N. Deployment, A to Z
 
 **Server:**
-- The shared Kynetropo VPS (Ubuntu, Apache, PHP 8.5-FPM, PostgreSQL 18), `root@200.141.2.46`.
+- The shared Kynetropo VPS (Ubuntu, Apache, PHP 8.5-FPM, PostgreSQL 18), `root@[server address, kept outside the repository]`.
 - SSH key `~/.ssh/kyk_tailor_deploy`, with the host key pinned in
   `D:\startup\kynetropo-portfolio\deploy\vps\known_hosts`.
 
@@ -1344,27 +1344,60 @@ posting, payment). The reminder only said "N documents to resolve".
   `documents_pending`.
 - 143 database scenarios pass (new: pending documents named in the reminder and when moving on).
 
-## AV. Work in progress, paused by the owner (13 Dec 2026): documents uploaded before the arrival, later quality disputes
+## AV. Documents uploaded before the arrival, and quality disputes later (13 Dec 2026)
 
-Committed but NOT deployed, and without its own tests yet. The owner paused agent work to research the architecture.
 - Problem seen on staging (Live session "Live voice", Ref 3788, lorry TN30BS3659): 8 photos were uploaded in Live
   Talk before the arrival was saved. All were read, but nothing attached them when the lorry was created. The agent
-  then said "not uploaded", and later attached only 6 of the 8 (the proforma and GPS photo stayed unmatched). In Live
-  Talk, attaching depends on the model calling `draft_attach_lorry_documents` with the right ids.
-- Change (untested beyond the existing suite):
-  - `PurchaseConversation::waitingDocuments()`: read, unattached documents from this conversation.
-  - After `record_lorry_arrival`, the agent proposes one attach card for all of them before the quality question.
-  - The pending-documents note says "N uploaded documents are waiting to be attached".
-  - `LiveVoice::registerEvidence` returns an `attach` suggestion while a lorry is open.
-  - `liveVoice.ts` `proposeAttach()` makes the attach tool call itself (as a spoken skip does) so the card can be
-    confirmed by tap or by "yes".
-- Quality disputes later: `draft_arrival_quality` now says it can be used after arrival or posting
-  (`Claims::reviewArrival` already allowed it). The arrival question adds "If you find one later, tell me then and I
-  will raise it."
-- Still to do when resumed:
-  - scenarios for the attach-after-arrival card (chat and Live) and for a later quality claim;
-  - a browser check of the Live attach card;
-  - a staging deploy.
-- Checks at commit: PHP lint, metadata check, TypeScript, and the existing 143 database scenarios pass.
-- Staging test data at pause: Ref 3788 (created by the owner in Live Talk), with lorry TN30BS3659 and its documents.
+  then said "not uploaded", and later attached only 6 of the 8.
+- After an arrival is saved (chat or Live Talk), the agent offers one attach card for every document read in this
+  conversation that is still waiting: exactly the documents the attach card accepts (`PurchaseAssistant::attachable`:
+  read, not on a lorry, unmatched, a lorry evidence type; a multi-page PDF's pages, not its "other" root). Preparing
+  that card can never undo the arrival. In Live Talk the card comes back as `attach_call`, a recorded call of its own
+  (see AW). While documents still wait, the arrival steps say "N uploaded documents are waiting to be attached".
+- Quality disputes later: `draft_arrival_quality` says it can be used after arrival or posting; the arrival question
+  adds "If you find one later, tell me then and I will raise it."
+- First committed as untested work in progress (`1f55d40`); the owner's research review (13 Dec) found two bugs in it,
+  both fixed in AW: an arrival rolled back when a multi-page PDF or an "other" page was waiting, and in Live Talk the
+  attach card replayed the arrival.
+
+## AW. Fixes from the owner's Live Talk research review (13 Dec 2026)
+
+The owner's deep research report on the Live Talk agent (127 claims checked by two verifiers) was checked again
+against the code. The 12 findings confirmed there, plus one the report missed (the Live confirm dropped the attach
+suggestion), were fixed. The report's other recommendations are listed at the end. Not deployed to production.
+- **Attach card (AV):** waiting documents are only those the card accepts, and a failure to prepare it is caught, so
+  an arrival is never rolled back. Live Talk returns the attach card as its own call (`attach_call`) instead of under
+  the arrival's call id, holds the follow-up question until it is answered, and a retried arrival confirmation returns
+  its saved result instead of "Review the latest draft".
+- **Stock money leak:** the stock totals carried the rupee value to mill and store users through the agent
+  (`read_data` stock) and the dashboard. `Stock::visible()` now strips value, rate per kg and average rate for roles
+  that do not see money, on the stock screen, the dashboard and the agent. Production has the same leak; it is fixed
+  there with the next production release.
+- **Approval words:** a reply made only of approval words is Yes or No ("seri", "ok seri", "yes correct please",
+  "thappu"); mixed replies still go to the model. Same rule on server and browser. A Live confirmation carries the
+  card's token and is refused for any other card.
+- **last_saved** lapses after 10 minutes and is marked as earlier work while another card is open.
+- **Turn-taking:** the owner chooses Live Talk listening in Settings → AI assistant: quiet office (default), noisy
+  mill, headset, or hold to talk (button or space bar). It is locked into the call's token with the tools declared
+  blocking; if Google refuses, the session falls back one feature at a time and logs it.
+- **Browser:** the mic is held back while the agent's voice plays (speaking over it barges in and stops playback at
+  once); the user's turn ends on Google's signal, not a 1.6-second timer; ERP news waits for a pause and goes as one
+  `clientContent` turn (plain text if the model refuses it); tool calls run one at a time; the reconnect budget
+  resets after a minute connected; `goAway` reconnects at a quiet moment; speaking state follows the playback.
+- **Assuming:** a spoken quantity, rate or weight not in the user's words is highlighted on the card ("check this")
+  and read back; an optional term dropped for not being heard is named on the confirm card.
+- **Built-in model:** when a real model was tried and failed, the built-in model says so and only reads; it no longer
+  starts a purchase draft from a pattern match.
+- **Repository exposure:** `seed_dev.php` no longer holds passwords (random per login, printed once, or
+  `SEED_PASSWORD`). `deploy/deploy.sh` reads the server login from `VPS_HOST` or a `host` file beside the
+  known_hosts file, outside the repository: **the build PC must create that file before its next production
+  deploy.** The old values remain in git history while the repository is public. A read-only check on staging found
+  no login using a published seed password.
+- **Tests:** 8 new database scenarios (151 in all) and `npm run check:live`, 21 browser checks of the Live session
+  against a fake Google socket. The two old tests that asserted the previous behaviour (field mask; "yes please" and
+  "sari" refused) were updated.
+- **Not done here (owner decisions or larger work):** Live Talk still uses the free AI Studio key (owner's choice;
+  the owner's rule says free tiers only with demo data); making the repository private and scrubbing history;
+  the talker/thinker redesign, charts (`show_view`), the Live event log and false-claim detector, Tamil number words,
+  fuzzy supplier names and token savings from the report.
 

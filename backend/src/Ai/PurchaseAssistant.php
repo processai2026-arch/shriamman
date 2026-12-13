@@ -58,9 +58,7 @@ TXT;
             $lines = $context;
             foreach ($ids as $id) {
                 $doc = $docs[$id] ?? null;
-                if (!$doc || $doc['status'] !== 'read' || $doc['load_id'] !== null || $doc['match_status'] !== 'unmatched'
-                    || !in_array($doc['type'], ['lorry_receipt','mill_voucher','origin_weighbridge','theni_weighbridge','proforma',
-                        'gps_photo','declaration_194c','tax_invoice','bill_of_supply','rc','material_report'], true)) {
+                if (!$doc || !self::attachable($doc)) {
                     throw new HttpError('Choose a readable lorry document from this chat that is still waiting for a match.', 422);
                 }
                 $lines[] = ['Document', ucfirst(str_replace('_', ' ', $doc['type'])) . " #$id"];
@@ -107,6 +105,17 @@ TXT;
             }
         }
         return self::card($action, $fields, $cid, 'Record arrival quality', $lines);
+    }
+
+    /** Lorry evidence types one attach card can link. A multi-page PDF is stored as type "other"; its pages are linked instead. */
+    public const LORRY_DOCUMENT_TYPES = ['lorry_receipt','mill_voucher','origin_weighbridge','theni_weighbridge','proforma',
+        'gps_photo','declaration_194c','tax_invoice','bill_of_supply','rc','material_report'];
+
+    /** A document read in this chat, not on a lorry yet, still waiting for a match, of a lorry evidence type. */
+    public static function attachable(array $doc): bool
+    {
+        return $doc['status'] === 'read' && $doc['load_id'] === null && $doc['match_status'] === 'unmatched'
+            && in_array($doc['type'], self::LORRY_DOCUMENT_TYPES, true);
     }
 
     public static function attachments(int $cid, array $ids = []): array

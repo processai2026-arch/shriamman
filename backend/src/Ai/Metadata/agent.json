@@ -142,6 +142,38 @@
     }
   ],
   "default_live_voice": "",
+  "live_listening": {
+    "office": {
+      "label": "Quiet office",
+      "hint": "Waits for about a second of silence before it answers, so you can pause while you speak.",
+      "start": "START_SENSITIVITY_LOW",
+      "end": "END_SENSITIVITY_LOW",
+      "prefix_ms": 300,
+      "silence_ms": 1000
+    },
+    "mill": {
+      "label": "Noisy mill",
+      "hint": "Ignores more background noise and waits a little longer before it answers.",
+      "start": "START_SENSITIVITY_LOW",
+      "end": "END_SENSITIVITY_LOW",
+      "prefix_ms": 300,
+      "silence_ms": 1200
+    },
+    "headset": {
+      "label": "Headset",
+      "hint": "Answers sooner after you stop. Best with a headset in a quiet place.",
+      "start": "START_SENSITIVITY_HIGH",
+      "end": "END_SENSITIVITY_HIGH",
+      "prefix_ms": 300,
+      "silence_ms": 700
+    },
+    "hold": {
+      "label": "Hold to talk",
+      "hint": "Press and hold the Hold to talk button (or the space bar) while you speak; the agent answers when you let go.",
+      "manual": true
+    }
+  },
+  "default_live_listening": "office",
   "greeting": "When the user greets you (hi, hello, vanakkam, good morning) or asks what is pending, what to do next or what is left, call read_data with dataset briefing first. Then say, in a few short lines: unfinished work first (an open draft and its next question, or an arrival follow-up), then what is due today, then the other pending items, each with its Ref or name. End by asking which one to do now, or whether they want something else.",
   "payment_follow_up": {
     "question": "All documents for lorry {vehicle} are verified and the purchase is booked. Shall I record the payment to {party} for Ref {ref} now?",

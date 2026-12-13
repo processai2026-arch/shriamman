@@ -8,7 +8,9 @@ DOM=amman.kynetropo.com
 D=/var/www/sites/$DOM
 KEY="${VPS_KEY:-$HOME/.ssh/kyk_tailor_deploy}"
 KNOWN="${VPS_KNOWN_HOSTS:-/d/startup/kynetropo-portfolio/deploy/vps/known_hosts}"
-HOST=root@200.141.2.46
+# The server address stays out of this public repository: VPS_HOST, or a "host" file beside the known_hosts file.
+HOST="${VPS_HOST:-$(tr -d '[:space:]' < "$(dirname "$KNOWN")/host" 2>/dev/null || true)}"
+[ -n "$HOST" ] || { echo "Set VPS_HOST=user@address, or save it in $(dirname "$KNOWN")/host (outside the repository)." >&2; exit 1; }
 SSH_OPTS=(-i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$KNOWN")
 
 [ -z "$(git status --porcelain)" ] || { echo "Commit your changes first (deploy ships the committed code only)." >&2; exit 1; }

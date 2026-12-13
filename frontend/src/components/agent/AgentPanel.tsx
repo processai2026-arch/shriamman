@@ -237,6 +237,19 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   useEffect(() => { onTalking?.(talking); if (talking) setShowEarlier(false) }, [talking]) // eslint-disable-line react-hooks/exhaustive-deps
   // Share the voice levels with the header's Talk orb, which lives outside this panel.
   useEffect(() => { setLiveLevels(voice?.level ?? 0, voice?.speaking ?? 0) }, [voice?.level, voice?.speaking])
+  // Hold to talk: the space bar works like the button, except while typing in a field.
+  const holdToTalk = voice?.listening === 'hold' && voice.phase === 'live'
+  useEffect(() => {
+    if (!holdToTalk) return
+    const typing = (e: KeyboardEvent) => e.target instanceof HTMLElement && !!e.target.closest('input, textarea, select, [contenteditable="true"]')
+    const down = (e: KeyboardEvent) => { if (e.code === 'Space' && !e.repeat && !typing(e)) { e.preventDefault(); voiceRef.current?.holdStart() } }
+    const up = (e: KeyboardEvent) => { if (e.code === 'Space' && !typing(e)) { e.preventDefault(); voiceRef.current?.holdEnd() } }
+    const release = () => voiceRef.current?.holdEnd()
+    window.addEventListener('keydown', down)
+    window.addEventListener('keyup', up)
+    window.addEventListener('blur', release)
+    return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); window.removeEventListener('blur', release); release() }
+  }, [holdToTalk])
   useEffect(() => { captionsRef.current?.scrollTo({ top: captionsRef.current.scrollHeight }) }, [voice?.user, voice?.assistant])
 
   const openConv = async (id: number) => {
@@ -492,6 +505,15 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
         className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-destructive text-white shadow-md transition-transform hover:scale-105 disabled:opacity-50">
         <Square className="h-4 w-4 fill-current" />
       </button>)
+  const holdButton = holdToTalk && <button type="button" aria-pressed={!!voice?.holding}
+      onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); voiceRef.current?.holdStart() }}
+      onPointerUp={() => voiceRef.current?.holdEnd()} onPointerCancel={() => voiceRef.current?.holdEnd()}
+      onContextMenu={(e) => e.preventDefault()}
+      title="Hold while you speak (or hold the space bar); the agent answers when you let go"
+      className={cn('h-11 shrink-0 select-none touch-none rounded-full px-4 text-sm font-semibold shadow-md transition-colors',
+        voice?.holding ? 'bg-primary text-primary-foreground' : 'bg-muted text-foreground hover:bg-muted/80')}>
+      <Mic className="mr-1 inline h-4 w-4" />{voice?.holding ? 'Listening…' : 'Hold to talk'}
+    </button>
   const confirmHint = voice?.confirmation
     ? <p className="text-sm">Say <strong>“Yes”</strong> or <strong>“{voice.confirmation}”</strong> to confirm, or <strong>“No”</strong> to decline.</p>
     : voice?.confirmationMessage ? <p role="status" className="text-sm">{voice.confirmationMessage}</p> : null
@@ -525,6 +547,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
               className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" title="Attach evidence" aria-label="Attach evidence"><Plus className="h-4 w-4" /></button>}
             <button type="button" onClick={onOpen} className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"
               title="Open Kynetropo Agent" aria-label="Open Kynetropo Agent"><PanelRightOpen className="h-4 w-4" /></button>
+            {holdButton}
             {stopButton}
           </div>
           </VoiceRim>
@@ -684,6 +707,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
               {followChip}
               {correction && <Button size="sm" variant="ghost" onClick={reportLiveProblem}>Report a problem</Button>}
               <div className="flex-1" />
+              {holdButton}
               {stopButton}
             </div>
           </div>}

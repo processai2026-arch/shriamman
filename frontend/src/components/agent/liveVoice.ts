@@ -7,6 +7,14 @@ const FIFTEEN_MINUTES = 15 * 60 * 1000
 const SIXTY_MINUTES = 60 * 60 * 1000
 const TWO_MINUTES = 2 * 60 * 1000
 const MAX_RECONNECTS = 3
+/** A call that stayed connected this long earns its reconnect budget back. */
+const STABLE_MS = 60_000
+/** With no word from Google that the turn ended, the user's words count as finished after this much quiet. */
+const TURN_FALLBACK_MS = 3000
+/** While the agent is audible, the mic is held back unless the user speaks this long over it (20 ms chunks). */
+const BARGE_IN_CHUNKS = 8
+const HELD_BACK_CHUNKS = 15
+const SILENCE = btoa(String.fromCharCode(...new Uint8Array(640)))
 type Line = { role: 'user' | 'assistant'; text: string }
 type ToolCall = { id: string; name: string; args?: Record<string, unknown> }
 type Entry = Line | ({ role: 'tool' } & ToolCall)
@@ -27,14 +35,19 @@ type LiveMessage = {
 }
 type Session = {
   token: string; model: string; conversation_id: number; ws_url: string; workflow_card?: Card | null
-  approval_words?: { yes: string[]; no: string[] }; skip_words?: string[]; unknown_words?: string[]; durable?: boolean; resumed?: boolean
+  approval_words?: ApprovalLists; skip_words?: string[]; unknown_words?: string[]; durable?: boolean; resumed?: boolean
+  /** "hold" when the user holds a button while speaking; "auto" when Google detects turns with the owner's profile. */
+  listening?: 'hold' | 'auto' | null
 }
+type ApprovalLists = { yes: string[]; no: string[]; filler?: string[] }
 type VoiceProposal = { id: string; phrase: string; token: string }
 type ToolReply = { result: Record<string, unknown>; card?: Card; voice_confirmation: string | null; sequence: number; workflow: boolean; screen?: string | null }
 type ArrivalFollowUp = { load_id: number; stage: 'evidence' | 'planning'; card: Card }
 type ApprovalResult = {
   text: string; destination?: string | null; card?: Card | null; declined?: boolean; resume_purchase?: boolean; follow_up?: ArrivalFollowUp
-  erp_state?: Record<string, unknown>; attach?: AttachSuggestion
+  erp_state?: Record<string, unknown>
+  /** The attach card for documents uploaded before the arrival: a call of its own, confirmed like any card. */
+  attach_call?: ToolReply & { id: string }
 }
 /** Uploaded documents waiting for one lorry: Live Talk asks for the attach card itself instead of waiting on the model. */
 type AttachSuggestion = { load_id: number; document_ids: number[]; count: number }
@@ -62,21 +75,44 @@ export type VoiceState = {
   receipt?: { text: string; destination?: string | null }
   followUp?: ArrivalFollowUp
   evidence?: { uploading: boolean; retry: boolean; message: string }
+  /** Hold to talk: the user holds a button (or the space bar) while speaking. */
+  listening?: 'hold' | 'auto' | null
+  holding?: boolean
 }
 
 // Approval words come from the server's glossary (English, Tamil, Tanglish) when the session starts.
-let approvalLists: { yes: string[]; no: string[] } = { yes: ['yes'], no: ['no'] }
+let approvalLists: ApprovalLists = { yes: ['yes'], no: ['no'] }
 
 // Skip and "don't know" words come from the same glossary.
 let skipList: string[] = ['skip']
 let unknownList: string[] = ['unknown']
 
-/** "yes" or "no" for an approval word, otherwise the normalised words. Only an approval is decided here; the model reads everything else. */
-function approvalWords(text: string) {
+/**
+ * "yes" or "no" for a reply made only of approval words ("seri", "yes correct", "ok seri please"), otherwise the
+ * normalised words. The same rule as Meta::approval on the server. Only an approval is decided here; the model reads
+ * everything else.
+ */
+export function approvalWords(text: string, lists: ApprovalLists = approvalLists) {
   const words = normalWords(text)
-  if (approvalLists.yes.includes(words)) return 'yes'
-  if (approvalLists.no.includes(words)) return 'no'
+  for (const answer of ['yes', 'no'] as const) if (madeOf(words, lists[answer], lists.filler ?? [])) return answer
   return words
+}
+
+function madeOf(words: string, phrases: string[], filler: string[]) {
+  const tokens = words.split(/[\s,.!?]+/).filter(Boolean)
+  if (!tokens.length || tokens.length > 6) return false
+  const lists = phrases.map((phrase) => phrase.toLowerCase().trim().split(/\s+/).filter(Boolean))
+  // reach[i]: null when the first i words cannot be split, otherwise whether a real phrase was used.
+  const reach: (boolean | null)[] = Array(tokens.length + 1).fill(null)
+  reach[0] = false
+  tokens.forEach((token, i) => {
+    if (reach[i] === null) return
+    if (filler.includes(token)) reach[i + 1] = reach[i + 1] || reach[i]
+    for (const list of lists) {
+      if (list.length && list.every((word, k) => tokens[i + k] === word)) reach[i + list.length] = true
+    }
+  })
+  return reach[tokens.length] === true
 }
 
 function encode(pcm: ArrayBuffer) {
@@ -145,6 +181,25 @@ export class VoiceSession {
   private handle?: string
   private reconnects = 0
   private resuming = false
+  private liveSince = 0
+  private goAwayTimer?: number
+  private goAwayPending = false
+  /** The agent's voice is still playing (from the playback worklet, not network arrival). */
+  private agentAudible = false
+  private heldBack: string[] = []
+  private loudChunks = 0
+  private noiseFloor = 0
+  private bargedIn = false
+  /** A reply from the agent is under way (from its first audio or words to turn complete or interrupted). */
+  private modelTurnOpen = false
+  private listening: 'hold' | 'auto' | null = null
+  private holding = false
+  private lastUserWords = 0
+  private toolsRunning = 0
+  private updates: string[] = []
+  private updateTimer?: number
+  private updatesAsText = false
+  private lastClientContent = 0
 
   constructor(private readonly events: {
     state: (state: VoiceState) => void
@@ -177,10 +232,11 @@ export class VoiceSession {
       this.conversationId = session.conversation_id
       this.durable = !!session.durable
       if (session.approval_words) approvalLists = session.approval_words
+      this.listening = session.listening ?? null
       if (session.skip_words) skipList = session.skip_words.map(normalWords)
       if (session.unknown_words) unknownList = session.unknown_words.map(normalWords)
       if (this.stopping) return
-      this.update({ conversationId: this.conversationId, workflowCard: session.workflow_card ?? undefined })
+      this.update({ conversationId: this.conversationId, workflowCard: session.workflow_card ?? undefined, listening: this.listening })
       await context.audioWorklet.addModule(`${import.meta.env.BASE_URL}live-voice-audio.js`)
       if (this.stopping) return
       const mic = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } })
@@ -189,6 +245,8 @@ export class VoiceSession {
       if (this.purpose === 'talk') {
         this.playback = new AudioWorkletNode(context, 'voice-playback', { numberOfInputs: 0, outputChannelCount: [1] })
         this.playback.connect(context.destination)
+        // The worklet says when the agent's voice starts and stops actually playing.
+        this.playback.port.onmessage = ({ data }: MessageEvent<{ playing: boolean }>) => this.audible(data.playing)
       }
       this.capture = new AudioWorkletNode(context, 'voice-capture', { channelCount: 1, channelCountMode: 'explicit', outputChannelCount: [1] })
       context.createMediaStreamSource(mic).connect(this.capture)
@@ -201,7 +259,7 @@ export class VoiceSession {
           this.stop('The connection is too slow for Live voice. Tap Talk to reconnect.')
           return
         }
-        this.send({ realtimeInput: { audio: { mimeType: 'audio/pcm;rate=16000', data: encode(data.pcm) } } })
+        this.microphone(encode(data.pcm), data.level)
       }
       this.connect(session)
     } catch (e) {
@@ -219,6 +277,7 @@ export class VoiceSession {
     url.searchParams.set('access_token', session.token)
     const socket = this.socket = new WebSocket(url)
     socket.binaryType = 'arraybuffer'
+    this.lastClientContent = 0 // A refusal is only blamed on content sent over this connection.
     socket.onopen = () => this.send({ setup: { model: session.model } })
     socket.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
       try { this.receive(JSON.parse(typeof data === 'string' ? data : new TextDecoder().decode(data))) }
@@ -227,7 +286,9 @@ export class VoiceSession {
     socket.onerror = () => {
       if (!this.resume()) this.stop('Could not reach Google for Live voice. Check the connection and try again.')
     }
-    socket.onclose = () => {
+    socket.onclose = ({ code }: CloseEvent) => {
+      // A model that refuses mid-call content closes the call: send ERP news as plain text after reconnecting.
+      if (code === 1007 && Date.now() - this.lastClientContent < 3000) this.updatesAsText = true
       if (this.stopping) void this.finish()
       else if (!this.resume()) this.stop('The Live voice connection ended. Tap Talk to reconnect.')
     }
@@ -235,10 +296,19 @@ export class VoiceSession {
 
   /** Reconnect a dropped call with Google's resumption handle: same conversation, draft and history. */
   private resume() {
+    // A call that stayed up a while has its reconnect budget back, so a long call survives several drops.
+    if (this.liveSince && Date.now() - this.liveSince >= STABLE_MS) this.reconnects = 0
     if (this.stopping || this.purpose !== 'talk' || !this.handle || this.reconnects >= MAX_RECONNECTS) return false
     if (this.resuming) return true
     this.resuming = true
     this.reconnects++
+    this.liveSince = 0
+    this.goAwayPending = false
+    this.modelTurnOpen = false
+    this.bargedIn = false
+    window.clearTimeout(this.goAwayTimer)
+    this.audible(false)
+    this.playback?.port.postMessage('clear')
     const old = this.socket
     if (old) {
       old.onopen = old.onmessage = old.onclose = old.onerror = null
@@ -251,7 +321,9 @@ export class VoiceSession {
       .then((session) => {
         this.resuming = false
         if (this.stopping) return
-        this.update({ workflowCard: session.workflow_card ?? this.state.workflowCard })
+        this.listening = session.listening ?? null
+        if (this.listening !== 'hold') this.holding = false
+        this.update({ workflowCard: session.workflow_card ?? this.state.workflowCard, listening: this.listening, holding: this.holding })
         this.connect(session)
       })
       .catch((e) => {
@@ -277,6 +349,8 @@ export class VoiceSession {
     window.clearTimeout(this.connectTimeout)
     window.clearTimeout(this.userTurnTimeout)
     window.clearTimeout(this.speakQuiet)
+    window.clearTimeout(this.goAwayTimer)
+    window.clearTimeout(this.updateTimer)
     document.removeEventListener('visibilitychange', this.visibility)
     const wasLive = this.state.phase === 'live'
     this.update({ phase: 'saving', level: 0, speaking: 0 })
@@ -410,9 +484,109 @@ export class VoiceSession {
     if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(message))
   }
 
-  /** ERP news for the model, marked so it is never taken as the user's words or approval. */
+  /**
+   * ERP news for the model, marked so it is never taken as the user's words or approval. It waits until nobody is
+   * speaking and no ERP work is running, then goes as one merged turn, so it never cuts across the user.
+   */
   private erpUpdate(text: string) {
-    if (!this.stopping) this.send({ realtimeInput: { text: `[ERP update] ${text}` } })
+    if (this.stopping) return
+    this.updates.push(text)
+    this.flushUpdates()
+  }
+
+  private flushUpdates = () => {
+    window.clearTimeout(this.updateTimer)
+    if (this.stopping || !this.updates.length) return
+    const userSpeaking = this.holding || !!this.lastLine.user || Date.now() - this.lastUserWords < 1200
+    if (this.state.phase !== 'live' || this.agentAudible || userSpeaking || this.toolsRunning > 0 || this.confirming || this.resuming) {
+      this.updateTimer = window.setTimeout(this.flushUpdates, 400)
+      return
+    }
+    const text = `[ERP update] ${this.updates.splice(0).join('\n[ERP update] ')}`.slice(0, 12000)
+    if (this.updatesAsText) this.send({ realtimeInput: { text } })
+    else {
+      this.lastClientContent = Date.now()
+      this.send({ clientContent: { turns: [{ role: 'user', parts: [{ text }] }], turnComplete: true } })
+    }
+  }
+
+  /** The agent's voice started or stopped playing. */
+  private audible(playing: boolean) {
+    if (playing === this.agentAudible) return
+    this.agentAudible = playing
+    if (!playing) {
+      this.loudChunks = 0
+      this.heldBack = []
+      window.clearTimeout(this.speakQuiet)
+      this.update({ speaking: 0 })
+      this.flushUpdates()
+      if (this.goAwayPending) this.reconnectNow()
+    }
+  }
+
+  /**
+   * One 20 ms microphone chunk. Hold to talk sends only while held. Otherwise, while the agent's voice plays, the mic
+   * is held back (silence is sent) so the agent never hears itself or the room as the user; speaking over it for a
+   * moment barges in: playback stops and the held-back audio is sent first, so the first word is not lost.
+   */
+  private microphone(pcm: string, level: number) {
+    const send = (data: string) => this.send({ realtimeInput: { audio: { mimeType: 'audio/pcm;rate=16000', data } } })
+    if (this.listening === 'hold') {
+      if (this.holding) send(pcm)
+      return
+    }
+    if (!this.agentAudible || this.bargedIn) {
+      if (!this.agentAudible) this.noiseFloor = this.noiseFloor ? this.noiseFloor * 0.98 + Math.min(level, this.noiseFloor * 3) * 0.02 : level
+      send(pcm)
+      return
+    }
+    this.heldBack.push(pcm)
+    if (this.heldBack.length > HELD_BACK_CHUNKS) this.heldBack.shift()
+    this.loudChunks = level > Math.max(0.03, this.noiseFloor * 4) ? this.loudChunks + 1 : 0
+    if (this.loudChunks < BARGE_IN_CHUNKS) {
+      send(SILENCE)
+      return
+    }
+    this.bargedIn = true
+    this.playback?.port.postMessage('clear')
+    this.update({ speaking: 0 })
+    for (const chunk of this.heldBack.splice(0)) send(chunk)
+  }
+
+  /** Hold to talk: the user started speaking (button or space bar held). */
+  holdStart() {
+    if (this.listening !== 'hold' || this.holding || this.state.phase !== 'live') return
+    this.holding = true
+    this.playback?.port.postMessage('clear')
+    this.audible(false)
+    this.send({ realtimeInput: { activityStart: {} } })
+    this.update({ holding: true })
+  }
+
+  /** Hold to talk: the user let go; Google answers now. */
+  holdEnd() {
+    if (!this.holding) return
+    this.holding = false
+    this.send({ realtimeInput: { activityEnd: {} } })
+    this.update({ holding: false })
+    // The last words can arrive just after the release.
+    window.clearTimeout(this.userTurnTimeout)
+    this.userTurnTimeout = window.setTimeout(() => this.endUserTurn(), 900)
+  }
+
+  /** Google is ending this connection: reconnect with the resumption handle at a quiet moment, before it closes. */
+  private goingAway(timeLeft?: string) {
+    if (this.goAwayPending || !this.handle) return
+    this.goAwayPending = true
+    const left = Math.max(0, (parseFloat(timeLeft ?? '') || 10) * 1000 - 1500)
+    this.goAwayTimer = window.setTimeout(() => this.reconnectNow(true), left)
+    if (!this.agentAudible && this.toolsRunning === 0 && !this.confirming) this.reconnectNow()
+  }
+
+  private reconnectNow(force = false) {
+    if (!this.goAwayPending || this.stopping) return
+    if (!force && (this.agentAudible || this.toolsRunning > 0 || this.confirming)) return
+    this.resume()
   }
 
   /** The user's last few lines: a value said one turn earlier still counts as said. */
@@ -460,7 +634,7 @@ export class VoiceSession {
     if (!entry) return false
     if (this.confirming) throw new Error('Your confirmation is being saved.')
     this.confirming = true
-    const request = post<ApprovalResult>('confirm', this.body({ id: entry.id, spoken: decline ? 'no' : 'yes' }))
+    const request = post<ApprovalResult>('confirm', this.body({ id: entry.id, spoken: decline ? 'no' : 'yes', token }))
     this.track(request)
     try {
       this.showApproval(entry.id, await request)
@@ -481,13 +655,27 @@ export class VoiceSession {
     if (message.setupComplete && !this.stopping) {
       window.clearTimeout(this.connectTimeout)
       if (this.purpose === 'correction') this.started = Date.now()
+      this.liveSince = Date.now()
       this.update({ phase: 'live' })
+      this.flushUpdates()
     }
     const content = message.serverContent
-    if (content?.interrupted) this.playback?.port.postMessage('clear')
+    if (content?.interrupted) {
+      this.playback?.port.postMessage('clear')
+      this.audible(false)
+    }
     this.caption('user', content?.inputTranscription?.text)
+    // A new reply from the agent is Google's sign that the user's turn ended (its voice detection, not a browser
+    // timer). Late words or audio of a reply the user talked over are not a new reply and are not played.
+    const output = !!(content?.outputTranscription?.text || content?.modelTurn?.parts?.length)
+    if (output && !this.modelTurnOpen && !content?.interrupted) {
+      this.modelTurnOpen = true
+      this.bargedIn = false
+      if (this.lastLine.user) this.endUserTurn()
+    }
+    if (content?.turnComplete || content?.interrupted) this.modelTurnOpen = false
     if (this.purpose === 'talk') this.caption('assistant', content?.outputTranscription?.text)
-    if (this.playback && !this.stopping && !content?.interrupted) for (const part of content?.modelTurn?.parts ?? []) {
+    if (this.playback && !this.stopping && !content?.interrupted && !this.bargedIn && !this.holding) for (const part of content?.modelTurn?.parts ?? []) {
       if (part.inlineData?.mimeType.startsWith('audio/pcm')) {
         const pcm = decode(part.inlineData.data)
         this.speakLevel(pcm)
@@ -496,16 +684,15 @@ export class VoiceSession {
     }
     // Interruption stops assistant playback. The user's approval transcript can
     // still be arriving, including in the same frame as the interruption.
-    if (content?.inputTranscription?.finished || content?.turnComplete) {
-      this.completeUserTurn()
-      delete this.lastLine.user
-    }
+    if (content?.inputTranscription?.finished || content?.turnComplete) this.endUserTurn()
     if (content?.turnComplete || content?.interrupted) delete this.lastLine.assistant
     if (content?.interrupted && this.state.speaking) this.update({ speaking: 0 })
+    if (content?.turnComplete) this.reconnectNow()
     for (const id of message.toolCallCancellation?.ids ?? []) this.cancelled.add(id)
     const update = message.sessionResumptionUpdate
     if (update?.resumable && update.newHandle) this.handle = update.newHandle
-    // Google closes the connection soon after goAway; the close handler resumes with the latest handle.
+    // Google closes the connection soon after goAway: reconnect first, at a quiet moment.
+    if (message.goAway && this.purpose === 'talk') this.goingAway(message.goAway.timeLeft)
     if (message.toolCall && !this.stopping && this.purpose === 'talk') this.track(this.tools(message.toolCall.functionCalls))
     if (message.usageMetadata) {
       const id = String(++this.report)
@@ -519,6 +706,13 @@ export class VoiceSession {
 
   private lastLine: Partial<Record<Line['role'], Line & { proposal?: VoiceProposal; question?: Card }>> = {}
   private lastUserTurn?: NonNullable<typeof this.lastLine.user>
+
+  /** The user's turn ended: act on it once, then start a new line for the next words. */
+  private endUserTurn() {
+    const line = this.lastLine.user
+    this.completeUserTurn()
+    if (this.lastLine.user === line) delete this.lastLine.user
+  }
 
   private completeUserTurn() {
     window.clearTimeout(this.userTurnTimeout)
@@ -567,13 +761,14 @@ export class VoiceSession {
     this.update({ [role]: this.purpose === 'correction'
       ? this.transcript.flatMap((entry) => entry.role === 'user' ? [entry.text.trim()] : []).join(' ')
       : line.text })
-    if (role === 'user' && this.events.userTurn && !this.stopping) {
-      // Some Live sessions send the words without marking the transcription as finished.
+    if (role === 'user') this.lastUserWords = Date.now()
+    if (role === 'user' && this.events.userTurn && !this.stopping && !this.holding) {
+      // The turn ends when Google says so (finished, turn complete, or the agent answering). This only covers a
+      // session that never says so; it is longer than any listening profile's pause, so it never cuts the user off.
       window.clearTimeout(this.userTurnTimeout)
       this.userTurnTimeout = window.setTimeout(() => {
-        this.completeUserTurn()
-        if (this.lastLine.user === line) delete this.lastLine.user
-      }, 1600)
+        if (this.lastLine.user === line) this.endUserTurn()
+      }, TURN_FALLBACK_MS)
     }
   }
 
@@ -583,7 +778,10 @@ export class VoiceSession {
     const utterance = currentLine && approvalWords(currentLine.text)
     const saving = this.confirming || (!!this.proposal?.phrase && currentLine?.proposal?.token === this.proposal.token
       && (utterance === this.proposal.phrase || utterance === 'yes' || utterance === 'no'))
-    const replies = await Promise.all(calls.map(async ({ id, name, args }) => {
+    this.toolsRunning++
+    // One at a time, in Google's order: two drafts in parallel would race for the same card.
+    const replies: ({ id: string; name: string; response: Record<string, unknown> } | null)[] = []
+    try { for (const { id, name, args } of calls) replies.push(await (async () => {
       if (this.calls.has(id) || this.cancelled.has(id)) return null
       this.calls.add(id)
       if (saving) return { id, name, response: { status: 'confirmation_in_progress',
@@ -609,9 +807,11 @@ export class VoiceSession {
         this.update({ workflowError: String(response.error) })
       }
       return this.cancelled.has(id) ? null : { id, name, response }
-    }))
+    })()) } finally { this.toolsRunning-- }
     const functionResponses = replies.filter(Boolean)
     if (!this.stopping && functionResponses.length) this.send({ toolResponse: { functionResponses } })
+    this.flushUpdates()
+    this.reconnectNow()
   }
 
   /** Loudness of the agent's audio as it arrives (16-bit PCM), eased back to silence when it stops. */
@@ -624,8 +824,9 @@ export class VoiceSession {
       this.update({ speaking: Math.min(1, rms * 5) })
     }
     window.clearTimeout(this.speakQuiet)
-    // Playback runs a little behind the network, so the orb settles a moment after the last chunk.
-    this.speakQuiet = window.setTimeout(() => this.update({ speaking: 0 }), 700)
+    // The orb settles when the playback worklet says the voice has finished playing (audible). This only covers a
+    // worklet that never says so.
+    this.speakQuiet = window.setTimeout(() => this.audible(false), 15_000)
   }
 
   private showTool(id: string, { card, voice_confirmation, sequence, workflow }: ToolReply) {
@@ -652,7 +853,7 @@ export class VoiceSession {
     this.confirming = true
     this.update({ confirmation: undefined, confirmationMessage: 'Saving your confirmation…' })
     try {
-      const result = await post<ApprovalResult>('confirm', this.body({ id: proposal.id, spoken }))
+      const result = await post<ApprovalResult>('confirm', this.body({ id: proposal.id, spoken, token: proposal.token }))
       this.showApproval(proposal.id, result)
     } catch (e) {
       const message = e instanceof Error ? e.message : 'Could not save the confirmation. Try again.'
@@ -673,7 +874,15 @@ export class VoiceSession {
     const followUp = result.resume_purchase ? ' Continue the pending purchase by calling draft_purchase_order with no new terms.' : ''
     const question = result.follow_up ? ` Next ERP question for lorry ${result.follow_up.load_id}: ${result.follow_up.card.text}` : ''
     this.erpUpdate(`Confirmation result: ${result.text}${followUp}${question} ${JSON.stringify({ erp_state: result.erp_state ?? null })}`)
-    if (result.attach && !result.declined && !this.stopping) this.track(this.proposeAttach(result.attach))
+    if (result.attach_call && !result.declined && !this.stopping) {
+      // Documents uploaded before this arrival: their attach card is now the card to answer, by tap or by voice.
+      const { id: attachId, ...reply } = result.attach_call
+      this.transcript.push({ role: 'tool', id: attachId, name: 'draft_attach_lorry_documents' })
+      this.calls.add(attachId)
+      this.showTool(attachId, reply)
+      this.erpUpdate('An attach card for the documents uploaded earlier is on screen. Ask the user to confirm it with yes; '
+        + 'do not say they are attached until the ERP confirms. ' + JSON.stringify(reply.result))
+    }
   }
 
   /** Ask the ERP for the card that attaches waiting uploads to the lorry; it is confirmed like any card, by tap or by voice. */

@@ -1,6 +1,7 @@
 {
   "about": "Words the Kynetropo Agent understands in English, Tamil and Tanglish. Chat, Live Talk and the screens read these lists from here. Run backend/scripts/meta_check.php after editing.",
   "approval": {
+    "about": "A whole reply made only of these words (any order, repeated, with filler words such as please) is Yes or No to the card on screen; anything else goes to the agent.",
     "yes": [
       "yes",
       "ஆம்",
@@ -10,7 +11,33 @@
       "aama",
       "aamaa",
       "aamam",
-      "aamaam"
+      "aamaam",
+      "yes please",
+      "yeah",
+      "yep",
+      "ok",
+      "okay",
+      "k",
+      "seri",
+      "sari",
+      "சரி",
+      "correct",
+      "right",
+      "confirm",
+      "confirmed",
+      "done",
+      "go ahead",
+      "proceed",
+      "save",
+      "save it",
+      "sure",
+      "haan",
+      "podu",
+      "podunga",
+      "pannunga",
+      "pannu",
+      "போடு",
+      "பண்ணுங்க"
     ],
     "no": [
       "no",
@@ -23,7 +50,31 @@
       "vendam",
       "vendaam",
       "venam",
-      "venaam"
+      "venaam",
+      "nope",
+      "nah",
+      "cancel",
+      "wrong",
+      "thappu",
+      "தப்பு",
+      "venda",
+      "வேண்டா",
+      "do not",
+      "don't",
+      "dont"
+    ],
+    "filler": [
+      "please",
+      "sir",
+      "madam",
+      "ji",
+      "boss",
+      "anna",
+      "akka",
+      "it",
+      "that",
+      "this",
+      "ah"
     ]
   },
   "skip": [

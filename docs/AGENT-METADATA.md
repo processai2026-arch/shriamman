@@ -48,7 +48,9 @@ Sent as the "ERP state" in every chat turn and as `erp_state` in every Live tool
 ```
 
 Private values (GSTIN, PAN, phone, email, address, state) appear only as `entered`. The model may claim a save only
-when `last_saved` or an ERP update shows it. The owner's rules for the current step travel in the state for every role.
+when `last_saved` or an ERP update shows it. `last_saved` lapses 10 minutes after the confirmation
+(`AgentState::SAVED_SECONDS`), and while another card is on screen it carries a note that it was saved before that
+card, so it is never read as the open card being saved. The owner's rules for the current step travel in the state for every role.
 
 When the user closes the pinned step in chat (the × on "Current ERP step"), the draft is set aside. It is no longer the
 `workflow`; the state carries `"set_aside": {"tool": "draft_vendor", "name": "Supplier draft", "how": "…"}` so the
@@ -99,12 +101,53 @@ storage, then its date. Mill and store staff go straight to the plan. Asking for
 returns the quality question. The card keeps one step id until its answer arrives, so an answer to an older card is
 refused.
 
+## Approval words
+
+A reply is Yes or No to the card on screen when it is made **only** of words from `glossary.json` → `approval`
+(`yes` or `no` phrases, in any order and repeated, plus `filler` words such as "please"), at most six words:
+"seri", "ok seri", "yes correct please", "aama" are Yes; "thappu", "no no" are No; "aama illa", "yes but change the
+rate" are neither and go to the model. `Meta::approval` (chat, Live confirm) and `approvalWords` in `liveVoice.ts`
+(the browser) apply the same rule. A Live confirmation also carries the card's token; the server refuses it if the
+call's card is not that token.
+
+## Figures checked against the user's words
+
+A spoken quantity, rate or arrival weight is never refused, but if the figure (as said, or in tons, quintals or lakh,
+spoken digits included) is not in the user's own words, the confirm card highlights that line ("check this") and the
+reply's `say` asks the model to read it back (`PurchaseConversation::CHECK_LINES`). An optional term dropped because
+it was not heard is named on the card: "Not added because I did not hear it: broker."
+
 ## Live Talk sessions
 
 Sessions start with context compression and session resumption. A call can run for up to 60 minutes; Google ends
-uncompressed audio sessions at 15. When Google drops the connection, the browser reconnects up to three times with
-the latest resumption handle (`POST /agent/live/session` with `resume_handle`), keeping the same session, draft and
-history. If Google refuses the durable setup for a model, the session starts as a plain 15-minute session.
+uncompressed audio sessions at 15. When Google drops the connection, the browser reconnects with the latest
+resumption handle (`POST /agent/live/session` with `resume_handle`), keeping the same session, draft and history: up
+to three times in a row, and the count starts again after a minute connected. On Google's `goAway` the browser
+reconnects at the next quiet moment, before Google closes the connection.
+
+**Listening** (`agent.json` → `live_listening`, Settings → AI assistant → Live Talk listening): quiet office (default:
+low sensitivity, 300 ms lead-in, 1 s of silence ends the turn), noisy mill (1.2 s), headset (high sensitivity, 0.7 s)
+or hold to talk (Google's turn detection off; the browser sends `activityStart` and `activityEnd` while the Hold to
+talk button or space bar is held). The profile is locked in the call's token as `realtimeInputConfig`, and every
+tool is declared `BLOCKING`, so the model waits for the ERP's reply before it speaks about it. If Google refuses part
+of the setup, the session drops one feature at a time (blocking tools, listening profile, resumption, voice) and logs
+it, so Talk still starts.
+
+**In the browser** (`liveVoice.ts`):
+- While the agent's voice is playing (the playback worklet reports when it starts and stops), the microphone is held
+  back: silence is sent, so the agent never hears itself or the room as the user. Speaking over it for about 160 ms
+  barges in: playback stops at once and the held-back audio is sent first.
+- The user's turn ends when Google says so: transcription finished, the model's turn complete, or the start of a new
+  reply. A 3-second quiet fallback covers a session that never says so. There is no short timer, so a pause after
+  "yes" does not confirm before the user finishes.
+- `[ERP update]` news waits until nobody is speaking and no tool is running, then goes as one merged `clientContent`
+  turn. If the model refuses mid-call content (the connection closes as invalid), later news goes as plain text.
+- Tool calls run one at a time in Google's order.
+- After an arrival confirmation, documents uploaded earlier in the conversation come back as `attach_call`: a
+  recorded call of its own, so a tap or a spoken yes confirms the attach, never the arrival again.
+
+`npm run check:live` (in `frontend/`) drives the real session code against a fake Google socket, microphone and
+speaker and checks all of the above.
 
 ## Measuring the agent
 

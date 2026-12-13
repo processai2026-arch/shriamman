@@ -28,6 +28,12 @@ final class ScriptedProvider implements Provider
     private static function agent(array $last, string $text, array $req, array $usage): array
     {
         $hasResult = (bool)array_filter($last['parts'], fn($p) => isset($p['tool_result']));
+        // Standing in for real models that failed: say so on every reply, and never draft a change from a pattern match.
+        $standIn = !empty($req['models_failed']);
+        $busy = 'The AI models are not answering right now, so this is a built-in reply. ';
+        if ($hasResult && $standIn) {
+            return ['text' => $busy . 'The result is on screen; try again in a minute for a full answer.', 'tool_calls' => [], 'usage' => $usage];
+        }
         if ($hasResult) {
             // second hop: the agent builds cards from the tool result; close the turn, asking what to do after a briefing
             $briefing = (bool)array_filter($last['parts'], fn($p) => ($p['tool_result']['name'] ?? '') === 'read_data'
@@ -42,9 +48,10 @@ final class ScriptedProvider implements Provider
         $call = fn(string $name, array $args) => ['text' => '', 'tool_calls' => in_array($name, $tools, true) ? [['id' => 's' . bin2hex(random_bytes(3)), 'name' => $name, 'args' => $args]] : [], 'usage' => $usage];
 
         // The built-in model understands the common purchase commands, as a real model would, and answers with tool calls.
-        if ($command = self::purchaseCommand($text, self::erpState($req))) return $call(...$command);
+        // Only in test mode: as a stand-in for failed models it reads and opens screens but does not start drafts.
+        if (!$standIn && ($command = self::purchaseCommand($text, self::erpState($req)))) return $call(...$command);
 
-        if (preg_match('/\b(ton|tons|mt|qtl|quintal|kg)\b.*\b(rate|₹|rs|\d{2,3}(\.\d+)?)\b/u', $t) && preg_match('/\b(\d+(\.\d+)?)\s*(ton|mt|qtl|quintal|kg)/u', $t)) {
+        if (!$standIn && preg_match('/\b(ton|tons|mt|qtl|quintal|kg)\b.*\b(rate|₹|rs|\d{2,3}(\.\d+)?)\b/u', $t) && preg_match('/\b(\d+(\.\d+)?)\s*(ton|mt|qtl|quintal|kg)/u', $t)) {
             return $call('draft_purchase_order', ['text' => $text]);
         }
         if (preg_match('/\b(t[nN]?\s*\d{2}\s*[a-z]{0,3}\s*\d{3,4})\b/i', $text, $m) && preg_match('/arriv|came|reached|lorry|truck|வந்த/u', $t)) {

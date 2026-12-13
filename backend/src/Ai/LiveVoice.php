@@ -140,9 +140,10 @@ final class LiveVoice
         $error = null;
         $instruction = $correction ? self::CORRECTION_INSTRUCTION : self::instruction($mode, $cid);
         $durable = false;
+        $listening = null;
         foreach ($keys as $key) {
             try {
-                [$token, $durable] = self::mint($key, $m['model_id'], $instruction, $correction ? [] : Agent::liveTools(), $now, $seconds, !$correction);
+                [$token, $durable, $listening] = self::mint($key, $m['model_id'], $instruction, $correction ? [] : Agent::liveTools(), $now, $seconds, !$correction);
                 break;
             } catch (HttpError $e) {
                 $error = $e;
@@ -150,7 +151,7 @@ final class LiveVoice
         }
         if (!$token) throw $error ?? new HttpError('Check the Gemini connection in AI settings.', 502);
 
-        return DB::tx(function () use ($sessionId, $cid, $uid, $m, $mode, $now, $token, $purpose, $correction, $seconds, $durable) {
+        return DB::tx(function () use ($sessionId, $cid, $uid, $m, $mode, $now, $token, $purpose, $correction, $seconds, $durable, $listening) {
             if ($cid && !$correction) {
                 if (!DB::exec("UPDATE ai_conversations SET channel = 'voice', updated_at = now() WHERE id = ? AND user_id = ? AND NOT archived", [$cid, $uid])) {
                     throw new HttpError('Open a chat before starting Live voice.', 404);
@@ -165,7 +166,8 @@ final class LiveVoice
             Audit::log('live_start', 'ai_conversation', $cid, null, ['model_id' => (int)$m['id'], 'approval_mode' => $mode, 'purpose' => $purpose], 'agent');
             return ['token' => $token, 'model' => 'models/' . $m['model_id'], 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL,
                 'workflow_card' => $correction ? null : PurchaseConversation::currentCard($cid),
-                'approval_words' => Meta::glossary()['approval'], 'skip_words' => Meta::glossary()['skip'], 'unknown_words' => Meta::glossary()['unknown'], 'meta_version' => Meta::version()] + ($durable ? ['durable' => true] : []);
+                'approval_words' => Meta::glossary()['approval'], 'skip_words' => Meta::glossary()['skip'], 'unknown_words' => Meta::glossary()['unknown'], 'meta_version' => Meta::version(),
+                'listening' => $listening] + ($durable ? ['durable' => true] : []);
         });
     }
 
@@ -178,19 +180,30 @@ final class LiveVoice
     }
 
     /**
-     * A durable session in the owner's chosen voice first. If Google refuses part of that setup for this model, the
-     * session starts without resumption, then in Google's default voice, so Talk still works.
-     * @return array{0: string, 1: bool} the token and whether the session is durable
+     * A durable session in the owner's chosen voice, listening profile and blocking tools first. If Google refuses part
+     * of that setup for this model, it drops one feature at a time (blocking tools, then the listening profile, then
+     * resumption, then the voice), so Talk still works; each refusal is logged.
+     * @return array{0: string, 1: bool, 2: ?string} the token, whether the session is durable, and the listening mode
+     *   in force ("hold" when the browser marks each turn, "auto" for a profile, null for Google's default)
      */
     private static function mint(string $key, string $model, string $instruction, array $tools, int $now, int $seconds, bool $durable, ?string $handle = null): array
     {
         $voice = Meta::liveVoice();
-        $attempts = $handle !== null ? [[true, $voice]] : ($durable ? [[true, $voice], [false, $voice]] : [[false, $voice]]);
-        if ($voice !== null) $attempts[] = [$handle !== null, null];
+        [, $profile] = Meta::liveListening();
+        $talk = $tools !== [];
+        $keep = $durable || $handle !== null;
+        $attempts = [[$keep, $voice, $talk ? $profile : null, $talk], [$keep, $voice, $talk ? $profile : null, false], [$keep, $voice, null, false]];
+        if ($keep && $handle === null) $attempts[] = [false, $voice, null, false];
+        if ($voice !== null) $attempts[] = [$handle !== null, null, null, false];
+        $attempts = array_values(array_unique($attempts, SORT_REGULAR));
         $error = null;
-        foreach ($attempts as $i => [$keep, $chosen]) {
+        foreach ($attempts as $i => [$resumable, $chosen, $listening, $blocking]) {
             try {
-                return [GeminiLive::mint($key, $model, $instruction, $tools, $now, $seconds, $keep, $handle, $chosen), $keep];
+                $token = GeminiLive::mint($key, $model, $instruction, $tools, $now, $seconds, $resumable, $handle, $chosen, $listening, $blocking);
+                if ($i > 0) error_log('[live voice] started without: ' . implode(', ', array_keys(array_filter([
+                    'blocking tools' => $talk && !$blocking, 'listening profile' => $talk && $listening === null,
+                    'resumption' => $keep && !$resumable, 'chosen voice' => $voice !== null && $chosen === null]))));
+                return [$token, $resumable, $listening === null ? null : (!empty($listening['manual']) ? 'hold' : 'auto')];
             } catch (HttpError $e) {
                 $error = $e;
                 if ($i + 1 < count($attempts)) error_log('[live voice] Google refused a session setup; trying a simpler one');
@@ -216,9 +229,10 @@ final class LiveVoice
             $now = time();
             $token = null;
             $error = null;
+            $listening = null;
             foreach ($keys as $key) {
                 try {
-                    [$token] = self::mint($key, $m['model_id'], self::instruction($mode, $cid), Agent::liveTools(), $now, 900, true, $handle);
+                    [$token, , $listening] = self::mint($key, $m['model_id'], self::instruction($mode, $cid), Agent::liveTools(), $now, 900, true, $handle);
                     break;
                 } catch (HttpError $e) {
                     $error = $e;
@@ -229,7 +243,7 @@ final class LiveVoice
             Audit::log('live_resume', 'ai_conversation', $cid, null, null, 'agent');
             return ['token' => $token, 'model' => 'models/' . $m['model_id'], 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL,
                 'workflow_card' => PurchaseConversation::currentCard($cid), 'approval_words' => Meta::glossary()['approval'], 'skip_words' => Meta::glossary()['skip'], 'unknown_words' => Meta::glossary()['unknown'],
-                'meta_version' => Meta::version(), 'resumed' => true, 'durable' => true];
+                'meta_version' => Meta::version(), 'resumed' => true, 'durable' => true, 'listening' => $listening];
         });
     }
 
@@ -362,8 +376,10 @@ final class LiveVoice
     {
         $id = self::eventId($in, 'id');
         $words = Agent::approvalWords(V::str($in, 'spoken', true, 120));
+        // The card the browser showed: a confirmation only ever applies to that exact draft.
+        $token = V::str($in, 'token', false, 200);
         if (!self::sessionId($in)) throw new HttpError('Start a Live voice session first.', 422);
-        return DB::tx(function () use ($in, $id, $words) {
+        return DB::tx(function () use ($in, $id, $words, $token) {
             $s = self::activeTalk($in);
             $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
             $proposal = $calls[$id]['response'] ?? [];
@@ -371,24 +387,49 @@ final class LiveVoice
             if (!$phrase || !in_array($words, [$phrase, 'yes', 'no'], true)) {
                 throw new HttpError('Say Yes, No, or the confirmation phrase shown for the complete draft.', 422);
             }
-            foreach ($calls as $call) {
+            if ($token !== null && ($proposal['card']['token'] ?? null) !== $token) {
+                throw new HttpError('Review the latest draft before confirming.', 409);
+            }
+            // A newer draft makes this one stale, unless this card was already confirmed: a retry returns its saved result.
+            if (!isset($calls[$id]['confirmed'])) foreach ($calls as $call) {
                 $response = $call['response'];
                 if (($response['workflow'] ?? false) && ($response['sequence'] ?? 0) > $proposal['sequence']) {
                     throw new HttpError('Review the latest draft before confirming.', 409);
                 }
             }
             $saved = Agent::execute($proposal['card']['token'], ['decline' => $words === 'no']);
+            $cid = (int)$s['conversation_id'];
             $response = ['text' => $saved['text'], 'card' => $saved['card'] ?? null,
                 'destination' => $saved['destination'] ?? null, 'declined' => $saved['declined'] ?? false, 'resume_purchase' => $saved['resume_purchase'] ?? false];
-            if (!isset($calls[$id]['confirmed'])) {
-                $calls[$id]['confirmed'] = true;
-                DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
+            $changed = !isset($calls[$id]['confirmed']);
+            $calls[$id]['confirmed'] = true;
+            // Documents uploaded before the arrival: the ERP offered their attach card with the saved arrival. It becomes a
+            // call of its own, so a tap or a spoken yes confirms the attach and never replays the arrival's card.
+            $attach = $saved['attach'] ?? null;
+            if ($attach && !$response['declined'] && isset($saved['card']['token'])
+                && Agent::tokenAction($saved['card']['token']) === 'assign_load_documents') {
+                $attachId = 'attach-' . substr(hash('sha256', $id . ':' . $saved['card']['token']), 0, 24);
+                if (!isset($calls[$attachId])) {
+                    $phrase = Meta::phrase('assign_load_documents');
+                    $result = ['prepared' => true, 'documents_waiting' => $attach['count'], 'lorry_id' => $attach['load_id'],
+                        'confirmation_required' => true, 'voice_confirmation' => $phrase, 'record_saved' => false, 'erp_state' => AgentState::snapshot($cid)];
+                    $calls[$attachId] = ['name' => 'draft_attach_lorry_documents',
+                        'args' => ['load_id' => $attach['load_id'], 'document_ids' => $attach['document_ids']],
+                        'response' => ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $saved['card'], 'voice_confirmation' => $phrase,
+                            'sequence' => count($calls) + 1, 'workflow' => true, 'screen' => null],
+                        'rule_stage' => 'evidence', 'tool' => 'draft_attach_lorry_documents'];
+                    $changed = true;
+                }
+                $response['card'] = $saved['arrival_card'] ?? null;
+                $response['attach_call'] = ['id' => $attachId] + $calls[$attachId]['response'];
             }
+            if ($changed) DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
             // One follow-up for Chat and Live Talk, kept in the conversation (quality, then production or storage and its date).
-            if ($next = PurchaseConversation::followUp((int)$s['conversation_id'])) {
+            // While the attach card is open it is the one card to answer; the follow-up comes after it.
+            if (!isset($response['attach_call']) && ($next = PurchaseConversation::followUp($cid))) {
                 $response['follow_up'] = ['load_id' => $next['load_id'], 'stage' => $next['stage'], 'card' => $next['card']];
             }
-            $response['erp_state'] = (new Masker((int)$s['conversation_id']))->maskDeep(AgentState::snapshot((int)$s['conversation_id']), true);
+            $response['erp_state'] = (new Masker($cid))->maskDeep(AgentState::snapshot($cid), true);
             return $response;
         });
     }

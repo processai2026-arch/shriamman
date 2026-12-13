@@ -130,7 +130,7 @@ $router->get('/dashboard', function () {
                                        WHERE theni_net_kg IS NOT NULL AND COALESCE(theni_at, created_at)::date BETWEEN ? AND ? GROUP BY 1 ORDER BY 1", [$from, $to]),
         'milled' => DB::one("SELECT COUNT(*) AS n, COALESCE(SUM(input_kg),0) AS kg, COALESCE(SUM((SELECT kg FROM milling_outputs o WHERE o.batch_id = b.id AND o.output_kind = 'dal')),0) AS dal_kg
                               FROM milling_batches b WHERE status = 'done' AND ended_at::date BETWEEN ? AND ?", [$from, $to]),
-        'stock' => Stock::summary()['totals'],
+        'stock' => Stock::visible()['totals'],
         'stock_by_item' => DB::all("SELECT i.id, i.name, SUM(b.kg) AS total FROM stock_balances b JOIN stock_items i ON i.id = b.item_id
                                      WHERE b.kg > 0 GROUP BY i.id, i.name ORDER BY total DESC LIMIT 7"),
         'counts' => [
@@ -368,11 +368,8 @@ $router->get('/documents/{id}/file', function ($p) {
 
 // ── Stock and milling ────────────────────────────────────────────────────────
 $router->get('/stock', function () {
-    $st = Stock::summary(Request::query('all') === '1');
-    if (!Auth::seesMoney()) { // quantities for everyone, values for money roles only
-        array_walk_recursive($st, function (&$v, $k) { if (in_array($k, ['value', 'rate_per_kg', 'avg_rate'], true)) $v = null; });
-    }
-    Response::json($st);
+    // Quantities for everyone, values for money roles only.
+    Response::json(Stock::visible(Request::query('all') === '1'));
 });
 $router->get('/stock/items/{id}/ledger', function ($p) {
     Response::json(Stock::itemLedger((int)$p['id'],
@@ -898,7 +895,7 @@ $router->get('/jobs', function () {
 $router->get('/rules', fn() => Response::json(DB::all("SELECT key, value, label, updated_at FROM rules WHERE key NOT IN ('document_ai_privacy', 'live_voice_enabled') ORDER BY key")), MONEY);
 $router->put('/rules/{key}', function ($p) {
     if ($p['key'] === 'document_ai_privacy') throw new HttpError('Change document reading in Settings under AI assistant.', 403);
-    if (in_array($p['key'], ['live_voice_enabled', 'agent_reply_language', 'live_voice_name'], true)) throw new HttpError('Change this in Settings under AI assistant.', 403);
+    if (in_array($p['key'], ['live_voice_enabled', 'agent_reply_language', 'live_voice_name', 'live_listening'], true)) throw new HttpError('Change this in Settings under AI assistant.', 403);
     $v = Request::body()['value'] ?? throw new HttpError('value is required', 422);
     $before = DB::one('SELECT value FROM rules WHERE key = ?', [$p['key']]) ?? throw new HttpError('Unknown rule', 404);
     DB::exec('UPDATE rules SET value = ?, updated_by = ?, updated_at = now() WHERE key = ?', [json_encode($v), Auth::id(), $p['key']]);

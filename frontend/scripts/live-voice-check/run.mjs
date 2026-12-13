@@ -1,0 +1,124 @@
+// Live Talk browser check: drives the real VoiceSession (src/components/agent/liveVoice.ts) against a fake Google
+// socket, microphone, speaker and ERP API. Run from frontend/: npm run check:live
+import { build } from 'esbuild'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+const here = dirname(fileURLToPath(import.meta.url))
+const out = mkdtempSync(join(tmpdir(), 'live-voice-check-'))
+await build({ stdin: { contents: "export { VoiceSession } from './src/components/agent/liveVoice'\nexport { calls, setHandler } from './scripts/live-voice-check/api-stub'\n",
+  resolveDir: join(here, '../..'), loader: 'ts' }, bundle: true, format: 'esm', platform: 'node', outfile: join(out, 'live.mjs'), logLevel: 'warning',
+  alias: { '@/lib/api': join(here, 'api-stub.ts'), '@/components/DocumentUploadDialog': join(here, 'upload-stub.ts') }, define: { 'import.meta.env.BASE_URL': '"/"' } })
+const results = []
+const check = (ok, what) => { results.push([ok, what]); if (!ok) process.exitCode = 1 }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+globalThis.window = globalThis
+window.addEventListener = window.removeEventListener = () => {}
+globalThis.document = { hidden: false, addEventListener() {}, removeEventListener() {} }
+const track = { stop() {}, onended: null }
+Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }) } } })
+let nodes = {}
+class Port { constructor() { this.sent = []; this.onmessage = null } postMessage(m) { this.sent.push(m) } }
+globalThis.AudioWorkletNode = class { constructor(_c, name) { this.port = new Port(); nodes[name] = this } connect() {} disconnect() {} }
+globalThis.AudioContext = class { constructor() { this.audioWorklet = { addModule: async () => {} }; this.destination = {} } resume() { return Promise.resolve() } close() { return Promise.resolve() } createMediaStreamSource() { return { connect() {} } } }
+let sockets = []
+globalThis.WebSocket = class { static OPEN = 1; constructor(url) { this.url = url; this.readyState = 1; this.sent = []; this.bufferedAmount = 0; sockets.push(this); setTimeout(() => this.onopen?.(), 0) } send(d) { this.sent.push(JSON.parse(d)) } close() { this.readyState = 3 } }
+
+const { VoiceSession, calls, setHandler } = await import(join(out, 'live.mjs'))
+const SILENCE = btoa(String.fromCharCode(...new Uint8Array(640)))
+const loud = () => new Uint8Array(640).fill(7).buffer
+const msg = (sock, m) => sock.onmessage({ data: JSON.stringify(m) })
+const audioSent = (sock) => sock.sent.filter((m) => m.realtimeInput?.audio).map((m) => m.realtimeInput.audio.data)
+const updates = (sock) => sock.sent.filter((m) => m.clientContent).map((m) => m.clientContent.turns[0].parts[0].text)
+let listening = 'auto'
+setHandler((path, body) => {
+  if (path === '/agent/live/session') return { token: 't', model: 'models/x', conversation_id: 9, ws_url: 'wss://example.test/ws', listening,
+    approval_words: { yes: ['yes', 'seri', 'ok', 'correct'], no: ['no', 'illa'], filler: ['please'] }, skip_words: ['skip'], unknown_words: ['unknown'], durable: true }
+  if (path === '/agent/live/tool') return { result: { prepared: true }, card: { type: 'confirm', token: 'T1', title: 'Arrival' }, voice_confirmation: 'confirm arrival', sequence: 1, workflow: true, screen: null }
+  if (path === '/agent/live/confirm' && body.id === 'c1') return { text: 'Arrival recorded.', card: { type: 'lorry' }, declined: false,
+    attach_call: { id: 'attach-x', result: { prepared: true }, card: { type: 'confirm', token: 'T2', title: 'Attach documents to lorry' }, voice_confirmation: 'confirm lorry documents', sequence: 2, workflow: true, screen: null } }
+  if (path === '/agent/live/confirm') return { text: 'Documents attached.', card: { type: 'lorry' }, declined: false, follow_up: { load_id: 5, stage: 'evidence', card: { type: 'purchase_question', text: 'Quality?' } } }
+  if (path === '/agent/live/usage') return { can_continue: true }
+  return {}
+})
+let state
+const s = new VoiceSession({ state: (v) => { state = v }, done() {}, userTurn() {} })
+await s.start(null, 'manual'); await sleep(5)
+const ws = sockets[0]
+check(ws.sent[0]?.setup?.model === 'models/x', 'opens the socket with the setup')
+msg(ws, { setupComplete: {} })
+check(state.phase === 'live' && state.listening === 'auto', 'goes live and knows the listening mode')
+const mic = (level, pcm = loud()) => nodes['voice-capture'].port.onmessage({ data: { pcm, level } })
+const speaker = (playing) => nodes['voice-playback'].port.onmessage({ data: { playing } })
+
+mic(0.01)
+check(audioSent(ws).at(-1) !== SILENCE, 'mic audio is sent while the agent is quiet')
+speaker(true)
+const before = audioSent(ws).length
+mic(0.01); mic(0.01)
+check(audioSent(ws).slice(before).every((d) => d === SILENCE), 'mic is held back (silence sent) while the agent is audible')
+s['erpUpdate']('first news'); s['erpUpdate']('second news')
+check(updates(ws).length === 0, 'ERP news waits while the agent is audible')
+for (let i = 0; i < 7; i++) mic(0.2)
+check(!nodes['voice-playback'].port.sent.includes('clear'), 'a short loud sound does not cut the agent off')
+mic(0.2)
+const flushed = audioSent(ws).slice(before + 9)
+check(nodes['voice-playback'].port.sent.includes('clear') && flushed.length >= 8 && flushed.some((d) => d !== SILENCE), 'speaking over the agent barges in: playback stops and held-back audio is sent first')
+speaker(false); await sleep(450)
+check(updates(ws).length === 1 && updates(ws)[0].includes('first news') && updates(ws)[0].includes('second news') && ws.sent.at(-1).clientContent?.turnComplete === true,
+  'queued ERP news goes as one clientContent turn once nobody is speaking')
+
+msg(ws, { toolCall: { functionCalls: [{ id: 'c1', name: 'draft_lorry_arrival', args: {} }] } }); await sleep(20)
+check(state.confirmation === 'confirm arrival' && state.workflowCard?.token === 'T1', 'the draft card is shown for approval')
+msg(ws, { serverContent: { turnComplete: true } })
+msg(ws, { serverContent: { inputTranscription: { text: 'seri' } } })
+await sleep(1800)
+check(!calls.some((c) => c.path === '/agent/live/confirm'), 'no 1.6 s timer: a pause alone does not end the turn')
+msg(ws, { serverContent: { outputTranscription: { text: 'Sari' } } }); await sleep(20)
+const confirm1 = calls.find((c) => c.path === '/agent/live/confirm')
+check(confirm1?.body.id === 'c1' && confirm1.body.token === 'T1' && confirm1.body.spoken === 'seri', 'the agent answering ends the turn; "seri" confirms that exact card by token')
+await sleep(20)
+check(state.workflowCard?.token === 'T2' && state.confirmation === 'confirm lorry documents' && !state.followUp, 'the attach card from the confirm becomes the card to answer')
+msg(ws, { serverContent: { turnComplete: true } })
+msg(ws, { serverContent: { inputTranscription: { text: 'yes please', finished: true } } }); await sleep(20)
+const confirm2 = calls.filter((c) => c.path === '/agent/live/confirm')[1]
+check(confirm2?.body.id === 'attach-x' && confirm2.body.token === 'T2', '"yes please" confirms the attach card itself, not the arrival')
+await sleep(20)
+check(state.followUp?.card.text === 'Quality?', 'the quality question follows the attach')
+
+msg(ws, { sessionResumptionUpdate: { resumable: true, newHandle: 'h1' } })
+s['liveSince'] = Date.now() - 61_000; s['reconnects'] = 3
+ws.onclose({ code: 1006 }); await sleep(20)
+check(sockets.length === 2 && calls.some((c) => c.body?.resume_handle === 'h1'), 'a call that stayed up gets its reconnect budget back and resumes')
+const ws2 = sockets[1]; msg(ws2, { setupComplete: {} })
+msg(ws2, { sessionResumptionUpdate: { resumable: true, newHandle: 'h2' } })
+msg(ws2, { goAway: { timeLeft: '10s' } }); await sleep(20)
+check(sockets.length === 3 && calls.some((c) => c.body?.resume_handle === 'h2'), 'goAway reconnects at once when the call is quiet')
+const ws3 = sockets[2]; msg(ws3, { setupComplete: {} })
+await sleep(1300)
+check(updates(ws3).some((u) => u.includes('Documents attached')), 'news held while the user was speaking is sent once they have been quiet a moment')
+ws3.onclose({ code: 1007 }); await sleep(20)
+const ws4 = sockets[3]; msg(ws4, { setupComplete: {} })
+s['erpUpdate']('later news'); await sleep(50)
+check(ws4.sent.some((m) => m.realtimeInput?.text?.includes('later news')) && !updates(ws4).length, 'if the model refuses mid-call content, news falls back to plain text')
+ws4.onclose({ code: 1007 }); await sleep(20)
+check(sockets.length === 4 && state.phase !== 'live', 'a fourth drop within a minute is over the reconnect budget: the call stops instead of looping')
+s.stop()
+
+listening = 'hold'; nodes = {}
+let hstate
+const h = new VoiceSession({ state: (v) => { hstate = v }, done() {}, userTurn() {} })
+await h.start(null, 'manual'); await sleep(5)
+const hw = sockets.at(-1); msg(hw, { setupComplete: {} })
+mic(0.2)
+check(audioSent(hw).length === 0 && hstate.listening === 'hold', 'hold to talk sends nothing until held')
+h.holdStart(); mic(0.2); mic(0.2); h.holdEnd(); mic(0.2)
+const kinds = hw.sent.filter((m) => m.realtimeInput).map((m) => Object.keys(m.realtimeInput)[0])
+check(JSON.stringify(kinds) === JSON.stringify(['activityStart', 'audio', 'audio', 'activityEnd']), 'hold sends activityStart, audio while held, then activityEnd')
+h.stop()
+
+for (const [ok, what] of results) console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`)
+console.log(`${results.filter(([ok]) => ok).length} of ${results.length} browser checks passed`)
+rmSync(out, { recursive: true, force: true })
+process.exit(process.exitCode ?? 0)

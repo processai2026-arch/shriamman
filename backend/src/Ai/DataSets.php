@@ -151,7 +151,7 @@ final class DataSets
 
     private static function stock(bool $money): array
     {
-        $s = Stock::summary();
+        $s = Stock::visible();
         $rows = array_map(fn($r) => ['item' => $r['name'], 'state' => $r['state'], 'bags' => (float)$r['bags'], 'kg' => (float)$r['kg']] + ($money ? ['value' => (float)$r['value']] : []), $s['rows']);
         return ['result' => ['rows' => $rows, 'totals' => $s['totals'], 'below_reorder' => $s['below_reorder']],
                 'card' => ['type' => 'stock', 'rows' => $rows, 'totals' => $s['totals'], 'link' => '/stock']];

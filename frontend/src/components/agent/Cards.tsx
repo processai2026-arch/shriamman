@@ -255,8 +255,17 @@ function ConfirmCard({ c, act }: { c: Card; act: CardActions }) {
         {state === 'open' ? 'Awaiting confirmation' : state === 'done' ? 'ERP confirmed' : 'Declined'}
       </span></div>
       <dl className="space-y-1 px-3 py-2 text-[13px]">
-        {(c.lines ?? []).map(([k, v]: [string, string], index: number) => <div key={`${k}-${index}`} className="flex justify-between gap-3"><dt className="text-muted-foreground">{k}</dt><dd className="text-right [overflow-wrap:anywhere] tabular-nums">{v}</dd></div>)}
+        {(c.lines ?? []).map(([k, v]: [string, string], index: number) => {
+          // A quantity, rate or weight that was not in the user's own words: check it before confirming.
+          const check = (c.check as string[] | undefined)?.includes(k)
+          return <div key={`${k}-${index}`} className={cn('flex justify-between gap-3', check && '-mx-1 rounded bg-warning/15 px-1')}>
+            <dt className="text-muted-foreground">{k}{check && <span className="ml-1 text-[11px] font-semibold text-foreground">· check this</span>}</dt>
+            <dd className="text-right [overflow-wrap:anywhere] tabular-nums">{v}</dd></div>
+        })}
       </dl>
+      {(c.check as string[] | undefined)?.length ? <p className="mx-3 mb-2 flex items-start gap-1.5 text-xs text-muted-foreground">
+        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />I could not find the highlighted figure in what you said. Check it before you confirm.</p> : null}
+      {c.note && <p className="mx-3 mb-2 text-xs text-muted-foreground">{c.note}</p>}
       {err && <div className="mx-3 mb-2 rounded-md bg-destructive/10 px-2 py-1.5 text-xs text-destructive">{err}</div>}
       <div className="flex justify-end gap-2 border-t px-3 py-2">
         {state === 'open' && <>

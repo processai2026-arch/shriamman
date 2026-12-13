@@ -7,6 +7,7 @@ use App\Ai\Agent;
 use App\Ai\Documents;
 use App\Ai\LiveVoice;
 use App\Ai\PurchaseAssistant;
+use App\Ai\PurchaseConversation;
 use App\Ai\Providers\GeminiLive;
 use App\Core\Auth;
 use App\Core\DB;
@@ -105,9 +106,13 @@ try {
     DB::exec("UPDATE ai_routes SET model_ids = '{}' WHERE task = 'voice_live'");
     DB::exec('UPDATE wallet SET balance_inr = 1000, reserved_inr = 0, low_alert_inr = 200, usd_to_inr = 100, margin_pct = 0 WHERE id = 1');
     $rejectDurable = false;
-    GeminiLive::setTransport(function (string $method, string $url, array $headers, ?array $payload) use (&$requests, $key, $model, $token, &$rejectDurable): array {
+    $rejectListening = false;
+    GeminiLive::setTransport(function (string $method, string $url, array $headers, ?array $payload) use (&$requests, $key, $model, $token, &$rejectDurable, &$rejectListening): array {
         verify(in_array('x-goog-api-key: ' . $key, $headers, true), 'Google request lacks the API key header');
         if ($rejectDurable && isset($payload['bidiGenerateContentSetup']['contextWindowCompression'])) {
+            throw new HttpError('Google could not answer. Check the Gemini key and Live voice model in AI settings, then try again.', 502);
+        }
+        if ($rejectListening && isset($payload['bidiGenerateContentSetup']['realtimeInputConfig'])) {
             throw new HttpError('Google could not answer. Check the Gemini key and Live voice model in AI settings, then try again.', 502);
         }
         verify(!str_contains($url . json_encode($payload), $key), 'API key escaped the header');
@@ -167,11 +172,17 @@ try {
         verify(count($tools) === count(Agent::liveTools()), 'Tool declarations were added or omitted');
         $mask = explode(',', $body['fieldMask']);
         verify($mask === ['model', 'generationConfig.responseModalities', 'inputAudioTranscription', 'outputAudioTranscription', 'systemInstruction', 'tools',
-            'contextWindowCompression', 'sessionResumption'], 'Session constraints are not all locked');
+            'realtimeInputConfig', 'contextWindowCompression', 'sessionResumption'], 'Session constraints are not all locked');
+        // The owner's listening profile (default: quiet office) decides when the user has finished; tools block the reply.
+        $vad = $setup['realtimeInputConfig']['automaticActivityDetection'] ?? [];
+        verify($vad === ['disabled' => false, 'startOfSpeechSensitivity' => 'START_SENSITIVITY_LOW', 'endOfSpeechSensitivity' => 'END_SENSITIVITY_LOW',
+            'prefixPaddingMs' => 300, 'silenceDurationMs' => 1000], 'The listening profile was not sent');
+        verify(array_unique(array_column($tools, 'behavior')) === ['BLOCKING'], 'Tools are not declared blocking');
+        verify(($response['listening'] ?? null) === 'auto', 'The browser was not told how Google listens');
         verify(isset($setup['contextWindowCompression']['slidingWindow']) && is_object($setup['sessionResumption']), 'The session cannot outlast 15 minutes or resume');
         verify($response === ['token' => $token, 'model' => "models/$model", 'conversation_id' => (int)$cid,
             'ws_url' => GeminiLive::WS_URL, 'workflow_card' => null, 'approval_words' => App\Ai\Meta::glossary()['approval'], 'skip_words' => App\Ai\Meta::glossary()['skip'], 'unknown_words' => App\Ai\Meta::glossary()['unknown'],
-            'meta_version' => App\Ai\Meta::version(), 'durable' => true], 'Unexpected token response fields');
+            'meta_version' => App\Ai\Meta::version(), 'listening' => 'auto', 'durable' => true], 'Unexpected token response fields');
         verify(!str_contains(json_encode($response), $key), 'API key leaked to the browser');
         verify(DB::value('SELECT channel FROM ai_conversations WHERE id = ?', [$cid]) === 'voice', 'Existing chat was not marked as voice');
         verify((bool)DB::value("SELECT 1 FROM audit_log WHERE action = 'live_start' AND entity = 'ai_conversation' AND entity_id = ?", [$cid]), 'Session start was not audited');
@@ -242,7 +253,10 @@ try {
         verify($newer['voice_confirmation'] === 'confirm vendor', 'Replacement draft has no approval');
         refused(fn() => $confirm('vendor-01', 'confirm vendor'), 409, 'latest draft');
         refused(fn() => $confirm('vendor-01', 'ஆம்'), 409, 'latest draft');
-        foreach (['yes please', 'ஆமாம் வேண்டாம்', 'aama illa', 'vendam, confirm vendor', 'இல்லை ஆனால் ஆமாம்', 'sari'] as $unsafe) {
+        // A reply made only of approval words is an approval ("yes please", "sari", "seri correct"); a mixed or longer one is not.
+        foreach (['yes please', 'sari', 'seri correct', 'ok seri', 'aama'] as $yes) verify(Agent::approvalWords($yes) === 'yes', "'$yes' is not an approval");
+        foreach (['thappu', 'no no', 'venda'] as $no) verify(Agent::approvalWords($no) === 'no', "'$no' is not a refusal");
+        foreach (['ஆமாம் வேண்டாம்', 'aama illa', 'vendam, confirm vendor', 'இல்லை ஆனால் ஆமாம்', 'yes but change the rate'] as $unsafe) {
             refused(fn() => $confirm('v2', $unsafe), 422, 'confirmation phrase');
         }
         verify(!DB::value('SELECT used_at FROM ai_confirm_tokens WHERE token = ?', [$newer['card']['token']]), 'An invalid reply consumed the latest card');
@@ -467,6 +481,168 @@ try {
         verify(!isset($done['follow_up']) && DB::one('SELECT disposition, planned_on FROM purchase_load_plans WHERE load_id = ?', [$load])
             === ['disposition' => 'storage', 'planned_on' => '2030-01-15'], 'The plan did not save the selected date and disposition');
         verify(bookCounts() === $books, 'Arrival follow-up posted into the books');
+    });
+
+    $scenario('Documents uploaded before the arrival get one attach card after it is saved, confirmed by voice, never replaying the arrival', function () use ($selectModel) {
+        $selectModel();
+        [$session] = startVoice();
+        [$po, $plate] = syntheticLorry();
+        $suffix = bin2hex(random_bytes(8));
+        $paths = [];
+        try {
+            // A multi-page PDF (its root is stored as "other") and a single lorry receipt, both read before the lorry exists.
+            $bundle = syntheticPdf($session, $suffix . '-bundle');
+            $single = syntheticPdf($session, $suffix . '-single');
+            foreach ([$bundle, $single] as $d) [$paths[]] = Documents::path($d['id']);
+            $root = DB::one('SELECT file_path, sha256 FROM documents WHERE id = ?', [$bundle['id']]);
+            DB::update('documents', $bundle['id'], ['doc_type' => 'other', 'status' => 'read']);
+            $page = DB::insert('documents', $root + ['parent_id' => $bundle['id'], 'page_no' => 1, 'uploaded_by' => Auth::id(), 'mime' => 'application/pdf',
+                'doc_type' => 'origin_weighbridge', 'status' => 'read', 'match_status' => 'unmatched']);
+            DB::update('documents', $single['id'], ['doc_type' => 'lorry_receipt', 'status' => 'read', 'match_status' => 'unmatched']);
+            $before = LiveVoice::registerEvidence($session + ['document_ids' => [$bundle['id'], $single['id']]]);
+            verify(!isset($before['attach']), 'An attach card was offered before any lorry existed');
+
+            $call = fn(string $id, string $name, array $args = [], string $words = '') => LiveVoice::tool($session + ['id' => $id, 'name' => $name, 'args' => $args, 'user_words' => $words]);
+            $draft = $call('arrival', 'draft_lorry_arrival', ['ref_no' => (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$po]),
+                'vehicle_no' => $plate, 'theni_net_kg' => 350, 'proforma_no' => "INVENTED-ATTACH-$suffix", 'delivery_place' => 'theni'], 'Theni delivery, 350 kg');
+            verify($draft['voice_confirmation'] === 'confirm arrival', 'No arrival approval');
+            $saved = LiveVoice::confirm($session + ['id' => 'arrival', 'spoken' => 'seri', 'token' => $draft['card']['token']]);
+            $load = (int)DB::value('SELECT id FROM loads WHERE vehicle_no = ?', [$plate]);
+            verify($load > 0 && (int)($saved['card']['load']['id'] ?? 0) === $load, 'The arrival was not saved, or was undone by the multi-page PDF');
+            $attach = $saved['attach_call'] ?? null;
+            verify($attach && $attach['voice_confirmation'] === 'confirm lorry documents' && $attach['workflow'] === true && !isset($saved['follow_up']),
+                'The attach card is not the next card to answer');
+            $lines = array_column($attach['card']['lines'], 1);
+            verify(in_array("Origin weighbridge #$page", $lines, true) && in_array("Lorry receipt #{$single['id']}", $lines, true)
+                && !in_array("Other #{$bundle['id']}", $lines, true), 'The attach card offered the wrong documents');
+            verify(str_contains($attach['result']['erp_state']['last_saved']['note'] ?? '', 'not saved yet'), 'The arrival receipt could be read as the attach card being saved');
+            $retry = LiveVoice::confirm($session + ['id' => 'arrival', 'spoken' => 'yes']);
+            verify(($retry['attach_call']['id'] ?? null) === $attach['id'], 'A retried arrival confirmation made a second attach card');
+            refused(fn() => LiveVoice::confirm($session + ['id' => $attach['id'], 'spoken' => 'yes', 'token' => 'invented-other-card']), 409, 'latest draft');
+            verify(!DB::value('SELECT load_id FROM documents WHERE id = ?', [$page]), 'Documents were attached before the attach card was confirmed');
+            $linked = LiveVoice::confirm($session + ['id' => $attach['id'], 'spoken' => 'yes', 'token' => $attach['card']['token']]);
+            verify(str_contains($linked['text'], 'Documents attached') && (int)DB::value('SELECT load_id FROM documents WHERE id = ?', [$page]) === $load
+                && (int)DB::value('SELECT load_id FROM documents WHERE id = ?', [$single['id']]) === $load, 'Confirming the attach card did not attach the documents');
+            verify(($linked['follow_up']['card']['field'] ?? null) === 'Quality', 'The quality question did not follow the attach card');
+            verify((int)DB::value('SELECT count(*) FROM loads WHERE vehicle_no = ?', [$plate]) === 1, 'The arrival was recorded twice');
+        } finally {
+            foreach ($paths as $path) if (is_file($path)) unlink($path);
+        }
+    });
+
+    $scenario('In chat, an arrival with a waiting multi-page PDF or matched document is saved and offers only attachable documents', function () {
+        [$po, $plate] = syntheticLorry();
+        $cid = DB::insert('ai_conversations', ['user_id' => Auth::id(), 'title' => 'Invented chat arrival']);
+        $doc = fn(array $row) => DB::insert('documents', $row + ['file_path' => 'invented/' . bin2hex(random_bytes(6)) . '.pdf', 'mime' => 'application/pdf',
+            'sha256' => bin2hex(random_bytes(32)), 'uploaded_by' => Auth::id(), 'status' => 'read']);
+        $bundle = $doc(['doc_type' => 'other']);
+        $page = $doc(['doc_type' => 'theni_weighbridge', 'parent_id' => $bundle, 'page_no' => 2, 'match_status' => 'unmatched']);
+        $matched = $doc(['doc_type' => 'lorry_receipt', 'match_status' => 'matched', 'po_id' => $po]);
+        $other = $doc(['doc_type' => 'other', 'match_status' => 'unmatched']);
+        DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'user', 'content' => 'Read these', 'attachments' => DB::arr([$bundle, $matched, $other])]);
+        verify(PurchaseConversation::waitingDocuments($cid, 1)['document_ids'] === [$page], 'Waiting documents include ones the attach card refuses');
+        [, $card] = Agent::runTool('draft_lorry_arrival', ['ref_no' => (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$po]),
+            'vehicle_no' => $plate, 'theni_net_kg' => 350, 'proforma_no' => 'INVENTED-CHAT-ARRIVAL', 'delivery_place' => 'theni'], $cid, 'agent', 'Theni delivery');
+        $saved = Agent::execute($card['token'], []);
+        $load = (int)DB::value('SELECT id FROM loads WHERE vehicle_no = ?', [$plate]);
+        verify($load > 0 && ($saved['card']['type'] ?? null) === 'confirm' && $saved['attach']['document_ids'] === [$page]
+            && ($saved['workflow_card']['token'] ?? null) === $saved['card']['token'], 'Chat did not save the arrival and offer the attach card');
+        Agent::execute($saved['card']['token'], []);
+        verify((int)DB::value('SELECT load_id FROM documents WHERE id = ?', [$page]) === $load && !DB::value('SELECT load_id FROM documents WHERE id = ?', [$other]),
+            'Chat attach linked the wrong documents');
+        // A document the attach card would refuse never undoes the arrival: the card is simply not offered.
+        [$po2, $plate2] = syntheticLorry();
+        $cid2 = DB::insert('ai_conversations', ['user_id' => Auth::id(), 'title' => 'Invented chat arrival 2']);
+        $late = $doc(['doc_type' => 'rc', 'match_status' => 'unmatched']);
+        DB::insert('ai_messages', ['conversation_id' => $cid2, 'role' => 'user', 'content' => 'RC', 'attachments' => DB::arr([$late])]);
+        [, $card2] = Agent::runTool('draft_lorry_arrival', ['ref_no' => (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$po2]),
+            'vehicle_no' => $plate2, 'theni_net_kg' => 300, 'proforma_no' => 'INVENTED-CHAT-ARRIVAL-2', 'delivery_place' => 'theni'], $cid2, 'agent', 'Theni delivery');
+        DB::update('documents', $late, ['status' => 'failed']); // unreadable by the time the arrival is confirmed
+        $saved2 = Agent::execute($card2['token'], []);
+        verify((bool)DB::value('SELECT 1 FROM loads WHERE vehicle_no = ?', [$plate2]) && !isset($saved2['attach']), 'An unreadable upload undid or changed the arrival');
+    });
+
+    $scenario('A quality dispute can be raised later, after the lorry is posted', function () {
+        $agent = json_decode(file_get_contents(__DIR__ . '/../src/Ai/Metadata/workflows.json'), true)['workflows']['draft_arrival_quality'];
+        verify(str_contains($agent['description'], 'days after arrival') && str_contains($agent['description'], 'after the lorry is posted'),
+            'The agent is not told it can raise a quality dispute later');
+    });
+
+    $scenario('Hold to talk turns off Google’s turn detection, and a refused listening setup falls back to Google’s default', function () use ($selectModel, &$requests, &$rejectListening) {
+        $selectModel();
+        Auth::actAs('owner');
+        \App\Ai\AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_listening' => 'hold']);
+        [, $hold] = startVoice();
+        [, , $body] = end($requests);
+        verify($hold['listening'] === 'hold' && $body['bidiGenerateContentSetup']['realtimeInputConfig'] === ['automaticActivityDetection' => ['disabled' => true]],
+            'Hold to talk did not turn off Google’s detection');
+        refused(fn() => \App\Ai\AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_listening' => 'shout']), 422, '');
+        \App\Ai\AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_listening' => 'mill']);
+        $rejectListening = true;
+        try {
+            [, $plain] = startVoice();
+        } finally { $rejectListening = false; }
+        [, , $body] = end($requests);
+        verify($plain['listening'] === null && !isset($body['bidiGenerateContentSetup']['realtimeInputConfig'])
+            && !isset($body['bidiGenerateContentSetup']['tools'][0]['functionDeclarations'][0]['behavior']), 'A refused listening setup did not fall back');
+        Auth::actAs('mill');
+        refused(fn() => \App\Ai\AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_listening' => 'office']), 403, 'owner');
+    });
+
+    $scenario('The last saved receipt lapses after ten minutes and never stands for the card on screen', function () {
+        $cid = DB::insert('ai_conversations', ['user_id' => Auth::id(), 'title' => 'Invented saved receipt']);
+        $marker = (new ReflectionClassConstant(PurchaseConversation::class, 'MARKER'))->getValue();
+        $put = fn(array $state) => DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'tool', 'content' => $marker . json_encode($state)]);
+        $put(['last_saved' => ['action' => 'create_vendor', 'saved' => true, 'text' => 'Supplier saved.', 'at' => date('c', time() - 60)]]);
+        verify((\App\Ai\AgentState::snapshot($cid)['last_saved']['action'] ?? null) === 'create_vendor', 'A recent receipt was dropped');
+        $put(['last_saved' => ['action' => 'create_vendor', 'saved' => true, 'text' => 'Supplier saved.', 'at' => date('c', time() - 11 * 60)]]);
+        verify(!isset(\App\Ai\AgentState::snapshot($cid)['last_saved']), 'An old receipt still lets the model say saved');
+    });
+
+    $scenario('Spoken quantity, rate and weight are highlighted on the card when they are not in the user’s words', function () use ($selectModel) {
+        $selectModel();
+        [$session] = startVoice();
+        [$po, $plate] = syntheticLorry();
+        $terms = DB::one('SELECT i.name AS item, l.name AS supplier FROM purchase_orders p
+            JOIN stock_items i ON i.id = p.item_id JOIN ledgers l ON l.id = p.party_ledger_id WHERE p.id = ?', [$po]);
+        $args = ['party' => $terms['supplier'], 'commodity' => $terms['item'], 'qty_input' => 30, 'qty_unit' => 'ton', 'rate_input' => 95, 'rate_unit' => 'kg',
+            'delivery_place' => 'theni', 'payment_terms' => 'credit', 'credit_days' => 15, 'eta' => 'unknown', 'cd_percent' => 0, 'skip' => 'advance_terms,broker,note'];
+        $order = fn(string $id, string $words) => LiveVoice::tool($session + ['id' => $id, 'name' => 'draft_purchase_order', 'args' => $args, 'user_words' => $words]);
+        $misheard = $order('misheard', 'Theni delivery, 15 days credit, ETA unknown, rate per kg. Skip all optional fields.');
+        verify($misheard['voice_confirmation'] === 'confirm purchase order' && $misheard['card']['check'] === ['Order quantity', 'Rate']
+            && str_contains($misheard['result']['say'], 'Read back'), 'Unspoken quantity and rate were not highlighted');
+        $heard = $order('heard', '30 ton at 95 per kg, Theni delivery, 15 days credit, ETA unknown. Skip all optional fields.');
+        verify(!isset($heard['card']['check']), 'Spoken quantity and rate were still highlighted');
+        $arrival = fn(string $id, float $kg, string $words) => LiveVoice::tool($session + ['id' => $id, 'name' => 'draft_lorry_arrival', 'user_words' => $words,
+            'args' => ['ref_no' => (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$po]), 'vehicle_no' => $plate,
+                'theni_net_kg' => $kg, 'proforma_no' => 'INVENTED-HEARD', 'delivery_place' => 'theni']]);
+        verify(!isset($arrival('tons', 1000, 'One ton, 1 ton exactly, Theni delivery')['card']['check']), 'A weight said in tons was not recognised');
+        verify($arrival('slip', 998.5, 'Theni delivery')['card']['check'] === ['Received on this lorry'], 'An unspoken arrival weight was not highlighted');
+    });
+
+    $scenario('Stock values stay with money roles on the stock screen, the dashboard and the agent', function () use ($router) {
+        Auth::actAs('mill');
+        $hasValue = function ($data) use (&$hasValue): bool {
+            if (!is_array($data)) return false;
+            foreach ($data as $k => $v) if ($k === 'value' || $k === 'rate_per_kg' || $k === 'avg_rate' || $hasValue($v)) return true;
+            return false;
+        };
+        verify(!$hasValue(\App\Ai\DataSets::read('stock', [])), 'The agent gave stock values to the mill');
+        verify(!$hasValue(\App\Domain\Stock::visible()), 'The stock summary gave values to the mill');
+        $dashboard = Router::call('GET', '/dashboard')['data'];
+        verify(isset($dashboard['stock']['raw']) && !$hasValue($dashboard['stock']), 'The dashboard gave stock value to the mill');
+        verify(!$hasValue(Router::call('GET', '/stock')['data']), 'The stock screen gave values to the mill');
+        Auth::actAs('owner');
+        verify(array_key_exists('value', \App\Ai\DataSets::read('stock', [])['result']['totals']), 'The owner lost the stock value');
+    });
+
+    $scenario('When real models fail, the built-in model says so and does not start a draft', function () {
+        $req = ['task' => 'agent_chat', 'tools' => Agent::liveTools(), 'messages' => [['role' => 'user', 'parts' => [['text' => '30 ton FAQ urad at 95 from Invented Traders']]]],
+            'system' => [], 'fallback_notes' => ['Invented model: HTTP 503'], 'models_failed' => true];
+        $res = (new \App\Ai\Providers\ScriptedProvider())->chat(['model_id' => 'scripted-v1'], $req, '');
+        verify(!$res['tool_calls'] && str_contains($res['text'], 'not answering'), 'The stand-in drafted a purchase from a pattern match');
+        $res = (new \App\Ai\Providers\ScriptedProvider())->chat(['model_id' => 'scripted-v1'], ['models_failed' => false, 'fallback_notes' => ['x: no API key']] + $req, '');
+        verify((bool)$res['tool_calls'], 'Test mode lost the built-in purchase command');
     });
 
     $scenario('Live purchase carries the enabled rules of the active step with its first reply', function () use ($selectModel) {

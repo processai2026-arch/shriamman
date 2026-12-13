@@ -212,27 +212,30 @@ function LiveVoiceSettings({ connected, enabled, selected, onSaved }: {
 }
 
 type AgentPreferences = {
-  reply_language: string; live_voice: string
+  reply_language: string; live_voice: string; live_listening: string
   languages: { value: string; label: string }[]; voices: { name: string; style: string }[]
+  listening: { value: string; label: string; hint: string }[]
 }
 const googleVoice = 'google-default'
 
-/** How the agent speaks in Chat and Live Talk: one reply language, and the voice Live Talk uses. */
+/** How the agent speaks in Chat and Live Talk: one reply language, the voice Live Talk uses and how it listens. */
 function AgentVoiceSettings() {
   const q = useApi<AgentPreferences>('/ai/agent-preferences')
   const [language, setLanguage] = useState<string | null>(null)
   const [voice, setVoice] = useState<string | null>(null)
+  const [listening, setListening] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const savedVoice = q.data?.live_voice || googleVoice
   const currentLanguage = language ?? q.data?.reply_language ?? ''
   const currentVoice = voice ?? savedVoice
-  const changed = !!q.data && (currentLanguage !== q.data.reply_language || currentVoice !== savedVoice)
+  const currentListening = listening ?? q.data?.live_listening ?? ''
+  const changed = !!q.data && (currentLanguage !== q.data.reply_language || currentVoice !== savedVoice || currentListening !== q.data.live_listening)
   const save = async () => {
     setBusy(true); setError('')
     try {
-      await api('/ai/agent-preferences', { method: 'PUT', body: { reply_language: currentLanguage, live_voice: currentVoice === googleVoice ? '' : currentVoice } })
-      q.reload(); setLanguage(null); setVoice(null)
+      await api('/ai/agent-preferences', { method: 'PUT', body: { reply_language: currentLanguage, live_voice: currentVoice === googleVoice ? '' : currentVoice, live_listening: currentListening } })
+      q.reload(); setLanguage(null); setVoice(null); setListening(null)
       toast.success('The agent will speak this way from the next message or Talk session')
     } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
   }
@@ -252,6 +255,13 @@ function AgentVoiceSettings() {
         ]} />
       </div>
       <p className="text-muted-foreground">These are Google’s Gemini voices; each speaks Tamil, Tanglish and English. You can listen to them in Google AI Studio. A new voice is used from the next Talk session.</p>
+      <div className="grid gap-1.5">
+        <span className="font-medium">Live Talk listening</span>
+        <Choice variant="chips" ariaLabel="Live Talk listening" value={currentListening} disabled={busy} onChange={setListening}
+          options={(q.data?.listening ?? []).map((l) => ({ value: l.value, label: l.label }))} />
+        <p className="text-muted-foreground">{q.data?.listening.find((l) => l.value === currentListening)?.hint}
+          {' '}While the agent is speaking, the microphone waits until you speak over it for a moment, so it does not hear itself. Used from the next Talk session.</p>
+      </div>
       {error && <ErrorBox>{error}</ErrorBox>}
       <Button onClick={() => void save()} disabled={busy || !changed}><BusyLabel busy={busy}>Save</BusyLabel></Button>
     </div>}</Loadable>
