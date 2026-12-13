@@ -888,6 +888,25 @@ try {
         }
     });
 
+    $scenario('Talker and thinker (trial): the voice model only talks; the chat agent does the work on the same conversation', function () use ($selectModel, &$requests) {
+        $selectModel();
+        [$direct] = startVoice();
+        refused(fn() => LiveVoice::tool($direct + ['id' => 'ask-off', 'name' => 'ask_erp', 'args' => ['request' => 'stock evlo?']]), 422, 'available agent action');
+        App\Ai\AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_design' => 'talker']);
+        [$session] = startVoice();
+        [, , $body] = end($requests);
+        $setup = $body['bidiGenerateContentSetup'];
+        verify(array_column($setup['tools'][0]['functionDeclarations'], 'name') === ['ask_erp'] && str_contains($setup['systemInstruction']['parts'][0]['text'], 'You only talk'),
+            'The talker was given ERP tools or the long instruction');
+        $stock = LiveVoice::tool($session + ['id' => 'ask-stock', 'name' => 'ask_erp', 'args' => ['request' => 'Urad dal stock evlo irukku?']]);
+        verify($stock['result']['status'] === 'answered' && $stock['result']['say'] !== '' && ($stock['card']['type'] ?? null) === 'stock'
+            && $stock['result']['record_saved'] === false, 'The thinker did not answer with something to say and the stock card');
+        $again = LiveVoice::tool($session + ['id' => 'ask-stock', 'name' => 'ask_erp', 'args' => ['request' => 'Urad dal stock evlo irukku?']]);
+        $said = array_column(DB::all("SELECT content FROM ai_messages WHERE conversation_id = ? AND role = 'user' ORDER BY id", [$session['conversation_id']]), 'content');
+        verify(array_count_values($said)['Urad dal stock evlo irukku?'] === 1 && $again['result']['say'] === $stock['result']['say'],
+            'The request did not reach the chat conversation once (a repeated call asked the thinker twice)');
+    });
+
     $scenario('Live purchase carries the enabled rules of the active step with its first reply', function () use ($selectModel) {
         $selectModel();
         [$session] = startVoice();

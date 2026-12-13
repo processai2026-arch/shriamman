@@ -897,7 +897,7 @@ $router->get('/jobs', function () {
 $router->get('/rules', fn() => Response::json(DB::all("SELECT key, value, label, updated_at FROM rules WHERE key NOT IN ('document_ai_privacy', 'live_voice_enabled') ORDER BY key")), MONEY);
 $router->put('/rules/{key}', function ($p) {
     if ($p['key'] === 'document_ai_privacy') throw new HttpError('Change document reading in Settings under AI assistant.', 403);
-    if (in_array($p['key'], ['live_voice_enabled', 'agent_reply_language', 'live_voice_name', 'live_listening'], true)) throw new HttpError('Change this in Settings under AI assistant.', 403);
+    if (in_array($p['key'], ['live_voice_enabled', 'agent_reply_language', 'live_voice_name', 'live_listening', 'live_design'], true)) throw new HttpError('Change this in Settings under AI assistant.', 403);
     $v = Request::body()['value'] ?? throw new HttpError('value is required', 422);
     $before = DB::one('SELECT value FROM rules WHERE key = ?', [$p['key']]) ?? throw new HttpError('Unknown rule', 404);
     DB::exec('UPDATE rules SET value = ?, updated_by = ?, updated_at = now() WHERE key = ?', [json_encode($v), Auth::id(), $p['key']]);

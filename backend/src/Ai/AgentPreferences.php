@@ -13,12 +13,15 @@ use App\Core\V;
 /** The owner's choice of reply language, Live Talk voice and listening (Settings → AI assistant). The options come from Metadata/agent.json. */
 final class AgentPreferences
 {
-    private const LABELS = ['agent_reply_language' => 'Agent reply language', 'live_voice_name' => 'Live Talk voice', 'live_listening' => 'Live Talk listening'];
+    private const LABELS = ['agent_reply_language' => 'Agent reply language', 'live_voice_name' => 'Live Talk voice', 'live_listening' => 'Live Talk listening',
+        'live_design' => 'Live Talk design'];
 
     public static function get(): array
     {
         $agent = Meta::agent();
         return ['reply_language' => Meta::replyLanguage(), 'live_voice' => Meta::liveVoice() ?? '', 'live_listening' => Meta::liveListening()[0],
+            'live_design' => Meta::liveDesign(),
+            'designs' => array_map(fn($key, $l) => ['value' => $key, 'label' => $l['label'], 'hint' => $l['hint']], array_keys($agent['live_designs']), $agent['live_designs']),
             'languages' => array_map(fn($key, $l) => ['value' => $key, 'label' => $l['label']], array_keys($agent['reply_languages']), $agent['reply_languages']),
             'voices' => $agent['live_voices'],
             'listening' => array_map(fn($key, $l) => ['value' => $key, 'label' => $l['label'], 'hint' => $l['hint']], array_keys($agent['live_listening']), $agent['live_listening'])];
@@ -34,15 +37,16 @@ final class AgentPreferences
         }
         // Older screens do not send the listening profile: keep the saved one.
         $listening = V::oneOf($in, 'live_listening', array_keys(Meta::agent()['live_listening'])) ?? Meta::liveListening()[0];
-        return DB::tx(function () use ($language, $voice, $listening) {
-            $before = ['reply_language' => Meta::replyLanguage(), 'live_voice' => Meta::liveVoice() ?? '', 'live_listening' => Meta::liveListening()[0]];
-            foreach (['agent_reply_language' => $language, 'live_voice_name' => $voice, 'live_listening' => $listening] as $key => $value) {
+        $design = V::oneOf($in, 'live_design', array_keys(Meta::agent()['live_designs'])) ?? Meta::liveDesign();
+        return DB::tx(function () use ($language, $voice, $listening, $design) {
+            $before = ['reply_language' => Meta::replyLanguage(), 'live_voice' => Meta::liveVoice() ?? '', 'live_listening' => Meta::liveListening()[0], 'live_design' => Meta::liveDesign()];
+            foreach (['agent_reply_language' => $language, 'live_voice_name' => $voice, 'live_listening' => $listening, 'live_design' => $design] as $key => $value) {
                 DB::exec('INSERT INTO rules (key, value, label, updated_by, updated_at) VALUES (?, ?, ?, ?, now())
                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()',
                     [$key, json_encode($value), self::LABELS[$key], Auth::id()]);
             }
             Rules::forget();
-            Audit::log('set_agent_preferences', 'rule', null, $before, ['reply_language' => $language, 'live_voice' => $voice, 'live_listening' => $listening]);
+            Audit::log('set_agent_preferences', 'rule', null, $before, ['reply_language' => $language, 'live_voice' => $voice, 'live_listening' => $listening, 'live_design' => $design]);
             return self::get();
         });
     }

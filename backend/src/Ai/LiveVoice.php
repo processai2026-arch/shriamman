@@ -160,9 +160,10 @@ final class LiveVoice
     private static function instruction(string $mode, ?int $cid): string
     {
         $state = $cid ? AgentState::snapshot($cid) : null;
-        // Evidence and ERP-update rules are part of Live Talk's own short instruction (Agent::LIVE).
-        return Agent::liveInstruction($mode, $state && $state !== ['workflow' => null]
-                ? 'ERP state at the start of this call: ' . json_encode((new Masker($cid))->maskDeep($state, true), JSON_UNESCAPED_UNICODE) : '');
+        // Evidence and ERP-update rules are part of Live Talk's own short instruction (Agent::LIVE); the talker's is shorter still.
+        $pending = $state && $state !== ['workflow' => null]
+            ? 'ERP state at the start of this call: ' . json_encode((new Masker($cid))->maskDeep($state, true), JSON_UNESCAPED_UNICODE) : '';
+        return Meta::liveDesign() === 'talker' ? Agent::talkerInstruction($mode, $pending) : Agent::liveInstruction($mode, $pending);
     }
 
     /**
@@ -311,6 +312,7 @@ final class LiveVoice
     {
         $id = self::eventId($in, 'id');
         $name = V::str($in, 'name', true, 60);
+        if ($name === 'ask_erp') return self::askErp($in, $id);
         // purchase_answer is the card's own answer box or button; every other call is the model's tool call.
         $typed = $name === 'purchase_answer';
         $schema = $typed ? ['type' => 'object', 'properties' => []]
@@ -602,6 +604,43 @@ final class LiveVoice
         $unknown = array_values(array_filter($card['choices'] ?? [], fn($c) => preg_match('/^(unknown|date undecided|undecided)$/i', (string)$c)))[0] ?? null;
         if ($unknown !== null && in_array($words, $list('unknown'), true)) return "$label: $unknown";
         return null;
+    }
+
+    /**
+     * Talker and thinker (trial): the voice model's request goes to the chat agent on the same conversation, outside
+     * the call's lock (the agent may take a few seconds). Its reply becomes what to say, and its card a recorded call,
+     * so the card is confirmed by voice or tap like any other.
+     */
+    private static function askErp(array $in, string $id): array
+    {
+        if (Meta::liveDesign() !== 'talker') throw new HttpError('Ask for an available agent action.', 422);
+        $args = is_array($in['args'] ?? null) ? $in['args'] : [];
+        $request = trim((string)($args['request'] ?? ''));
+        if ($request === '' || mb_strlen($request) > 2000) throw new HttpError('Say what the user asked.', 422);
+        $s = DB::tx(fn() => self::activeTalk($in));
+        $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
+        if (isset($calls[$id])) return $calls[$id]['response'];
+        $cid = (int)$s['conversation_id'];
+        $answer = Agent::message($cid, $request);
+        $cards = $answer['message']['cards'] ?? [];
+        $card = array_values(array_filter($cards, fn($c) => ($c['type'] ?? null) === 'confirm'))[0] ?? $answer['workflow_card'] ?? end($cards) ?: null;
+        $confirm = ($card['type'] ?? null) === 'confirm' && isset($card['token']);
+        $phrase = $confirm ? Meta::phrase((string)Agent::tokenAction($card['token'])) : null;
+        $say = trim((string)($answer['message']['content'] ?? ''));
+        if ($say === '' && $card) $say = Meta::line('on_screen');
+        $result = ['say' => $say, 'status' => $confirm ? 'awaiting_confirmation' : (($card['type'] ?? null) === 'purchase_question' ? 'question' : 'answered'),
+            'record_saved' => false, 'erp_state' => AgentState::snapshot($cid)] + ($phrase ? ['voice_confirmation' => $phrase] : []);
+        return DB::tx(function () use ($in, $id, $args, $card, $phrase, $result, $cid) {
+            $s = self::activeTalk($in);
+            $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
+            if (isset($calls[$id])) return $calls[$id]['response'];
+            $response = ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $card, 'voice_confirmation' => $phrase,
+                'sequence' => count($calls) + 1, 'workflow' => in_array($card['type'] ?? null, ['confirm', 'purchase_question'], true), 'screen' => null];
+            $calls[$id] = ['name' => 'ask_erp', 'args' => $args, 'response' => $response, 'tool' => 'ask_erp'];
+            DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
+            self::event($s['id'], 'tool_call', ['id' => $id, 'name' => 'ask_erp', 'status' => $result['status'], 'card' => $card['type'] ?? null]);
+            return $response;
+        });
     }
 
     /** Kinds of event the browser may record (the server records tool calls, confirmations and refusals itself). */

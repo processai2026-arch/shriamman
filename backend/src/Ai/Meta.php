@@ -133,6 +133,13 @@ final class Meta
         return [$chosen, $profiles[$chosen]];
     }
 
+    /** Live Talk's design (agent.json live_designs): "direct" or "talker". */
+    public static function liveDesign(): string
+    {
+        $chosen = (string)\App\Core\Rules::get('live_design', self::agent()['default_live_design']);
+        return isset(self::agent()['live_designs'][$chosen]) ? $chosen : self::agent()['default_live_design'];
+    }
+
     /** What the agent can and cannot do, from the tools it really has, so it never offers more. */
     public static function capabilities(): string
     {

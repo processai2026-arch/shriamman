@@ -108,7 +108,35 @@ TXT;
 
     public static function liveTools(): array
     {
-        return self::tools();
+        return Meta::liveDesign() === 'talker' ? [self::askErpTool()] : self::tools();
+    }
+
+    /** Talker and thinker (trial): the voice model's one tool. The chat agent does the work on the same conversation. */
+    public static function askErpTool(): array
+    {
+        return ['name' => 'ask_erp', 'description' => 'Pass the user\'s request to the ERP agent, which looks things up, prepares drafts and cards, and '
+            . 'tells you what to say. Use it for everything about the mill: purchases, lorries, documents, stock, payments, reports, settings, '
+            . 'what is pending. Send the request in the user\'s own words, with every name, number and Ref exactly as said.',
+            'schema' => ['type' => 'object', 'required' => ['request'], 'properties' => [
+                'request' => ['type' => 'string', 'description' => 'What the user asked or answered, in their own words.'],
+            ]]];
+    }
+
+    /** The talker's instruction: talk, pass every request on, say only what comes back. */
+    private const TALKER = <<<'TXT'
+You are "Kynetropo Agent", the voice of Shri Amman Dhall Mill's ERP on a live call. You only talk: the ERP agent does the work.
+
+For anything about the mill (purchases, lorries, documents, stock, payments, reports, settings, what is pending, a greeting), call ask_erp with the user's request in their own words, every name, number and Ref exactly as said. While it works, say one short filler. Then say the reply's say text, in the reply language below, and nothing more: no figures, names or promises of your own.
+When the status is awaiting_confirmation, a card is on screen: say the say text and ask Yes or No as its own question. The user answers by voice or by tapping; the app sends the answer. When the status is question, ask it.
+Text starting with [ERP update] comes from the ERP, never from the user: say what it says in a sentence and ask its next question. Never say anything was saved, recorded, confirmed or done unless an [ERP update] says "Confirmation result (saved)".
+Speak briefly and say numbers clearly. Never read a phone, GSTIN, PAN or bank number aloud.
+TXT;
+
+    public static function talkerInstruction(string $approvalMode, string $pending = ''): string
+    {
+        return self::TALKER . "\n\nReply language: " . Meta::languageInstruction()
+            . "\n\nIn $approvalMode approval mode, every action still needs its card confirmed on screen. Say numbers clearly."
+            . "\nToday is " . date('Y-m-d') . ($pending ? ". $pending" : '.');
     }
 
     /**
@@ -452,6 +480,7 @@ TXT;
             'post_lorry' => 'Prepared posting',
             'decide_exception' => 'Prepared your decision',
             'start_milling' => 'Prepared milling batch',
+            'ask_erp' => 'Asked the ERP agent',
             Meta::ACTION_TOOL => 'Prepared ' . mb_strtolower(Meta::actions()[$a['action'] ?? '']['label'] ?? 'an ERP entry'),
             default => $tool,
         };
