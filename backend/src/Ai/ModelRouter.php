@@ -21,7 +21,7 @@ use App\Core\HttpError;
 final class ModelRouter
 {
     /** @param array $need e.g. ['vision' => true] */
-    public static function call(string $task, array $req, array $need = [], ?int $conversationId = null, ?int $userId = null, bool $privateDocument = false): array
+    public static function call(string $task, array $req, array $need = [], ?int $conversationId = null, ?int $userId = null, bool $privateDocument = false, ?string $liveSessionId = null): array
     {
         $privacy = DocumentPrivacy::forTask($task, $req);
         $longAudio = !empty($req['long_audio']);
@@ -81,6 +81,7 @@ final class ModelRouter
                     $ms = (int)((microtime(true) - $t0) * 1000);
                     $cost = Wallet::costUsd($m, $res['usage']);
                     $callId = DB::insert('ai_model_calls', ['task' => $task, 'model_id' => $mid, 'conversation_id' => $conversationId, 'user_id' => $userId,
+                        'live_session_id' => $liveSessionId,
                         'input_tokens' => $res['usage']['in'], 'output_tokens' => $res['usage']['out'], 'cache_read_tokens' => $res['usage']['cache_read'],
                         'cache_write_tokens' => $res['usage']['cache_write'], 'cost_usd' => $cost, 'ms' => $ms, 'ok' => true,
                         'thinking_tokens' => $res['usage']['thinking'] ?? null, 'tools_sent' => count($req['tools'] ?? []), 'hop' => $req['hop'] ?? null]);
@@ -89,7 +90,13 @@ final class ModelRouter
                     $res['fallback_notes'] = $errors;
                     return $res;
                 } catch (ProviderError $e) {
+                    $u = $e->usage;
+                    $failCost = $u ? Wallet::costUsd($m, $u) : 0.0;
                     DB::insert('ai_model_calls', ['task' => $task, 'model_id' => $mid, 'conversation_id' => $conversationId, 'user_id' => $userId,
+                        'live_session_id' => $liveSessionId,
+                        'input_tokens' => $u['in'] ?? 0, 'output_tokens' => $u['out'] ?? 0, 'cache_read_tokens' => $u['cache_read'] ?? 0,
+                        'cache_write_tokens' => $u['cache_write'] ?? 0, 'cost_usd' => $failCost,
+                        'thinking_tokens' => $u['thinking'] ?? null,
                         'ms' => (int)((microtime(true) - $t0) * 1000), 'ok' => false, 'error' => mb_substr($e->getMessage(), 0, 500)]);
                     $errors[] = "{$m['label']}: " . mb_substr($e->getMessage(), 0, 120);
                     $failed = true;

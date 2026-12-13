@@ -357,10 +357,10 @@ try {
         $cid = chat();
         $name = 'draft_lorry_arrival';
         $loading = ['commodity' => $item['name'], 'theni_net_kg' => 30000, 'vehicle_no' => 'ZZ99PX1002', 'proforma_no' => 'SYNTH-CANDIDATES'];
-        $multi = tool($cid, $name, $loading);
+        $multi = tool($cid, $name, $loading, 'Proforma SYNTH-CANDIDATES.');
         check($multi['field'] === 'vendor' && count($multi['choices']) === 2 && tokenCount($cid) === 0, 'Distinct suppliers did not require a real choice');
         check(tool($cid, $name, ['vendor' => 'Imaginary supplier'])['field'] === 'vendor' && tokenCount($cid) === 0, 'Unknown vendor fell back to a guessed choice');
-        $ready = tool($cid, $name, ['vendor' => $second['name'], 'delivery_place' => 'theni'], 'Theni delivery.');
+        $ready = tool($cid, $name, ['vendor' => $second['name'], 'delivery_place' => 'theni'], 'Theni delivery. Proforma SYNTH-CANDIDATES.');
         check(array_column($ready['lines'], 1, 0)['Ref'] === (string)$target['ref_no'], 'Choice did not resolve to the eligible order');
         $large = tool($cid, $name, ['theni_net_kg' => 130000]);
         check($large['field'] === 'ref_no' && !isset($large['token']), 'Over-receipt remained runnable');
@@ -394,7 +394,7 @@ try {
         Auth::actAs($mill);
         $otherChat = chat();
         $competing = tool($otherChat, $name, ['ref_no' => (int)$po['ref_no'], 'vehicle_no' => 'ZZ99PX1004',
-            'theni_net_kg' => 100000, 'proforma_no' => 'SYNTH-COMPETE', 'delivery_place' => 'theni'], 'Theni delivery.');
+            'theni_net_kg' => 100000, 'proforma_no' => 'SYNTH-COMPETE', 'delivery_place' => 'theni'], 'Theni delivery. Proforma SYNTH-COMPETE.');
         $manually = Agent::execute($token);
         $voice = spoken($session, 'await', 'Confirm arrival.');
         check($manually['card'] == $voice['card'] && $voice == spoken($session, 'await', 'confirm arrival'), 'Talk and manual approval do not share an idempotent result');
@@ -409,7 +409,7 @@ try {
         check($attach['card']['field'] === 'evidence' && str_ends_with($attach['card']['link'], '/' . $loadId)
             && $attach['voice_confirmation'] === null, 'Later evidence was not handed off to the same lorry');
         $expiry = tool(chat(), $name, ['ref_no' => (int)$po['ref_no'], 'vehicle_no' => 'ZZ99PX1005',
-            'theni_net_kg' => 1000, 'proforma_no' => 'SYNTH-EXPIRED', 'delivery_place' => 'theni'], 'Theni delivery.');
+            'theni_net_kg' => 1000, 'proforma_no' => 'SYNTH-EXPIRED', 'delivery_place' => 'theni'], 'Theni delivery. Proforma SYNTH-EXPIRED.');
         DB::exec("UPDATE ai_confirm_tokens SET expires_at = clock_timestamp() - interval '1 second' WHERE token = ?", [$expiry['token']]);
         rejected(fn() => Agent::execute($expiry['token']), 410);
     });
@@ -449,7 +449,7 @@ try {
         Agent::execute($spot['token']);
         rejected(fn() => Agent::execute($stale['token']), 409);
         check(Loads::get((int)$load['id'])['delivery_place'] === 'spot', 'A stale confirmation overwrote the lorry terms');
-        $change = tool($cid, $name, ['vehicle_no' => 'ZZ99PX1009', 'proforma_no' => 'SYNTH-NEXT']);
+        $change = tool($cid, $name, ['vehicle_no' => 'ZZ99PX1009', 'proforma_no' => 'SYNTH-NEXT'], 'Proforma SYNTH-NEXT.');
         check($change['field'] === 'delivery_place' && !isset($change['token']), 'Another lorry inherited an earlier lorry’s explicit answer');
     });
 

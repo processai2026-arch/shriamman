@@ -11,7 +11,7 @@ use App\Core\Mailer;
 /** Email a voucher (Debit Note to a supplier, Tax Invoice to a buyer) as a clean HTML copy of the printed voucher. */
 final class VoucherMail
 {
-    public static function send(int $voucherId, ?string $to): array
+    public static function send(int $voucherId, ?string $to, ?string $deliveryKey = null): array
     {
         $v = DB::one("SELECT v.*, t.name AS type, t.base_type, l.name AS party, l.email AS party_email, l.gstin AS party_gstin, l.address AS party_address
                         FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id LEFT JOIN ledgers l ON l.id = v.party_ledger_id
@@ -22,7 +22,7 @@ final class VoucherMail
         if ($to === '') throw new HttpError('No email on this party\'s ledger. Type the address to send to.', 422);
         $title = match ($v['base_type']) { 'Sales' => 'Tax Invoice', 'Debit Note' => 'Debit Note', 'Credit Note' => 'Credit Note', 'Payment' => 'Payment Advice', default => 'Receipt' };
         $subject = "$title No. {$v['voucher_no']} dated " . date('d-m-Y', strtotime($v['voucher_date'])) . ' - Shri Amman Dhall Mill';
-        $res = Mailer::queue($to, $subject, self::html($v, $title), strtolower(str_replace(' ', '_', $title)), $voucherId);
+        $res = Mailer::queue($to, $subject, self::html($v, $title), strtolower(str_replace(' ', '_', $title)), $voucherId, true, $deliveryKey);
         // Remember the address on the ledger for next time if it had none.
         if (!$v['party_email'] && $v['party_ledger_id']) DB::exec('UPDATE ledgers SET email = ? WHERE id = ? AND email IS NULL', [$to, $v['party_ledger_id']]);
         return $res + ['to' => $to];

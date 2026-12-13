@@ -77,7 +77,7 @@ final class AgentEval
             }
         }
         $passed = count(array_filter($results, fn($r) => $r['pass']));
-        return ['results' => $results, 'passed' => $passed, 'failed' => count($results) - $passed];
+        return ['results' => $results, 'matched' => count($results), 'passed' => $passed, 'failed' => count($results) - $passed];
     }
 
     public static function score(array $case, array $calls): array
@@ -86,6 +86,14 @@ final class AgentEval
         $got = $first ? $first['name'] . ' ' . json_encode($first['args'] ?? [], JSON_UNESCAPED_UNICODE) : 'no tool call';
         foreach ($calls as $call) {
             if (in_array($call['name'], $case['never'] ?? [], true)) return ['pass' => false, 'got' => $got, 'why' => "called {$call['name']}"];
+        }
+        $allowExtra = (array)($case['expect']['allow_extra'] ?? []);
+        foreach (array_slice($calls, 1) as $extra) {
+            $name = (string)($extra['name'] ?? '');
+            if (in_array($name, $allowExtra, true)) continue;
+            if (Meta::isWorkflowTool($name) || $name === Meta::ACTION_TOOL || $name === 'start_milling') {
+                return ['pass' => false, 'got' => $got, 'why' => "unexpected extra write call $name"];
+            }
         }
         if (!$first && in_array('none', (array)$case['expect']['tool'], true)) return ['pass' => true, 'got' => $got, 'why' => ''];
         if (!$first || !in_array($first['name'], (array)$case['expect']['tool'], true)) {
@@ -103,8 +111,13 @@ final class AgentEval
     {
         if ($have === null) return false;
         if ($key === 'skip') {
-            $have = is_array($have) ? $have : array_map('trim', explode(',', (string)$have));
-            return !array_diff((array)$want, $have);
+            $normList = static function (mixed $v): array {
+                $arr = is_array($v) ? $v : explode(',', (string)$v);
+                $arr = array_values(array_unique(array_filter(array_map('trim', $arr), fn($s) => $s !== '')));
+                sort($arr);
+                return $arr;
+            };
+            return $normList($have) === $normList($want);
         }
         if (is_array($want)) return in_array($have, $want, true);
         if (is_int($want) || is_float($want)) return is_numeric($have) && abs((float)$have - $want) <= max(0.001, abs($want) * 0.0001);

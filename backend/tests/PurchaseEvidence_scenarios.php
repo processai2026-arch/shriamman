@@ -212,8 +212,8 @@ try {
         $later = App\Ai\PurchaseConversation::input($cid, 'Payment: Later');
         [$said, $notice] = Agent::runTool($later[0], $later[1], $cid);
         verify(str_contains($said['text'], 'stays on the purchase checklist') && $notice['type'] === 'notice'
-            && App\Ai\PurchaseConversation::followUp($cid) === null, '"Later" did not close the payment question.');
-        verify(!isset($attached($cid)['follow_up']), 'The payment question came back after "Later".');
+            && (App\Ai\PurchaseConversation::followUp($cid)['step'] ?? null) !== 'payment', '"Later" did not close the payment question.');
+        verify(($attached($cid)['follow_up']['card']['field'] ?? null) !== 'Payment', 'The payment question came back after "Later".');
 
         $cid = $chat();
         $attached($cid);
@@ -223,7 +223,7 @@ try {
         $cid = $chat();
         $attached($cid);
         $reply = json_encode(Agent::message($cid, 'Payment: Record payment'), JSON_UNESCAPED_UNICODE);
-        verify(str_contains($reply, "Ref {$load['ref_no']}") && stripos($reply, 'amount') !== false && App\Ai\PurchaseConversation::followUp($cid) === null,
+        verify(str_contains($reply, "Ref {$load['ref_no']}") && stripos($reply, 'amount') !== false && (App\Ai\PurchaseConversation::followUp($cid)['step'] ?? null) !== 'payment',
             'Tapping "Record payment" did not ask for the payment details: ' . mb_substr($reply, 0, 400));
         // The owner sees how the balance is made up (bills less TDS, freight, claims, cash cutting, payments) before paying.
         $breakdown = App\Domain\Settlement::breakdown((int)$load['po_id']);

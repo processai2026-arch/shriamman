@@ -162,18 +162,34 @@ final class GeminiProvider implements Provider
         $url = self::url($this->baseUrl, $apiKey, $model['model_id']);
         $isAudio = ($req['task'] ?? '') === 'voice_transcribe';
         $res = Http::postJson($url, $body, ['x-goog-api-key: ' . $apiKey], $isAudio ? self::AUDIO_TIMEOUT : self::TIMEOUT);
+        $usageOf = static function (array $r): array {
+            $u = $r['usageMetadata'] ?? [];
+            return [
+                'in' => max(0, (int)($u['promptTokenCount'] ?? 0) - (int)($u['cachedContentTokenCount'] ?? 0)),
+                'out' => (int)($u['candidatesTokenCount'] ?? 0) + (int)($u['thoughtsTokenCount'] ?? 0),
+                'cache_read' => (int)($u['cachedContentTokenCount'] ?? 0),
+                'cache_write' => 0,
+                'thinking' => (int)($u['thoughtsTokenCount'] ?? 0),
+            ];
+        };
+        $totalUsage = $usageOf($res);
         if ($isAudio && ($res['candidates'][0]['finishReason'] ?? '') === 'MAX_TOKENS') {
-            throw new ProviderError('This recording needs more transcript space. Ask the owner to increase the transcription output limit or split the recording.', 0);
+            throw new ProviderError('This recording needs more transcript space. Ask the owner to increase the transcription output limit or split the recording.', 0, $totalUsage);
         }
-        // Thinking shares the output limit: an answer cut off before any text or tool call gets one retry with room.
-        $empty = fn(array $r) => !array_filter($r['candidates'][0]['content']['parts'] ?? [], fn($p) => (isset($p['text']) && empty($p['thought'])) || isset($p['functionCall']));
+        // Thinking shares the output limit: an answer cut off before any text or tool call gets one retry with room,
+        // accumulating token usage across both attempts and failing cleanly if the retry is also empty.
+        $empty = fn(array $r) => !array_filter($r['candidates'][0]['content']['parts'] ?? [], fn($p) => (isset($p['text']) && trim((string)$p['text']) !== '' && empty($p['thought'])) || isset($p['functionCall']));
+        $retried = false;
         if (($res['candidates'][0]['finishReason'] ?? '') === 'MAX_TOKENS' && $empty($res)) {
+            $retried = true;
             $body['generationConfig']['maxOutputTokens'] = min(16384, 2 * (int)$body['generationConfig']['maxOutputTokens']);
             $res = Http::postJson($url, $body, ['x-goog-api-key: ' . $apiKey], self::TIMEOUT);
+            $u2 = $usageOf($res);
+            foreach ($totalUsage as $k => $v) $totalUsage[$k] = $v + $u2[$k];
         }
         $finish = $res['candidates'][0]['finishReason'] ?? 'STOP';
-        if ($empty($res) && !in_array($finish, ['STOP', 'MAX_TOKENS'], true)) {
-            throw new ProviderError("Gemini returned no answer ($finish).", 0);
+        if ($empty($res) && ($retried || !in_array($finish, ['STOP', 'MAX_TOKENS'], true))) {
+            throw new ProviderError("Gemini returned no answer ($finish).", 0, $totalUsage);
         }
 
         $text = ''; $calls = [];
@@ -184,11 +200,10 @@ final class GeminiProvider implements Provider
                             'args' => $p['functionCall']['args'] ?? [], 'signature' => $p['thoughtSignature'] ?? null];
             }
         }
-        $u = $res['usageMetadata'] ?? [];
-        return ['text' => $text, 'tool_calls' => $calls, 'usage' => [
-            'in' => (int)($u['promptTokenCount'] ?? 0) - (int)($u['cachedContentTokenCount'] ?? 0),
-            'out' => (int)($u['candidatesTokenCount'] ?? 0) + (int)($u['thoughtsTokenCount'] ?? 0),
-            'cache_read' => (int)($u['cachedContentTokenCount'] ?? 0), 'cache_write' => 0, 'thinking' => (int)($u['thoughtsTokenCount'] ?? 0)]];
+        if ($text === '' && !$calls) {
+            throw new ProviderError("Gemini returned no answer ($finish).", 0, $totalUsage);
+        }
+        return ['text' => $text, 'tool_calls' => $calls, 'usage' => $totalUsage];
     }
 
     private function content(array $m): array

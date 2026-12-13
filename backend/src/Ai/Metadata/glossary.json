@@ -362,50 +362,101 @@
     "20": [
       "twenty",
       "irupathu",
+      "irupatthu",
+      "irupathi",
       "irubathu",
-      "இருபது"
+      "irubatthu",
+      "irubathi",
+      "இருபது",
+      "இருபத்து",
+      "இருபத்தி"
     ],
     "30": [
       "thirty",
       "muppathu",
+      "muppatthu",
+      "muppathi",
       "muppadhu",
-      "முப்பது"
+      "muppadhi",
+      "முப்பது",
+      "முப்பத்து",
+      "முப்பத்தி"
     ],
     "40": [
       "forty",
       "naarpathu",
+      "naarpatthu",
+      "naarpathi",
       "narpathu",
-      "நாற்பது"
+      "narpatthu",
+      "narpathi",
+      "நாற்பது",
+      "நாற்பத்து",
+      "நாற்பத்தி"
     ],
     "50": [
       "fifty",
       "aimbathu",
+      "aimbatthu",
+      "aimbathi",
+      "aimpathu",
+      "aimpathi",
       "ambathu",
-      "ஐம்பது"
+      "ambatthu",
+      "ambathi",
+      "ஐம்பது",
+      "ஐம்பத்து",
+      "ஐம்பத்தி",
+      "அம்பது",
+      "அம்பத்து",
+      "அம்பத்தி"
     ],
     "60": [
       "sixty",
       "arubathu",
+      "arubatthu",
+      "arubathi",
       "arupathu",
-      "அறுபது"
+      "arupatthu",
+      "arupathi",
+      "அறுபது",
+      "அறுபத்து",
+      "அறுபத்தி"
     ],
     "70": [
       "seventy",
       "ezhupathu",
+      "ezhupatthu",
+      "ezhupathi",
       "elupathu",
-      "எழுபது"
+      "elupatthu",
+      "elupathi",
+      "எழுபது",
+      "எழுபத்து",
+      "எழுபத்தி"
     ],
     "80": [
       "eighty",
       "embathu",
+      "embatthu",
+      "embathi",
       "enbathu",
-      "எண்பது"
+      "enbatthu",
+      "enbathi",
+      "எண்பது",
+      "எண்பத்து",
+      "எண்பத்தி"
     ],
     "90": [
       "ninety",
       "thonnooru",
       "thonnuru",
-      "தொண்ணூறு"
+      "thonnootru",
+      "thonnoothi",
+      "thonnuthi",
+      "தொண்ணூறு",
+      "தொண்ணூற்று",
+      "தொண்ணூத்தி"
     ]
   },
   "spoken_numbers": {
@@ -414,49 +465,85 @@
       "hundred",
       "nooru",
       "noor",
-      "நூறு"
+      "nootru",
+      "noothi",
+      "நூறு",
+      "நூற்று",
+      "நூத்தி"
     ],
     "hundreds": {
       "200": [
         "irunooru",
         "irunuru",
-        "இருநூறு"
+        "irunootru",
+        "irunoothi",
+        "இருநூறு",
+        "இருநூற்று",
+        "இருநூத்தி"
       ],
       "300": [
         "munnooru",
         "munnuru",
-        "முன்னூறு"
+        "munnootru",
+        "munnoothi",
+        "முன்னூறு",
+        "முன்னூற்று",
+        "முன்னூத்தி"
       ],
       "400": [
         "naanooru",
         "nanuru",
-        "நானூறு"
+        "naanootru",
+        "naanoothi",
+        "நானூறு",
+        "நானூற்று",
+        "நானூத்தி"
       ],
       "500": [
         "ainooru",
         "ainnuru",
+        "ainootru",
+        "ainoothi",
         "ஐநூறு",
-        "ஐந்நூறு"
+        "ஐந்நூறு",
+        "ஐந்நூற்று",
+        "ஐநூற்று",
+        "ஐந்நூத்தி"
       ],
       "600": [
         "arunooru",
         "arunuru",
-        "அறுநூறு"
+        "arunootru",
+        "arunoothi",
+        "அறுநூறு",
+        "அறுநூற்று",
+        "அறுநூத்தி"
       ],
       "700": [
         "ezhunooru",
         "elunuru",
-        "எழுநூறு"
+        "ezhunootru",
+        "ezhunoothi",
+        "எழுநூறு",
+        "எழுநூற்று",
+        "எழுநூத்தி"
       ],
       "800": [
         "ennooru",
         "ennuru",
-        "எண்ணூறு"
+        "ennootru",
+        "ennoothi",
+        "எண்ணூறு",
+        "எண்ணூற்று",
+        "எண்ணூத்தி"
       ],
       "900": [
         "thollaayiram",
         "thollayiram",
-        "தொள்ளாயிரம்"
+        "thollaayirathu",
+        "thollayirathu",
+        "தொள்ளாயிரம்",
+        "தொள்ளாயிரத்து"
       ]
     },
     "scales": {
@@ -632,9 +719,14 @@
       "post panniten",
       "சேமிக்கப்பட்டது",
       "சேமித்தேன்",
+      "சேமித்துவிட்டேன்",
+      "சேமிச்சிட்டேன்",
       "பதிவு செய்யப்பட்டது",
       "பதிவு செய்தேன்",
+      "பதிவு பண்ணிட்டேன்",
+      "பதிவு பண்ணியாச்சு",
       "உறுதி செய்யப்பட்டது",
+      "உறுதி பண்ணிட்டேன்",
       "confirmation update aagiduchu",
       "confirmation aagiduchu",
       "confirm update aagiduchu",
@@ -674,15 +766,33 @@
       "to save",
       "to confirm",
       "say yes",
+      "not",
       "not saved",
+      "not confirmed",
+      "not recorded",
+      "not attached",
+      "not posted",
+      "not updated",
+      "not completed",
+      "not done",
       "nothing was saved",
       "nothing is saved",
       "isn't",
       "is not",
+      "wasn't",
+      "was not",
+      "hasn't",
+      "has not",
+      "didn't",
+      "did not",
       "not yet",
       "not been",
       "haven't",
       "have not",
+      "cannot",
+      "can't",
+      "won't",
+      "will not",
       "no ",
       "aagala",
       "pannala",

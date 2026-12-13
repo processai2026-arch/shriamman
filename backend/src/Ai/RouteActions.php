@@ -76,15 +76,34 @@ final class RouteActions
             return [['action' => $action, 'missing' => $missing, 'ask' => 'Ask the user for ' . implode('; ', $missing) . '.']
                 + ($choices ? ['choices' => $choices] : []), null, false];
         }
-        [$result, $card, $isAction] = PurchaseAssistant::card($action, ['action' => $action, 'values' => $values], $cid, $def['title'], $lines);
+        if ($action === 'confirm_deal_terms' && isset($values['order_ref'])) {
+            $po = DB::one('SELECT p.qty_kg, p.rate_input, p.rate_unit, p.rate_per_kg, p.delivery_place, p.payment_terms, p.cd_percent, i.name AS item
+                FROM purchase_orders p JOIN stock_items i ON i.id = p.item_id WHERE p.id = ?', [(int)$values['order_ref']]);
+            if ($po) {
+                $pending = array_column(DB::all("SELECT label FROM po_checklist WHERE po_id = ? AND status = 'pending' ORDER BY key", [(int)$values['order_ref']]), 'label');
+                $lines[] = ['Item', $po['item']];
+                $lines[] = ['Quantity', rtrim(rtrim(number_format((float)$po['qty_kg'] / 1000, 3), '0'), '.') . ' t'];
+                $rate = $po['rate_input'] !== null ? Fmt::inr((float)$po['rate_input'], 2) . '/' . $po['rate_unit'] : Fmt::inr((float)$po['rate_per_kg'], 2) . '/kg';
+                $lines[] = ['Rate & delivery', $rate . ' · ' . ucfirst((string)$po['delivery_place']) . ' · ' . strtoupper((string)$po['payment_terms'])];
+                $lines[] = ['Pending terms', $pending ? implode(', ', $pending) : 'All already checked'];
+            }
+        }
+        [$result, $card, $isAction] = PurchaseAssistant::card($action, ['action' => $action, 'values' => $values,
+            'expected_hash' => self::snapshotHash($def, $values, false)], $cid, $def['title'], $lines);
         return [$result + ['action' => $action], $card + ['workflow' => $def['label']], $isAction];
     }
 
-    /** Runs the approved action through its screen route as the signed-in user. */
+    /** Runs the approved action through its screen route as the signed-in user after verifying target state did not change. */
     public static function execute(string $action, array $payload): array
     {
         $def = Meta::actions()[$action] ?? throw new HttpError('This action is no longer available. Ask again.', 409);
         $values = (array)($payload['values'] ?? []);
+        if (!empty($payload['expected_hash'])) {
+            $currentHash = self::snapshotHash($def, $values, true);
+            if ($currentHash !== $payload['expected_hash']) {
+                throw new HttpError('Details changed since this card was prepared; review the updated values.', 409);
+            }
+        }
         [$method, $route] = explode(' ', $def['route'], 2);
         $path = preg_replace_callback('/\{(\w+)\}/', fn($m) => rawurlencode((string)($values[$m[1]]
             ?? throw new HttpError('This card is missing a value. Ask again.', 409))), $route);
@@ -93,6 +112,43 @@ final class RouteActions
         $open = isset($def['open']) ? preg_replace_callback('/\{(\w+)\}/', fn($m) => (string)($vars[$m[1]] ?? $m[0]), $def['open']) : null;
         return ['text' => $def['done'], 'action' => $action, 'record' => is_array($data) ? array_filter($data, 'is_scalar') : []]
             + ($open !== null && !str_contains($open, '{') ? ['destination' => $open] : []);
+    }
+
+    /** Deterministic SHA-256 of target financial/status/checklist revisions (immune to jsonb key reordering). */
+    private static function snapshotHash(array $def, array $values, bool $lock): string
+    {
+        return hash('sha256', json_encode(self::snapshot($def, $values, $lock), JSON_UNESCAPED_UNICODE));
+    }
+
+    /** Snapshot key financial/status/checklist revisions for every resolved record so execute() rejects stale cards with 409. */
+    private static function snapshot(array $def, array $values, bool $lock): array
+    {
+        $suffix = $lock ? ' FOR UPDATE' : '';
+        $snap = [];
+        foreach ($def['fields'] ?? [] as $key => $f) {
+            if (!isset($f['resolve'], $values[$key])) continue;
+            $id = (int)$values[$key];
+            if (isset($f['resolve']['purchase_order'])) {
+                $po = DB::one("SELECT id, status, qty_kg, rate_input, rate_unit, rate_per_kg, delivery_place, payment_terms, cd_percent
+                    FROM purchase_orders WHERE id = ?$suffix", [$id]);
+                $terms = DB::all("SELECT key, value, status FROM po_checklist WHERE po_id = ? ORDER BY key", [$id]);
+                $loads = DB::all("SELECT id, status, origin_net_kg, theni_net_kg FROM loads WHERE po_id = ? ORDER BY id", [$id]);
+                $claims = DB::all("SELECT id, kind, status, amount FROM exceptions WHERE po_id = ? ORDER BY id", [$id]);
+                $snap[$key] = ['po' => $po, 'terms' => $terms, 'loads' => $loads, 'claims' => $claims];
+            } elseif (isset($f['resolve']['sales_order'])) {
+                $so = DB::one("SELECT id, status, order_date, delivery_date, delivery_place, note FROM sales_orders WHERE id = ?$suffix", [$id]);
+                $lines = DB::all("SELECT id, item_id, bags, kg, rate_per_kg FROM sales_order_lines WHERE order_id = ? ORDER BY id", [$id]);
+                $snap[$key] = ['so' => $so, 'lines' => $lines];
+            } elseif (isset($f['resolve']['milling_batch'])) {
+                $snap[$key] = DB::one("SELECT id, status, input_kg, expected_dal_pct FROM milling_batches WHERE id = ?$suffix", [$id]);
+            } elseif (isset($f['resolve']['claim'])) {
+                $snap[$key] = DB::one("SELECT id, status, kind, amount, detail FROM exceptions WHERE id = ?$suffix", [$id]);
+            } elseif (isset($f['resolve']['voucher'])) {
+                $snap[$key] = DB::one("SELECT v.id, v.status, v.voucher_no, v.voucher_date, v.party_ledger_id, l.email AS party_email
+                    FROM vouchers v LEFT JOIN ledgers l ON l.id = v.party_ledger_id WHERE v.id = ?$suffix", [$id]);
+            }
+        }
+        return $snap;
     }
 
     /** "{place} - {name}" with the values filled in. */

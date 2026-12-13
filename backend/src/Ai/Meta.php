@@ -205,16 +205,16 @@ final class Meta
         return (self::workflow($tool)['executor'] ?? null) === 'purchase_assistant';
     }
 
-    /** Tools whose confirmation runs through the purchase workflow state: conversations and assistant actions. */
+    /** Tools whose confirmation runs through the purchase workflow state: conversations and single-card actions. */
     public static function isWorkflowTool(string $tool): bool
     {
-        return self::isConversation($tool) || self::isAssistant($tool) || $tool === self::ACTION_TOOL;
+        return self::isConversation($tool) || self::isSingleCard($tool);
     }
 
     /** A tool whose approval is one card, not a conversation of questions. */
     public static function isSingleCard(string $tool): bool
     {
-        return self::isAssistant($tool) || $tool === self::ACTION_TOOL;
+        return self::isAssistant($tool) || $tool === self::ACTION_TOOL || $tool === 'start_milling';
     }
 
     public static function isWorkflowAction(string $action): bool
@@ -536,13 +536,27 @@ final class Meta
         $g = self::glossary()['claims'];
         $out = ['saved' => [], 'changed' => []];
         foreach (preg_split('/(?<=[.!?।\n])\s*/u', $text, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $sentence) {
-            $flat = ' ' . trim(preg_replace("/[^\\pL\\pN\\pM']+/u", ' ', mb_strtolower($sentence))) . ' ';
-            foreach ($g['not'] as $word) {
-                $word = mb_strtolower(trim((string)$word));
-                if ($word === '?' ? str_contains($sentence, '?') : ($word !== '' && str_contains($flat, " $word "))) continue 2;
-            }
-            foreach (['saved', 'changed'] as $kind) foreach ($g[$kind] as $word) {
-                if (str_contains($flat, ' ' . mb_strtolower((string)$word) . ' ')) { $out[$kind][] = trim($sentence); continue 3; }
+            if (in_array('?', $g['not'], true) && str_contains($sentence, '?')) continue;
+            // Split each sentence by contrast conjunctions first so "Once you confirm, it is saved" propagates the
+            // conditional across commas while "Shortage illa, payment save panniten" or "Shortage illa aana save panniten"
+            // isolates negation to its own clause.
+            foreach (preg_split('/\s+(?:but|however|aana|ana|aanaa|ஆனால்)\s+/iu', $sentence, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $segment) {
+                $conditional = false;
+                foreach (preg_split('/\s*[,;]\s*/u', $segment, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $clause) {
+                    if ($conditional) continue;
+                    $flat = ' ' . trim(preg_replace("/[^\\pL\\pN\\pM']+/u", ' ', mb_strtolower($clause))) . ' ';
+                    if (trim($flat) === '') continue;
+                    foreach (['once', 'if you', 'after you', 'when you', 'before'] as $condWord) {
+                        if (str_contains($flat, " $condWord ")) { $conditional = true; continue 2; }
+                    }
+                    foreach ($g['not'] as $word) {
+                        $word = mb_strtolower(trim((string)$word));
+                        if ($word !== '' && $word !== '?' && str_contains($flat, " $word ")) continue 2;
+                    }
+                    foreach (['saved', 'changed'] as $kind) foreach ($g[$kind] as $word) {
+                        if (str_contains($flat, ' ' . mb_strtolower((string)$word) . ' ')) { $out[$kind][] = trim($clause); continue 3; }
+                    }
+                }
             }
         }
         return $out;
@@ -616,25 +630,39 @@ final class Meta
                 : (fmod($value, 1.0) === 0.0 ? (string)(int)$value : (string)$value);
             $n = null;
         };
+        $unitWords = self::unitWords();
         for ($i = 0; $i < count($tokens); $i++) {
             $raw = $tokens[$i];
             $t = trim($raw, '.,!?');
             $next = trim($tokens[$i + 1] ?? '', '.,!?');
+            $afterNext = trim($tokens[$i + 2] ?? '', '.,!?');
             if (($t === 'double' || $t === 'triple') && ($words[$next][1] ?? null) === 'digit') {
                 $flush();
                 $out[] = str_repeat((string)(int)$words[$next][0], $t === 'double' ? 2 : 3);
                 $i++;
                 continue;
             }
+            if ($n !== null && $n['decimal'] !== null && preg_match('/^\d+$/', $t)) {
+                $n['decimal'] .= $t;
+                continue;
+            }
             $word = $words[$t] ?? (preg_match('/^\d+(?:\.\d+)?$/', str_replace(',', '', $t)) ? [(float)str_replace(',', '', $t), 'written'] : null);
-            // A written figure stays exactly as written (a phone group "00001", "90.50") unless a hundred, thousand or
-            // lakh follows it ("2 aayiram", "1.5 lakh").
+            // A written figure stays as written (a phone group "00001", "90.50") unless a hundred, thousand, lakh, or
+            // decimal "point" + digit follows it ("2 aayiram", "1.5 lakh", "25 point anju").
             if ($word !== null && $word[1] === 'written') {
-                if (!in_array($words[$next][1] ?? null, ['hundred', 'scale'], true)) { $flush(); $out[] = $raw; continue; }
+                $nextKind = $words[$next][1] ?? null;
+                $afterNextIsDigit = $afterNext !== '' && ((($words[$afterNext][1] ?? null) === 'digit') || preg_match('/^\d+$/', $afterNext));
+                if (!in_array($nextKind, ['hundred', 'scale'], true) && !($nextKind === 'point' && $afterNextIsDigit)) {
+                    $flush();
+                    $out[] = $raw;
+                    continue;
+                }
                 $word[1] = 'numeral';
             }
-            // "oru" / "a" is a number only before a hundred, thousand or lakh ("oru lakh", "a thousand").
-            if ($word !== null && $word[1] === 'one' && !in_array($words[$next][1] ?? null, ['hundred', 'scale'], true)) $word = null;
+            // "oru" / "a" is a number before a hundred/scale ("oru lakh") or a measure unit ("oru ton", "ஒரு டன்", "a ton").
+            $isUnitAfterOru = ($t === 'oru' || $t === 'ஒரு') && in_array($next, $unitWords, true);
+            $isUnitAfterA = $t === 'a' && in_array($next, ['ton', 'tons', 'tonne', 'tonnes', 'mt', 'quintal', 'quintals', 'qtl'], true);
+            if ($word !== null && $word[1] === 'one' && !in_array($words[$next][1] ?? null, ['hundred', 'scale'], true) && !$isUnitAfterOru && !$isUnitAfterA) $word = null;
             if ($word === null) { $flush(); $out[] = $raw; continue; }
             [$value, $kind] = $word;
             if ($n !== null && $n['decimal'] !== null) {
@@ -645,7 +673,8 @@ final class Meta
             $last = $n['last'] ?? null;
             switch ($kind) {
                 case 'point':
-                    if ($n === null) { $out[] = $raw; break; }
+                    $nextIsDigit = $next !== '' && ((($words[$next][1] ?? null) === 'digit') || preg_match('/^\d+$/', $next));
+                    if ($n === null || !$nextIsDigit) { $flush(); $out[] = $raw; break; }
                     $n['decimal'] = '';
                     break;
                 case 'hundred':
@@ -697,6 +726,21 @@ final class Meta
         return $words;
     }
 
+    /** Single-word quantity and currency units where leading "oru" means "1". */
+    private static function unitWords(): array
+    {
+        static $u = null;
+        if ($u !== null) return $u;
+        $u = ['rs', 'inr', 'rupee', 'rupees', 'rubai', 'rooba', 'ரூபாய்'];
+        foreach (self::glossary()['units']['quantity'] ?? [] as $list) {
+            foreach ($list as $w) {
+                $w = mb_strtolower(trim((string)$w));
+                if ($w !== '' && !str_contains($w, ' ')) $u[] = $w;
+            }
+        }
+        return $u = array_values(array_unique($u));
+    }
+
     /** Whether a value appears in what the user said, allowing spoken digits and spelled-out codes. */
     public static function heard(string $value, string $words): bool
     {
@@ -707,18 +751,35 @@ final class Meta
 
     /**
      * Reads a spoken date in English, Tamil or Tanglish into YYYY-MM-DD: "innaiku", "naalaiku", "nethu",
-     * "december padhinanju", "15 dec", "பதினைந்து டிசம்பர்", "15-12-2026" or "2026-12-15". Null when not a date.
+     * "december padhinanju", "15 dec", "பதினைந்து டிசம்பர்", "15-12-2026" or "2026-12-15".
+     * When a spoken month+day without an explicit year falls in the past relative to $today:
+     * returns null unless $preferFuture is true (in which case it resolves to the next year).
      */
-    public static function spokenDate(string $text, ?string $today = null): ?string
+    public static function spokenDate(string $text, ?string $today = null, bool $preferFuture = false): ?string
+    {
+        $info = self::spokenDateInfo($text, $today);
+        if ($info === null) return null;
+        if (!empty($info['ambiguous'])) return $preferFuture ? ($info['next_year_date'] ?? null) : null;
+        return $info['date'] ?? null;
+    }
+
+    /**
+     * Structured spoken date parser. Returns null when not a date, or:
+     * ['date' => ?string, 'explicit_year' => bool, 'ambiguous' => bool, 'past' => bool,
+     *  'past_date' => ?string, 'next_year_date' => ?string]
+     */
+    public static function spokenDateInfo(string $text, ?string $today = null): ?array
     {
         $base = $today ?? date('Y-m-d');
         $raw = trim(rtrim(trim($text), '.!?,'));
         if ($raw === '') return null;
         if (preg_match('/^(\d{4})-(\d{1,2})-(\d{1,2})$/D', $raw, $m) && checkdate((int)$m[2], (int)$m[3], (int)$m[1])) {
-            return sprintf('%04d-%02d-%02d', (int)$m[1], (int)$m[2], (int)$m[3]);
+            $d = sprintf('%04d-%02d-%02d', (int)$m[1], (int)$m[2], (int)$m[3]);
+            return ['date' => $d, 'explicit_year' => true, 'ambiguous' => false, 'past' => $d < $base];
         }
         if (preg_match('/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})$/D', $raw, $m) && checkdate((int)$m[2], (int)$m[1], (int)$m[3])) {
-            return sprintf('%04d-%02d-%02d', (int)$m[3], (int)$m[2], (int)$m[1]);
+            $d = sprintf('%04d-%02d-%02d', (int)$m[3], (int)$m[2], (int)$m[1]);
+            return ['date' => $d, 'explicit_year' => true, 'ambiguous' => false, 'past' => $d < $base];
         }
         $g = self::glossary()['spoken_dates'] ?? [];
         $flat = mb_strtolower(preg_replace('/\s+/u', ' ', $raw));
@@ -727,7 +788,8 @@ final class Meta
                 $q = mb_strtolower((string)$p);
                 if ($flat === $q || preg_match('/^' . preg_quote($q, '/') . '(?:\s+(?:morning|evening|kaalai|maalai))?$/u', $flat)) {
                     $dt = (new \DateTimeImmutable($base))->modify(((int)$offset >= 0 ? '+' : '') . (int)$offset . ' days');
-                    return $dt->format('Y-m-d');
+                    $d = $dt->format('Y-m-d');
+                    return ['date' => $d, 'explicit_year' => true, 'ambiguous' => false, 'past' => $d < $base];
                 }
             }
         }
@@ -743,15 +805,31 @@ final class Meta
         if (!$monthMap) return null;
         $mAlt = self::alternation(array_keys($monthMap));
         $yearNow = (int)substr($base, 0, 4);
+        $day = $mon = 0;
+        $explicitYr = null;
         if (preg_match('/^(\d{1,2})\s+(' . $mAlt . ')(?:\s+(\d{4}))?$/u', $spoken, $m)) {
-            [$day, $mon, $yr] = [(int)$m[1], $monthMap[$m[2]] ?? 0, isset($m[3]) ? (int)$m[3] : $yearNow];
-            return $mon && checkdate($mon, $day, $yr) ? sprintf('%04d-%02d-%02d', $yr, $mon, $day) : null;
+            [$day, $mon, $explicitYr] = [(int)$m[1], $monthMap[$m[2]] ?? 0, isset($m[3]) ? (int)$m[3] : null];
+        } elseif (preg_match('/^(' . $mAlt . ')\s+(\d{1,2})(?:\s+(\d{4}))?$/u', $spoken, $m)) {
+            [$mon, $day, $explicitYr] = [$monthMap[$m[1]] ?? 0, (int)$m[2], isset($m[3]) ? (int)$m[3] : null];
         }
-        if (preg_match('/^(' . $mAlt . ')\s+(\d{1,2})(?:\s+(\d{4}))?$/u', $spoken, $m)) {
-            [$mon, $day, $yr] = [$monthMap[$m[1]] ?? 0, (int)$m[2], isset($m[3]) ? (int)$m[3] : $yearNow];
-            return $mon && checkdate($mon, $day, $yr) ? sprintf('%04d-%02d-%02d', $yr, $mon, $day) : null;
+        if (!$mon) return null;
+        if ($explicitYr !== null) {
+            if (!checkdate($mon, $day, $explicitYr)) return null;
+            $d = sprintf('%04d-%02d-%02d', $explicitYr, $mon, $day);
+            return ['date' => $d, 'explicit_year' => true, 'ambiguous' => false, 'past' => $d < $base];
         }
-        return null;
+        $nextValid = null;
+        for ($y = $yearNow + 1; $y <= $yearNow + 4; $y++) {
+            if (checkdate($mon, $day, $y)) { $nextValid = sprintf('%04d-%02d-%02d', $y, $mon, $day); break; }
+        }
+        if (!checkdate($mon, $day, $yearNow)) {
+            return $nextValid ? ['date' => $nextValid, 'explicit_year' => false, 'ambiguous' => false, 'past' => false] : null;
+        }
+        $d = sprintf('%04d-%02d-%02d', $yearNow, $mon, $day);
+        if ($d < $base) {
+            return ['date' => null, 'past_date' => $d, 'next_year_date' => $nextValid, 'explicit_year' => false, 'ambiguous' => true, 'past' => true];
+        }
+        return ['date' => $d, 'explicit_year' => false, 'ambiguous' => false, 'past' => false];
     }
 
     // ── Checks for an edit ───────────────────────────────────────────────────
@@ -789,7 +867,7 @@ final class Meta
                 if (!is_array($roles) || !$roles || array_diff($roles, self::ROLES)) $problems[] = "$at: roles must list known roles.";
                 if ($w['kind'] === 'action' && !in_array($w['executor'] ?? null, self::EXECUTORS, true)) $problems[] = "$at: executor must be purchase_assistant or agent.";
                 $phrase = $w['approval_phrase'] ?? null;
-                if ($w['kind'] === 'conversation' || ($w['executor'] ?? null) === 'purchase_assistant') {
+                if ($w['kind'] === 'conversation' || in_array($w['executor'] ?? null, ['purchase_assistant', 'agent'], true)) {
                     if (!is_string($phrase) || $phrase !== mb_strtolower($phrase) || !str_starts_with($phrase, 'confirm ')) {
                         $problems[] = "$at: approval_phrase must be lower case and start with confirm.";
                     } elseif (isset($phrases[$phrase])) {

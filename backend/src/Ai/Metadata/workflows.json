@@ -984,11 +984,12 @@
       "label": "Milling batch",
       "action": "start_milling",
       "executor": "agent",
+      "approval_phrase": "confirm milling",
       "roles": [
         "manager",
         "mill"
       ],
-      "description": "Prepare starting a milling batch from raw stock.",
+      "description": "Prepare starting a milling batch from raw lorry lots or opening stock.",
       "required": [
         "input_kg"
       ],
@@ -1003,6 +1004,30 @@
           "type": "string",
           "label": "Raw item",
           "description": "Raw stock item name, if the user names one."
+        },
+        "load_id": {
+          "type": "integer",
+          "label": "Lorry lot",
+          "description": "Selected lorry lot id when issuing from lorry stock."
+        },
+        "vehicle_no": {
+          "type": "string",
+          "label": "Lorry registration",
+          "description": "Lorry registration of the selected lot, if the user names one."
+        },
+        "godown_id": {
+          "type": "integer",
+          "label": "Godown",
+          "description": "Godown id if the user named one."
+        },
+        "source": {
+          "type": "string",
+          "label": "Stock source",
+          "enum": [
+            "lots",
+            "opening"
+          ],
+          "description": "lots for lorry lots, opening for unassigned opening stock."
         }
       }
     },

@@ -273,6 +273,7 @@
         "kinds": [
           "bar",
           "columns",
+          "line",
           "kpis",
           "table"
         ]

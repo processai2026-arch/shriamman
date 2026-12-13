@@ -36,6 +36,10 @@ foreach ($report['results'] as $r) {
         . ($r['pass'] ? '' : " · {$r['why']}") . "\n";
 }
 $total = count($report['results']);
+if (isset($opts['case']) && $total === 0) {
+    fwrite(STDERR, "No eval case matched --case={$opts['case']}\n");
+    exit(2);
+}
 printf("\n%d of %d passed (%d%%).\n", $report['passed'], $total, $total ? intdiv(100 * $report['passed'], $total) : 0);
 // The rate per language, and per case when repeated: a case that passes 3 of 5 is unreliable, not passing.
 $by = fn(string $key) => array_reduce($report['results'], function ($acc, $r) use ($key) {
