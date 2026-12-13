@@ -13,7 +13,8 @@ final class ScriptedProvider implements Provider
     {
         $task = $req['task'] ?? 'agent_chat';
         $last = end($req['messages']) ?: ['parts' => []];
-        $text = implode("\n", array_filter(array_map(fn($p) => $p['text'] ?? null, $last['parts'])));
+        // The user's own words: the [ERP context] part at the start of the turn is not something the user said.
+        $text = implode("\n", array_filter(array_map(fn($p) => isset($p['text']) && !str_starts_with($p['text'], '[ERP context]') ? $p['text'] : null, $last['parts'])));
         $usage = ['in' => (int)(strlen(json_encode($req)) / 4), 'out' => 60, 'cache_read' => 0, 'cache_write' => 0];
 
         return match ($task) {
@@ -77,7 +78,9 @@ final class ScriptedProvider implements Provider
 
     private static function erpState(array $req): array
     {
+        // The ERP state travels at the start of the latest user turn ([ERP context]); older callers put it in the system text.
         $text = implode("\n", array_map(fn($s) => $s['text'] ?? '', $req['system'] ?? []));
+        foreach ($req['messages'] ?? [] as $m) foreach ($m['parts'] ?? [] as $part) if (isset($part['text'])) $text .= "\n" . $part['text'];
         return preg_match('/^ERP state: (\{.*\})$/m', $text, $m) ? (json_decode($m[1], true) ?: []) : [];
     }
 

@@ -315,7 +315,8 @@ final class LiveVoice
         // purchase_answer is the card's own answer box or button; every other call is the model's tool call.
         $typed = $name === 'purchase_answer';
         $schema = $typed ? ['type' => 'object', 'properties' => []]
-            : (array_column(Agent::liveTools(), 'schema', 'name')[$name] ?? throw new HttpError('Ask for an available agent action.', 422));
+            // Checked against every tool, so a call outside the user's role gets the role's own refusal from runTool.
+            : (array_column(Meta::tools(), 'schema', 'name')[$name] ?? throw new HttpError('Ask for an available agent action.', 422));
         $args = $in['args'] ?? [];
         if (is_array($args) && is_string($args['skip'] ?? null) && ($schema['properties']['skip']['type'] ?? null) === 'array') {
             $args['skip'] = array_values(array_filter(array_map('trim', explode(',', $args['skip']))));

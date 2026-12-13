@@ -758,6 +758,42 @@ try {
         verify(App\Ai\Screens::openable($read['result']['link']) !== null, 'The period link is not an openable screen');
     });
 
+    $scenario('Chat sends a stable instruction, the turn context last, the role’s own tools and a thinking level', function () use ($key, &$requests) {
+        $model = DB::insert('ai_models', ['provider_id' => DB::value("SELECT id FROM ai_providers WHERE key = 'j_voice_scenario'"), 'model_id' => 'gemini-3.8-flash',
+            'label' => 'Invented chat model', 'tools' => true, 'context_tokens' => 1000000, 'is_active' => true]);
+        DB::exec("UPDATE ai_routes SET model_ids = ARRAY[?]::integer[] WHERE task = 'agent_chat'", [$model]);
+        $bodies = [];
+        App\Ai\Providers\Http::setTransport(function (string $url, array $body) use (&$bodies) {
+            $bodies[] = $body;
+            return count($bodies) === 1 ? ['candidates' => [['finishReason' => 'MAX_TOKENS', 'content' => ['parts' => [['text' => 'thinking…', 'thought' => true]]]]], 'usageMetadata' => ['thoughtsTokenCount' => 4096]]
+                : ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [['text' => 'Sari, enna venum?']]]]], 'usageMetadata' => ['promptTokenCount' => 9000, 'candidatesTokenCount' => 6, 'thoughtsTokenCount' => 40]];
+        });
+        try {
+            Auth::actAs('mill');
+            $reply = Agent::message(null, 'Vanakkam, enna pending?');
+            verify($reply['message']['content'] === 'Sari, enna venum?' && count($bodies) === 2
+                && $bodies[1]['generationConfig']['maxOutputTokens'] === 2 * $bodies[0]['generationConfig']['maxOutputTokens'],
+                'An answer cut off by thinking was not retried with room');
+            $sent = $bodies[0];
+            $instruction = $sent['systemInstruction']['parts'][0]['text'];
+            verify(str_contains($instruction, 'Today: ') && !preg_match('/\d{1,2}:\d{2} [AP]M/', $instruction), 'The instruction carries the time of day, so it cannot be cached');
+            $lastTurn = end($sent['contents'])['parts'];
+            verify(str_starts_with($lastTurn[0]['text'], '[ERP context]') && str_contains($lastTurn[0]['text'], 'ERP state:') && $lastTurn[1]['text'] === 'Vanakkam, enna pending?',
+                'The turn context is not at the start of the latest user turn');
+            verify(($sent['generationConfig']['thinkingConfig']['thinkingLevel'] ?? null) === 'medium', 'Agent chat did not send its thinking level');
+            $names = array_column($sent['tools'][0]['functionDeclarations'], 'name');
+            $actions = array_values(array_filter($sent['tools'][0]['functionDeclarations'], fn($t) => $t['name'] === App\Ai\Meta::ACTION_TOOL))[0]['parameters']['properties']['action']['enum'] ?? [];
+            verify(!in_array('draft_purchase_order', $names, true) && !in_array('record_customer_receipt', $actions, true), 'The mill was sent tools its role cannot use');
+            $call = DB::one('SELECT thinking_tokens, tools_sent, hop FROM ai_model_calls WHERE model_id = ? ORDER BY id DESC LIMIT 1', [$model]);
+            verify((int)$call['thinking_tokens'] === 40 && (int)$call['tools_sent'] === count($names) && (int)$call['hop'] === 0, 'Token measures were not recorded');
+            Auth::actAs('owner');
+            verify(in_array('draft_purchase_order', array_column(Agent::tools(), 'name'), true), 'The owner lost a tool');
+        } finally {
+            App\Ai\Providers\Http::setTransport(null);
+            Auth::actAs('owner');
+        }
+    });
+
     $scenario('Live purchase carries the enabled rules of the active step with its first reply', function () use ($selectModel) {
         $selectModel();
         [$session] = startVoice();

@@ -111,10 +111,13 @@ TXT;
         return self::tools();
     }
 
-    /** Generated from the metadata files: deterministic order and wording, part of the cached prefix. */
+    /**
+     * Generated from the metadata files: deterministic order and wording, part of the cached prefix. A signed-in user
+     * gets only the tools and ERP actions their role may use, so the model never offers, and is never sent, the rest.
+     */
     public static function tools(): array
     {
-        return Meta::tools();
+        return Auth::id() ? Meta::tools(can: fn(array $roles) => Auth::is(...$roles)) : Meta::tools();
     }
 
     public static function message(?int $conversationId, string $text, array $attachmentIds = [], ?string $screen = null, ?string $questionStep = null): array
@@ -151,23 +154,29 @@ TXT;
         $history = self::history($cid, (int)($conv['compacted_upto'] ?? 0), $masker);
         $documents = PurchaseAssistant::attachments($cid);
         $state = AgentState::snapshot($cid);
+        // The system instruction stays byte-identical across messages and users of a role (only the day changes), so
+        // the provider can reuse it from cache; what changes each turn (time, screen, ERP state, documents) travels at the
+        // start of the latest user turn, after the earlier history, which also stays the same from hop to hop.
         $system = [
-            ['text' => self::systemPrompt(), 'cache' => true],
-            ['text' => 'Today: ' . date('l, j M Y, g:i A') . '. User role: ' . Auth::user()['role'] . ($screen ? ". Screen open: $screen" : '') . '.'
-                . ' Reply language: ' . Meta::languageInstruction()
-                . "\nERP state: " . json_encode($masker->maskDeep($state), JSON_UNESCAPED_UNICODE)
-                . ($documents ? "\nDocument status for files in this conversation: " . json_encode($masker->maskDeep($documents), JSON_UNESCAPED_UNICODE) : '')
-                . ($conv['pinned_memory'] ? "\n\nEarlier in this chat (summary):\n" . $conv['pinned_memory'] : ''), 'cache' => false],
+            ['text' => self::systemPrompt() . "\n\nToday: " . date('l, j M Y') . '. User role: ' . Auth::user()['role'] . '.', 'cache' => true],
         ];
+        if ($conv['pinned_memory']) $system[] = ['text' => "Earlier in this chat (summary):\n" . $conv['pinned_memory'], 'cache' => false];
+        $context = 'Time: ' . date('g:i A') . ($screen ? ". Screen open: $screen" : '') . '.'
+            . "\nERP state: " . json_encode($masker->maskDeep($state), JSON_UNESCAPED_UNICODE)
+            . ($documents ? "\nDocument status for files in this conversation: " . json_encode($masker->maskDeep($documents), JSON_UNESCAPED_UNICODE) : '');
         $words = self::recentWords($cid);
         $messages = $history;
+        $last = count($messages) - 1;
+        if ($last >= 0 && $messages[$last]['role'] === 'user') array_unshift($messages[$last]['parts'], ['text' => "[ERP context]\n$context\n[User]"]);
+        else $messages[] = ['role' => 'user', 'parts' => [['text' => "[ERP context]\n$context"]]];
+        $tools = self::tools();
         $reply = '';
         $model = null;
         $charge = 0.0;
         $screen = null;
 
         for ($hop = 0; $hop < self::MAX_HOPS; $hop++) {
-            $res = ModelRouter::call('agent_chat', ['system' => $system, 'messages' => $messages, 'tools' => self::tools()], [], $cid, $uid);
+            $res = ModelRouter::call('agent_chat', ['system' => $system, 'messages' => $messages, 'tools' => $tools, 'hop' => $hop], [], $cid, $uid);
             $model = $res['model'];
             $charge += $res['charge_inr'];
             if ($res['fallback_notes']) $steps[] = ['kind' => 'route', 'label' => 'Answered by ' . $model['label']];
@@ -209,7 +218,8 @@ TXT;
             }
         }
 
-        return self::reply($cid, $reply, $masker, $cards, $steps, $model, $charge, (int)(strlen(json_encode($messages)) / 4))
+        // The context meter counts all that was sent: instruction, tool schemas and messages.
+        return self::reply($cid, $reply, $masker, $cards, $steps, $model, $charge, (int)(strlen(json_encode([$system, $tools, $messages])) / 4))
             + ($screen ? ['screen' => $screen] : []);
     }
 
@@ -584,11 +594,17 @@ TXT;
         $tokens = (int)(array_sum(array_map(fn($r) => strlen((string)$r['masked_content']), $rows)) / 4);
         $window = (int)DB::value('SELECT m.context_tokens FROM ai_routes r JOIN ai_models m ON m.id = r.model_ids[1] WHERE r.task = \'agent_chat\'') ?: 32000;
         $limit = min((int)($window * self::COMPACT_AT), self::SOFT_BUDGET_TOKENS);
-        if (!$force && ($tokens < $limit || count($rows) < 8)) return;
-        $keep = 4;
-        $old = array_slice($rows, 0, max(0, count($rows) - $keep));
-        if (!$old) return;
-        $transcript = implode("\n", array_map(fn($r) => strtoupper($r['role']) . ': ' . $r['masked_content'], $old));
+        $chat = array_values(array_filter($rows, fn($r) => in_array($r['role'], ['user', 'assistant'], true)));
+        // The model sees the last HISTORY_TURNS messages; older ones are folded into the summary before they fall out of
+        // that window, so nothing is dropped unsummarised.
+        $overflow = count($chat) > self::HISTORY_TURNS + 6;
+        if (!$force && !$overflow && ($tokens < $limit || count($rows) < 8)) return;
+        $keepChat = $overflow ? self::HISTORY_TURNS - 4 : 4;
+        $boundary = count($chat) > $keepChat ? (int)$chat[count($chat) - $keepChat]['id'] : 0;
+        $old = array_values(array_filter($rows, fn($r) => (int)$r['id'] < $boundary));
+        $said = array_values(array_filter($old, fn($r) => in_array($r['role'], ['user', 'assistant'], true) && (string)$r['masked_content'] !== ''));
+        if (!$old || !$said) return;
+        $transcript = implode("\n", array_map(fn($r) => strtoupper($r['role']) . ': ' . $r['masked_content'], $said));
         $prompt = "Summarise this chat for later turns. Keep verbatim: Ref numbers, lorry numbers, amounts, decisions taken, anything still waiting for the owner. Max 12 lines.\n\n"
             . ($conv['pinned_memory'] ? "Earlier summary:\n{$conv['pinned_memory']}\n\n" : '') . $transcript;
         $res = ModelRouter::call('compact', ['system' => [['text' => 'You write short factual summaries.', 'cache' => true]], 'messages' => [['role' => 'user', 'parts' => [['text' => $prompt]]]]], [], $cid, Auth::id());

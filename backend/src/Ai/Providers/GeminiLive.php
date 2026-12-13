@@ -52,7 +52,8 @@ final class GeminiLive
             $mask .= ',generationConfig.speechConfig';
         }
         if ($durable) {
-            $setup['contextWindowCompression'] = ['slidingWindow' => (object)[]];
+            // Bounded cost and memory on a long call: past 25k tokens, older turns go and about 12k are kept.
+            $setup['contextWindowCompression'] = ['triggerTokens' => 25000, 'slidingWindow' => ['targetTokens' => 12000]];
             $setup['sessionResumption'] = $resumeHandle !== null ? ['handle' => $resumeHandle] : (object)[];
             $mask .= ',contextWindowCompression,sessionResumption';
         }

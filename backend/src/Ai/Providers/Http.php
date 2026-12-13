@@ -6,8 +6,17 @@ namespace App\Ai\Providers;
 /** Small JSON-over-HTTPS client for providers without an official PHP SDK. */
 final class Http
 {
+    private static ?\Closure $transport = null;
+
+    /** Tests only: answer provider calls without the network. */
+    public static function setTransport(?\Closure $transport): void
+    {
+        self::$transport = $transport;
+    }
+
     public static function postJson(string $url, array $body, array $headers, int $timeout = 60): array
     {
+        if (self::$transport !== null) return (self::$transport)($url, $body, $headers);
         $ch = curl_init($url);
         curl_setopt_array($ch, [
             CURLOPT_POST => true,

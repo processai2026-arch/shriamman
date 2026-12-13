@@ -29,6 +29,7 @@ final class ModelRouter
         $ids = array_map('intval', explode(',', trim($route['model_ids'], '{}')));
         $req['task'] = $task;
         $req['max_tokens'] ??= (int)$route['max_tokens'];
+        $req['effort'] ??= $route['effort'] ?? null;
         $errors = [];
         $failed = false;
         $acceptanceNeeded = false;
@@ -76,7 +77,8 @@ final class ModelRouter
                     $cost = Wallet::costUsd($m, $res['usage']);
                     $callId = DB::insert('ai_model_calls', ['task' => $task, 'model_id' => $mid, 'conversation_id' => $conversationId, 'user_id' => $userId,
                         'input_tokens' => $res['usage']['in'], 'output_tokens' => $res['usage']['out'], 'cache_read_tokens' => $res['usage']['cache_read'],
-                        'cache_write_tokens' => $res['usage']['cache_write'], 'cost_usd' => $cost, 'ms' => $ms, 'ok' => true]);
+                        'cache_write_tokens' => $res['usage']['cache_write'], 'cost_usd' => $cost, 'ms' => $ms, 'ok' => true,
+                        'thinking_tokens' => $res['usage']['thinking'] ?? null, 'tools_sent' => count($req['tools'] ?? []), 'hop' => $req['hop'] ?? null]);
                     $res['charge_inr'] = Wallet::charge($callId, $cost, "$task - {$m['label']}");
                     $res['model'] = ['id' => $mid, 'label' => $m['label'], 'kind' => $m['kind'], 'context_tokens' => (int)$m['context_tokens']];
                     $res['fallback_notes'] = $errors;

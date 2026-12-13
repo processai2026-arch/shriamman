@@ -286,16 +286,19 @@ final class Meta
     // ── Tool schemas for the model ───────────────────────────────────────────
 
     /** Every agent tool, in metadata order: workflows and actions, then the two read tools. */
-    public static function tools(?string $kind = null, ?string $executor = null): array
+    /** @param ?\Closure $can (array $roles): bool — when given, tools and ERP actions the user's role may not use are left out. */
+    public static function tools(?string $kind = null, ?string $executor = null, ?\Closure $can = null): array
     {
         $out = [];
         foreach (self::workflows() as $name => $w) {
             if ($kind !== null && $w['kind'] !== $kind) continue;
             if ($executor !== null && ($w['executor'] ?? null) !== $executor) continue;
+            if ($can !== null && isset($w['roles']) && !$can($w['roles'])) continue;
             $out[] = self::tool($name);
         }
         if ($kind === null && $executor === null) {
-            if (self::actions()) $out[] = self::actionTool();
+            $actions = $can === null ? self::actions() : array_filter(self::actions(), fn($a) => $can($a['roles']));
+            if ($actions) $out[] = self::actionTool($actions);
             $out[] = RecordFinder::tool();
             $out[] = self::readTool();
             $out[] = Screens::tool();
@@ -339,11 +342,12 @@ final class Meta
     }
 
     /** draft_erp_action: one tool, an action enum and every action's fields, each saying which actions use it. */
-    public static function actionTool(): array
+    public static function actionTool(?array $actions = null): array
     {
+        $actions ??= self::actions();
         $props = [];
         $catalogue = [];
-        foreach (self::actions() as $action => $a) {
+        foreach ($actions as $action => $a) {
             $required = array_keys(array_filter($a['fields'], fn($f) => !empty($f['required'])));
             $catalogue[] = "$action: {$a['description']} Needs " . implode(', ', $required)
                 . (isset($a['any_of']) ? ' and one of ' . implode('/', $a['any_of'][0]) : '') . '.';
@@ -360,7 +364,7 @@ final class Meta
         }
         return ['name' => self::ACTION_TOOL,
             'description' => 'Prepare an ERP entry outside purchase for the user to approve on a card. Send the action and the values the user stated; names are matched by the ERP. Actions: ' . implode(' ', $catalogue),
-            'schema' => ['type' => 'object', 'properties' => ['action' => ['type' => 'string', 'enum' => array_keys(self::actions())]] + $props,
+            'schema' => ['type' => 'object', 'properties' => ['action' => ['type' => 'string', 'enum' => array_keys($actions)]] + $props,
                 'required' => ['action']]];
     }
 

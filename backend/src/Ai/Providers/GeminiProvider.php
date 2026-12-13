@@ -154,12 +154,26 @@ final class GeminiProvider implements Provider
             ], $req['tools'])]];
         }
         if (!empty($req['json']) && empty($req['tools'])) $body['generationConfig']['responseMimeType'] = 'application/json';
+        // The task's thinking level (route effort): Gemini 3 and 4 take low, medium or high; other models keep their own.
+        if (in_array($req['effort'] ?? null, ['low', 'medium', 'high'], true) && preg_match('/^gemini-[34]/', $model['model_id'])) {
+            $body['generationConfig']['thinkingConfig'] = ['thinkingLevel' => $req['effort']];
+        }
 
         $url = self::url($this->baseUrl, $apiKey, $model['model_id']);
         $isAudio = ($req['task'] ?? '') === 'voice_transcribe';
         $res = Http::postJson($url, $body, ['x-goog-api-key: ' . $apiKey], $isAudio ? self::AUDIO_TIMEOUT : self::TIMEOUT);
         if ($isAudio && ($res['candidates'][0]['finishReason'] ?? '') === 'MAX_TOKENS') {
             throw new ProviderError('This recording needs more transcript space. Ask the owner to increase the transcription output limit or split the recording.', 0);
+        }
+        // Thinking shares the output limit: an answer cut off before any text or tool call gets one retry with room.
+        $empty = fn(array $r) => !array_filter($r['candidates'][0]['content']['parts'] ?? [], fn($p) => (isset($p['text']) && empty($p['thought'])) || isset($p['functionCall']));
+        if (($res['candidates'][0]['finishReason'] ?? '') === 'MAX_TOKENS' && $empty($res)) {
+            $body['generationConfig']['maxOutputTokens'] = min(16384, 2 * (int)$body['generationConfig']['maxOutputTokens']);
+            $res = Http::postJson($url, $body, ['x-goog-api-key: ' . $apiKey], self::TIMEOUT);
+        }
+        $finish = $res['candidates'][0]['finishReason'] ?? 'STOP';
+        if ($empty($res) && !in_array($finish, ['STOP', 'MAX_TOKENS'], true)) {
+            throw new ProviderError("Gemini returned no answer ($finish).", 0);
         }
 
         $text = ''; $calls = [];
@@ -174,7 +188,7 @@ final class GeminiProvider implements Provider
         return ['text' => $text, 'tool_calls' => $calls, 'usage' => [
             'in' => (int)($u['promptTokenCount'] ?? 0) - (int)($u['cachedContentTokenCount'] ?? 0),
             'out' => (int)($u['candidatesTokenCount'] ?? 0) + (int)($u['thoughtsTokenCount'] ?? 0),
-            'cache_read' => (int)($u['cachedContentTokenCount'] ?? 0), 'cache_write' => 0]];
+            'cache_read' => (int)($u['cachedContentTokenCount'] ?? 0), 'cache_write' => 0, 'thinking' => (int)($u['thoughtsTokenCount'] ?? 0)]];
     }
 
     private function content(array $m): array
