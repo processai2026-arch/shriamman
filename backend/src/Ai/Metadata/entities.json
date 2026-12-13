@@ -70,7 +70,39 @@
       "builtin": true,
       "link": "/purchase/deals",
       "label": "Open deals",
-      "description": "Open purchase orders with ordered and received weight. Does not prove whether a supplier exists; use find_records for that."
+      "description": "Open purchase orders with ordered and received weight. Does not prove whether a supplier exists; use find_records for that.",
+      "view": {
+        "rows": "deals",
+        "label": "party",
+        "key": "ref_no",
+        "prefix_key": "Ref ",
+        "measures": {
+          "qty_kg": {
+            "label": "Ordered",
+            "unit": "kg"
+          },
+          "received_kg": {
+            "label": "Received",
+            "unit": "kg"
+          },
+          "billed_kg": {
+            "label": "Billed",
+            "unit": "kg"
+          },
+          "short_kg": {
+            "label": "Short",
+            "unit": "kg"
+          }
+        },
+        "default": "bar",
+        "measure": "received_kg",
+        "kinds": [
+          "bar",
+          "compare",
+          "kpis",
+          "table"
+        ]
+      }
     },
     "deal": {
       "builtin": true,
@@ -85,7 +117,33 @@
       "builtin": true,
       "link": "/stock",
       "label": "Stock",
-      "description": "Stock by item and state, with totals and items below reorder level."
+      "description": "Stock by item and state, with totals and items below reorder level.",
+      "view": {
+        "rows": "rows",
+        "label": "item",
+        "label2": "state",
+        "measures": {
+          "kg": {
+            "label": "Kg on hand",
+            "unit": "kg"
+          },
+          "bags": {
+            "label": "Bags",
+            "unit": "count"
+          },
+          "value": {
+            "label": "Value at cost",
+            "unit": "inr"
+          }
+        },
+        "default": "bar",
+        "measure": "kg",
+        "kinds": [
+          "bar",
+          "kpis",
+          "table"
+        ]
+      }
     },
     "party_balances": {
       "builtin": true,
@@ -94,13 +152,55 @@
       "description": "Ledger balances, optionally for one party name.",
       "params": [
         "name"
-      ]
+      ],
+      "view": {
+        "rows": "rows",
+        "label": "party",
+        "measures": {
+          "balance": {
+            "label": "Balance",
+            "unit": "inr",
+            "abs": true
+          }
+        },
+        "default": "bar",
+        "measure": "balance",
+        "kinds": [
+          "bar",
+          "table"
+        ]
+      }
     },
     "lorries_recent": {
       "builtin": true,
       "link": "/purchase/lorries",
       "label": "Recent lorries",
-      "description": "Recent lorries with status and shortage."
+      "description": "Recent lorries with status and shortage.",
+      "view": {
+        "rows": "lorries",
+        "label": "vehicle_no",
+        "measures": {
+          "origin_net_kg": {
+            "label": "Origin net",
+            "unit": "kg"
+          },
+          "theni_net_kg": {
+            "label": "Theni net",
+            "unit": "kg"
+          },
+          "shortage_kg": {
+            "label": "Shortage",
+            "unit": "kg"
+          }
+        },
+        "default": "bar",
+        "measure": "shortage_kg",
+        "kinds": [
+          "bar",
+          "compare",
+          "table"
+        ]
+      }
     },
     "unit_cost": {
       "builtin": true,
@@ -115,13 +215,53 @@
       "description": "Amounts customers owe, optionally for one name.",
       "params": [
         "name"
-      ]
+      ],
+      "view": {
+        "rows": "bills",
+        "label": "party",
+        "measures": {
+          "pending": {
+            "label": "Pending",
+            "unit": "inr"
+          }
+        },
+        "default": "bar",
+        "measure": "pending",
+        "kinds": [
+          "bar",
+          "kpis",
+          "table"
+        ]
+      }
     },
     "sales_recent": {
       "builtin": true,
       "link": "/sales",
       "label": "Recent sales",
-      "description": "Recent sales invoices."
+      "description": "Recent sales invoices.",
+      "view": {
+        "rows": "invoices",
+        "label": "party",
+        "time": "date",
+        "measures": {
+          "kg": {
+            "label": "Kg sold",
+            "unit": "kg"
+          },
+          "total": {
+            "label": "Invoice value",
+            "unit": "inr"
+          }
+        },
+        "default": "bar",
+        "measure": "kg",
+        "kinds": [
+          "bar",
+          "columns",
+          "kpis",
+          "table"
+        ]
+      }
     },
     "bank_open": {
       "builtin": true,
@@ -357,7 +497,25 @@
       "label": "Milling batches",
       "route": "/stock/milling",
       "link": "/milling",
-      "description": "Milling batches with input, outputs and status."
+      "description": "Milling batches with input, outputs and status.",
+      "view": {
+        "rows": "",
+        "label": "batch_no",
+        "label2": "item",
+        "measures": {
+          "input_kg": {
+            "label": "Raw milled",
+            "unit": "kg"
+          }
+        },
+        "default": "bar",
+        "measure": "input_kg",
+        "kinds": [
+          "bar",
+          "kpis",
+          "table"
+        ]
+      }
     },
     "milling_batch": {
       "label": "Milling batch",
@@ -528,7 +686,43 @@
         "to"
       ],
       "link": "/reports/daily-profit",
-      "description": "Profit or loss by day from sales, stock cost and expenses."
+      "description": "Profit or loss by day from sales, stock cost and expenses.",
+      "view": {
+        "rows": "",
+        "label": "day",
+        "time": "day",
+        "measures": {
+          "sales": {
+            "label": "Sales",
+            "unit": "inr"
+          },
+          "cogs": {
+            "label": "Cost of goods sold",
+            "unit": "inr"
+          },
+          "gross_margin": {
+            "label": "Gross margin",
+            "unit": "inr"
+          },
+          "indirect_expenses": {
+            "label": "Expenses",
+            "unit": "inr"
+          },
+          "net": {
+            "label": "Net profit",
+            "unit": "inr"
+          }
+        },
+        "default": "line",
+        "measure": "net",
+        "kinds": [
+          "line",
+          "columns",
+          "compare",
+          "kpis",
+          "table"
+        ]
+      }
     },
     "unit_cost_by_batch": {
       "label": "Unit cost by batch",

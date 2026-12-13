@@ -385,10 +385,13 @@ final class Meta
             $filters[$param] = ['type' => $def['type'] === 'integer' ? 'integer' : 'string', 'description' => $def['description']];
         }
         return ['name' => 'read_data',
-            'description' => 'Read ERP data as the signed-in user, with the same access as the screens. Use find_records to find a record by name first, then read it by id. Datasets: ' . implode(' ', $catalogue),
+            'description' => 'Read ERP data as the signed-in user, with the same access as the screens. Use find_records to find a record by name first, then read it by id. Datasets: ' . implode(' ', $catalogue)
+                . ' ' . Views::help(),
             'schema' => ['type' => 'object', 'properties' => [
                 'dataset' => ['type' => 'string', 'enum' => array_keys(self::datasets())],
                 'filters' => ['type' => 'object', 'properties' => $filters, 'description' => 'Only the parameters listed for the dataset.'],
+                'show' => Views::showSchema(),
+                'view_id' => ['type' => 'string', 'description' => 'To change a chart already on screen (mark a row, switch measure or kind): its view_id, with show.'],
             ], 'required' => ['dataset']]];
     }
 
@@ -784,6 +787,18 @@ final class Meta
         }
         foreach ($all['entities']['datasets'] ?? [] as $key => $d) {
             if (isset($d['link']) && !Screens::isScreen((string)$d['link'])) $problems[] = "entities.datasets.$key: link {$d['link']} is not an ERP screen.";
+            foreach ($d['link_by_kind'] ?? [] as $link) if (!Screens::isScreen((string)$link)) $problems[] = "entities.datasets.$key: link $link is not an ERP screen.";
+            if ($v = $d['view'] ?? null) {
+                $where = "entities.datasets.$key.view";
+                if (!isset($v['rows'], $v['label'], $v['measures'], $v['kinds'], $v['default'], $v['measure'])) $problems[] = "$where needs rows, label, measures, kinds, default and measure.";
+                foreach ($v['measures'] ?? [] as $m => $spec) if (!in_array($spec['unit'] ?? null, ['kg', 'inr', 'count'], true)) $problems[] = "$where.measures.$m: unit must be kg, inr or count.";
+                if (array_diff($v['kinds'] ?? [], Views::KINDS)) $problems[] = "$where.kinds: use " . implode(', ', Views::KINDS) . '.';
+                if (!in_array($v['default'] ?? null, $v['kinds'] ?? [], true)) $problems[] = "$where.default must be one of its kinds.";
+                if (!isset($v['measures'][$v['measure'] ?? ''])) $problems[] = "$where.measure must be one of its measures.";
+                $units = array_count_values(array_column($v['measures'] ?? [], 'unit'));
+                if (in_array('compare', $v['kinds'] ?? [], true) && max($units ?: [0]) < 2) $problems[] = "$where: compare needs two measures in the same unit.";
+                if (array_intersect($v['kinds'] ?? [], ['line', 'columns']) && !isset($v['time']) && in_array('line', $v['kinds'] ?? [], true)) $problems[] = "$where: a line needs a time column.";
+            }
         }
         // The screen each tool's work belongs to: the browser follows it during Chat and Live Talk.
         foreach (['workflows' => $wf, 'actions' => $all['workflows']['actions'] ?? []] as $part => $entries) {

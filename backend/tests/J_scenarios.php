@@ -794,6 +794,35 @@ try {
         }
     });
 
+    $scenario('Charts are built by the ERP: the model chooses, the server computes every figure and keeps the role rules', function () {
+        $cid = DB::insert('ai_conversations', ['user_id' => Auth::id(), 'title' => 'Invented charts']);
+        [$po] = syntheticLorry();
+        $party = DB::value('SELECT l.name FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id WHERE p.id = ?', [$po]);
+        [$result, $card] = Agent::runTool('read_data', ['dataset' => 'open_deals', 'show' => ['kind' => 'bar', 'measure' => 'qty_kg', 'top' => 3, 'highlight' => $party]], $cid);
+        $marked = array_values(array_filter($card['rows'], fn($r) => $r['highlight']));
+        verify($card['type'] === 'view' && $card['kind'] === 'bar' && count($card['rows']) <= 4 && !isset($result['rows'], $result['deals'])
+            && str_starts_with($result['facts'][0], 'Top: '), 'The chart did not come back as a server-built view with facts only for the model');
+        $total = array_sum(array_column($card['rows'], 'v'));
+        verify($card['total'] === App\Ai\Views::format($total, 'kg') && ($marked === [] || str_contains($marked[0]['label'], $party)), 'Chart figures were not computed by the server');
+        [$focused, $again] = Agent::runTool('read_data', ['dataset' => 'open_deals', 'view_id' => $result['view_id'], 'show' => ['kind' => 'table']], $cid);
+        verify($again['view_id'] === $result['view_id'] && $again['kind'] === 'table' && $again['rows'] == $card['rows'], 'Changing the chart did not redraw the same view');
+        refused(fn() => Agent::runTool('read_data', ['dataset' => 'stock', 'show' => ['kind' => 'compare', 'measure' => 'kg', 'compare_with' => 'value']], $cid), 422, 'Show stock as');
+        refused(fn() => App\Ai\Views::show(['dataset' => 'open_deals', 'kind' => 'compare', 'measure' => 'qty_kg'], $cid), 422, 'second measure');
+        refused(fn() => Agent::runTool('read_data', ['dataset' => 'stock', 'show' => ['kind' => 'line']], $cid), 422, 'Show stock as');
+        [, $profit] = Agent::runTool('read_data', ['dataset' => 'daily_profit', 'filters' => ['from' => date('Y-m-01'), 'to' => date('Y-m-d')], 'show' => ['kind' => 'line']], $cid);
+        $days = array_column($profit['rows'], 'label');
+        $sorted = $days;
+        sort($sorted);
+        verify($profit['kind'] === 'line' && $days === $sorted, 'A line over days is not in date order');
+        verify(App\Ai\Views::unknownNumbers('Top is ' . $card['rows'][0]['display'] . ', and 98,765 kg more.', [$card]) === ['98,765'],
+            'A figure the model invented was not flagged');
+        Auth::actAs('mill');
+        $millCid = DB::insert('ai_conversations', ['user_id' => Auth::id(), 'title' => 'Invented mill chart']);
+        refused(fn() => Agent::runTool('read_data', ['dataset' => 'stock', 'show' => ['measure' => 'value']], $millCid), 403, 'Rupee figures');
+        [, $stock] = Agent::runTool('read_data', ['dataset' => 'stock', 'show' => ['kind' => 'kpis']], $millCid);
+        verify($stock['unit'] === 'kg' && !str_contains(json_encode($stock), '₹'), 'The mill chart carried rupees');
+    });
+
     $scenario('Live purchase carries the enabled rules of the active step with its first reply', function () use ($selectModel) {
         $selectModel();
         [$session] = startVoice();

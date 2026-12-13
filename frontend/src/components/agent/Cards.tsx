@@ -4,6 +4,7 @@ import { Check, X, AlertTriangle, FileText, ArrowUpRight, CircleDashed, Info } f
 import { Button } from '@/components/ui/button'
 import { BusyLabel } from '@/components/ui/loader'
 import { cn } from '@/lib/utils'
+import { ViewCard } from './ViewCard'
 import { inr, issue, kg, num, words } from '@/lib/format'
 
 export type Card = { type: string; [k: string]: any }
@@ -330,6 +331,7 @@ export function AgentCard({ card, act }: { card: Card; act: CardActions }) {
     case 'confirm': return <ConfirmCard c={card} act={act} />
     case 'notice': return <NoticeCard c={card} />
     case 'open_screen': return <OpenedScreen c={card} />
+    case 'view': return <ViewCard c={card} />
     default: return null
   }
 }

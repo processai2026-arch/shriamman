@@ -117,7 +117,12 @@ TXT;
      */
     public static function tools(): array
     {
-        return Auth::id() ? Meta::tools(can: fn(array $roles) => Auth::is(...$roles)) : Meta::tools();
+        try {
+            Auth::user();
+        } catch (HttpError) {
+            return Meta::tools(); // no one signed in (metadata check, eval): every tool
+        }
+        return Meta::tools(can: fn(array $roles) => Auth::is(...$roles));
     }
 
     public static function message(?int $conversationId, string $text, array $attachmentIds = [], ?string $screen = null, ?string $questionStep = null): array
@@ -218,6 +223,10 @@ TXT;
             }
         }
 
+        // A figure the model said that is not on the chart it just showed is flagged under the reply.
+        if ($unknown = Views::unknownNumbers($reply, $cards)) {
+            $steps[] = ['kind' => 'check', 'label' => 'Not on the chart: ' . implode(', ', $unknown) . '. Check the figures on screen.'];
+        }
         // The context meter counts all that was sent: instruction, tool schemas and messages.
         return self::reply($cid, $reply, $masker, $cards, $steps, $model, $charge, (int)(strlen(json_encode([$system, $tools, $messages])) / 4))
             + ($screen ? ['screen' => $screen] : []);
@@ -336,7 +345,18 @@ TXT;
                 [$result, $card] = Screens::open($a);
                 return [$result, $card, false];
 
+
+
             case 'read_data':
+                // A chart: the ERP builds it from the same data; the model gets facts to say, not rows.
+                if (is_string($a['view_id'] ?? null) && $a['view_id'] !== '') {
+                    [$result, $card] = Views::focus(['view_id' => $a['view_id']] + (is_array($a['show'] ?? null) ? $a['show'] : []), $cid);
+                    return [$result, $card, false];
+                }
+                if (is_array($a['show'] ?? null)) {
+                    [$result, $card] = Views::show(['dataset' => $a['dataset'] ?? '', 'filters' => $a['filters'] ?? []] + $a['show'], $cid);
+                    return [$result, $card, false];
+                }
                 if (($a['dataset'] ?? null) === 'briefing') {
                     $data = Briefing::read($cid);
                     return [$data['result'], $data['card'], false];

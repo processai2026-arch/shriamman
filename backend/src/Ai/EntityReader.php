@@ -32,6 +32,15 @@ final class EntityReader
         return ['result' => $result + ($link ? ['link' => $link] : []), 'card' => self::card($d['label'], $data, $link)];
     }
 
+    /** The screen's own data, whole (not shortened for the model), for a chart the ERP builds itself. */
+    public static function raw(string $dataset, array $filters): mixed
+    {
+        $d = Meta::datasets()[$dataset] ?? throw new HttpError("Unknown dataset $dataset.", 422);
+        if (!empty($d['builtin']) || empty($d['route'])) throw new HttpError("Dataset $dataset is not a screen.", 422);
+        [$path, $query] = self::request($d, $filters);
+        return self::get($path, $query);
+    }
+
     /** @return array{0: string, 1: array, 2: ?int} */
     private static function request(array $d, array $f): array
     {

@@ -930,7 +930,9 @@ export class VoiceSession {
       this.proposal = card?.token && phrase ? { id, phrase, token: card.token } : undefined
       this.update({ cards, workflowCard: card, confirmation: phrase ?? undefined, confirmationMessage: undefined, workflowError: undefined })
     } else if (!workflow && card) {
-      this.update({ cards: [...this.state.cards, { id, card }] })
+      // A redrawn chart (same view_id) replaces the one on screen instead of stacking a copy.
+      const others = card.view_id ? this.state.cards.filter((entry) => entry.card.view_id !== card.view_id) : this.state.cards
+      this.update({ cards: [...others, { id, card }] })
     }
   }
 
