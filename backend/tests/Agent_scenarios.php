@@ -510,7 +510,8 @@ try {
         $broken['cases'][] = ['id' => 'renamed', 'state' => 'none', 'say' => 'x', 'expect' => ['tool' => 'draft_vendor', 'args' => ['vendor_name' => 'x']]];
         check(str_contains(implode(' ', AgentEval::validate($broken)), 'draft_vendor has no argument vendor_name'), 'A case using a renamed field was not caught.');
         $case = ['expect' => ['tool' => 'draft_vendor', 'args' => ['skip' => ['pan'], 'phone' => '9844012345']], 'never' => ['read_data']];
-        check(AgentEval::score($case, [['name' => 'draft_vendor', 'args' => ['skip' => ['pan', 'email'], 'phone' => '98440 12345']]])['pass'], 'A matching call was scored as a failure.');
+        check(AgentEval::score($case, [['name' => 'draft_vendor', 'args' => ['skip' => ['pan'], 'phone' => '98440 12345']]])['pass'], 'A matching call was scored as a failure.');
+        check(!AgentEval::score($case, [['name' => 'draft_vendor', 'args' => ['skip' => ['pan', 'email'], 'phone' => '98440 12345']]])['pass'], 'A superset skip was scored as a pass.');
         check(!AgentEval::score($case, [['name' => 'draft_vendor', 'args' => ['skip' => 'email']]])['pass'], 'A wrong skip was scored as a pass.');
         check(!AgentEval::score($case, [['name' => 'read_data', 'args' => []]])['pass'], 'A forbidden tool was scored as a pass.');
         $run = AgentEval::run($set, 'po-new-supplier-en');

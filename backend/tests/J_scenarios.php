@@ -462,7 +462,7 @@ try {
         $confirm = fn(string $id, string $words = 'Yes') => LiveVoice::confirm($session + ['id' => $id, 'spoken' => $words]);
         $draft = $call('arrival', 'draft_lorry_arrival', ['ref_no' => (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$po]),
             'vehicle_no' => $plate, 'theni_net_kg' => 350, 'proforma_no' => 'INVENTED-LIVE-ARRIVAL', 'delivery_place' => 'theni'],
-            'Theni delivery');
+            'Theni delivery, proforma INVENTED-LIVE-ARRIVAL');
         verify($draft['voice_confirmation'] === 'confirm arrival', 'No arrival approval');
         $saved = $confirm('arrival');
         $load = (int)$saved['card']['load']['id'];
@@ -506,7 +506,7 @@ try {
 
             $call = fn(string $id, string $name, array $args = [], string $words = '') => LiveVoice::tool($session + ['id' => $id, 'name' => $name, 'args' => $args, 'user_words' => $words]);
             $draft = $call('arrival', 'draft_lorry_arrival', ['ref_no' => (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$po]),
-                'vehicle_no' => $plate, 'theni_net_kg' => 350, 'proforma_no' => "INVENTED-ATTACH-$suffix", 'delivery_place' => 'theni'], 'Theni delivery, 350 kg');
+                'vehicle_no' => $plate, 'theni_net_kg' => 350, 'proforma_no' => "INVENTED-ATTACH-$suffix", 'delivery_place' => 'theni'], "Theni delivery, 350 kg, proforma INVENTED-ATTACH-$suffix");
             verify($draft['voice_confirmation'] === 'confirm arrival', 'No arrival approval');
             $saved = LiveVoice::confirm($session + ['id' => 'arrival', 'spoken' => 'seri', 'token' => $draft['card']['token']]);
             $load = (int)DB::value('SELECT id FROM loads WHERE vehicle_no = ?', [$plate]);
@@ -544,7 +544,7 @@ try {
         DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'user', 'content' => 'Read these', 'attachments' => DB::arr([$bundle, $matched, $other])]);
         verify(PurchaseConversation::waitingDocuments($cid, 1)['document_ids'] === [$page], 'Waiting documents include ones the attach card refuses');
         [, $card] = Agent::runTool('draft_lorry_arrival', ['ref_no' => (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$po]),
-            'vehicle_no' => $plate, 'theni_net_kg' => 350, 'proforma_no' => 'INVENTED-CHAT-ARRIVAL', 'delivery_place' => 'theni'], $cid, 'agent', 'Theni delivery');
+            'vehicle_no' => $plate, 'theni_net_kg' => 350, 'proforma_no' => 'INVENTED-CHAT-ARRIVAL', 'delivery_place' => 'theni'], $cid, 'agent', 'Theni delivery, proforma INVENTED-CHAT-ARRIVAL');
         $saved = Agent::execute($card['token'], []);
         $load = (int)DB::value('SELECT id FROM loads WHERE vehicle_no = ?', [$plate]);
         verify($load > 0 && ($saved['card']['type'] ?? null) === 'confirm' && $saved['attach']['document_ids'] === [$page]
@@ -558,7 +558,7 @@ try {
         $late = $doc(['doc_type' => 'rc', 'match_status' => 'unmatched']);
         DB::insert('ai_messages', ['conversation_id' => $cid2, 'role' => 'user', 'content' => 'RC', 'attachments' => DB::arr([$late])]);
         [, $card2] = Agent::runTool('draft_lorry_arrival', ['ref_no' => (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$po2]),
-            'vehicle_no' => $plate2, 'theni_net_kg' => 300, 'proforma_no' => 'INVENTED-CHAT-ARRIVAL-2', 'delivery_place' => 'theni'], $cid2, 'agent', 'Theni delivery');
+            'vehicle_no' => $plate2, 'theni_net_kg' => 300, 'proforma_no' => 'INVENTED-CHAT-ARRIVAL-2', 'delivery_place' => 'theni'], $cid2, 'agent', 'Theni delivery, proforma INVENTED-CHAT-ARRIVAL-2');
         DB::update('documents', $late, ['status' => 'failed']); // unreadable by the time the arrival is confirmed
         $saved2 = Agent::execute($card2['token'], []);
         verify((bool)DB::value('SELECT 1 FROM loads WHERE vehicle_no = ?', [$plate2]) && !isset($saved2['attach']), 'An unreadable upload undid or changed the arrival');
@@ -618,8 +618,8 @@ try {
         $arrival = fn(string $id, float $kg, string $words) => LiveVoice::tool($session + ['id' => $id, 'name' => 'draft_lorry_arrival', 'user_words' => $words,
             'args' => ['ref_no' => (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$po]), 'vehicle_no' => $plate,
                 'theni_net_kg' => $kg, 'proforma_no' => 'INVENTED-HEARD', 'delivery_place' => 'theni']]);
-        verify(!isset($arrival('tons', 1000, 'One ton, 1 ton exactly, Theni delivery')['card']['check']), 'A weight said in tons was not recognised');
-        verify($arrival('slip', 998.5, 'Theni delivery')['card']['check'] === ['Received on this lorry'], 'An unspoken arrival weight was not highlighted');
+        verify(!isset($arrival('tons', 1000, 'One ton, 1 ton exactly, Theni delivery, proforma INVENTED-HEARD')['card']['check']), 'A weight said in tons was not recognised');
+        verify($arrival('slip', 998.5, 'Theni delivery, proforma INVENTED-HEARD')['card']['check'] === ['Received on this lorry'], 'An unspoken arrival weight was not highlighted');
     });
 
     $scenario('Stock values stay with money roles on the stock screen, the dashboard and the agent', function () use ($router) {
@@ -654,7 +654,7 @@ try {
         $events = fn(string $kind) => array_map(fn($r) => json_decode($r, true), array_column(DB::all('SELECT data FROM ai_live_events WHERE session_id = ? AND kind = ? ORDER BY id', [$sid, $kind]), 'data'));
         [$po, $plate] = syntheticLorry();
         $ref = (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$po]);
-        $draft = LiveVoice::tool($session + ['id' => 'arrive', 'name' => 'draft_lorry_arrival', 'user_words' => 'Theni delivery',
+        $draft = LiveVoice::tool($session + ['id' => 'arrive', 'name' => 'draft_lorry_arrival', 'user_words' => 'Theni delivery, proforma INVENTED-EVENTS',
             'args' => ['ref_no' => $ref, 'vehicle_no' => $plate, 'theni_net_kg' => 350, 'proforma_no' => 'INVENTED-EVENTS', 'delivery_place' => 'theni']]);
         verify($draft['result']['status'] === 'awaiting_confirmation' && ($events('tool_call')[0]['status'] ?? null) === 'awaiting_confirmation'
             && $events('tool_call')[0]['check'] === ['Received on this lorry'], 'The tool call was not recorded with its status');
@@ -787,7 +787,7 @@ try {
             $actions = array_values(array_filter($sent['tools'][0]['functionDeclarations'], fn($t) => $t['name'] === App\Ai\Meta::ACTION_TOOL))[0]['parameters']['properties']['action']['enum'] ?? [];
             verify(!in_array('draft_purchase_order', $names, true) && !in_array('record_customer_receipt', $actions, true), 'The mill was sent tools its role cannot use');
             $call = DB::one('SELECT thinking_tokens, tools_sent, hop FROM ai_model_calls WHERE model_id = ? ORDER BY id DESC LIMIT 1', [$model]);
-            verify((int)$call['thinking_tokens'] === 40 && (int)$call['tools_sent'] === count($names) && (int)$call['hop'] === 0, 'Token measures were not recorded');
+            verify((int)$call['thinking_tokens'] === 4136 && (int)$call['tools_sent'] === count($names) && (int)$call['hop'] === 0, 'Token measures were not recorded');
             Auth::actAs('owner');
             verify(in_array('draft_purchase_order', array_column(Agent::tools(), 'name'), true), 'The owner lost a tool');
         } finally {
@@ -856,7 +856,7 @@ try {
         $ref = (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$po]);
         $turn = fn(string $text, ?string $card = null) => LiveVoice::turn($session + ['turn_id' => bin2hex(random_bytes(6)), 'text' => $text, 'card_token' => $card]);
         verify($turn('yes')['decided'] === null, 'A yes with no card on screen was taken as an approval');
-        $draft = LiveVoice::tool($session + ['id' => 'arrive', 'name' => 'draft_lorry_arrival', 'user_words' => 'Theni delivery, 350 kg',
+        $draft = LiveVoice::tool($session + ['id' => 'arrive', 'name' => 'draft_lorry_arrival', 'user_words' => 'Theni delivery, 350 kg, proforma INVENTED-TURN',
             'args' => ['ref_no' => $ref, 'vehicle_no' => $plate, 'theni_net_kg' => 350, 'proforma_no' => 'INVENTED-TURN', 'delivery_place' => 'theni']]);
         $token = $draft['card']['token'];
         verify($turn('yes but change the weight', $token)['decided'] === null, 'A mixed reply was applied to the card');
@@ -1124,7 +1124,7 @@ try {
         [$session] = startVoice();
         [$po, $plate] = syntheticLorry();
         $ref = (int)DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [$po]);
-        $arr = LiveVoice::tool($session + ['id' => 'arr-d', 'name' => 'draft_lorry_arrival', 'user_words' => "Ref $ref lorry $plate 350 kg Theni delivery",
+        $arr = LiveVoice::tool($session + ['id' => 'arr-d', 'name' => 'draft_lorry_arrival', 'user_words' => "Ref $ref lorry $plate 350 kg Theni delivery, proforma INVENTED-DATE-PF",
             'args' => ['ref_no' => $ref, 'vehicle_no' => $plate, 'theni_net_kg' => 350, 'proforma_no' => 'INVENTED-DATE-PF', 'delivery_place' => 'theni']]);
         LiveVoice::confirm($session + ['id' => 'arr-d', 'spoken' => 'yes', 'token' => $arr['card']['token']]);
         $qual = LiveVoice::tool($session + ['id' => 'q-d', 'name' => 'purchase_answer', 'user_words' => 'Quality: No dispute']);

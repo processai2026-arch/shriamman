@@ -20,17 +20,17 @@ final class Ledgers
     {
         $rows = self::parties($kind);
         if ($name === null) return $rows;
-        // A name the user taught by picking it from "did you mean" candidates is exact.
-        $aliased = self::aliased($rows, $name);
-        if ($aliased) return $aliased;
         $key = self::nameKey($name);
         if ($key === '') return [];
 
-        $exact = array_values(array_filter($rows, fn($row) => mb_strtolower($row['name']) === mb_strtolower(trim($name))));
+        // Exact canonical/legal party name always takes strict priority over learned aliases.
+        $exact = array_values(array_filter($rows, fn($row) => mb_strtolower(trim($row['name'])) === mb_strtolower(trim($name))));
         if ($exact) return $exact;
         $named = array_values(array_filter($rows, fn($row) => in_array($key,
             [self::nameKey($row['name']), self::nameKey($row['party_name'] ?? '')], true)));
         if ($named) return $named;
+        $aliased = self::aliased($rows, $name);
+        if ($aliased) return $aliased;
         if (mb_strlen($key) < 3) return [];
         return array_values(array_filter($rows, fn($row) => str_contains(' ' . self::nameKey($row['name']) . ' ', " $key ")));
     }
@@ -52,16 +52,45 @@ final class Ledgers
         return self::similar(self::aliased($rows, $name) ?: $rows, $name);
     }
 
-    /** Remember the name the user said for the party they picked, so it matches exactly next time. */
-    public static function learnAlias(int $ledgerId, string $said): void
+    /** Remember the name the user said for the party they picked from an explicit candidate prompt. */
+    public static function learnAlias(int $ledgerId, string $said, string $source = 'did_you_mean'): void
     {
         $key = NameMatch::key($said);
         $ledger = DB::one('SELECT name, party_name FROM ledgers WHERE id = ?', [$ledgerId]);
         if ($key === '' || !$ledger || in_array($key, [NameMatch::key($ledger['name']), NameMatch::key($ledger['party_name'] ?? '')], true)) return;
-        if (DB::exec('INSERT INTO ledger_aliases (ledger_id, alias, alias_key, created_by) VALUES (?, ?, ?, ?) ON CONFLICT (ledger_id, alias_key) DO NOTHING',
-            [$ledgerId, mb_substr(trim($said), 0, 120), $key, Auth::id()])) {
-            Audit::log('learn_alias', 'ledger', $ledgerId, null, ['alias' => mb_substr(trim($said), 0, 120)], 'agent');
+        $aliasText = mb_substr(trim($said), 0, 120);
+        $row = DB::one('INSERT INTO ledger_aliases (ledger_id, alias, alias_key, source, created_by, deleted_at)
+            VALUES (?, ?, ?, ?, ?, NULL)
+            ON CONFLICT (ledger_id, alias_key) DO UPDATE
+            SET alias = EXCLUDED.alias,
+                source = EXCLUDED.source,
+                created_by = COALESCE(EXCLUDED.created_by, ledger_aliases.created_by),
+                deleted_at = NULL
+            WHERE ledger_aliases.deleted_at IS NOT NULL
+            RETURNING id',
+            [$ledgerId, $aliasText, $key, $source, Auth::id()]);
+        if ($row) {
+            Audit::log('learn_alias', 'ledger', $ledgerId, null, ['alias' => $aliasText, 'source' => $source], 'agent');
         }
+    }
+
+    /** Active learned aliases, optionally filtered to one ledger. */
+    public static function aliases(?int $ledgerId = null): array
+    {
+        return $ledgerId === null
+            ? DB::all('SELECT a.id, a.ledger_id, l.name AS ledger_name, a.alias, a.source, a.created_by, a.created_at
+                FROM ledger_aliases a JOIN ledgers l ON l.id = a.ledger_id WHERE a.deleted_at IS NULL ORDER BY a.id DESC')
+            : DB::all('SELECT id, ledger_id, alias, source, created_by, created_at
+                FROM ledger_aliases WHERE ledger_id = ? AND deleted_at IS NULL ORDER BY id DESC', [$ledgerId]);
+    }
+
+    /** Soft-delete (undo) a learned alias so it stops resolving without erasing audit history. */
+    public static function deleteAlias(int $aliasId): bool
+    {
+        $row = DB::one('UPDATE ledger_aliases SET deleted_at = clock_timestamp() WHERE id = ? AND deleted_at IS NULL RETURNING id, ledger_id, alias', [$aliasId]);
+        if (!$row) return false;
+        Audit::log('delete_alias', 'ledger', (int)$row['ledger_id'], ['alias' => $row['alias']], null, 'agent');
+        return true;
     }
 
     private static function parties(string $kind): array
@@ -80,7 +109,7 @@ final class Ledgers
     {
         $key = NameMatch::key($name);
         if ($key === '' || !$rows) return [];
-        $ids = array_map('intval', array_column(DB::all('SELECT DISTINCT ledger_id FROM ledger_aliases WHERE alias_key = ?', [$key]), 'ledger_id'));
+        $ids = array_map('intval', array_column(DB::all('SELECT DISTINCT ledger_id FROM ledger_aliases WHERE alias_key = ? AND deleted_at IS NULL', [$key]), 'ledger_id'));
         return array_values(array_filter($rows, fn($row) => in_array((int)$row['id'], $ids, true)));
     }
 

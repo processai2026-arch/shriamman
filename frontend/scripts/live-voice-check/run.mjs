@@ -9,7 +9,7 @@ import { webcrypto } from 'node:crypto'
 globalThis.crypto ??= webcrypto
 const here = dirname(fileURLToPath(import.meta.url))
 const out = mkdtempSync(join(tmpdir(), 'live-voice-check-'))
-await build({ stdin: { contents: "export { VoiceSession } from './src/components/agent/liveVoice'\nexport { calls, setHandler } from './scripts/live-voice-check/api-stub'\n",
+await build({ stdin: { contents: "export { VoiceSession, claims } from './src/components/agent/liveVoice'\nexport { calls, setHandler } from './scripts/live-voice-check/api-stub'\n",
   resolveDir: join(here, '../..'), loader: 'ts' }, bundle: true, format: 'esm', platform: 'node', outfile: join(out, 'live.mjs'), logLevel: 'warning',
   alias: { '@/lib/api': join(here, 'api-stub.ts'), '@/components/DocumentUploadDialog': join(here, 'upload-stub.ts') }, define: { 'import.meta.env.BASE_URL': '"/"' } })
 const results = []
@@ -28,7 +28,7 @@ globalThis.AudioContext = class { constructor() { this.audioWorklet = { addModul
 let sockets = []
 globalThis.WebSocket = class { static OPEN = 1; constructor(url) { this.url = url; this.readyState = 1; this.sent = []; this.bufferedAmount = 0; sockets.push(this); setTimeout(() => this.onopen?.(), 0) } send(d) { this.sent.push(JSON.parse(d)) } close() { this.readyState = 3 } }
 
-const { VoiceSession, calls, setHandler } = await import(join(out, 'live.mjs'))
+const { VoiceSession, claims, calls, setHandler } = await import(join(out, 'live.mjs'))
 const SILENCE = btoa(String.fromCharCode(...new Uint8Array(640)))
 const loud = () => new Uint8Array(640).fill(7).buffer
 const msg = (sock, m) => sock.onmessage({ data: JSON.stringify(m) })
@@ -373,6 +373,54 @@ await sleep(320)
 check(h7Sessions === 2 && sockets.length === h7Start + 2, 'H7: durable Live session proactively renews before server expires_at')
 s7.stop(); await sleep(20)
 setHandler(handlerRef)
+
+// H27: Private values (phone, postal address, GSTIN, PAN, email) never leak into [ERP update] messages sent to Google.
+const h27Start = sockets.length
+setHandler((path, body) => {
+  if (path === '/agent/live/tool' && body.name === 'purchase_answer') {
+    return {
+      result: { status: 'question', record_saved: false, erp_state: { question: { field: 'phone', text: 'Phone?' } } },
+      card: { type: 'purchase_question', field: 'phone', text: 'Phone?', step_id: 'step-phone' },
+      voice_confirmation: null, sequence: 1, workflow: true, screen: null,
+    }
+  }
+  if (path === '/agent/live/turn') {
+    return {
+      decided: 'answer', call_id: 'h27-turn', answer: 'Postal address: 12 Secret Masi Street',
+      reply: {
+        result: { status: 'question', record_saved: false, erp_state: { question: { field: 'gst_status', text: 'GST?' } } },
+        card: { type: 'purchase_question', field: 'gst_status', text: 'GST?', step_id: 'step-gst' },
+        voice_confirmation: null, sequence: 2, workflow: true, screen: null,
+      },
+    }
+  }
+  return handlerRef(path, body)
+})
+const s27 = new VoiceSession({ state() {}, done() {}, userTurn() {} })
+await s27.start(null, 'manual'); await sleep(5)
+const w27 = sockets[h27Start]; msg(w27, { setupComplete: {} })
+s27.answer('Phone: 9876543210'); await sleep(40)
+s27.answer('Postal address: 42 Private Avenue'); await sleep(40)
+msg(w27, { serverContent: { turnComplete: true } })
+msg(w27, { serverContent: { inputTranscription: { text: '12 Secret Masi Street', finished: true } } }); await sleep(1300)
+const u27 = updates(w27).join('\n')
+check(updates(w27).length >= 3 && !u27.includes('9876543210') && !u27.includes('42 Private Avenue') && !u27.includes('Secret Masi Street'),
+  'H27: screen & spoken private answers send no raw phone or address values into [ERP update] frames')
+s27.stop(); await sleep(20)
+setHandler(handlerRef)
+
+// M3: Clause-level claim guard in liveVoice.ts catches post-negation save claims while ignoring negative/conditional lines.
+const m3Lists = {
+  saved: ['saved', 'confirmed', 'save panniten', 'பதிவு செய்தேன்', 'பதிவு பண்ணிட்டேன்'],
+  changed: ['updated', 'done'],
+  not: ['not', 'not confirmed', 'illa', 'இல்லை', 'once', 'if you', 'will', '?'],
+}
+check(claims('Shortage illa, payment save panniten.', m3Lists).saved.length === 1
+  && claims('இல்லை, பதிவு செய்தேன்.', m3Lists).saved.length === 1
+  && claims('பதிவு பண்ணிட்டேன்.', m3Lists).saved.length === 1
+  && claims('PO not confirmed.', m3Lists).saved.length === 0
+  && claims('Once you confirm, it will be saved.', m3Lists).saved.length === 0,
+  'M3: clause-level claim guard handles Tamil/Tanglish corrections, negation and conditionals accurately')
 
 for (const [ok, what] of results) console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`)
 console.log(`${results.filter(([ok]) => ok).length} of ${results.length} browser checks passed`)

@@ -97,11 +97,21 @@ let claimLists: ClaimLists = { saved: ['saved'], changed: [], not: ['?'] }
  */
 export function claims(text: string, lists: ClaimLists = claimLists) {
   const out = { saved: [] as string[], changed: [] as string[] }
+  const conditionals = ['once', 'if you', 'after you', 'when you', 'before']
   for (const sentence of text.split(/(?<=[.!?।\n])\s*/u).filter(Boolean)) {
-    const flat = ` ${sentence.toLowerCase().replace(/[^\p{L}\p{N}\p{M}']+/gu, ' ').trim()} `
-    if (lists.not.some((word) => { const w = word.toLowerCase().trim(); return w === '?' ? sentence.includes('?') : !!w && flat.includes(` ${w} `) })) continue
-    const kind = (['saved', 'changed'] as const).find((k) => lists[k].some((word) => flat.includes(` ${word.toLowerCase()} `)))
-    if (kind) out[kind].push(sentence.trim())
+    if (lists.not.some((w) => w.trim() === '?') && sentence.includes('?')) continue
+    for (const segment of sentence.split(/\s+(?:but|however|aana|ana|aanaa|ஆனால்)\s+/iu).filter(Boolean)) {
+      let conditional = false
+      for (const clause of segment.split(/\s*[,;]\s*/u).filter(Boolean)) {
+        if (conditional) continue
+        const flat = ` ${clause.toLowerCase().replace(/[^\p{L}\p{N}\p{M}']+/gu, ' ').trim()} `
+        if (flat.trim() === '') continue
+        if (conditionals.some((c) => flat.includes(` ${c} `))) { conditional = true; continue }
+        if (lists.not.some((word) => { const w = word.toLowerCase().trim(); return !!w && w !== '?' && flat.includes(` ${w} `) })) continue
+        const kind = (['saved', 'changed'] as const).find((k) => lists[k].some((word) => flat.includes(` ${word.toLowerCase()} `)))
+        if (kind) out[kind].push(clause.trim())
+      }
+    }
   }
   return out
 }
@@ -779,6 +789,17 @@ export class VoiceSession {
     if (!this.state.answering) this.track(this.answerQuestion(text, step))
   }
 
+  /** Never interpolate raw private field values (phone, address, PAN, GSTIN, email, bank) into Google [ERP update] strings. */
+  private safeUpdateAnswer(rawText: string, how: 'on screen' | 'aloud', explicitField?: string | null): string {
+    const field = (explicitField || this.state.workflowCard?.field || this.state.workflowCard?.reply_label || rawText.split(':')[0] || '').trim()
+    const isPrivateField = /^(?:phone|mobile|gstin|pan|email|e-mail|postal\s+address|address|state(?:_name)?|bank|account(?:\s+(?:no|number))?|ifsc|aadhaar)$/i.test(field)
+    const looksPrivate = /[A-Z]{5}\d{4}[A-Z]|\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]|[^\s@]+@[^\s@]+\.[^\s@]+|(?:\+?\d[\d\s-]{6,}\d)/i.test(rawText)
+    if (isPrivateField || looksPrivate) {
+      return `The user answered the ${field || 'details'} question ${how}`
+    }
+    return `The user answered ${how}: "${rawText}"`
+  }
+
   private async answerQuestion(text: string, step?: string, spoken = false) {
     const id = `answer-${crypto.randomUUID()}`
     const name = 'purchase_answer'
@@ -788,7 +809,8 @@ export class VoiceSession {
     try {
       const response = await post<ToolReply>('tool', this.body({ id, name, user_words: text, question_step: step, client_seq: this.eventSeq }))
       this.showTool(id, response)
-      this.erpUpdate(`The user answered ${spoken ? 'aloud' : 'on screen'}: "${text}". ${response.result.phone_confirmation_pending
+      const summary = this.safeUpdateAnswer(text, spoken ? 'aloud' : 'on screen')
+      this.erpUpdate(`${summary}. ${response.result.phone_confirmation_pending
         ? 'Ask the user to check the number shown on the card and say yes or no.' : 'A draft update does not save a record.'} ${JSON.stringify(response.result)}`)
     } catch (e) {
       const message = e instanceof ApiError && e.status < 500 ? e.message : 'Could not save that answer. Try again.'
@@ -963,7 +985,9 @@ export class VoiceSession {
         this.transcript.push({ role: 'tool', id: decision.call_id!, name: 'purchase_answer' })
         this.showTool(decision.call_id!, decision.reply)
         this.turnTool = true
-        this.erpUpdate(`The user answered aloud: "${line.text}" (${decision.answer}). ${decision.reply.result.phone_confirmation_pending
+        const answerLabel = decision.answer?.split(':')[0]?.trim() || null
+        const summary = this.safeUpdateAnswer(line.text, 'aloud', answerLabel)
+        this.erpUpdate(`${summary}. ${decision.reply.result.phone_confirmation_pending
           ? 'Ask the user to check the number shown on the card and say yes or no.' : 'A draft update does not save a record.'} ${JSON.stringify(decision.reply.result)}`)
         return true
       }

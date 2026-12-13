@@ -11,6 +11,8 @@ namespace App\Core;
 final class Mailer
 {
     private static ?array $cfg = null;
+    /** @var int[] outbox ids queued inside an active DB transaction to deliver only after commit */
+    private static array $deferred = [];
 
     /** The sending account: the settings screen wins, the environment fills any gap. */
     public static function cfg(bool $fresh = false): array
@@ -39,38 +41,101 @@ final class Mailer
         return $c['host'] !== '' && $c['from'] !== '';
     }
 
-    /** Queue an email and try to deliver it now. Returns the outbox row id and whether it went out. */
-    public static function queue(string $to, string $subject, string $html, string $kind, ?int $voucherId = null, bool $sendNow = true): array
+    /** Queue an email and try to deliver it now. Never sends external SMTP inside an uncommitted DB transaction. */
+    public static function queue(string $to, string $subject, string $html, string $kind, ?int $voucherId = null, bool $sendNow = true, ?string $deliveryKey = null): array
     {
         $to = trim($to);
         if (!filter_var($to, FILTER_VALIDATE_EMAIL)) throw new HttpError('That email address does not look right', 422);
-        $id = DB::insert('email_outbox', ['to_addr' => $to, 'subject' => mb_substr($subject, 0, 200), 'html' => $html, 'kind' => $kind,
-            'voucher_id' => $voucherId, 'created_by' => Auth::id()]);
-        $sent = $sendNow && self::configured() ? self::deliver($id) : false;
-        return ['id' => $id, 'sent' => $sent, 'configured' => self::configured()];
+        $subject = mb_substr($subject, 0, 200);
+        if ($deliveryKey !== null) {
+            $existing = DB::one('SELECT id, status FROM email_outbox WHERE delivery_key = ?', [$deliveryKey]);
+            if ($existing) {
+                $id = (int)$existing['id'];
+                if ($existing['status'] === 'queued' && $sendNow && self::configured()) {
+                    if (DB::pdo()->inTransaction()) {
+                        self::$deferred[] = $id;
+                        return ['id' => $id, 'sent' => false, 'deferred' => true, 'configured' => true];
+                    }
+                    return ['id' => $id, 'sent' => self::deliver($id), 'configured' => true];
+                }
+                return ['id' => $id, 'sent' => $existing['status'] === 'sent', 'configured' => self::configured()];
+            }
+        }
+        $row = DB::one('INSERT INTO email_outbox (to_addr, subject, html, kind, voucher_id, created_by, delivery_key)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (delivery_key) WHERE delivery_key IS NOT NULL DO NOTHING
+            RETURNING id',
+            [$to, $subject, $html, $kind, $voucherId, Auth::id(), $deliveryKey]);
+        $id = $row ? (int)$row['id'] : (int)DB::value('SELECT id FROM email_outbox WHERE delivery_key = ?', [$deliveryKey]);
+        if ($sendNow && self::configured()) {
+            if (DB::pdo()->inTransaction()) {
+                self::$deferred[] = $id;
+                return ['id' => $id, 'sent' => false, 'deferred' => true, 'configured' => true];
+            }
+            $sent = self::deliver($id);
+            return ['id' => $id, 'sent' => $sent, 'configured' => true];
+        }
+        return ['id' => $id, 'sent' => false, 'configured' => self::configured()];
     }
 
-    /** Send every queued email (worker). */
+    /** Deliver outbox rows deferred during an active transaction, after the transaction commits cleanly. */
+    public static function flushDeferred(): int
+    {
+        $ids = array_values(array_unique(self::$deferred));
+        self::$deferred = [];
+        if (!$ids || !self::configured() || DB::pdo()->inTransaction()) return 0;
+        $sent = 0;
+        foreach ($ids as $id) {
+            if (self::deliver((int)$id)) $sent++;
+        }
+        return $sent;
+    }
+
+    /** Drop deferred outbox ids when the enclosing transaction rolled back. */
+    public static function clearDeferred(): void
+    {
+        self::$deferred = [];
+    }
+
+    /** Send every queued email (worker) using SKIP LOCKED atomic claims and stale-'sending' recovery. */
     public static function flush(int $max = 20): int
     {
-        if (!self::configured()) return 0;
+        if (!self::configured() || DB::pdo()->inTransaction()) return 0;
+        DB::exec("UPDATE email_outbox SET status = 'queued', claimed_at = NULL
+            WHERE status = 'sending' AND claimed_at < clock_timestamp() - interval '15 minutes'");
+        $claimed = DB::all("WITH pick AS (
+                SELECT id FROM email_outbox WHERE status = 'queued' AND attempts < 5 ORDER BY created_at LIMIT ? FOR UPDATE SKIP LOCKED
+            )
+            UPDATE email_outbox o SET status = 'sending', claimed_at = clock_timestamp()
+              FROM pick WHERE o.id = pick.id RETURNING o.*", [$max]);
         $n = 0;
-        foreach (DB::all("SELECT id FROM email_outbox WHERE status = 'queued' AND attempts < 5 ORDER BY created_at LIMIT $max") as $r) {
-            if (self::deliver((int)$r['id'])) $n++;
+        foreach ($claimed as $m) {
+            if (self::deliverClaimed($m)) $n++;
         }
         return $n;
     }
 
     public static function deliver(int $id): bool
     {
-        $m = DB::one('SELECT * FROM email_outbox WHERE id = ?', [$id]);
-        if (!$m || $m['status'] === 'sent') return false;
+        if (DB::pdo()->inTransaction()) {
+            self::$deferred[] = $id;
+            return false;
+        }
+        $m = DB::one("UPDATE email_outbox SET status = 'sending', claimed_at = clock_timestamp()
+            WHERE id = ? AND status = 'queued' AND attempts < 5 RETURNING *", [$id]);
+        if (!$m) return false;
+        return self::deliverClaimed($m);
+    }
+
+    private static function deliverClaimed(array $m): bool
+    {
+        $id = (int)$m['id'];
         try {
             self::smtp($m['to_addr'], $m['subject'], $m['html']);
-            DB::exec("UPDATE email_outbox SET status = 'sent', sent_at = now(), attempts = attempts + 1, last_error = NULL WHERE id = ?", [$id]);
+            DB::exec("UPDATE email_outbox SET status = 'sent', sent_at = clock_timestamp(), claimed_at = NULL, attempts = attempts + 1, last_error = NULL WHERE id = ? AND status = 'sending'", [$id]);
             return true;
         } catch (\Throwable $e) {
-            DB::exec("UPDATE email_outbox SET attempts = attempts + 1, last_error = ?, status = CASE WHEN attempts + 1 >= 5 THEN 'failed' ELSE 'queued' END WHERE id = ?",
+            DB::exec("UPDATE email_outbox SET attempts = attempts + 1, claimed_at = NULL, last_error = ?, status = CASE WHEN attempts + 1 >= 5 THEN 'failed' ELSE 'queued' END WHERE id = ? AND status = 'sending'",
                 [mb_substr($e->getMessage(), 0, 500), $id]);
             return false;
         }

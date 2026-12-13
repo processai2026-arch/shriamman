@@ -25,7 +25,7 @@ if (in_array('--cases', $argv, true)) {
         if ($said === null || $said['session'] !== $e['session_id'] || trim($said['text']) === '' || ($d['name'] ?? '') === 'purchase_answer') continue;
         $lang = preg_match('/\p{Tamil}/u', $said['text']) ? 'ta' : (preg_match('/\b(enna|evlo|irukku|pannunga|vandh|kudu|illa|sollunga|vaang)/i', $said['text']) ? 'tanglish' : 'en');
         $cases[] = ['id' => 'live-' . substr(md5($said['text']), 0, 8), 'lang' => $lang, 'state' => 'none', 'say' => $said['text'],
-            'expect' => ['tool' => $d['name']], 'from' => 'Live call ' . substr($said['session'], 0, 8) . ', check the state and the expected tool'];
+            'expect' => ['tool' => $d['name']], 'needs_review' => true, 'from' => 'Live call ' . substr($said['session'], 0, 8) . ', verify state and expected tool manually'];
         $said = null;
     }
     echo json_encode(array_values(array_column($cases, null, 'id')), JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE), "\n";

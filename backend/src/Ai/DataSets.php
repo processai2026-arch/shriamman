@@ -62,9 +62,12 @@ final class DataSets
         $from = is_string($f['from'] ?? null) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $f['from']) ? $f['from'] : '1900-01-01';
         $to = is_string($f['to'] ?? null) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $f['to']) ? $f['to'] : '2999-12-31';
         if ($q === '' && !$ref && $name === '') throw new HttpError('Say what to look for in the notes: words, a Ref or a party.', 422);
+        // Non-money roles see operational material plan notes only; exclude any commercial/rate/rupee/payment phrases at source.
+        $planMoneyFilter = $money ? ''
+            : " AND pl.notes !~* '(₹|\\y(?:rs|inr|rupees?|rubai|rooba|ரூபாய்)\\y|/\\s*(?:kg|qtl|mt|ton)|\\y(?:discount|reduction|cutting|cd|tds|freight\\s+charge|rate\\s+of|settlement|payment|advance\\s+amount|per\\s+(?:kg|qtl|quintal|ton))\\y)'";
         $sources = ["SELECT 'Material plan' AS source, pl.updated_at AS at, p.ref_no, l.name AS party, pl.notes AS text, '/purchase/lorries/' || ld.id AS link
               FROM purchase_load_plans pl JOIN loads ld ON ld.id = pl.load_id JOIN purchase_orders p ON p.id = ld.po_id JOIN ledgers l ON l.id = p.party_ledger_id
-              WHERE pl.notes IS NOT NULL"];
+              WHERE pl.notes IS NOT NULL$planMoneyFilter"];
         if ($money) {
             $sources[] = "SELECT 'Deal note', p.created_at, p.ref_no, l.name, p.note, '/purchase/deals/' || p.id FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id WHERE p.note IS NOT NULL";
             $sources[] = "SELECT 'Change: ' || r.field || ' ' || coalesce(r.old_value, '') || ' → ' || coalesce(r.new_value, ''), r.at, p.ref_no, l.name, r.reason, '/purchase/deals/' || p.id
@@ -74,18 +77,25 @@ final class DataSets
                 JOIN ledgers l ON l.id = p.party_ledger_id WHERE e.note IS NOT NULL";
             $sources[] = "SELECT 'Customer visit', v.visit_date::timestamptz, NULL::integer, l.name, v.note, '/sales' FROM customer_visits v JOIN ledgers l ON l.id = v.customer_ledger_id";
         }
-        // Past voice and chat conversations belonging to the signed-in user (masked text only, never unmasked private values).
+        // Past voice and chat conversations belonging to the signed-in user: preserve per-message channel and extract Ref mentions.
         $uid = Auth::id();
-        $sources[] = "SELECT CASE WHEN c.channel = 'voice' THEN 'Voice call note' ELSE 'Chat note' END, m.created_at, NULL::integer, COALESCE(c.title, ''), m.masked_content, ''
+        $sources[] = "SELECT CASE WHEN COALESCE(m.source_channel, c.channel) = 'voice' THEN 'Voice call note' ELSE 'Chat note' END,
+                m.created_at,
+                substring(m.masked_content FROM '(?i)\\yref\\s*#?\\s*(\\d{1,8})\\y')::integer,
+                COALESCE(c.title, ''),
+                m.masked_content,
+                ''
             FROM ai_messages m JOIN ai_conversations c ON c.id = m.conversation_id
             WHERE c.user_id = $uid AND NOT c.archived AND m.role IN ('user', 'assistant') AND m.masked_content IS NOT NULL AND length(btrim(m.masked_content)) >= 12
               AND m.masked_content NOT LIKE '[ERP %'";
         $rows = DB::all('SELECT source, at::date AS date, ref_no, party, text, link,
                 (CASE WHEN ? = \'\' THEN 0 ELSE ts_rank(to_tsvector(\'simple\', text), websearch_to_tsquery(\'simple\', ?)) + word_similarity(lower(?), lower(text)) END) AS score
             FROM (' . implode(' UNION ALL ', $sources) . ') n
-            WHERE btrim(text) <> \'\' AND at::date BETWEEN ? AND ? AND (? = 0 OR ref_no = ?) AND (? = \'\' OR party ILIKE \'%\' || ? || \'%\')
+            WHERE btrim(text) <> \'\' AND at::date BETWEEN ? AND ?
+              AND (? = 0 OR ref_no = ? OR text ~* (\'(?i)\\yref\\s*#?\\s*\' || ?::text || \'\\y\'))
+              AND (? = \'\' OR party ILIKE \'%\' || ? || \'%\')
               AND (? = \'\' OR to_tsvector(\'simple\', text) @@ websearch_to_tsquery(\'simple\', ?) OR word_similarity(lower(?), lower(text)) > 0.4)
-            ORDER BY score DESC, at DESC LIMIT 20', [$q, $q, $q, $from, $to, $ref, $ref, $name, $name, $q, $q, $q]);
+            ORDER BY score DESC, at DESC LIMIT 20', [$q, $q, $q, $from, $to, $ref, $ref, $ref, $name, $name, $q, $q, $q]);
         $rows = array_map(fn($r) => ['source' => $r['source'], 'date' => $r['date'], 'ref_no' => $r['ref_no'], 'party' => $r['party'],
             'text' => mb_substr((string)$r['text'], 0, 600), 'link' => $r['link']], $rows);
         return ['result' => ['matches' => $rows, 'count' => count($rows)] + ($rows ? [] : ['note' => 'Nothing written down matches.']),
@@ -177,13 +187,15 @@ final class DataSets
 
     private static function openDeals(bool $money): array
     {
+        $totalRows = (int)DB::value("SELECT count(*) FROM purchase_orders WHERE status IN ('open','draft')");
         $rows = DB::all("SELECT p.id, p.ref_no, p.order_date, l.name AS party, i.name AS item, p.qty_kg, p.rate_per_kg, pg.loads, pg.billed_kg, pg.received_kg, pg.short_kg, p.status
                            FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id JOIN stock_items i ON i.id = p.item_id JOIN po_progress pg ON pg.po_id = p.id
                           WHERE p.status IN ('open','draft') ORDER BY p.ref_no DESC LIMIT 30");
         if (!$money) foreach ($rows as &$r) unset($r['rate_per_kg']);
-        return ['result' => ['deals' => $rows], 'card' => ['type' => 'table', 'title' => 'Open deals', 'link' => '/purchase/deals',
-            'columns' => ['Ref', 'Party', 'Qty', 'Received', 'Loads'],
-            'rows' => array_map(fn($r) => [$r['ref_no'], $r['party'], number_format((float)$r['qty_kg'] / 1000, 1) . ' t', number_format((float)$r['received_kg'] / 1000, 2) . ' t', $r['loads']], $rows)]];
+        return ['result' => ['deals' => $rows, 'total_rows' => $totalRows, 'partial_coverage' => $totalRows > count($rows)],
+            'card' => ['type' => 'table', 'title' => 'Open deals', 'link' => '/purchase/deals',
+                'columns' => ['Ref', 'Party', 'Qty', 'Received', 'Loads'],
+                'rows' => array_map(fn($r) => [$r['ref_no'], $r['party'], number_format((float)$r['qty_kg'] / 1000, 1) . ' t', number_format((float)$r['received_kg'] / 1000, 2) . ' t', $r['loads']], $rows)]];
     }
 
     private static function deal(int $ref, bool $money): array
@@ -213,21 +225,27 @@ final class DataSets
 
     private static function balances(string $name): array
     {
+        $totalRows = (int)DB::value("SELECT count(*) FROM ledger_balances b JOIN ledgers l ON l.id = b.ledger_id JOIN ledger_groups g ON g.id = l.group_id
+                          WHERE g.name IN ('Sundry Creditors','Sundry Debtors') AND (? = '' OR b.name ILIKE '%' || ? || '%' OR similarity(b.name, ?) > 0.25)
+                            AND b.balance <> 0", [$name, $name, $name]);
         $rows = DB::all("SELECT b.name, b.balance FROM ledger_balances b JOIN ledgers l ON l.id = b.ledger_id JOIN ledger_groups g ON g.id = l.group_id
                           WHERE g.name IN ('Sundry Creditors','Sundry Debtors') AND (? = '' OR b.name ILIKE '%' || ? || '%' OR similarity(b.name, ?) > 0.25)
                             AND b.balance <> 0 ORDER BY abs(b.balance) DESC LIMIT 15", [$name, $name, $name]);
         $rows = array_map(fn($r) => ['party' => $r['name'], 'balance' => (float)$r['balance'], 'side' => (float)$r['balance'] < 0 ? 'Cr (we owe)' : 'Dr (they owe)'], $rows);
-        return ['result' => ['rows' => $rows], 'card' => ['type' => 'table', 'title' => 'Party balances', 'columns' => ['Party', 'Balance', ''],
-            'rows' => array_map(fn($r) => [$r['party'], Fmt::inr(abs($r['balance']), 2), $r['side']], $rows)]];
+        return ['result' => ['rows' => $rows, 'total_rows' => $totalRows, 'partial_coverage' => $totalRows > count($rows)],
+            'card' => ['type' => 'table', 'title' => 'Party balances', 'columns' => ['Party', 'Balance', ''],
+                'rows' => array_map(fn($r) => [$r['party'], Fmt::inr(abs($r['balance']), 2), $r['side']], $rows)]];
     }
 
     private static function lorries(): array
     {
+        $totalRows = (int)DB::value('SELECT count(*) FROM loads');
         $rows = DB::all("SELECT ld.id, ld.vehicle_no, p.ref_no, ld.load_no, ld.status, ld.origin_net_kg, ld.theni_net_kg, ld.shortage_kg, ld.created_at
                            FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id ORDER BY ld.id DESC LIMIT 10");
-        return ['result' => ['lorries' => $rows], 'card' => ['type' => 'table', 'title' => 'Recent lorries', 'link' => '/purchase/lorries',
-            'columns' => ['Lorry', 'Ref', 'Status', 'Short kg'],
-            'rows' => array_map(fn($r) => [$r['vehicle_no'], $r['ref_no'] . ' / L' . $r['load_no'], str_replace('_', ' ', $r['status']), $r['shortage_kg']], $rows)]];
+        return ['result' => ['lorries' => $rows, 'total_rows' => $totalRows, 'partial_coverage' => $totalRows > count($rows)],
+            'card' => ['type' => 'table', 'title' => 'Recent lorries', 'link' => '/purchase/lorries',
+                'columns' => ['Lorry', 'Ref', 'Status', 'Short kg'],
+                'rows' => array_map(fn($r) => [$r['vehicle_no'], $r['ref_no'] . ' / L' . $r['load_no'], str_replace('_', ' ', $r['status']), $r['shortage_kg']], $rows)]];
     }
 
     /** Frozen batch cost, apportioned across saleable outputs when the batch closed. */
@@ -258,8 +276,14 @@ final class DataSets
 
     private static function salesRecent(): array
     {
-        $rows = \App\Domain\Sales::list(date('Y-m-d', strtotime('-60 days')), date('Y-m-d'));
-        return ['result' => ['invoices' => array_map(fn($r) => ['no' => $r['voucher_no'], 'date' => $r['voucher_date'], 'party' => $r['party'], 'kg' => (float)$r['kg'], 'total' => (float)$r['total']], $rows)],
+        $from = date('Y-m-d', strtotime('-60 days'));
+        $to = date('Y-m-d');
+        $raw = \App\Domain\Sales::list($from, $to);
+        $partial = count($raw) >= 500;
+        // Exclude cancelled sales vouchers so neither tables nor charts overstate sales.
+        $rows = array_values(array_filter($raw, fn($r) => ($r['status'] ?? 'active') === 'active'));
+        return ['result' => ['invoices' => array_map(fn($r) => ['no' => $r['voucher_no'], 'date' => $r['voucher_date'], 'party' => $r['party'], 'kg' => (float)$r['kg'], 'total' => (float)$r['total']], $rows),
+            'total_rows' => count($rows), 'partial_coverage' => $partial],
                 'card' => ['type' => 'table', 'title' => 'Sales - last 60 days', 'link' => '/sales', 'columns' => ['Invoice', 'Party', 'Kg', 'Total'],
                     'rows' => array_map(fn($r) => [$r['voucher_no'], $r['party'], number_format((float)$r['kg']), Fmt::inr((float)$r['total'])], $rows)]];
     }

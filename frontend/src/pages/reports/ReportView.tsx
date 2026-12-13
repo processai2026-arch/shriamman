@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Navigate, useParams, useSearchParams } from 'react-router-dom'
 import { Printer } from 'lucide-react'
 import { Page, PageHeader, DateRange, Choice } from '@/components/page'
@@ -46,6 +46,24 @@ export default function ReportView() {
   const [asOn, setAsOn] = useState(linkedTo ?? iso(new Date()))
   const [month, setMonth] = useState(linkedMonth ?? monthKey())
   const [fy, setFy] = useState(linkedFy ?? fyOf())
+  useEffect(() => {
+    if (linkedFrom && linkedTo) {
+      setPreset('custom')
+      setRange([linkedFrom, linkedTo])
+      setAsOn(linkedTo)
+      setMonth(linkedFrom.slice(0, 7))
+    } else if (linkedTo) {
+      setAsOn(linkedTo)
+    } else if (params.toString() === '') {
+      setPreset('fy')
+      setRange(presetDates('fy'))
+      setAsOn(iso(new Date()))
+      setMonth(monthKey())
+      setFy(fyOf())
+    }
+    if (linkedMonth) setMonth(linkedMonth)
+    if (linkedFy) setFy(linkedFy)
+  }, [key, linkedFrom, linkedTo, linkedMonth, linkedFy, params])
   if (!def || (def.money && !seesMoney)) return <Navigate to="/reports" replace />
 
   const selectedMonth = review ? (params.get('month') || MONTHS[1].value) : month

@@ -81,12 +81,20 @@ final class Views
         $top = max(1, min(self::MAX_ROWS, (int)($a['top'] ?? 8)));
         $highlight = trim((string)($a['highlight'] ?? ''));
 
-        $rows = self::rows($dataset, $view, $filters);
-        $series = self::series($rows, $view, $measure, $second ? (string)$a['compare_with'] : null);
+        $sourceMeta = [];
+        $rows = self::rows($dataset, $view, $filters, $sourceMeta);
         $time = isset($view['time']) && in_array($kind, ['line', 'columns'], true);
+        $series = self::series($rows, $view, $measure, $second ? (string)$a['compare_with'] : null, $time ? (string)$view['time'] : null);
+        // Compute full dataset totals BEFORE applying top-N or time-window truncation.
+        $total = array_sum(array_column($series, 'v'));
+        $totalSeriesRows = count($series);
+        $partialCoverage = !empty($sourceMeta['partial_coverage']);
         if ($time) {
-            usort($series, fn($x, $y) => strcmp($x['label'], $y['label']));
-            $series = array_slice($series, -self::MAX_ROWS);
+            usort($series, fn($x, $y) => strcmp($x['sort_key'], $y['sort_key']));
+            if (count($series) > self::MAX_ROWS) {
+                $partialCoverage = true;
+                $series = array_slice($series, -self::MAX_ROWS);
+            }
         } else {
             usort($series, fn($x, $y) => $y['v'] <=> $x['v']);
             if (count($series) > $top) {
@@ -96,8 +104,9 @@ final class Views
                     + ($second ? ['v2' => array_sum(array_column($rest, 'v2'))] : []);
             }
         }
+        foreach ($series as &$sRow) unset($sRow['sort_key']);
+        unset($sRow);
         $unit = $spec['unit'];
-        $total = array_sum(array_column($series, 'v'));
         // One scale per chart: every weight in tonnes when the largest is 10 t or more, otherwise every weight in kg.
         $tonnes = $unit === 'kg' && max(array_map('abs', [0, ...array_column($series, 'v'), ...array_column($series, 'v2')])) >= 10000;
         foreach ($series as &$row) {
@@ -108,18 +117,27 @@ final class Views
         unset($row);
 
         $facts = self::facts($series, $spec, $total, $time, $highlight, $tonnes);
+        if ($partialCoverage && !empty($sourceMeta['total_rows'])) {
+            $facts[] = "Showing " . count($rows) . " of {$sourceMeta['total_rows']} source rows.";
+        }
         $id ??= 'view-' . bin2hex(random_bytes(6));
         $request = ['dataset' => $dataset, 'kind' => $kind, 'measure' => $measure, 'filters' => $filters, 'top' => $top, 'highlight' => $highlight]
             + ($second ? ['compare_with' => (string)$a['compare_with']] : []);
         DB::exec('INSERT INTO ai_views (id, conversation_id, request) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET request = EXCLUDED.request',
             [$id, $cid, json_encode($request, JSON_UNESCAPED_UNICODE)]);
         $link = Meta::datasets()[$dataset]['link'] ?? null;
+        $periodQuery = array_filter(array_intersect_key($filters, array_flip(['from', 'to', 'month', 'fy'])),
+            fn($v) => is_scalar($v) && (string)$v !== '');
+        if ($link !== null && $periodQuery) {
+            $link .= (str_contains($link, '?') ? '&' : '?') . http_build_query($periodQuery);
+        }
         $title = $spec['label'] . ($second ? " and {$second['label']}" : '') . ' · ' . Meta::datasets()[$dataset]['label'];
         $card = ['type' => 'view', 'view_id' => $id, 'kind' => $kind, 'title' => $title, 'unit' => $unit, 'measure' => $spec['label'],
             'compare' => $second['label'] ?? null, 'as_of' => date('c'), 'rows' => $series, 'total' => self::format($total, $unit, $tonnes || abs($total) >= 10000),
-            'scale' => $tonnes ? 't' : null,
-            'facts' => $facts, 'link' => $link];
+            'scale' => $tonnes ? 't' : null, 'total_rows' => $sourceMeta['total_rows'] ?? $totalSeriesRows,
+            'partial_coverage' => $partialCoverage, 'facts' => $facts, 'link' => $link];
         $result = ['view_id' => $id, 'kind' => $kind, 'title' => $title, 'facts' => $facts, 'rows_shown' => count($series),
+            'total_rows' => $sourceMeta['total_rows'] ?? $totalSeriesRows, 'partial_coverage' => $partialCoverage,
             'say' => 'The chart is on screen. Say one sentence from these facts; do not read the rows aloud.'];
         return [$result, $card];
     }
@@ -135,23 +153,32 @@ final class Views
     }
 
     /** The dataset's rows, read with the user's role rules. */
-    private static function rows(string $dataset, array $view, array $filters): array
+    private static function rows(string $dataset, array $view, array $filters, array &$meta = []): array
     {
         $data = in_array($dataset, DataSets::BUILTIN, true) ? DataSets::read($dataset, $filters)['result'] : EntityReader::raw($dataset, $filters);
+        $meta = ['total_rows' => $data['total_rows'] ?? null, 'partial_coverage' => !empty($data['partial_coverage'])];
         $rows = $view['rows'] === '' ? $data : ($data[$view['rows']] ?? []);
         return is_array($rows) && array_is_list($rows) ? $rows : [];
     }
 
-    /** One entry per label: values of the same name are added together (a party's several bills). */
-    private static function series(array $rows, array $view, string $measure, ?string $with): array
+    /** One entry per label (or time bucket on columns/line): values of the same group are summed together. */
+    private static function series(array $rows, array $view, string $measure, ?string $with, ?string $timeField = null): array
     {
         $out = [];
         $abs = !empty($view['measures'][$measure]['abs']);
         foreach ($rows as $row) {
             if (!is_array($row) || !array_key_exists($measure, $row)) continue;
-            $label = trim((isset($view['prefix_key'], $row[$view['key']]) ? $view['prefix_key'] . $row[$view['key']] . ' · ' : '')
-                . (string)($row[$view['label']] ?? '—') . (isset($view['label2']) && ($row[$view['label2']] ?? '') !== '' ? ' · ' . $row[$view['label2']] : ''));
-            $out[$label] ??= ['key' => substr(md5($label), 0, 10), 'label' => $label, 'v' => 0.0] + ($with ? ['v2' => 0.0] : []);
+            if ($timeField !== null) {
+                $tVal = trim((string)($row[$timeField] ?? ''));
+                if ($tVal === '') continue;
+                $label = $tVal;
+                $sortKey = $tVal;
+            } else {
+                $label = trim((isset($view['prefix_key'], $row[$view['key']]) ? $view['prefix_key'] . $row[$view['key']] . ' · ' : '')
+                    . (string)($row[$view['label']] ?? '—') . (isset($view['label2']) && ($row[$view['label2']] ?? '') !== '' ? ' · ' . $row[$view['label2']] : ''));
+                $sortKey = $label;
+            }
+            $out[$label] ??= ['key' => substr(md5($label), 0, 10), 'label' => $label, 'sort_key' => $sortKey, 'v' => 0.0] + ($with ? ['v2' => 0.0] : []);
             $v = (float)$row[$measure];
             $out[$label]['v'] += $abs ? abs($v) : $v;
             if ($with) $out[$label]['v2'] += (float)($row[$with] ?? 0);
@@ -187,16 +214,91 @@ final class Views
         return $facts;
     }
 
-    /** Figures in a reply (two digits or more) that appear nowhere on the charts shown with it. */
+    /** Figures in a reply (including single-digit quantities/currency) that appear nowhere on the charts shown with it. */
     public static function unknownNumbers(string $reply, array $cards): array
     {
         $views = array_filter($cards, fn($c) => ($c['type'] ?? null) === 'view');
         if (!$views || $reply === '') return [];
-        $known = str_replace(',', '', implode(' ', array_map(fn($c) => json_encode([$c['facts'], $c['total'], array_column($c['rows'], 'display'),
-            array_column($c['rows'], 'display2'), array_column($c['rows'], 'label')], JSON_UNESCAPED_UNICODE), $views)));
-        preg_match_all('/\d[\d,]*(?:\.\d+)?/', $reply, $m);
-        $unknown = array_filter(array_unique($m[0]), fn($n) => strlen(str_replace(',', '', $n)) >= 2 && !str_contains($known, str_replace(',', '', $n)));
-        return array_slice(array_values($unknown), 0, 3);
+        $norm = static fn(string|float $n): string => is_numeric($n = str_replace(',', '', (string)$n))
+            ? (str_contains((string)$n, '.') ? rtrim(rtrim(number_format((float)$n, 4, '.', ''), '0'), '.') : (ltrim((string)$n, '0') ?: '0'))
+            : (string)$n;
+        $knownTokens = [];
+        $knownKg = [];
+        $knownTonnes = [];
+        $knownScaled = [];
+        foreach ($views as $c) {
+            $text = implode(' ', [
+                implode(' ', $c['facts'] ?? []),
+                (string)($c['total'] ?? ''),
+                implode(' ', array_column($c['rows'] ?? [], 'display')),
+                implode(' ', array_column($c['rows'] ?? [], 'display2')),
+                implode(' ', array_column($c['rows'] ?? [], 'label')),
+            ]);
+            if (preg_match_all('/(?<![\pL\pN._])\d[\d,]*(?:\.\d+)?(?![\pL\pN_]|\.\d)/u', $text, $km)) {
+                foreach ($km[0] as $k) {
+                    $kNorm = $norm($k);
+                    $knownTokens[$kNorm] = true;
+                    $knownScaled[$kNorm] = true;
+                }
+            }
+            // Capture scaled mentions already written in chart facts/labels (e.g. "25 t", "25,000 kg", "5 lakh").
+            if (preg_match_all('/(\d[\d,]*(?:\.\d+)?)\s*(t|ton|tons|tonne|tonnes|kg|kgs|kilo|kilos|lakh|lakhs|crore|crores|k)\b/iu', $text, $sm, PREG_SET_ORDER)) {
+                foreach ($sm as $s) {
+                    $num = (float)str_replace(',', '', $s[1]);
+                    $u = mb_strtolower($s[2]);
+                    if (in_array($u, ['t', 'ton', 'tons', 'tonne', 'tonnes'], true)) {
+                        $knownTonnes[$norm($num)] = true;
+                        $knownKg[$norm($num * 1000)] = true;
+                    } elseif (in_array($u, ['kg', 'kgs', 'kilo', 'kilos'], true)) {
+                        $knownKg[$norm($num)] = true;
+                        $knownTonnes[$norm($num / 1000)] = true;
+                    } elseif (in_array($u, ['lakh', 'lakhs'], true)) {
+                        $knownScaled[$norm($num * 100000)] = true;
+                    } elseif (in_array($u, ['crore', 'crores'], true)) {
+                        $knownScaled[$norm($num * 10000000)] = true;
+                    } elseif ($u === 'k') {
+                        $knownScaled[$norm($num * 1000)] = true;
+                    }
+                }
+            }
+            $isKg = ($c['unit'] ?? null) === 'kg';
+            foreach ($c['rows'] ?? [] as $row) {
+                foreach (['v', 'v2'] as $vk) {
+                    if (!isset($row[$vk])) continue;
+                    $val = abs((float)$row[$vk]);
+                    $knownScaled[$norm($val)] = true;
+                    if ($isKg) {
+                        $knownKg[$norm($val)] = true;
+                        $knownTonnes[$norm($val / 1000.0)] = true;
+                    }
+                }
+            }
+        }
+        $pattern = '/(?<![\pL\pN._])(?:(₹|rs\.?|inr)\s*)?(\d[\d,]*(?:\.\d+)?)(?:\s*(%|percent|lakh|lakhs|crore|crores|thousand|k|t|ton|tons|tonne|tonnes|kg|kgs|kilo|kilos|qtl|quintal|quintals|bag|bags))?(?![\pL\pN_]|\.\d)/iu';
+        if (!preg_match_all($pattern, $reply, $m, PREG_SET_ORDER)) return [];
+        $unknown = [];
+        foreach ($m as $match) {
+            $currency = trim($match[1] ?? '');
+            $rawNum = $match[2];
+            $unitWord = mb_strtolower(trim($match[3] ?? ''));
+            $clean = $norm($rawNum);
+            $hasExplicitContext = $currency !== '' || $unitWord !== '';
+            if (strlen(str_replace('.', '', $clean)) < 2 && !$hasExplicitContext) continue;
+            $val = (float)str_replace(',', '', $rawNum);
+            $matched = match (true) {
+                in_array($unitWord, ['kg', 'kgs', 'kilo', 'kilos'], true) => isset($knownKg[$clean]),
+                in_array($unitWord, ['t', 'ton', 'tons', 'tonne', 'tonnes'], true) => isset($knownTonnes[$clean]) || isset($knownKg[$norm($val * 1000)]),
+                in_array($unitWord, ['lakh', 'lakhs'], true) => isset($knownTokens[$clean]) || isset($knownScaled[$norm($val * 100000)]),
+                in_array($unitWord, ['crore', 'crores'], true) => isset($knownTokens[$clean]) || isset($knownScaled[$norm($val * 10000000)]),
+                in_array($unitWord, ['thousand', 'k'], true) => isset($knownTokens[$clean]) || isset($knownScaled[$norm($val * 1000)]),
+                default => isset($knownTokens[$clean]),
+            };
+            if (!$matched && !in_array($rawNum, $unknown, true)) {
+                $unknown[] = $rawNum;
+                if (count($unknown) >= 3) break;
+            }
+        }
+        return $unknown;
     }
 
     /** A figure as shown: rupees in Indian grouping, weight in kg or (with $tonnes, or from 10 t) in tonnes. */

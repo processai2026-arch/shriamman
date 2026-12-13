@@ -7,6 +7,7 @@ use App\Core\Fmt;
 use App\Core\Auth;
 use App\Core\DB;
 use App\Core\HttpError;
+use App\Core\NameMatch;
 use App\Core\Rules;
 use App\Core\V;
 use App\Domain\Claims;
@@ -43,7 +44,9 @@ TXT;
             $letter = Claims::letterForApproval($id);
             if (!$letter['draft']) return [['missing' => ['Saved supplier letter'], 'link' => "/needs-you?claim=$id"], null, false];
             return self::card($action, ['claim_id' => $id, 'draft_id' => (int)$letter['draft']['id'],
-                'expected_supplier_email' => $letter['claim']['email']], $cid,
+                'expected_supplier_email' => $letter['claim']['email'],
+                'expected_claim_status' => $letter['claim']['status'] ?? null,
+                'expected_claim_amount' => isset($letter['claim']['amount']) ? round((float)$letter['claim']['amount'], 2) : null], $cid,
                 'Email supplier claim', [['Supplier', $letter['claim']['party']], ['Email', $letter['claim']['email']],
                 ['Letter', $letter['draft']['text']]], 'Send supplier email');
         }
@@ -54,16 +57,22 @@ TXT;
             $ids = array_values(array_unique(array_map('intval', (array)($a['document_ids'] ?? []))));
             sort($ids);
             if (!$ids || count($ids) > 12) throw new HttpError('Choose up to 12 lorry documents at a time.', 422);
-            $docs = array_column(self::attachments($cid, $ids), null, 'id');
+            $docs = array_column(self::attachmentDetails($cid, $ids), null, 'id');
             $lines = $context;
+            $expectedDocs = [];
             foreach ($ids as $id) {
                 $doc = $docs[$id] ?? null;
                 if (!$doc || !self::attachable($doc)) {
                     throw new HttpError('Choose a readable lorry document from this chat that is still waiting for a match.', 422);
                 }
+                if ($conflict = self::conflictReason($doc, $load)) {
+                    throw new HttpError("Document #$id conflicts with lorry {$load['vehicle_no']} ($conflict). Review the document before attaching.", 409);
+                }
+                $expectedDocs[] = ['id' => $id, 'sha256' => $doc['sha256']];
                 $lines[] = ['Document', ucfirst(str_replace('_', ' ', $doc['type'])) . " #$id"];
             }
-            return self::card($action, ['load_id' => (int)$load['id'], 'po_id' => (int)$load['po_id'], 'document_ids' => $ids], $cid,
+            return self::card($action, ['load_id' => (int)$load['id'], 'po_id' => (int)$load['po_id'],
+                'document_ids' => $ids, 'expected_docs' => $expectedDocs], $cid,
                 'Attach documents to lorry', $lines, 'Attach documents');
         }
         if ($action === 'waive_load_evidence') {
@@ -71,18 +80,19 @@ TXT;
             $item = array_column($load['evidence']['items'] ?? [], null, 'kind')[$kind] ?? null;
             if (!$item || !$item['can_waive']) throw new HttpError('This evidence cannot be waived. Review the lorry checklist.', 422);
             $reason = V::str($a, 'reason', true, 500);
-            return self::card($action, ['load_id' => (int)$load['id'], 'kind' => $kind, 'reason' => $reason], $cid,
+            return self::card($action, ['load_id' => (int)$load['id'], 'kind' => $kind, 'reason' => $reason,
+                'expected_load_status' => $load['status']], $cid,
                 'Waive missing evidence', [...$context, ['Document', $item['label']], ['Reason', $reason]]);
         }
         if ($action === 'save_purchase_plan') {
-            $fields = PurchasePlanning::fields($a) + ['load_id' => (int)$load['id']];
+            $fields = PurchasePlanning::fields($a) + ['load_id' => (int)$load['id'], 'expected_load_status' => $load['status']];
             $disposition = $fields['disposition'] === 'production' ? 'Move into production' : 'Hold in inventory';
             return self::card($action, $fields, $cid, 'Save material plan',
                 [...$context, ['Plan', $disposition], ['Planned or review date', $fields['planned_on'] ?? 'To be decided'], ['Notes', $fields['notes'] ?? 'None']]);
         }
         $outcome = V::oneOf($a, 'outcome', ['no_dispute','claim']);
         if (!$outcome) return [['missing' => ['Whether there is a quality dispute']], null, false];
-        $fields = ['load_id' => (int)$load['id'], 'outcome' => $outcome];
+        $fields = ['load_id' => (int)$load['id'], 'outcome' => $outcome, 'expected_load_status' => $load['status']];
         $lines = [...$context, ['Quality', $outcome === 'claim' ? 'Dispute' : 'No dispute reported']];
         if ($outcome === 'claim') {
             $fields += Claims::qualityFields($a, true);
@@ -93,13 +103,14 @@ TXT;
             if ($emailChoice === 'send_after_confirmation' && !Auth::is('owner')) {
                 throw new HttpError('Ask the owner to approve the supplier claim email.', 403);
             }
-            if (Auth::is('owner') && $emailChoice !== 'download_only') {
+            // Default to download_only unless the owner explicitly chose send_after_confirmation.
+            if (Auth::is('owner') && $emailChoice === 'send_after_confirmation') {
                 $email = trim((string)DB::value('SELECT email FROM ledgers WHERE id = ?', [$load['party_ledger_id']]));
                 if (filter_var($email, FILTER_VALIDATE_EMAIL)) {
                     $fields['send_supplier_email'] = true;
                     $fields['expected_supplier_email'] = $email;
                     $lines[] = ['Email report after approval', $email];
-                } elseif ($emailChoice === 'send_after_confirmation') {
+                } else {
                     throw new HttpError('Add the supplier email or save the report for download.', 422);
                 }
             }
@@ -120,9 +131,19 @@ TXT;
 
     public static function attachments(int $cid, array $ids = []): array
     {
+        return array_map(
+            fn($row) => array_intersect_key($row, array_flip(['id', 'type', 'status', 'load_id', 'match_status', 'vehicle_no', 'ref_no'])),
+            self::attachmentDetails($cid, $ids)
+        );
+    }
+
+    /** Attachments together with OCR fields, root upload time, and sha256 revision for matching & conflict detection. */
+    public static function attachmentDetails(int $cid, array $ids = []): array
+    {
         if (!Auth::is('manager', 'accountant', 'mill', 'store')) return [];
-        return DB::all("SELECT DISTINCT d.id, d.doc_type AS type, d.status, d.load_id, d.match_status,
-            l.vehicle_no, p.ref_no
+        $rows = DB::all("SELECT DISTINCT d.id, d.doc_type AS type, d.status, d.load_id, d.match_status,
+            l.vehicle_no, p.ref_no, d.fields AS doc_fields, d.po_id AS doc_po_id,
+            COALESCE(root.created_at, d.created_at) AS doc_created_at, d.sha256
             FROM ai_messages m JOIN documents d ON d.id = ANY(m.attachments) OR d.parent_id = ANY(m.attachments)
             JOIN documents root ON root.id = COALESCE(d.parent_id, d.id)
             LEFT JOIN loads l ON l.id = d.load_id LEFT JOIN purchase_orders p ON p.id = COALESCE(d.po_id, l.po_id)
@@ -132,12 +153,92 @@ TXT;
               AND (?::boolean OR d.doc_type <> 'supplier_payment_voucher')
               AND (cardinality(?::bigint[]) = 0 OR d.id = ANY(?::bigint[]))
             ORDER BY d.id DESC LIMIT 20", [$cid, Auth::id(), Auth::seesMoney() ? 'true' : 'false', DB::arr($ids), DB::arr($ids)]);
+        foreach ($rows as &$r) {
+            $r['doc_fields'] = is_string($r['doc_fields'] ?? null) ? (json_decode($r['doc_fields'], true) ?: []) : ($r['doc_fields'] ?? []);
+        }
+        return $rows;
+    }
+
+    /** Returns a human-readable conflict reason if a waiting document's OCR/PO metadata contradicts the target lorry. */
+    public static function conflictReason(array $doc, array $load): ?string
+    {
+        $normCode = static fn(?string $v): string => strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string)$v));
+        $fields = is_array($doc['doc_fields'] ?? null) ? $doc['doc_fields'] : [];
+        $docPlate = $normCode($fields['vehicle_no'] ?? $fields['plate'] ?? null);
+        $loadPlate = $normCode($load['vehicle_no'] ?? null);
+        if ($docPlate !== '' && $loadPlate !== '' && $docPlate !== $loadPlate) {
+            return 'vehicle ' . trim((string)($fields['vehicle_no'] ?? $fields['plate'])) . ' does not match ' . $load['vehicle_no'];
+        }
+        $docPoId = isset($doc['doc_po_id']) ? (int)$doc['doc_po_id'] : 0;
+        if ($docPoId > 0 && isset($load['po_id']) && $docPoId !== (int)$load['po_id']) {
+            return 'linked to a different purchase order';
+        }
+        $docRef = $fields['purchase_ref'] ?? $fields['ref_no'] ?? null;
+        if (is_numeric($docRef) && isset($load['ref_no']) && (int)$docRef !== (int)$load['ref_no']) {
+            return "Ref #$docRef does not match Ref #{$load['ref_no']}";
+        }
+        $docPf = $normCode($fields['proforma_no'] ?? null);
+        $loadPf = $normCode($load['proforma_no'] ?? null);
+        if ($docPf !== '' && $loadPf !== '' && $docPf !== $loadPf) {
+            return 'proforma ' . trim((string)$fields['proforma_no']) . ' does not match ' . $load['proforma_no'];
+        }
+        $docSeller = trim((string)($fields['seller'] ?? $fields['vendor'] ?? $fields['supplier'] ?? ''));
+        $loadParty = trim((string)($load['party'] ?? ''));
+        $loadPartyShort = trim((string)($load['party_name'] ?? ''));
+        if ($docSeller !== '' && $loadParty !== '') {
+            $matches = stripos($loadParty, $docSeller) !== false
+                || stripos($docSeller, $loadParty) !== false
+                || ($loadPartyShort !== '' && (stripos($loadPartyShort, $docSeller) !== false || stripos($docSeller, $loadPartyShort) !== false))
+                || max(NameMatch::score($docSeller, $loadParty), NameMatch::score($docSeller, $loadPartyShort)) >= 0.45;
+            if (!$matches) {
+                return "supplier $docSeller does not match {$load['party']}";
+            }
+        }
+        return null;
     }
 
     private static function payment(array $a, int $cid): array
     {
         $document = V::int($a, 'document_id', false);
-        if ($document !== null) $a += self::readPaymentDocument($cid, $document);
+        $docData = $document !== null ? self::readPaymentDocument($cid, $document) : null;
+        $ocr = $docData['fields'] ?? [];
+        $disagreements = [];
+        if ($ocr) {
+            if (isset($a['amount'], $ocr['amount']) && is_numeric($a['amount']) && abs((float)$a['amount'] - (float)$ocr['amount']) >= 0.01) {
+                $disagreements['amount'] = 'Entered ' . Fmt::inr((float)$a['amount'], 2) . ', voucher reads ' . Fmt::inr((float)$ocr['amount'], 2);
+            }
+            if (isset($a['voucher_date'], $ocr['voucher_date']) && (string)$a['voucher_date'] !== (string)$ocr['voucher_date']) {
+                $disagreements['voucher_date'] = "Entered {$a['voucher_date']}, voucher reads {$ocr['voucher_date']}";
+            }
+            if (isset($a['payment_reference'], $ocr['payment_reference'])
+                && strcasecmp(preg_replace('/\s+/', '', (string)$a['payment_reference']), preg_replace('/\s+/', '', (string)$ocr['payment_reference'])) !== 0) {
+                $disagreements['payment_reference'] = "Entered {$a['payment_reference']}, voucher reads {$ocr['payment_reference']}";
+            }
+            if (isset($a['ref_no'], $ocr['ref_no']) && (int)$a['ref_no'] !== (int)$ocr['ref_no']) {
+                $disagreements['ref_no'] = "Entered Ref {$a['ref_no']}, voucher reads Ref {$ocr['ref_no']}";
+            }
+            if (isset($a['vendor'], $ocr['vendor'])) {
+                $enteredVendor = trim((string)$a['vendor']);
+                $ocrVendor = trim((string)$ocr['vendor']);
+                if ($enteredVendor !== '' && $ocrVendor !== ''
+                    && stripos($enteredVendor, $ocrVendor) === false && stripos($ocrVendor, $enteredVendor) === false
+                    && NameMatch::score($enteredVendor, $ocrVendor) < 0.7) {
+                    $disagreements['vendor'] = "Entered supplier $enteredVendor, voucher reads $ocrVendor";
+                }
+            }
+            // Only fill fields that the user/model did not supply; explicit disagreements are surfaced below.
+            $a += $ocr;
+        }
+        $reason = V::str($a, 'override_reason', false, 500);
+        if ($disagreements && !$reason) {
+            return [[
+                'missing' => ['Confirm whether to use the voucher OCR figures or your entered values'],
+                'ocr_disagreements' => $disagreements,
+                'ocr_read' => $ocr,
+                'entered' => array_intersect_key($a, $disagreements),
+                'say' => 'Voucher #' . $document . ' disagrees with the entered payment details (' . implode('; ', $disagreements) . '). Ask the user which values are right.',
+            ], null, false];
+        }
         $matches = PurchasePayment::options($a);
         if (count($matches) !== 1) return [[
             'missing' => [count($matches) > 1 ? 'Choose a purchase Ref' : 'Supplier or open purchase Ref'],
@@ -166,14 +267,17 @@ TXT;
             'rate_percent' => $cut['percent'], 'basis_before_cutting' => $cut['basis'],
             'choices' => ['Apply the agreed rate', 'Skip this payment', 'Do not ask again for this deal']], null, false];
         $limit = $review['available'];
-        $reason = V::str($a, 'override_reason', false, 500);
         $applied = round($amount + $cut['amount'], 2);
         if ($applied > $limit && !$reason) return [['missing' => ['Owner reason for paying more than the available amount'],
             'proposed_amount' => $applied, 'available_amount' => $limit, 'deal' => $deal], null, false];
         $fields = ['po_id' => (int)$deal['id'], 'party_ledger_id' => $deal['party_ledger_id'], 'amount' => $amount,
             'bank_ledger_id' => $accountId, 'voucher_date' => $date, 'payment_reference' => $reference, 'payment_kind' => $kind,
             'override_reason' => $reason, 'document_id' => $document, 'cash_discount_decision' => $cut['decision'],
-            'cash_discount_basis' => $cut['basis'], 'expected_cash_cutting' => $cut['amount']];
+            'cash_discount_basis' => $cut['basis'], 'expected_cash_cutting' => $cut['amount'],
+            'expected_po_status' => $deal['status'],
+            'expected_settlement_approved' => (bool)$deal['settlement_approved'],
+            'expected_balance' => round((float)$balance['balance'], 2),
+            'expected_doc_revision' => $docData['revision'] ?? null];
         $lines = [['Supplier', $deal['party']], ['Purchase Ref', (string)$deal['ref_no']], ['Paid from', $account['name']],
             ['Date', $date], ['Reference', $reference], ['Payment', Fmt::inr($amount, 2) . ' · ' . ucfirst($kind)],
             ...$balance['lines'], ...array_map(fn($l) => ['Not settled yet · ' . $l[0], $l[1]], $balance['open'])];
@@ -190,6 +294,7 @@ TXT;
             $lines[] = ['Supplier purchases in FY ' . $tax['financial_year'], Fmt::inr($tax['purchase_total'], 2)];
             $lines[] = ['Purchase TDS threshold', Fmt::inr($tax['threshold'], 2) . ' · ' . $tax['rate'] . '% above the threshold'];
         }
+        if ($disagreements) $lines[] = ['Voucher OCR override', implode('; ', $disagreements)];
         if ($reason) $lines[] = ['Reason for additional payment', $reason];
         if ($document !== null) $lines[] = ['Evidence', "Supplier payment voucher #$document"];
         return self::card('record_purchase_payment', $fields, $cid, 'Record supplier payment', $lines);
@@ -197,13 +302,20 @@ TXT;
 
     private static function readPaymentDocument(int $cid, int $id): array
     {
-        $doc = self::attachments($cid, [$id])[0] ?? null;
+        $doc = self::attachmentDetails($cid, [$id])[0] ?? null;
         if (!$doc || $doc['type'] !== 'supplier_payment_voucher' || $doc['status'] !== 'read') {
             throw new HttpError('Select the supplier payment voucher from this conversation.', 422);
         }
         $reading = Documents::get($id);
-        if ((float)$reading['confidence'] < Rules::num('ocr_min_confidence', 0.7)) return [];
         $fields = $reading['fields'] ?? [];
+        $revision = [
+            'id' => $id,
+            'sha256' => (string)($doc['sha256'] ?? $reading['sha256'] ?? ''),
+            'fields_hash' => hash('sha256', json_encode($fields, JSON_UNESCAPED_UNICODE)),
+        ];
+        if ((float)$reading['confidence'] < Rules::num('ocr_min_confidence', 0.7)) {
+            return ['fields' => [], 'revision' => $revision];
+        }
         $min = Rules::num('ocr_min_confidence', 0.7);
         $out = [];
         $map = ['vendor' => 'vendor', 'paid_on' => 'voucher_date', 'amount' => 'amount', 'reference' => 'payment_reference',
@@ -213,7 +325,7 @@ TXT;
                 $out[$key] = $fields[$source];
             }
         }
-        return $out;
+        return ['fields' => $out, 'revision' => $revision];
     }
 
     public static function card(string $action, array $fields, int $cid, string $title, array $lines, string $button = 'Yes'): array
@@ -225,37 +337,111 @@ TXT;
 
     public static function execute(string $action, array $payload): array
     {
+        $changed = 'Details changed since this card was prepared; review the updated values.';
         switch ($action) {
             case 'record_purchase_payment':
-                $payment = PurchasePayment::post($payload);
+                $poId = (int)($payload['po_id'] ?? 0);
+                $po = $poId ? DB::one('SELECT status FROM purchase_orders WHERE id = ? FOR UPDATE', [$poId]) : null;
+                if (!$po || (isset($payload['expected_po_status']) && $po['status'] !== $payload['expected_po_status'])) {
+                    throw new HttpError($changed, 409);
+                }
+                if (array_key_exists('expected_settlement_approved', $payload)) {
+                    $chart = DB::value("SELECT 1 FROM deduction_charts WHERE po_id = ? AND status = 'approved' LIMIT 1", [$poId]);
+                    if ($payload['expected_settlement_approved'] && !$chart) {
+                        throw new HttpError($changed, 409);
+                    }
+                }
+                if (isset($payload['expected_balance'])) {
+                    $nowBalance = round((float)Settlement::breakdown($poId)['balance'], 2);
+                    if (abs($nowBalance - (float)$payload['expected_balance']) >= 0.01) {
+                        throw new HttpError($changed, 409);
+                    }
+                }
+                if (!empty($payload['expected_doc_revision']['id'])) {
+                    $rev = $payload['expected_doc_revision'];
+                    $docRow = DB::one('SELECT sha256, fields, evidence_superseded_at, status FROM documents WHERE id = ? FOR UPDATE', [(int)$rev['id']]);
+                    $fieldsHash = hash('sha256', json_encode(is_string($docRow['fields'] ?? null) ? (json_decode($docRow['fields'], true) ?: []) : ($docRow['fields'] ?? []), JSON_UNESCAPED_UNICODE));
+                    if (!$docRow || $docRow['evidence_superseded_at'] !== null || $docRow['status'] !== 'read'
+                        || (string)$docRow['sha256'] !== (string)($rev['sha256'] ?? '')
+                        || $fieldsHash !== (string)($rev['fields_hash'] ?? '')) {
+                        throw new HttpError($changed, 409);
+                    }
+                }
+                $payment = PurchasePayment::post($payload + ['via' => 'agent']);
                 return ['text' => "Payment voucher {$payment['voucher_no']} saved.", 'voucher_id' => $payment['id']];
             case 'save_purchase_plan':
+                if (isset($payload['expected_load_status'])) {
+                    $l = DB::one('SELECT status FROM loads WHERE id = ? FOR UPDATE', [(int)$payload['load_id']]);
+                    if (!$l || $l['status'] === 'rejected' || $l['status'] !== $payload['expected_load_status']) throw new HttpError($changed, 409);
+                }
                 PurchasePlanning::save((int)$payload['load_id'], $payload, 'agent');
                 return ['text' => 'Material plan saved. It will appear in the purchase checklist.'];
             case 'review_arrival_quality':
+                if (isset($payload['expected_load_status'])) {
+                    $l = DB::one('SELECT status FROM loads WHERE id = ? FOR UPDATE', [(int)$payload['load_id']]);
+                    if (!$l || $l['status'] !== $payload['expected_load_status']) throw new HttpError($changed, 409);
+                }
                 $review = Claims::reviewArrival((int)$payload['load_id'], $payload);
                 return ['text' => $review['claim_id']
                     ? "Quality claim {$review['claim_id']} saved. " . ($review['outbox_id'] ? 'The approved report was queued for email.' : 'The supplier letter is ready to review.')
                     : 'Arrival quality review saved. No dispute was recorded.'];
             case 'send_supplier_claim':
+                $claim = DB::one('SELECT status, amount FROM exceptions WHERE id = ? FOR UPDATE', [(int)$payload['claim_id']]);
+                if (!$claim
+                    || (isset($payload['expected_claim_status']) && $claim['status'] !== $payload['expected_claim_status'])
+                    || (array_key_exists('expected_claim_amount', $payload) && $payload['expected_claim_amount'] !== null
+                        && abs((float)$claim['amount'] - (float)$payload['expected_claim_amount']) >= 0.01)) {
+                    throw new HttpError($changed, 409);
+                }
                 $mail = Claims::sendLetter((int)$payload['claim_id'], (int)$payload['draft_id'], $payload['expected_supplier_email'] ?? null);
                 return ['text' => 'The approved supplier letter was queued for email.', 'outbox_id' => $mail['id']];
             case 'create_purchase_rule':
                 $rule = PurchaseRules::save($payload, via: 'agent');
                 return ['text' => 'Purchase rule saved.', 'rule_id' => $rule['id']];
             case 'waive_load_evidence':
+                if (isset($payload['expected_load_status'])) {
+                    $l = DB::one('SELECT status FROM loads WHERE id = ? FOR UPDATE', [(int)$payload['load_id']]);
+                    if (!$l || $l['status'] !== $payload['expected_load_status']) throw new HttpError($changed, 409);
+                }
                 $load = LoadEvidence::change((int)$payload['load_id'], ['action' => 'waive', 'kind' => $payload['kind'], 'reason' => $payload['reason']]);
                 return ['text' => 'Evidence waiver saved.', 'card' => ['type' => 'lorry', 'load' => Agent::lorryCard($load)]];
             case 'assign_load_documents':
                 $loadId = (int)$payload['load_id'];
+                if (!empty($payload['expected_docs'])) {
+                    foreach ($payload['expected_docs'] as $exp) {
+                        $d = DB::one('SELECT status, load_id, match_status, sha256, evidence_superseded_at FROM documents WHERE id = ? FOR UPDATE', [(int)$exp['id']]);
+                        if (!$d || $d['status'] !== 'read' || $d['load_id'] !== null || $d['match_status'] !== 'unmatched'
+                            || $d['evidence_superseded_at'] !== null || (string)$d['sha256'] !== (string)$exp['sha256']) {
+                            throw new HttpError($changed, 409);
+                        }
+                    }
+                }
                 foreach ($payload['document_ids'] as $id) Documents::assign((int)$id, (int)$payload['po_id'], $loadId, false);
                 $load = Loads::crossCheck($loadId, !Documents::isLiveEvidence($payload['document_ids']));
                 return ['text' => 'Documents attached and the lorry checklist updated.', 'card' => ['type' => 'lorry', 'load' => Agent::lorryCard($load)]];
             case 'post_lorry':
+                $loadRow = DB::one('SELECT ld.status, ld.theni_net_kg, ld.origin_net_kg, ld.arrival_delivery_place, p.rate_per_kg, p.status AS po_status
+                    FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id WHERE ld.id = ? FOR UPDATE', [(int)$payload['load_id']]);
+                if (!$loadRow
+                    || (isset($payload['expected_load_status']) && $loadRow['status'] !== $payload['expected_load_status'])
+                    || (isset($payload['expected_rate_per_kg']) && abs((float)$loadRow['rate_per_kg'] - (float)$payload['expected_rate_per_kg']) >= 0.0001)
+                    || (isset($payload['expected_theni_net_kg']) && abs((float)$loadRow['theni_net_kg'] - (float)$payload['expected_theni_net_kg']) >= 0.001)
+                    || (isset($payload['expected_po_status']) && $loadRow['po_status'] !== $payload['expected_po_status'])) {
+                    throw new HttpError($changed, 409);
+                }
                 $load = Loads::post((int)$payload['load_id'], 'agent');
                 $tds = isset($load['tds']['tds']) ? ' TDS ' . Fmt::inr($load['tds']['tds']) . ' was booked.' : '';
                 return ['text' => 'Purchase voucher and stock receipt posted.' . $tds, 'card' => ['type' => 'lorry', 'load' => Agent::lorryCard($load)]];
             case 'decide_exception':
+                $exc = DB::one('SELECT status, amount, detail FROM exceptions WHERE id = ? FOR UPDATE', [(int)$payload['exception_id']]);
+                if (!$exc
+                    || (isset($payload['expected_status']) && $exc['status'] !== $payload['expected_status'])
+                    || (array_key_exists('expected_amount', $payload) && $payload['expected_amount'] !== null
+                        && abs((float)$exc['amount'] - (float)$payload['expected_amount']) >= 0.01)
+                    || (array_key_exists('expected_detail_hash', $payload)
+                        && hash('sha256', (string)($exc['detail'] ?? '')) !== $payload['expected_detail_hash'])) {
+                    throw new HttpError($changed, 409);
+                }
                 $alter = $payload['decision'] === 'alter' ? ['amount' => $payload['amount']] : null;
                 $result = Loads::decide((int)$payload['exception_id'], $payload['decision'], $alter, $payload['note'] ?? null);
                 return ['text' => 'Claim decision saved.', 'claim_id' => (int)$result['id']];

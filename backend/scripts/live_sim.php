@@ -85,11 +85,21 @@ try {
     $step('Spoken "seri" confirms PO through server decider', $poConfirm['decided'] === 'confirm' && $ref > 0, "ref=$ref");
     $say('agent_turn', "PO Ref $ref saved.", 2);
 
-    // 3. Lorry arrival -> quality -> material plan with Tanglish spoken date "naalaiku"
+    // 3. Lorry arrival (H9: unheard proforma rejected first, then spoken proforma accepted) -> quality -> Tanglish date plan
     $plate = 'TN30SIM9999';
     $say('user_turn', "Ref $ref lorry $plate 24800 kg Theni", 4);
-    $arr = LiveVoice::tool($session + ['id' => 'sim-3', 'name' => 'draft_lorry_arrival', 'user_words' => "Ref $ref lorry $plate 24800 kg Theni delivery",
-        'args' => ['ref_no' => $ref, 'vehicle_no' => $plate, 'theni_net_kg' => 24800, 'proforma_no' => 'INVENTED-SIM-PF', 'delivery_place' => 'theni']]);
+    $unheardArr = LiveVoice::tool($session + ['id' => 'sim-3-unheard', 'name' => 'draft_lorry_arrival',
+        'user_words' => "Ref $ref lorry $plate 24800 kg Theni delivery",
+        'args' => ['ref_no' => $ref, 'vehicle_no' => $plate, 'theni_net_kg' => 24800, 'proforma_no' => 'INVENTED-UNHEARD-PF', 'delivery_place' => 'theni']]);
+    $step('Unheard invented proforma is NOT silently accepted into a confirm card',
+        ($unheardArr['card']['type'] ?? null) !== 'confirm'
+        && in_array('Proforma invoice number', $unheardArr['result']['not_heard'] ?? [], true));
+
+    $pf = 'SIM-PF-999';
+    $say('user_turn', "Proforma $pf, Ref $ref lorry $plate 24800 kg Theni delivery", 5);
+    $arr = LiveVoice::tool($session + ['id' => 'sim-3', 'name' => 'draft_lorry_arrival',
+        'user_words' => "Proforma $pf, Ref $ref lorry $plate 24800 kg Theni delivery",
+        'args' => ['ref_no' => $ref, 'vehicle_no' => $plate, 'theni_net_kg' => 24800, 'proforma_no' => $pf, 'delivery_place' => 'theni']]);
     $arrConf = LiveVoice::turn($session + ['turn_id' => 'sim-t3', 'text' => 'yes please', 'card_token' => $arr['card']['token']]);
     $step('Arrival saved and offers quality follow-up', ($arrConf['result']['status'] ?? null) === 'saved' && isset($arrConf['result']['follow_up']));
 

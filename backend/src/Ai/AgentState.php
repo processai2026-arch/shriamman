@@ -22,7 +22,8 @@ final class AgentState
         if ($tool === Meta::ACTION_TOOL && ($card = PurchaseConversation::currentCard($cid)) && isset($card['token'])) {
             $action = (string)Agent::tokenAction($card['token']);
             $out['workflow'] = ['tool' => $tool, 'name' => $card['workflow'] ?? $action, 'action' => $action];
-            $out['approval'] = ['title' => $card['title'] ?? '', 'lines' => self::lines($card['lines'] ?? []), 'confirm_phrase' => Meta::phrase($action),
+            $out['approval'] = ['title' => $card['title'] ?? '', 'lines' => self::lines(self::redactLines($card['lines'] ?? [])),
+                'confirm_phrase' => Meta::phrase($action),
                 'how' => 'The user taps Yes or No, or says yes, no or the confirm phrase. Never confirm for them.'];
         } elseif ($tool && Meta::workflow($tool)) {
             $w = Meta::workflow($tool);
@@ -45,10 +46,7 @@ final class AgentState
             } elseif (($card['type'] ?? null) === 'confirm' && isset($card['token'])) {
                 // Private values (GSTIN, PAN, phone, address…) stay on the owner's screen; the model only learns they were entered.
                 $private = array_map(fn($f) => $f['label'], array_filter($w['fields'], fn($f) => !empty($f['private'])));
-                $lines = self::lines($card['lines'] ?? []);
-                foreach ($lines as $label => $value) {
-                    if (in_array($label, $private, true) && !in_array($value, ['Skipped', '—', ''], true)) $lines[$label] = 'entered';
-                }
+                $lines = self::lines(self::redactLines($card['lines'] ?? [], $private));
                 $out['approval'] = ['title' => $card['title'] ?? '', 'lines' => $lines,
                     'confirm_phrase' => Meta::phrase((string)Agent::tokenAction($card['token'])),
                     'how' => 'The user taps Yes or No, or says yes, no or the confirm phrase. Never confirm for them.'];
@@ -84,7 +82,7 @@ final class AgentState
             $out[] = match ($c['type'] ?? '') {
                 'purchase_question' => '[ERP question] ' . ($c['text'] ?? '') . (!empty($c['choices']) ? ' Choices: ' . implode(', ', array_slice($c['choices'], 0, 8)) . '.' : '')
                     . (!empty($c['skip']) ? ' The user may skip it.' : ''),
-                'confirm' => '[ERP approval card] ' . ($c['title'] ?? '') . ' ' . self::lineText($c['lines'] ?? []),
+                'confirm' => '[ERP approval card] ' . ($c['title'] ?? '') . ' ' . self::lineText(self::redactLines($c['lines'] ?? [])),
                 'checklist' => '[ERP saved] ' . ($c['title'] ?? 'Checklist'),
                 'lorry' => '[ERP lorry] ' . trim(($c['load']['vehicle_no'] ?? '') . ' Ref ' . ($c['load']['ref_no'] ?? '') . ' · ' . ($c['load']['status'] ?? '')),
                 'table' => '[ERP table] ' . ($c['title'] ?? '') . ' · ' . count($c['rows'] ?? []) . ' rows' . self::tableDigest($c),
@@ -114,10 +112,33 @@ final class AgentState
         return $parts ? ' (' . mb_substr(implode('; ', $parts), 0, 220) . ')' : '';
     }
 
+    /** Mask personal/bank/tax values (phone, GSTIN, PAN, email, address, account) before exposing card lines in model state/history. */
+    private static function redactLines(array $lines, array $extraLabels = []): array
+    {
+        $out = [];
+        foreach ($lines as $line) {
+            if (!is_array($line) || count($line) < 2) { $out[] = $line; continue; }
+            $label = (string)$line[0];
+            $value = (string)$line[1];
+            $isPrivate = in_array($label, $extraLabels, true)
+                || (bool)preg_match('/^(?:phone|mobile|gstin|gst\s+number|pan|email|e-mail|postal\s+address|address|bank|account(?:\s+(?:no|number))?|ifsc|aadhaar)$/i', trim($label));
+            if ($isPrivate && !in_array($value, ['Skipped', '—', 'Unregistered', ''], true)) {
+                $line[1] = 'entered';
+            }
+            $out[] = $line;
+        }
+        return $out;
+    }
+
     private static function lines(array $lines): array
     {
         $out = [];
-        foreach (array_slice($lines, 0, 16) as $line) if (is_array($line) && count($line) >= 2) $out[(string)$line[0]] = (string)$line[1];
+        foreach (array_slice($lines, 0, 24) as $line) {
+            if (!is_array($line) || count($line) < 2) continue;
+            $key = (string)$line[0];
+            $val = (string)$line[1];
+            $out[$key] = isset($out[$key]) ? $out[$key] . '; ' . $val : $val;
+        }
         return $out;
     }
 

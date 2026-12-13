@@ -54,14 +54,26 @@ final class Briefing
         }
         $counts['decisions_waiting'] = $needs['count'];
         if (Auth::is('manager')) {
-            $counts['sales_orders_to_confirm'] = (int)DB::value("SELECT count(*) FROM sales_orders WHERE status = 'draft'");
+            $toConfirm = (int)DB::value("SELECT count(*) FROM sales_orders WHERE status = 'draft'");
+            $counts['sales_orders_to_confirm'] = $toConfirm;
+            if ($toConfirm > 0) {
+                $add('Sales orders', "$toConfirm sales order" . ($toConfirm === 1 ? '' : 's') . ' waiting for confirmation', 'Pending', '/sales/orders');
+            }
         }
         if (Auth::is('store', 'manager')) {
-            $counts['sales_orders_to_dispatch'] = (int)DB::value("SELECT count(*) FROM sales_orders WHERE status IN ('confirmed', 'part_dispatched')");
+            $dispatches = DB::all("SELECT o.id, o.order_no, l.name AS customer FROM sales_orders o
+                JOIN ledgers l ON l.id = o.customer_ledger_id
+                WHERE o.status IN ('confirmed', 'part_dispatched') ORDER BY o.delivery_date NULLS LAST, o.id");
+            $counts['sales_orders_to_dispatch'] = count($dispatches);
+            foreach (array_slice($dispatches, 0, 5) as $so) {
+                $add('Dispatch waiting', "Order {$so['order_no']} · {$so['customer']}", 'Ready', '/sales/orders');
+            }
         }
         $result = ['pending' => array_map(fn($r) => array_filter($r, fn($v) => $v !== null), $rows), 'counts' => $counts,
             'next' => 'Tell the user the unfinished work first, then what is due today and the rest, then ask which one to do now or whether they want something else.'];
-        $card = ['type' => 'table', 'title' => $rows ? "What's pending" : 'Nothing pending right now', 'link' => '/purchase/checklist',
+        $defaultLink = Auth::seesMoney() ? '/purchase/checklist'
+            : ($rows[0]['link'] ?? (Auth::is('store', 'sales') ? '/sales/orders' : (Auth::is('mill') ? '/milling' : '/')));
+        $card = ['type' => 'table', 'title' => $rows ? "What's pending" : 'Nothing pending right now', 'link' => $defaultLink,
             'columns' => ['Item', ''], 'rows' => array_map(fn($r) => [$r['item'], $r['area']], $rows),
             'row_links' => array_map(fn($r) => $r['link'] ?? '', $rows)];
         return ['result' => $result, 'card' => $card];
