@@ -106,6 +106,13 @@ final class Meta
         return self::agent()['reply_languages'][self::replyLanguage()]['instruction'];
     }
 
+    /** A fixed line the ERP says itself (agent.json lines), in the reply language; English for "same as the user". */
+    public static function line(string $key): string
+    {
+        $line = self::agent()['lines'][$key];
+        return $line[self::replyLanguage()] ?? $line['english'];
+    }
+
     /** The Gemini Live voice the owner chose, or null for Google's default voice. */
     public static function liveVoice(): ?string
     {

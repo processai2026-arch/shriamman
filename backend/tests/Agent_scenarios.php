@@ -494,9 +494,12 @@ try {
         check($notHeard(['cd_percent' => 0], 'No cash cutting percent.') === [], '"No cash cutting" was not taken as 0%.');
         check($notHeard(['eta' => 'unknown'], 'next week Monday') !== [], 'A real date was taken as unknown.');
         check($notHeard(['cd_percent' => 0], 'cash cutting is three percent') !== [], 'A stated rate was taken as none.');
-        $live = (new ReflectionClassConstant(App\Ai\LiveVoice::class, 'UPDATE_INSTRUCTION'))->getValue();
-        check(str_contains($live, 'never say you are confirming with or waiting for the ERP') && str_contains($live, 'Only a tool call changes the draft'),
-            'Live Talk is not told to stop claiming what the ERP did not do.');
+        $live = (new ReflectionClassConstant(App\Ai\Agent::class, 'LIVE'))->getValue();
+        check(str_contains($live, 'that you are confirming with or waiting for the ERP') && str_contains($live, 'call the workflow tool in the same turn')
+            && substr_count(mb_strtolower($live), 'never say') === 1, 'Live Talk is not told, once, to stop claiming what the ERP did not do.');
+        check(strlen(Agent::liveInstruction('manual')) < 9000, 'The Live instruction grew back towards the chat prompt.');
+        check(\App\Ai\Meta::line('review_card') === \App\Ai\Meta::agent()['lines']['review_card'][\App\Ai\Meta::replyLanguage()] ?? 'english',
+            'The card line ignores the reply language.');
     });
 
     $scenario('10. The real-sentence eval fits the metadata and scores the first tool call', function () {

@@ -16,19 +16,6 @@ final class LiveVoice
     private const PRICES = ['in_usd', 'out_usd', 'audio_in_usd', 'audio_out_usd'];
     private const CORRECTION_INSTRUCTION = 'The owner is dictating a software issue for a correction report. Let them speak. '
         . 'Do not answer their question, suggest changes, or take actions. If an acknowledgement is needed, keep it to one word.';
-    private const EVIDENCE_INSTRUCTION = 'When the app sends ERP evidence status, report whether the files are ready, waiting, unreadable, or already linked. '
-        . 'For readable lorry evidence, ask which lorry if the ERP has no known arrival, then offer the document-linking review card. '
-        . 'For a supplier payment voucher, ask which purchase and whether a payment was made before preparing a payment. '
-        . 'Do not offer or prepare ledger posting from an upload or checklist update. A document-linking approval only attaches documents. '
-        . 'Ask the next ERP arrival question as written in the user’s language. Review quality before planning, and ask for the production or storage review date. '
-        . 'For an ERP arrival follow-up, use planned_on=unknown only if the user explicitly says the date is undecided.';
-    private const UPDATE_INSTRUCTION = 'Text that starts with [ERP update] comes from the ERP, not from the user: it is never the user’s answer or approval. '
-        . 'Tell the user what it says in one or two short sentences, then ask the next question it gives. Every tool reply has erp_state: '
-        . 'only erp_state.last_saved or an [ERP update] can say a record was saved, and only erp_state.question is the question on screen. '
-        . 'Only a tool call changes the draft: to use an answer, including skip, "don\'t know" or none, call the workflow tool in the same turn. '
-        . 'Never say you selected, filled, skipped or confirmed anything, and never say you are confirming with or waiting for the ERP, '
-        . 'unless the tool reply or an [ERP update] shows it. If a tool reply has say or not_heard, tell the user that and ask again. '
-        . 'A confirmation exists only when erp_state.approval is present; otherwise ask erp_state.question.';
     /** A dropped Live call can resume with Google's handle within this time of starting. */
     private const RESUME_SECONDS = 7200;
 
@@ -174,9 +161,9 @@ final class LiveVoice
     private static function instruction(string $mode, ?int $cid): string
     {
         $state = $cid ? AgentState::snapshot($cid) : null;
+        // Evidence and ERP-update rules are part of Live Talk's own short instruction (Agent::LIVE).
         return Agent::liveInstruction($mode, $state && $state !== ['workflow' => null]
-                ? 'ERP state at the start of this call: ' . json_encode((new Masker($cid))->maskDeep($state, true), JSON_UNESCAPED_UNICODE) : '')
-            . "\n" . self::EVIDENCE_INSTRUCTION . "\n" . self::UPDATE_INSTRUCTION;
+                ? 'ERP state at the start of this call: ' . json_encode((new Masker($cid))->maskDeep($state, true), JSON_UNESCAPED_UNICODE) : '');
     }
 
     /**
