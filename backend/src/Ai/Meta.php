@@ -440,6 +440,25 @@ final class Meta
         return $out;
     }
 
+    /**
+     * A regex for any of these words as a whole word, allowing a Tanglish or Tamil case ending ("thenila", "credit-la",
+     * "தேனியில்"). Used to read delivery and payment terms.
+     */
+    public static function termPattern(array $words): string
+    {
+        $endings = self::alternation(self::glossary()['case_endings'] ?? []);
+        return '(?<![\\pL\\pN])(?:' . self::alternation($words) . ')(?:-?(?:' . $endings . '))?(?![\\pL\\pN])';
+    }
+
+    /** True when a term from these words is cancelled: "no advance" (English, before) or "advance illa" (Tamil, after). */
+    public static function negated(array $words, string $text): bool
+    {
+        $n = self::glossary()['negation'];
+        $term = self::termPattern($words);
+        return (bool)preg_match('/(?<![\\pL\\pN])(?:' . self::alternation($n['before']) . ')\\s+(?:(?:a|an|the|on)\\s+)?' . $term
+            . '|' . $term . '\\s+(?:' . self::alternation($n['after']) . ')(?![\\pL\\pN])/u', mb_strtolower($text));
+    }
+
     /** True when the whole reply only says to skip. */
     public static function isSkip(string $words): bool
     {
@@ -477,29 +496,97 @@ final class Meta
     /** Spoken digits and tens in English, Tamil and Tanglish written as numerals: "nine eight double four" → "9 8 44". */
     public static function spoken(string $text): string
     {
-        $g = self::glossary();
-        $digit = [];
-        foreach ($g['spoken_digits'] as $n => $words) foreach ($words as $w) $digit[mb_strtolower($w)] = (string)$n;
-        $tens = [];
-        foreach ($g['spoken_tens'] as $n => $words) foreach ($words as $w) $tens[mb_strtolower($w)] = (int)$n;
-        $tokens = preg_split('/\s+/u', mb_strtolower(trim($text))) ?: [];
+        $words = self::numberWords();
+        $tokens = preg_split('/\s+/u', mb_strtolower(trim($text)), -1, PREG_SPLIT_NO_EMPTY) ?: [];
         $out = [];
+        $n = null; // the number being read: total so far, current group, the kind of the last word, decimal digits
+        $flush = function () use (&$n, &$out): void {
+            if ($n === null) return;
+            $value = $n['total'] + $n['current'];
+            $out[] = $n['decimal'] !== null && $n['decimal'] !== ''
+                ? rtrim(rtrim(number_format($value + (float)('0.' . $n['decimal']), strlen($n['decimal']), '.', ''), '0'), '.')
+                : (fmod($value, 1.0) === 0.0 ? (string)(int)$value : (string)$value);
+            $n = null;
+        };
         for ($i = 0; $i < count($tokens); $i++) {
-            $t = trim($tokens[$i], '.,!?');
+            $raw = $tokens[$i];
+            $t = trim($raw, '.,!?');
             $next = trim($tokens[$i + 1] ?? '', '.,!?');
-            if (($t === 'double' || $t === 'triple') && isset($digit[$next])) {
-                $out[] = str_repeat($digit[$next], $t === 'double' ? 2 : 3);
+            if (($t === 'double' || $t === 'triple') && ($words[$next][1] ?? null) === 'digit') {
+                $flush();
+                $out[] = str_repeat((string)(int)$words[$next][0], $t === 'double' ? 2 : 3);
                 $i++;
-            } elseif (isset($tens[$t]) && $tens[$t] >= 20 && isset($digit[$next]) && $digit[$next] !== '0') {
-                $out[] = (string)($tens[$t] + (int)$digit[$next]);
-                $i++;
-            } elseif (isset($tens[$t])) {
-                $out[] = (string)$tens[$t];
-            } else {
-                $out[] = $digit[$t] ?? $tokens[$i];
+                continue;
+            }
+            $word = $words[$t] ?? (preg_match('/^\d+(?:\.\d+)?$/', str_replace(',', '', $t)) ? [(float)str_replace(',', '', $t), 'written'] : null);
+            // A written figure stays exactly as written (a phone group "00001", "90.50") unless a hundred, thousand or
+            // lakh follows it ("2 aayiram", "1.5 lakh").
+            if ($word !== null && $word[1] === 'written') {
+                if (!in_array($words[$next][1] ?? null, ['hundred', 'scale'], true)) { $flush(); $out[] = $raw; continue; }
+                $word[1] = 'numeral';
+            }
+            // "oru" / "a" is a number only before a hundred, thousand or lakh ("oru lakh", "a thousand").
+            if ($word !== null && $word[1] === 'one' && !in_array($words[$next][1] ?? null, ['hundred', 'scale'], true)) $word = null;
+            if ($word === null) { $flush(); $out[] = $raw; continue; }
+            [$value, $kind] = $word;
+            if ($n !== null && $n['decimal'] !== null) {
+                if ($kind === 'digit') { $n['decimal'] .= (string)(int)$value; continue; }
+                if ($kind === 'scale') { $n['current'] += (float)('0.' . $n['decimal']); $n['decimal'] = null; }
+                else $flush();
+            }
+            $last = $n['last'] ?? null;
+            switch ($kind) {
+                case 'point':
+                    if ($n === null) { $out[] = $raw; break; }
+                    $n['decimal'] = '';
+                    break;
+                case 'hundred':
+                    $n ??= ['total' => 0, 'current' => 0, 'last' => null, 'decimal' => null];
+                    $n['current'] = ($n['current'] > 0 ? $n['current'] : 1) * 100;
+                    $n['last'] = 'hundreds';
+                    break;
+                case 'scale':
+                    $n ??= ['total' => 0, 'current' => 0, 'last' => null, 'decimal' => null];
+                    $n['total'] += ($n['current'] > 0 ? $n['current'] : 1) * $value;
+                    $n['current'] = 0;
+                    $n['last'] = 'scale';
+                    break;
+                default:
+                    // A digit after a digit, or any figure after a figure of the same size, starts a new number: digits
+                    // said one by one (a phone number) stay separate, "twenty five" and "nooru anju" join.
+                    $joins = match ($kind) {
+                        'digit', 'one' => in_array($last, [null, 'ten', 'hundreds', 'scale'], true),
+                        'teen', 'ten' => in_array($last, [null, 'hundreds', 'scale'], true),
+                        'hundreds' => in_array($last, [null, 'scale'], true),
+                        default => in_array($last, [null, 'scale'], true), // a written figure: "2 aayiram"
+                    };
+                    if ($n !== null && !$joins) $flush();
+                    $n ??= ['total' => 0, 'current' => 0, 'last' => null, 'decimal' => null];
+                    $n['current'] += $value;
+                    $n['last'] = $kind === 'one' ? 'digit' : $kind;
             }
         }
+        $flush();
         return implode(' ', $out);
+    }
+
+    /** Every number word in the glossary: word => [value, kind]. */
+    private static function numberWords(): array
+    {
+        static $words = null;
+        if ($words !== null) return $words;
+        $g = self::glossary();
+        $words = [];
+        foreach ($g['spoken_digits'] as $n => $list) foreach ($list as $w) $words[mb_strtolower($w)] = [(float)$n, 'digit'];
+        foreach ($g['spoken_tens'] as $n => $list) foreach ($list as $w) $words[mb_strtolower($w)] = [(float)$n, (int)$n < 20 ? 'teen' : 'ten'];
+        $numbers = $g['spoken_numbers'];
+        foreach ($numbers['hundred'] as $w) $words[mb_strtolower($w)] = [100.0, 'hundred'];
+        foreach ($numbers['hundreds'] as $n => $list) foreach ($list as $w) $words[mb_strtolower($w)] = [(float)$n, 'hundreds'];
+        foreach ($numbers['scales'] as $n => $list) foreach ($list as $w) $words[mb_strtolower($w)] = [(float)$n, 'scale'];
+        foreach ($numbers['point'] as $w) $words[mb_strtolower($w)] = [0.0, 'point'];
+        foreach ($numbers['halves'] ?? [] as $n => $list) foreach ($list as $w) $words[mb_strtolower($w)] = [(float)$n, 'numeral'];
+        foreach ($numbers['one'] as $w) $words[mb_strtolower($w)] ??= [1.0, 'one'];
+        return $words;
     }
 
     /** Whether a value appears in what the user said, allowing spoken digits and spelled-out codes. */

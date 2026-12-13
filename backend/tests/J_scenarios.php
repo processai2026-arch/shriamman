@@ -701,6 +701,28 @@ try {
         verify(\App\Ai\MoneyGuard::strip($data) === $data, 'The money guard hid money from the owner');
     });
 
+    $scenario('Tamil and Tanglish numbers, units, negation and case endings are understood', function () {
+        foreach (['muppathu ton' => '30 ton', 'irupathu anju kg' => '25 kg', 'rendu aayiram ainooru' => '2500', 'oru lakh' => '100000',
+            'onnara lakh' => '150000', 'thonnooru point anju rubai' => '90.5 rubai', 'five hundred' => '500', 'nooru anju' => '105',
+            'seven lakh fifty thousand' => '750000', 'nine eight four four' => '9 8 4 4', '91 (60000) 00001' => '91 (60000) 00001',
+            'oru nimisham' => 'oru nimisham', '2 aayiram' => '2000'] as $said => $read) {
+            verify(\App\Ai\Meta::spoken($said) === $read, "'$said' was read as '" . \App\Ai\Meta::spoken($said) . "'");
+        }
+        $text = new ReflectionMethod(PurchaseConversation::class, 'purchaseText');
+        verify($text->invoke(null, 'muppathu ton urad from Ganesh Traders at thonnooru anju rubai kilo-ku')
+            === ['qty_input' => 30.0, 'qty_unit' => 'ton', 'rate_input' => 95.0, 'rate_unit' => 'kg', 'commodity' => 'urad', 'party' => 'Ganesh Traders'],
+            'A Tanglish purchase sentence was misread');
+        verify($text->invoke(null, '30 mootai') === ['qty_input' => 30.0, 'qty_unit' => 'bag'], 'The glossary unit "mootai" was not understood');
+        $pay = new ReflectionMethod(PurchaseConversation::class, 'statedPayment');
+        foreach (['advance illa' => null, 'no advance' => null, 'creditla kudunga' => 'credit', '30 days credit, advance vendam' => 'credit'] as $said => $term) {
+            verify($pay->invoke(null, $said) === $term, "Payment '$said' was misread");
+        }
+        $place = new ReflectionMethod(PurchaseConversation::class, 'statedArrivalDelivery');
+        foreach (['thenila delivery' => 'theni', 'camp delivery' => 'spot', 'spot delivery illa' => null, 'தேனியில் டெலிவரி' => 'theni'] as $said => $where) {
+            verify($place->invoke(null, $said) === $where, "Delivery '$said' was misread");
+        }
+    });
+
     $scenario('Live purchase carries the enabled rules of the active step with its first reply', function () use ($selectModel) {
         $selectModel();
         [$session] = startVoice();

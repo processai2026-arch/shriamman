@@ -294,6 +294,11 @@ final class Drafts
 
     public static function unit(string $value, bool $rate = false): ?string
     {
+        // The glossary's unit words first (Tamil and Tanglish included), then the plain English forms.
+        $said = mb_strtolower(trim(preg_replace('/^per\s+/iu', '', trim($value))));
+        foreach (Meta::glossary()['units'][$rate ? 'rate' : 'quantity'] ?? [] as $unit => $words) {
+            if (in_array($said, array_map('mb_strtolower', $words), true) || in_array("per $said", array_map('mb_strtolower', $words), true)) return (string)$unit;
+        }
         return match (strtolower(trim($value))) {
             'kg', 'kgs' => 'kg', 'qtl', 'quintal', 'quintals' => 'qtl',
             'mt', 'ton', 'tons', 'tonne', 'tonnes' => $rate ? 'mt' : 'ton',

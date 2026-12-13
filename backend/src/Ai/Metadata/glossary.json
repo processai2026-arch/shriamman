@@ -187,18 +187,26 @@
     ],
     "spot": [
       "spot",
-      "ஸ்பாட்"
+      "ஸ்பாட்",
+      "camp",
+      "kaamp",
+      "கேம்ப்",
+      "spot pickup"
     ]
   },
   "payment_terms": {
     "credit": [
       "credit",
       "கிரெடிட்",
-      "கடன்"
+      "கடன்",
+      "kadan",
+      "udhaar"
     ],
     "advance": [
       "advance",
-      "அட்வான்ஸ்"
+      "அட்வான்ஸ்",
+      "munpanam",
+      "முன்பணம்"
     ],
     "against_lr": [
       "against lr",
@@ -275,59 +283,234 @@
   },
   "spoken_tens": {
     "10": [
-      "ten"
+      "ten",
+      "pathu",
+      "patthu",
+      "பத்து"
     ],
     "11": [
-      "eleven"
+      "eleven",
+      "padhinonnu",
+      "pathinonnu",
+      "பதினொன்று",
+      "பதினொண்ணு"
     ],
     "12": [
-      "twelve"
+      "twelve",
+      "panirendu",
+      "pannirendu",
+      "பன்னிரண்டு",
+      "பன்னெண்டு"
     ],
     "13": [
-      "thirteen"
+      "thirteen",
+      "padhimoonu",
+      "pathimoonu",
+      "பதிமூன்று",
+      "பதிமூணு"
     ],
     "14": [
-      "fourteen"
+      "fourteen",
+      "padhinaalu",
+      "pathinaalu",
+      "பதினான்கு",
+      "பதினாலு"
     ],
     "15": [
-      "fifteen"
+      "fifteen",
+      "padhinanju",
+      "pathinanju",
+      "பதினைந்து",
+      "பதினஞ்சு"
     ],
     "16": [
-      "sixteen"
+      "sixteen",
+      "padhinaaru",
+      "pathinaaru",
+      "பதினாறு"
     ],
     "17": [
-      "seventeen"
+      "seventeen",
+      "padhinezhu",
+      "pathinezhu",
+      "பதினேழு"
     ],
     "18": [
-      "eighteen"
+      "eighteen",
+      "padhinettu",
+      "pathinettu",
+      "பதினெட்டு"
     ],
     "19": [
-      "nineteen"
+      "nineteen",
+      "patthonbadhu",
+      "pathonbathu",
+      "பத்தொன்பது"
     ],
     "20": [
-      "twenty"
+      "twenty",
+      "irupathu",
+      "irubathu",
+      "இருபது"
     ],
     "30": [
-      "thirty"
+      "thirty",
+      "muppathu",
+      "muppadhu",
+      "முப்பது"
     ],
     "40": [
-      "forty"
+      "forty",
+      "naarpathu",
+      "narpathu",
+      "நாற்பது"
     ],
     "50": [
-      "fifty"
+      "fifty",
+      "aimbathu",
+      "ambathu",
+      "ஐம்பது"
     ],
     "60": [
-      "sixty"
+      "sixty",
+      "arubathu",
+      "arupathu",
+      "அறுபது"
     ],
     "70": [
-      "seventy"
+      "seventy",
+      "ezhupathu",
+      "elupathu",
+      "எழுபது"
     ],
     "80": [
-      "eighty"
+      "eighty",
+      "embathu",
+      "enbathu",
+      "எண்பது"
     ],
     "90": [
-      "ninety"
+      "ninety",
+      "thonnooru",
+      "thonnuru",
+      "தொண்ணூறு"
     ]
+  },
+  "spoken_numbers": {
+    "about": "How spoken numbers are read (Meta::spoken): hundreds, thousands and lakhs in English, Tanglish and Tamil, \"point\" for decimals. Digits said one after another stay separate (a phone number).",
+    "hundred": [
+      "hundred",
+      "nooru",
+      "noor",
+      "நூறு"
+    ],
+    "hundreds": {
+      "200": [
+        "irunooru",
+        "irunuru",
+        "இருநூறு"
+      ],
+      "300": [
+        "munnooru",
+        "munnuru",
+        "முன்னூறு"
+      ],
+      "400": [
+        "naanooru",
+        "nanuru",
+        "நானூறு"
+      ],
+      "500": [
+        "ainooru",
+        "ainnuru",
+        "ஐநூறு",
+        "ஐந்நூறு"
+      ],
+      "600": [
+        "arunooru",
+        "arunuru",
+        "அறுநூறு"
+      ],
+      "700": [
+        "ezhunooru",
+        "elunuru",
+        "எழுநூறு"
+      ],
+      "800": [
+        "ennooru",
+        "ennuru",
+        "எண்ணூறு"
+      ],
+      "900": [
+        "thollaayiram",
+        "thollayiram",
+        "தொள்ளாயிரம்"
+      ]
+    },
+    "scales": {
+      "1000": [
+        "thousand",
+        "aayiram",
+        "ayiram",
+        "aayirathu",
+        "ayirathu",
+        "ஆயிரம்",
+        "ஆயிரத்து"
+      ],
+      "100000": [
+        "lakh",
+        "lakhs",
+        "lac",
+        "lacs",
+        "laksham",
+        "latcham",
+        "லட்சம்",
+        "இலட்சம்"
+      ],
+      "10000000": [
+        "crore",
+        "crores",
+        "kodi",
+        "கோடி"
+      ]
+    },
+    "point": [
+      "point",
+      "pullai",
+      "pulli",
+      "புள்ளி"
+    ],
+    "one": [
+      "oru",
+      "ஒரு",
+      "a"
+    ],
+    "halves": {
+      "0.5": [
+        "ara",
+        "அரை"
+      ],
+      "1.5": [
+        "onnara",
+        "onnarai",
+        "ஒன்றரை"
+      ],
+      "2.5": [
+        "rendara",
+        "rendarai",
+        "இரண்டரை"
+      ],
+      "3.5": [
+        "moonara",
+        "moonarai",
+        "மூன்றரை"
+      ],
+      "4.5": [
+        "naalara",
+        "naalarai",
+        "நாலரை"
+      ]
+    }
   },
   "confirm_answers": {
     "yes": [
@@ -504,5 +687,46 @@
       "வேண்டும்",
       "?"
     ]
-  }
+  },
+  "negation": {
+    "about": "Words that cancel a term. English goes before it (\"no advance\"); Tamil and Tanglish come after it (\"advance illa\").",
+    "before": [
+      "not",
+      "no",
+      "without"
+    ],
+    "after": [
+      "illa",
+      "illai",
+      "illae",
+      "vendam",
+      "vendaam",
+      "venam",
+      "venaam",
+      "kidaiyathu",
+      "kidaiyadhu",
+      "kedayathu",
+      "இல்லை",
+      "வேண்டாம்",
+      "கிடையாது"
+    ]
+  },
+  "case_endings": [
+    "la",
+    "le",
+    "lae",
+    "ku",
+    "kku",
+    "ukku",
+    "a",
+    "ah",
+    "il",
+    "yil",
+    "vil",
+    "யில்",
+    "இல்",
+    "க்கு",
+    "ல்",
+    "ல"
+  ]
 }

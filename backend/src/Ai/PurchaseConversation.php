@@ -533,11 +533,10 @@ final class PurchaseConversation
     private static function statedPayment(string $words): ?string
     {
         $words = str_replace('.', '', mb_strtolower(trim($words, " \t\r\n.!?")));
-        $all = Meta::alternation(array_merge(...array_values(Meta::glossary()['payment_terms'])));
-        if (preg_match('/(?<![\p{L}\p{N}])(?:not|no|without)\s+(?:on\s+)?(?:' . $all . ')(?![\p{L}\p{N}])/u', $words)) return null;
+        // "no advance" and "advance illa" cancel that term only; "creditla" and "credit-la" still say credit.
         $matches = [];
         foreach (Meta::glossary()['payment_terms'] as $term => $list) {
-            if (preg_match('/(?<![\p{L}\p{N}])(?:' . Meta::alternation($list) . ')(?![\p{L}\p{N}])/u', $words)) $matches[] = $term;
+            if (preg_match('/' . Meta::termPattern($list) . '/u', $words) && !Meta::negated($list, $words)) $matches[] = $term;
         }
         return count($matches) === 1 ? $matches[0] : null;
     }
@@ -1027,12 +1026,13 @@ final class PurchaseConversation
         if (in_array($words, $spotWords, true)) return 'spot';
         $b = '(?<![\p{L}\p{N}])';
         $e = '(?![\p{L}\p{N}])';
-        $any = Meta::alternation([...$theniWords, ...$spotWords, 'delivery']);
-        if (preg_match("/{$b}(?:not|no){$e}\s+(?:(?:a|on)\s+)?(?:$any){$e}/u", $words)) return null;
-        $said = fn(array $place) => preg_match("/{$b}(?:" . Meta::alternation($place) . "){$e}\s+(?:delivery|டெலிவரி){$e}|{$b}delivery\s+(?:is\s+|at\s+)?(?:"
-            . Meta::alternation($place) . "){$e}/u", $words);
-        $theni = $said($theniWords);
-        $spot = $said($spotWords);
+        if (Meta::negated(['delivery', 'டெலிவரி'], $words)) return null;
+        // A case ending is allowed on the place ("thenila delivery", "theni-ku delivery", "தேனியில் டெலிவரி").
+        $said = fn(array $place) => preg_match('/' . Meta::termPattern($place) . "\s+(?:delivery|டெலிவரி){$e}|{$b}delivery\s+(?:is\s+|at\s+)?(?:"
+            . Meta::termPattern($place) . ')/u', $words);
+        // "spot illa, theni delivery" cancels spot only.
+        $theni = $said($theniWords) && !Meta::negated($theniWords, $words);
+        $spot = $said($spotWords) && !Meta::negated($spotWords, $words);
         return $spot === $theni ? null : ($spot ? 'spot' : 'theni');
     }
 
@@ -1325,29 +1325,41 @@ final class PurchaseConversation
             ? self::VENDOR_POSTAL_REPLY_MASK : $text;
     }
 
-    private const QTY_PATTERN = '([\d,]+(?:\.\d+)?)\s*(kg|kgs|tonnes?|tons?|mt|quintals?|qtl|bags?|box(?:es)?)\b';
+    /** A figure and a quantity unit, in any of the glossary's unit words (kg, ton, quintal, bag, mootai, டன்…). */
+    private static function qtyPattern(): string
+    {
+        $units = Meta::alternation(array_merge(...array_values(Meta::glossary()['units']['quantity'])));
+        return '([\d,]+(?:\.\d+)?)\s*(' . $units . ')(?![\p{L}\p{N}])';
+    }
 
     private static function purchaseText(string $text, ?string $field = null): array
     {
         $fields = [];
-        if ($field !== 'rate' && $field !== 'price' && preg_match('/' . self::QTY_PATTERN . '/iu', $text, $q)) {
+        $original = $text;
+        // Figures said in words ("muppathu ton", "thonnooru point anju rubai") are read as digits first.
+        $text = Meta::spoken($text);
+        if ($field !== 'rate' && $field !== 'price' && preg_match('/' . self::qtyPattern() . '/iu', $text, $q)) {
             $fields += ['qty_input' => (float)str_replace(',', '', $q[1]), 'qty_unit' => Drafts::unit($q[2])];
         }
         if (($field === 'rate' || $field === 'price') && preg_match('/^\s*(?:₹|rs\.?\s*)?([\d,]+(?:\.\d+)?)/iu', $text, $r)) {
             $fields['rate_input'] = (float)str_replace(',', '', $r[1]);
-        } elseif (!$field && preg_match('/(?:₹|\brs\.?\s*|\b(?:rate|price)\s+)([\d,]+(?:\.\d+)?)/iu', $text, $r)) {
-            $fields['rate_input'] = (float)str_replace(',', '', $r[1]);
+        } elseif (!$field && preg_match('/(?:₹|\brs\.?\s*|\b(?:rate|price|vilai)\s+)([\d,]+(?:\.\d+)?)|([\d,]+(?:\.\d+)?)\s*(?:rupees?|rubai|ரூபாய்)/iu', $text, $r)) {
+            $fields['rate_input'] = (float)str_replace(',', '', $r[1] !== '' ? $r[1] : $r[2]);
         }
         if (!$field && !isset($fields['rate_input'])
             && preg_match('/\bat\s+([\d,]+(?:\.\d+)?)\s*(?:per\s+|\/\s*)(?:kg|qtl|quintals?|mt|tonnes?)\b/iu', $text, $r)) {
             $fields['rate_input'] = (float)str_replace(',', '', $r[1]);
         }
-        if ($field !== 'quantity' && $field !== 'qty' && preg_match('/(?:per\s+|\/\s*)(kg|qtl|quintals?|mt|tonnes?)\b/i', $text, $u)) {
+        $rateUnits = Meta::alternation(array_merge(...array_values(Meta::glossary()['units']['rate'])));
+        if ($field !== 'quantity' && $field !== 'qty' && (preg_match('/(?:per\s+|\/\s*)(' . $rateUnits . ')(?![\p{L}\p{N}])/iu', $text, $u)
+            || preg_match('/(?<![\p{L}\p{N}])(' . $rateUnits . ')-?(?:ku|kku|ukku|க்கு)(?![\p{L}\p{N}])/iu', $text, $u))) {
             $fields['rate_unit'] = Drafts::unit($u[1], true);
         }
         if ($field) return $fields;
+        $text = $original;
         if (preg_match('/\b(?:FAQ|SQ|Nadu)\s+(?:urad|orid|ulundu)\b|\b(?:urad|orid|ulundu|toor|moong)\b/iu', $text, $m)) $fields['commodity'] = $m[0];
-        if (preg_match('/\bfrom\s+([^,;]+?)(?=\s+(?:at\s+(?:₹|rs|\d)|with\s+|for\s+)|[,;]|$)/iu', $text, $m)) $fields['party'] = trim($m[1], " .");
+        // The supplier is the words after "from", up to "at" (the price, in figures or words), "with", "for" or a comma.
+        if (preg_match('/\bfrom\s+([^,;]+?)(?=\s+(?:at|with|for)\s+|[,;]|$)/iu', $text, $m)) $fields['party'] = trim($m[1], " .");
         return $fields;
     }
 
