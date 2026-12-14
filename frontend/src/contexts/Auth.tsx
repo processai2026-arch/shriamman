@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useState, type React
 import { api, tokens } from '@/lib/api'
 
 export type Me = { id: number; name: string; login: string; role: string; company: { name: string; gstin: string; state_name: string } }
-type Ctx = { me: Me | null; ready: boolean; login: (l: string, p: string) => Promise<void>; logout: () => void; seesMoney: boolean; isOwner: boolean }
+type Ctx = { me: Me | null; ready: boolean; login: (l: string, p: string) => Promise<void>; logout: () => void; seesMoney: boolean; isOwner: boolean; isQc: boolean }
 const AuthCtx = createContext<Ctx>(null as unknown as Ctx)
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -26,6 +26,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const logout = () => { tokens.clear(); setMe(null) }
   const role = me?.role ?? ''
   const isOwner = role === 'owner' || role === 'super_admin'
-  return <AuthCtx.Provider value={{ me, ready, login, logout, isOwner, seesMoney: isOwner || role === 'manager' || role === 'accountant' }}>{children}</AuthCtx.Provider>
+  const isQc = role === 'qc'
+  return <AuthCtx.Provider value={{ me, ready, login, logout, isOwner, isQc, seesMoney: isOwner || role === 'manager' || role === 'accountant' }}>{children}</AuthCtx.Provider>
 }
 export const useAuth = () => useContext(AuthCtx)

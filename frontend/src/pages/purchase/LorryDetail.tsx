@@ -4,7 +4,7 @@ import { MaterialPlan } from '@/components/purchase/MaterialPlan'
 import { useEffect, useRef, useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { toast } from 'sonner'
-import { FileText, Upload, RefreshCw, BookCheck, Truck, User, ReceiptText, Package, ShieldCheck, Sparkles, Scale, TrendingDown, IndianRupee } from 'lucide-react'
+import { FileText, Upload, RefreshCw, BookCheck, Truck, User, ReceiptText, Package, ShieldCheck, Sparkles, Scale, TrendingDown, IndianRupee, AlertTriangle, ClipboardCheck, ShieldAlert, Video } from 'lucide-react'
 import { api, fileUrl } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
 import { useAuth } from '@/contexts/Auth'
@@ -25,6 +25,9 @@ import { ActivityLoader } from '@/components/agent/ActivityLoader'
 import { ClaimActions } from '@/components/ClaimActions'
 import { Textarea } from '@/components/ui/textarea'
 import { LorryEvidencePanel } from './LorryEvidencePanel'
+import { LorryYardControlsPanel } from './LorryYardControlsPanel'
+import { LorryQcPanel } from './LorryQcPanel'
+import { ReportIncidentDialog } from './LorryIncidents'
 import { DOCUMENT_FILES, DocumentUploadDialog, uploadDocument } from '@/components/DocumentUploadDialog'
 
 const QUALITY_REASONS = [
@@ -102,6 +105,7 @@ function QualityClaimDialog({ id, onClose, onSaved }: { id: number; onClose: () 
 /** A document's picture, or an icon when it is a PDF or the file cannot be shown. */
 function Thumb({ d }: { d: any }) {
   const [bad, setBad] = useState(false)
+  if (d.mime?.startsWith('video/')) return <Video className="h-8 w-8 text-primary" />
   if (!d.mime?.startsWith('image/') || bad) return <FileText className="h-8 w-8 text-muted-foreground" />
   return <img src={fileUrl(d.id)} alt={words(d.doc_type)} className="h-full w-full object-cover transition-transform group-hover:scale-105" loading="lazy" onError={() => setBad(true)} />
 }
@@ -158,7 +162,7 @@ function LorryFigures({ lorry, seesMoney, onClose, onSaved }: {
 
 export default function LorryDetail() {
   const { id } = useParams()
-  const { seesMoney, isOwner } = useAuth()
+  const { me, seesMoney, isOwner, isQc } = useAuth()
   const q = useApi<any>(`/purchase/lorries/${id}`)
   // When the last document is verified the lorry posts itself (or the owner posts it): offer to record the payment.
   const wasPosted = useRef<boolean | null>(null)
@@ -174,7 +178,7 @@ export default function LorryDetail() {
     }
     wasPosted.current = posted
   }, [q.data, seesMoney])
-  const [tab, setTab] = useTab('documents', ['documents', 'checks', 'decisions', 'plan', 'details', 'activity'] as const)
+  const [tab, setTab] = useTab(isQc ? 'qc' : 'documents', ['documents', 'yard', 'qc', 'checks', 'decisions', 'plan', 'details', 'activity'] as const)
   const [busy, setBusy] = useState<string | null>(null)
   const [doc, setDoc] = useState<any | null>(null)
   const [postingAction, setPostingAction] = useState<'approve' | 'cancel-posting' | null>(null)
@@ -182,6 +186,7 @@ export default function LorryDetail() {
   const [quality, setQuality] = useState(false)
   const [upload, setUpload] = useState(false)
   const [manual, setManual] = useState(false)
+  const [reportIncident, setReportIncident] = useState(false)
 
   const run = async (k: string, fn: () => Promise<unknown>, ok: string) => {
     setBusy(k)
@@ -191,30 +196,42 @@ export default function LorryDetail() {
     <Loadable loading={q.loading && !q.data} error={q.error}>{() => {
       const l = q.data
       const editable = !['posted', 'rejected'].includes(l.status)
+      const canQc = isOwner || ['qc', 'mill', 'manager'].includes(me?.role ?? '')
+      const canReport = isOwner || ['qc', 'mill', 'store', 'manager'].includes(me?.role ?? '')
       const passed = l.checks.filter((c: any) => c.result === 'match' || (c.check_key === 'theni_weight' && c.result === 'warn')).length
       const blockers: string[] = [...new Set<string>([...(l.posting_blocks ?? []), ...(l.check_failures ?? []), ...(l.posting_error ? [l.posting_error] : [])])]
       const review = () => { setReason(''); setPostingAction('approve') }
       const cancel = () => { setReason(''); setPostingAction('cancel-posting') }
       return (
         <RecordDetailPage>
-          <RecordProfileHeader backTo="/purchase/lorries" backLabel="Lorries" crumb={l.vehicle_no} icon={Truck}
-            eyebrow={`Load ${l.load_no} · Ref ${l.ref_no}`} status={<Pill s={l.status} />} title={l.vehicle_no}
-            subtitle={<><Link className="text-primary hover:underline" to={`/purchase/deals/${l.po_id}`}>Ref {l.ref_no}</Link><span>· {l.party}</span></>}
+          <RecordProfileHeader backTo={isQc ? '/purchase/qc' : '/purchase/lorries'} backLabel={isQc ? 'QC Queue' : 'Lorries'} crumb={l.vehicle_no} icon={Truck}
+            eyebrow={`Load ${l.load_no} · Ref ${l.ref_no}${l.yard_controls?.operator?.lorry_sequence_of_day ? ` · #${l.yard_controls.operator.lorry_sequence_of_day} of day` : ''}`} status={<Pill s={l.status} />} title={l.vehicle_no}
+            subtitle={<>{isQc ? <span>Ref {l.ref_no}</span> : <Link className="text-primary hover:underline" to={`/purchase/deals/${l.po_id}`}>Ref {l.ref_no}</Link>}<span>· {l.party}</span></>}
             facts={[
               { icon: User, label: 'Party', value: l.party },
-              { icon: ReceiptText, label: 'Bill number', value: l.bill_no ?? '' },
+              ...(!isQc ? [{ icon: ReceiptText, label: 'Bill number', value: l.bill_no ?? '' }] : []),
               { icon: Package, label: 'Bags', value: l.bags ?? '' },
               { icon: ShieldCheck, label: 'Checks passed', value: `${passed} of ${l.checks.length}` },
             ]}
             actions={<>
               <Button variant="outline" onClick={() => askAI(`Lorry ${l.vehicle_no} check pannu, what is wrong?`)}><Sparkles className="h-4 w-4 text-primary" />Ask AI</Button>
-              <Button variant="outline" onClick={() => setUpload(true)} disabled={!!busy}><Upload className="h-4 w-4" />Add documents</Button>
-              {l.status !== 'posted' && l.status !== 'rejected' && <Button variant="outline" onClick={() => run('check', () => api(`/purchase/lorries/${id}/check`, { method: 'POST' }), 'Checked again')} disabled={!!busy}><BusyLabel busy={busy === 'check'}><RefreshCw className="h-4 w-4" />Check again</BusyLabel></Button>}
+              {canReport && <Button variant="outline" onClick={() => setReportIncident(true)} disabled={!!busy}><AlertTriangle className="h-4 w-4 text-amber-600" />Report Problem</Button>}
+              {!isQc && <Button variant="outline" onClick={() => setUpload(true)} disabled={!!busy}><Upload className="h-4 w-4" />Add documents</Button>}
+              {!isQc && l.status !== 'posted' && l.status !== 'rejected' && <Button variant="outline" onClick={() => run('check', () => api(`/purchase/lorries/${id}/check`, { method: 'POST' }), 'Checked again')} disabled={!!busy}><BusyLabel busy={busy === 'check'}><RefreshCw className="h-4 w-4" />Check again</BusyLabel></Button>}
               {seesMoney && l.status !== 'rejected' && <Button variant="outline" onClick={() => setQuality(true)}>Raise quality claim</Button>}
               {l.can_post && <Button onClick={() => run('post', () => api(`/purchase/lorries/${id}/post`, { method: 'POST' }), 'Posted to books')} disabled={!!busy}><BusyLabel busy={busy === 'post'}><BookCheck className="h-4 w-4" />Post to books</BusyLabel></Button>}
               {l.can_approve && <Button onClick={review} disabled={!!busy}>Approve and post</Button>}
               {isOwner && l.status === 'posted' && <Button variant="outline" className="text-destructive" onClick={cancel} disabled={!!busy}>Cancel posting</Button>}
             </>} />
+          {l.watchlist_alert && (
+            <div className="rounded-xl border border-destructive/50 bg-destructive/10 p-4 text-sm text-destructive" role="alert">
+              <div className="flex items-center gap-2 font-bold">
+                <ShieldAlert className="h-5 w-5" />
+                Watchlisted Lorry Arrived: {l.vehicle_no}
+              </div>
+              <p className="mt-1">{l.watchlist_alert.reason}</p>
+            </div>
+          )}
           {busy === 'upload' && <ActivityLoader kind="reading" />}
           {seesMoney && l.status !== 'posted' && l.status !== 'rejected' && !l.can_post && (
             <Section title={l.can_approve ? 'For owner review' : 'Before posting'}>
@@ -235,15 +252,29 @@ export default function LorryDetail() {
           </DetailStats>
           <RecordTabs value={tab} onChange={setTab} tabs={[
             { value: 'documents', label: 'Documents', icon: FileText, count: l.documents.length },
+            { value: 'yard', label: 'Yard & GPS', icon: ShieldAlert, count: l.yard_controls?.gps_completed_count },
+            { value: 'qc', label: 'QC Inspection', icon: ClipboardCheck, hidden: !canQc },
             { value: 'checks', label: 'Cross-checks', icon: ShieldCheck, count: l.checks.length },
             { value: 'decisions', label: 'Decisions', icon: Gavel, count: l.exceptions.length, hidden: !seesMoney },
-            { value: 'plan', label: 'Material plan', icon: Package },
+            { value: 'plan', label: 'Material plan', icon: Package, hidden: isQc },
             { value: 'details', label: 'Details', icon: ReceiptText },
             { value: 'activity', label: 'Activity', icon: History, hidden: !seesMoney },
           ]}>
-            {tab === 'plan' && <MaterialPlan id={l.id} rejected={l.status === 'rejected'} />}
+            {tab === 'plan' && !isQc && <MaterialPlan id={l.id} rejected={l.status === 'rejected'} />}
+            {tab === 'yard' && (
+              <LorryYardControlsPanel
+                loadId={l.id}
+                yard={l.yard_controls}
+                documents={l.documents}
+                editable={editable}
+                canEditControls={!isQc}
+                openDocument={setDoc}
+                reload={async () => { await q.reload() }}
+              />
+            )}
+            {tab === 'qc' && canQc && <LorryQcPanel load={l} onSaved={async () => { await q.reload() }} />}
             {tab === 'documents' && <>
-              <LorryEvidencePanel key={l.id} id={l.id} evidence={l.evidence} documents={l.documents} editable={editable}
+              <LorryEvidencePanel key={l.id} id={l.id} evidence={l.evidence} documents={l.documents} editable={editable && !isQc}
                 openDocument={setDoc} qualityClaimAvailable={seesMoney} raiseQuality={() => setQuality(true)} reload={async () => { await q.reload() }} />
               <Section title={`Documents · ${l.documents.length}`}>
                 {l.documents.length === 0 ? <p className="text-sm text-muted-foreground">No files attached yet.</p> : (
@@ -281,10 +312,10 @@ export default function LorryDetail() {
               </ul> : <p className="px-4 py-4 text-sm text-muted-foreground">No decisions or claims on this lorry.</p>}
             </Section>}
             {tab === 'details' && <>
-              <Section title="Lorry details" actions={l.status !== 'posted' && l.status !== 'rejected' &&
+              <Section title="Lorry details" actions={!isQc && l.status !== 'posted' && l.status !== 'rejected' &&
                 <Button variant="outline" size="sm" onClick={() => setManual(true)}>Enter figures</Button>}>
                 <DetailFieldGrid cols={3}>
-                  {[['Bill no', l.bill_no], ['Proforma', l.proforma_no], ['LR no', l.lr_no], ['Bags', l.bags], ['Delivery', l.delivery_place === 'spot' ? 'Spot' : 'Theni delivery'], ['Bag count from', words(l.bag_count_source)], ['Accepted by', l.accepted_by ?? '-'],
+                  {[...(!isQc ? [['Bill no', l.bill_no]] : []), ['Proforma', l.proforma_no], ['LR no', l.lr_no], ['Bags', l.bags], ['Delivery', l.delivery_place === 'spot' ? 'Spot' : 'Theni delivery'], ['Bag count from', words(l.bag_count_source)], ['Accepted by', l.accepted_by ?? '-'],
                     ...(seesMoney ? [['Freight', inr(l.freight_amount)], ['Bill rate', l.bill_rate_per_kg ? `₹${l.bill_rate_per_kg}/kg` : '-']] : []),
                     ...(l.approval_note ? [['Approval reason', l.approval_note]] : [])].map(([k, v]) => (
                     <InlineField key={k as string} label={k as string} value={(v ?? '') as string} />
@@ -317,6 +348,7 @@ export default function LorryDetail() {
               </form>
             </DialogContent>
           </Dialog>
+          {reportIncident && <ReportIncidentDialog defaultVehicle={l.vehicle_no} defaultLoadId={l.id} onClose={() => setReportIncident(false)} onSaved={async () => { await q.reload() }} />}
           {quality && seesMoney && <QualityClaimDialog id={l.id} onClose={() => setQuality(false)} onSaved={() => { setTab('decisions'); void q.reload() }} />}
           {manual && <LorryFigures lorry={l} seesMoney={seesMoney} onClose={() => setManual(false)} onSaved={() => { setManual(false); void q.reload() }} />}
           {upload && <DocumentUploadDialog title="Add documents" accept={DOCUMENT_FILES} multiple submitLabel="Upload documents" onClose={() => setUpload(false)}
@@ -337,9 +369,13 @@ export default function LorryDetail() {
               <DialogHeader><DialogTitle className="capitalize">{doc && words(doc.doc_type)}</DialogTitle></DialogHeader>
               {doc && (
                 <div className="grid gap-4 sm:grid-cols-2">
-                  <a href={fileUrl(doc.id)} target="_blank" rel="noreferrer" className="block overflow-hidden rounded-lg border bg-muted">
-                    {doc.mime?.startsWith('image/') ? <img src={fileUrl(doc.id)} alt="" className="max-h-[60vh] w-full object-contain" /> : <div className="grid h-48 place-items-center text-sm text-primary">Open PDF</div>}
-                  </a>
+                  {doc.mime?.startsWith('video/')
+                    ? <video src={fileUrl(doc.id)} controls className="max-h-[60vh] w-full rounded-lg border bg-black" />
+                    : (
+                      <a href={fileUrl(doc.id)} target="_blank" rel="noreferrer" className="block overflow-hidden rounded-lg border bg-muted">
+                        {doc.mime?.startsWith('image/') ? <img src={fileUrl(doc.id)} alt="" className="max-h-[60vh] w-full object-contain" /> : <div className="grid h-48 place-items-center text-sm text-primary">Open PDF</div>}
+                      </a>
+                    )}
                   <dl className="space-y-1.5 text-sm">
                     {seesMoney && doc.doc_type === 'purchase_register' && <Link to={`/purchase/deals/capture/register?document=${doc.id}`} className="text-primary hover:underline">Review register</Link>}
                     {doc.error && <ErrorBox>{doc.error}</ErrorBox>}

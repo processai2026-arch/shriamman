@@ -15,11 +15,13 @@ final class Screens
 {
     /** key => [label, path, access]: access is null (every role but field sales), 'money', 'owner' or a role list. */
     private const LIST = [
-        'dashboard' => ['Dashboard', '/', 'all'],
+        'dashboard' => ['Dashboard', '/', ['manager', 'accountant', 'mill', 'store', 'sales']],
         'needs_you' => ['Needs you', '/needs-you', 'money'],
         'purchase_deals' => ['Purchase deals', '/purchase/deals', null],
         'purchase_checklist' => ['Purchase checklist', '/purchase/checklist', 'money'],
-        'lorries' => ['Lorries & documents', '/purchase/lorries', null],
+        'lorries' => ['Lorries & documents', '/purchase/lorries', ['manager', 'accountant', 'mill', 'store', 'qc']],
+        'qc_queue' => ['QC queue', '/purchase/qc', ['qc', 'mill', 'manager']],
+        'lorry_incidents' => ['Problem Box & Watchlist', '/purchase/incidents', ['manager', 'mill', 'store', 'qc']],
         'purchase_bills' => ['Purchase bills', '/purchase/bills', 'money'],
         'supplier_payments' => ['Supplier payments', '/purchase/payments', 'money'],
         'suppliers' => ['Suppliers', '/purchase/suppliers', null],
@@ -44,6 +46,7 @@ final class Screens
         'ledgers' => ['Ledgers', '/ledgers', 'money'],
         'bank' => ['Bank reconciliation', '/bank', 'money'],
         'reports' => ['All reports', '/reports', null],
+        'staff_kpi' => ['Staff KPI & Batta', '/reports/staff-kpi', ['manager']],
         'gst_returns' => ['GST returns', '/reports/gstr1', 'money'],
         'trial_balance' => ['Trial balance', '/reports/trial-balance', 'money'],
         'outstandings' => ['Outstandings', '/reports/receivables', 'money'],
@@ -67,7 +70,7 @@ final class Screens
             $access === 'money' => Auth::seesMoney(),
             $access === 'owner' => $owner,
             is_array($access) => $owner || in_array($role, $access, true),
-            default => $role !== 'sales',
+            default => !in_array($role, ['sales', 'qc'], true),
         };
     }
 

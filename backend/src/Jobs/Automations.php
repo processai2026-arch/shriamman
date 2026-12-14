@@ -5,10 +5,12 @@ namespace App\Jobs;
 
 use App\Core\DB;
 use App\Core\Fmt;
+use App\Core\Notify;
 use App\Core\Rules;
 use App\Domain\OwnerReports;
 use App\Domain\PurchaseChecklist;
 use App\Domain\PurchaseInsights;
+use App\Domain\StaffKpi;
 
 /**
  * The automations Kynetropo Agent runs by itself. Each one is idempotent for its period (hour or day), so the worker can
@@ -35,6 +37,7 @@ final class Automations
             $out['claim_follow_ups'] = ['error' => $e->getMessage()];
         }
         $out['customer_follow_ups'] = self::customerFollowUps($now);
+        $out['operator_compliance_watch'] = self::operatorComplianceWatch($now);
         if ($now->format('j') === '1') {
             $out['month_end_ledger_check'] = self::monthEndLedgerCheck($now);
             $out['monthly_review'] = self::monthlyReview($now);
@@ -211,5 +214,89 @@ final class Automations
         $body = sprintf("Lorries received: %d (%s kg)\nPurchase bills posted: %d\nPaid out: %s\nDal produced: %s kg", (int)$lorries['n'], number_format((float)$lorries['kg']), $posted, Fmt::inr($paid), number_format($dal));
         self::notify('evening_report', 'Today at the mill', $body, 'info', '/');
         return ['lorries' => (int)$lorries['n'], 'posted' => $posted, 'paid' => $paid, 'dal_kg' => $dal];
+    }
+
+    /** Remind operators of pending yard controls (GPS / scanner / weight explanation) and escalate Rs 200 batta cuts after grace hours. */
+    public static function operatorComplianceWatch(?\DateTimeImmutable $now = null): array
+    {
+        $now ??= new \DateTimeImmutable('now');
+        $graceHours = max(0.0, Rules::num('operator_check_grace_hours', 2));
+        $battaAmount = max(0.0, Rules::num('operator_batta_deduction_inr', 200));
+
+        $loads = DB::all(
+            "SELECT id, vehicle_no, status, operator_user_id, evidence_started_at, created_at
+               FROM loads
+              WHERE status <> 'rejected'
+                AND created_at >= now() - interval '7 days'
+                AND (operator_user_id IS NOT NULL OR status IN ('arriving', 'reading', 'needs_you', 'accepted'))
+              ORDER BY id"
+        );
+
+        $checked = 0;
+        $reminders = 0;
+        $recommendations = 0;
+
+        foreach ($loads as $l) {
+            $loadId = (int)$l['id'];
+            $checked++;
+            $eval = StaffKpi::evaluateLoad($loadId);
+            $missed = $eval['missed_items'] ?? [];
+            if (!$missed) continue;
+
+            $labels = array_map(fn($k) => StaffKpi::CHECK_LABELS[$k] ?? $k, $missed);
+            $missingText = implode(', ', $labels);
+            $link = "/purchase/lorries/$loadId";
+            $opId = !empty($l['operator_user_id']) ? (int)$l['operator_user_id'] : null;
+
+            $recentReminder = DB::value(
+                "SELECT 1 FROM notifications WHERE kind = 'yard_check_reminder' AND link = ? AND created_at > now() - interval '30 minutes' LIMIT 1",
+                [$link]
+            );
+            if (!$recentReminder) {
+                Notify::send(
+                    'yard_check_reminder',
+                    "Yard checks pending on {$l['vehicle_no']}",
+                    "Complete pending yard controls for {$l['vehicle_no']}: $missingText.",
+                    'warn',
+                    $link,
+                    $opId ? null : 'mill',
+                    $opId
+                );
+                DB::exec(
+                    'UPDATE operator_compliance_logs SET reminded_count = reminded_count + 1, last_reminded_at = now() WHERE load_id = ?',
+                    [$loadId]
+                );
+                $reminders++;
+            }
+
+            $startedRaw = $l['evidence_started_at'] ?? $l['created_at'];
+            $startedTs = $startedRaw ? strtotime((string)$startedRaw) : false;
+            if ($startedTs !== false && ($now->getTimestamp() - $startedTs) >= ($graceHours * 3600)) {
+                $exists = DB::value('SELECT id FROM staff_batta_recommendations WHERE load_id = ? LIMIT 1', [$loadId]);
+                if (!$exists) {
+                    $opName = $opId ? (DB::value('SELECT name FROM users WHERE id = ?', [$opId]) ?: "Operator #$opId") : 'Unassigned operator';
+                    $reason = "Missed yard checks after {$graceHours}h grace period: $missingText";
+                    DB::insert('staff_batta_recommendations', [
+                        'load_id' => $loadId,
+                        'operator_user_id' => $opId,
+                        'recommended_amount' => $battaAmount,
+                        'missed_items' => $missed,
+                        'reason' => $reason,
+                        'status' => 'pending',
+                    ]);
+                    Notify::send(
+                        'batta_deduction_recommended',
+                        'Rs ' . number_format($battaAmount, 0) . " batta deduction review: {$l['vehicle_no']}",
+                        "$opName missed yard checks after {$graceHours}h grace period ($missingText). Approve or waive the Rs " . number_format($battaAmount, 0) . ' batta cut.',
+                        'alert',
+                        '/reports/staff-kpi',
+                        'owner'
+                    );
+                    $recommendations++;
+                }
+            }
+        }
+
+        return ['checked' => $checked, 'reminders' => $reminders, 'recommendations' => $recommendations];
     }
 }

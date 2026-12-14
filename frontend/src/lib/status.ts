@@ -32,9 +32,13 @@ export const STATUS_LABELS: Record<string, string> = {
   // Attendance
   half_day: 'Half Day',
 
-  // Production
+  // Production & Yard controls
   in_progress: 'In Progress',
   qc_pending: 'QC Pending',
+  issues_found: 'Issues Found',
+  watchlisted: 'Watchlisted',
+  waived: 'Waived',
+  approved: 'Approved',
 }
 
 /** `sale_done` → "Sale Done"; an unknown value is humanised rather than shown raw. */

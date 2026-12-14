@@ -14,11 +14,18 @@ final class Notify
         'evening_report' => 'Evening report (today at the mill)',
         'po_watch' => 'A deal has gone quiet',
         'wallet_low' => 'AI wallet is low',
+        'qc_issue_alert' => 'QC inspection flagged issues',
+        'lorry_incident' => 'Lorry problem logged in Problem Box',
+        'watchlist_lorry_arrival' => 'Watchlisted lorry arrived',
+        'lorry_scanner_issue' => 'Lorry Ultra Scanner flagged anomaly',
+        'weight_variance_alert' => 'Tare/Gross weight variance exceeds 50 kg',
+        'batta_deduction_recommended' => 'Operator batta deduction recommended',
     ];
 
-    public static function send(string $kind, string $title, string $body, string $severity = 'info', ?string $link = null, string $role = 'owner'): void
+    public static function send(string $kind, string $title, string $body, string $severity = 'info', ?string $link = null, ?string $role = 'owner', ?int $userId = null): void
     {
-        DB::insert('notifications', ['role' => $role, 'kind' => $kind, 'title' => $title, 'body' => $body, 'severity' => $severity, 'link' => $link]);
+        DB::insert('notifications', ['user_id' => $userId, 'role' => $role, 'kind' => $kind, 'title' => $title, 'body' => $body, 'severity' => $severity, 'link' => $link]);
+        if ($role !== 'owner') return;
         $inTransaction = DB::pdo()->inTransaction();
         // A failed outbox write must leave the bell alert and its surrounding transaction usable.
         if ($inTransaction) DB::exec('SAVEPOINT notification_whatsapp');

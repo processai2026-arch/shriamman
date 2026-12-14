@@ -567,6 +567,9 @@ TXT;
                     'checks' => array_map(fn($c) => [$c['check_key'], $c['result'], $c['found']], $l['checks']),
                     'evidence' => $evidence ? ['stage' => $evidence['stage'], 'counts' => $evidence['counts'], 'quality_recorded' => $evidence['quality_recorded'],
                         'items' => array_map(fn($item) => array_intersect_key($item, array_flip(['kind','label','status','issues','can_waive'])), $evidence['items'])] : null,
+                    'watchlist_alert' => $l['watchlist_alert'] ?? null,
+                    'yard_controls' => $l['yard_controls'] ?? null,
+                    'qc_report' => $l['qc_report'] ?? null,
                     'open_exceptions' => array_values(array_filter($l['exceptions'], fn($e) => in_array($e['status'], ['open','deferred'], true)))],
                         ['type' => 'lorry', 'load' => self::lorryCard($l)], false];
 
@@ -721,6 +724,9 @@ TXT;
             'documents' => array_map(fn($d) => ['id' => $d['id'], 'type' => $d['doc_type'], 'status' => $d['status']], $l['documents']),
             'checks' => $l['checks'], 'exceptions' => array_values(array_filter($l['exceptions'], fn($e) => $e['status'] === 'open')),
             'origin_kg' => $l['origin_net_kg'], 'theni_kg' => $l['theni_net_kg'], 'short_kg' => $l['shortage_kg'],
+            'scanner_status' => $l['scanner_status'] ?? 'pending',
+            'watchlist_alert' => $l['watchlist_alert'] ?? null,
+            'qc_status' => $l['qc_report']['status'] ?? 'pending',
             'can_post' => $l['can_post'] ?? false]
             + array_intersect_key($l, ['bill_amount' => true]);
     }

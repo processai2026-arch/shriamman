@@ -22,7 +22,8 @@ if (env('APP_ENV') === 'production') { fwrite(STDERR, "Refusing to seed a produc
 if (DB::value('SELECT COUNT(*) FROM users') > 0) { echo "Already seeded (users exist). Drop and re-create the database to seed again.\n"; exit(0); }
 
 $users = [['Owner (MD)', 'owner', 'owner'], ['Accountant', 'accountant', 'accountant'],
-          ['Mill manager', 'mill', 'mill'], ['Kynetropo support', 'kynetropo', 'super_admin']];
+          ['Mill manager', 'mill', 'mill'], ['Quality controller', 'qc', 'qc'],
+          ['Kynetropo support', 'kynetropo', 'super_admin']];
 $shared = getenv('SEED_PASSWORD') ?: null;
 if ($shared !== null && strlen($shared) < 10) { fwrite(STDERR, "SEED_PASSWORD must be at least 10 characters\n"); exit(1); }
 foreach ($users as [$name, $login, $role]) {

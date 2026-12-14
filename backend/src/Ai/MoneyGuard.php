@@ -15,7 +15,8 @@ final class MoneyGuard
     /** Keys that hold rupee amounts anywhere in agent results and cards. */
     private const KEYS = ['value', 'amount', 'balance', 'rate', 'rate_per_kg', 'rate_input', 'avg_rate', 'bill_amount', 'billed', 'paid',
         'payable', 'tds', 'freight', 'freight_amount', 'cost', 'price', 'total_inr', 'amount_inr', 'balance_inr', 'charge_inr',
-        'debit_notes', 'freight_recovered', 'cash_cutting', 'net_payable', 'to_pay'];
+        'debit_notes', 'freight_recovered', 'cash_cutting', 'net_payable', 'to_pay',
+        'suggested_deduction_per_kg', 'deduction_per_kg', 'recommended_amount', 'approved_batta_cuts_inr', 'bill_tax_amount'];
 
     public static function strip(mixed $data): mixed
     {

@@ -30,6 +30,7 @@ use App\Domain\Bank;
 use App\Domain\Claims;
 use App\Domain\LoadEvidence;
 use App\Domain\Loads;
+use App\Domain\LorryControls;
 use App\Domain\Ledgers;
 use App\Domain\OwnerReports;
 use App\Domain\Purchase;
@@ -39,8 +40,10 @@ use App\Domain\PurchaseInsights;
 use App\Domain\PurchasePlanning;
 use App\Domain\PurchaseTax;
 use App\Domain\PurchaseVerification;
+use App\Domain\QualityControl;
 use App\Domain\SalesOrders;
 use App\Domain\Settlement;
+use App\Domain\StaffKpi;
 use App\Domain\Stock;
 use App\Domain\StockCounts;
 use App\Domain\TallyIO;
@@ -48,7 +51,8 @@ use App\Domain\TallyIO;
 defined('OWNER') || define('OWNER', ['owner']);
 defined('MONEY') || define('MONEY', ['manager', 'accountant']);
 defined('PURCHASE_ROLES') || define('PURCHASE_ROLES', ['manager', 'accountant', 'mill', 'store']);
-defined('ACCOUNT_ROLES') || define('ACCOUNT_ROLES', ['manager', 'accountant', 'mill', 'store', 'sales']);
+defined('QC_LORRY_ROLES') || define('QC_LORRY_ROLES', ['manager', 'accountant', 'mill', 'store', 'qc']);
+defined('ACCOUNT_ROLES') || define('ACCOUNT_ROLES', ['manager', 'accountant', 'mill', 'store', 'sales', 'qc']);
 defined('SALES_ROLES') || define('SALES_ROLES', ['sales', 'manager', 'accountant']);
 defined('ORDER_ROLES') || define('ORDER_ROLES', ['sales', 'store', 'manager', 'accountant']);
 defined('DISPATCH_ROLES') || define('DISPATCH_ROLES', ['store', 'manager', 'accountant']);
@@ -106,7 +110,7 @@ $router->post('/auth/refresh', function () {
 $router->get('/me', fn() => Response::json(Auth::user() + ['file_token' => Auth::issue(Auth::user(), 'file'), 'company' => DB::one('SELECT name, address, gstin, pan, state_name, state_code, phone, email FROM company WHERE id = 1')]), ACCOUNT_ROLES);
 
 // ── Header search: records of every kind the user may open ───────────────────
-$router->get('/search', fn() => Response::json(\App\Ai\RecordFinder::everywhere(mb_substr((string)(Request::query('q') ?? ''), 0, 120))));
+$router->get('/search', fn() => Response::json(\App\Ai\RecordFinder::everywhere(mb_substr((string)(Request::query('q') ?? ''), 0, 120))), QC_LORRY_ROLES + ['sales']);
 
 // ── Dashboard ────────────────────────────────────────────────────────────────
 $router->get('/dashboard', function () {
@@ -267,16 +271,57 @@ $router->post('/purchase/deals/{id}/settlement/cancel', function ($p) {
 }, OWNER);
 $router->post('/purchase/deals/{id}/loads', fn($p) => Response::json(Loads::create((int)$p['id'], Request::body()), 201), PURCHASE_ROLES);
 
-$router->get('/purchase/lorries', fn() => Response::json(DB::all("SELECT ld.id, ld.load_no, ld.vehicle_no, ld.status, ld.bags, ld.origin_net_kg, ld.theni_net_kg, ld.shortage_kg, ld.bill_no,
-        ld.created_at, p.ref_no, p.id AS po_id, l.name AS party, (SELECT COUNT(*) FROM documents d WHERE d.load_id = ld.id) AS docs,
-        (SELECT COUNT(*) FROM cross_checks c WHERE c.load_id = ld.id AND c.result IN ('mismatch')) AS mismatches
-        FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id JOIN ledgers l ON l.id = p.party_ledger_id ORDER BY ld.id DESC LIMIT 300")), PURCHASE_ROLES);
-$router->get('/purchase/lorries/{id}', fn($p) => Response::json(Loads::get((int)$p['id'])), PURCHASE_ROLES);
+$router->get('/purchase/lorries', function () {
+    $money = Auth::seesMoney();
+    $rows = DB::all("SELECT ld.id, ld.load_no, ld.vehicle_no, ld.status, ld.bags, ld.origin_net_kg, ld.theni_net_kg, ld.shortage_kg, ld.bill_no,
+            ld.created_at, ld.scanner_status, ld.lorry_sequence_of_day, ld.operator_user_id,
+            COALESCE(v.watchlisted, false) AS watchlisted,
+            COALESCE((SELECT q.status FROM qc_reports q WHERE q.load_id = ld.id ORDER BY q.id DESC LIMIT 1), 'pending') AS qc_status,
+            op.name AS operator_name,
+            p.ref_no, p.id AS po_id, l.name AS party,
+            (SELECT COUNT(*) FROM documents d WHERE d.load_id = ld.id AND d.evidence_superseded_at IS NULL
+                AND (?::boolean OR NOT (d.doc_type = ANY(?::text[])))) AS docs,
+            (SELECT COUNT(*) FROM cross_checks c WHERE c.load_id = ld.id AND c.result IN ('mismatch')
+                AND (?::boolean OR c.check_key <> 'rate')) AS mismatches
+       FROM loads ld
+       JOIN purchase_orders p ON p.id = ld.po_id
+       JOIN ledgers l ON l.id = p.party_ledger_id
+       LEFT JOIN vehicles v ON v.regn_no = ld.vehicle_no
+       LEFT JOIN users op ON op.id = ld.operator_user_id
+      ORDER BY ld.id DESC LIMIT 300", [$money ? 'true' : 'false', DB::arr(Documents::COMMERCIAL_TYPES), $money ? 'true' : 'false']);
+    if (!$money) {
+        $rows = array_map([Purchase::class, 'withoutMoney'], $rows);
+        if ((Auth::user()['role'] ?? '') === 'qc') {
+            foreach ($rows as &$r) unset($r['bill_no']);
+        }
+    }
+    Response::json($rows);
+}, QC_LORRY_ROLES);
+$router->get('/purchase/lorries/{id}', fn($p) => Response::json(Loads::get((int)$p['id'])), QC_LORRY_ROLES);
 $router->put('/purchase/lorries/{id}', fn($p) => Response::json(Loads::update((int)$p['id'], Request::body())), PURCHASE_ROLES);
 $router->post('/purchase/lorries/{id}/check', fn($p) => Response::json(Loads::crossCheck((int)$p['id'])), PURCHASE_ROLES);
 $router->post('/purchase/lorries/{id}/post', fn($p) => Response::json(Loads::post((int)$p['id'])), MONEY);
 $router->post('/purchase/lorries/{id}/approve', fn($p) => Response::json(Loads::approve((int)$p['id'], (string)(Request::body()['reason'] ?? ''))), OWNER);
 $router->post('/purchase/lorries/{id}/cancel-posting', fn($p) => Response::json(Loads::cancelPosting((int)$p['id'], (string)(Request::body()['reason'] ?? ''))), OWNER);
+
+// ── Quality Control (qc), Problem Box, Watchlist, Scanner, Weight Variance ──
+$router->get('/purchase/qc/queue', fn() => Response::json(QualityControl::queue()), ['qc', 'mill', 'manager']);
+$router->get('/purchase/lorries/{id}/qc-report', fn($p) => Response::json(QualityControl::getForLoad((int)$p['id'])), ['qc', 'mill', 'manager']);
+$router->post('/purchase/lorries/{id}/qc-report', fn($p) => Response::json(QualityControl::submit((int)$p['id'], Request::body(), (string)(Request::body()['via'] ?? 'screen')), 201), ['qc', 'mill', 'manager']);
+$router->get('/purchase/lorry-incidents', fn() => Response::json(LorryControls::listIncidents([
+    'vehicle_no' => Request::query('vehicle_no'),
+    'load_id' => Request::query('load_id'),
+    'owner_action' => Request::query('owner_action'),
+])), ['manager', 'mill', 'store', 'qc']);
+$router->post('/purchase/lorry-incidents', fn() => Response::json(LorryControls::reportIncident(Request::body(), Auth::user(), (string)(Request::body()['via'] ?? 'screen')), 201), ['manager', 'mill', 'store', 'qc']);
+$router->post('/purchase/lorry-incidents/{id}/decide', fn($p) => Response::json(LorryControls::decideIncident((int)$p['id'], Request::body(), Auth::user(), (string)(Request::body()['via'] ?? 'screen'))), OWNER);
+$router->get('/purchase/watchlist', fn() => Response::json(LorryControls::listWatchlist()), ['manager', 'mill', 'store']);
+$router->post('/purchase/watchlist/clear', fn() => Response::json(LorryControls::clearWatchlist((string)(Request::body()['vehicle_no'] ?? ''), Auth::user(), (string)(Request::body()['via'] ?? 'screen'))), OWNER);
+$router->post('/purchase/lorries/{id}/scanner-check', fn($p) => Response::json(LorryControls::recordScannerCheck((int)$p['id'], Request::body(), Auth::user(), (string)(Request::body()['via'] ?? 'screen'))), PURCHASE_ROLES);
+$router->post('/purchase/lorries/{id}/weights', fn($p) => Response::json(LorryControls::recordWeights((int)$p['id'], Request::body(), Auth::user(), (string)(Request::body()['via'] ?? 'screen'))), PURCHASE_ROLES);
+$router->post('/purchase/lorries/{id}/weight-explanation', fn($p) => Response::json(LorryControls::recordWeightExplanation((int)$p['id'], Request::body(), Auth::user(), (string)(Request::body()['via'] ?? 'screen'))), PURCHASE_ROLES);
+$router->put('/purchase/lorries/{id}/operator', fn($p) => Response::json(LorryControls::assignOperator((int)$p['id'], Request::body())), ['manager', 'mill', 'store']);
+$router->get('/purchase/operators', fn() => Response::json(DB::all("SELECT id, name, role FROM users WHERE is_active AND role IN ('mill', 'store', 'manager', 'owner') ORDER BY name")), ['manager', 'mill', 'store']);
 
 $router->get('/exceptions', fn() => Response::json(Claims::board(DataSets::needsYouFor())));
 $router->get('/exceptions/{id}/history', fn($p) => Response::json(Claims::history((int)$p['id'])), MONEY);
@@ -338,7 +383,7 @@ $router->post('/exceptions/{id}/decide', function ($p) {
 // ── Documents ────────────────────────────────────────────────────────────────
 $router->post('/documents', function () {
     if (empty($_FILES['file'])) {
-        if ((int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 100 * 1024 * 1024) throw new HttpError('Choose audio up to 100 MB or a photo or PDF up to 15 MB.', 413);
+        if ((int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 100 * 1024 * 1024) throw new HttpError('Choose audio up to 100 MB, video up to 25 MB, or a photo or PDF up to 15 MB.', 413);
         throw new HttpError('Choose a file to upload.', 422);
     }
     if (array_key_exists('session_id', $_POST)) {
@@ -351,10 +396,18 @@ $router->post('/documents', function () {
         $manualMode = DB::value('SELECT approval_mode FROM ai_conversations WHERE id = ? AND user_id = ?',
             [(int)$_POST['conversation_id'], Auth::id()]) === 'manual';
     }
+    $docType = V::str($_POST, 'doc_type', false, 40);
+    $meta = array_filter([
+        'lat' => $_POST['lat'] ?? null,
+        'lng' => $_POST['lng'] ?? null,
+        'captured_at' => $_POST['captured_at'] ?? null,
+        'place' => $_POST['place'] ?? null,
+        'plate' => $_POST['plate'] ?? null,
+    ], fn($v) => $v !== null && $v !== '');
     Response::json(Documents::upload($_FILES['file'], $load, $po, (string)($_POST['source'] ?? 'upload'),
-        V::str($_POST, 'category', false, 30), ($_POST['send_once'] ?? '') === '1', null, $manualMode), 201);
-}, PURCHASE_ROLES);
-$router->get('/documents/reading-mode', fn() => Response::json(['mode' => DocumentPrivacy::settings()['mode']]), PURCHASE_ROLES);
+        V::str($_POST, 'category', false, 30), ($_POST['send_once'] ?? '') === '1', null, $manualMode, $docType, $meta), 201);
+}, QC_LORRY_ROLES);
+$router->get('/documents/reading-mode', fn() => Response::json(['mode' => DocumentPrivacy::settings()['mode']]), QC_LORRY_ROLES);
 $router->get('/documents/draft-options', fn() => Response::json(Drafts::options()), MONEY);
 $router->post('/documents/draft-duplicates', function () {
     $rows = Request::body()['rows'] ?? [];
@@ -384,9 +437,9 @@ $router->get('/documents', function () {
                     )
                 ))
             ORDER BY d.id DESC LIMIT 100", [$kind, $money ? 'true' : 'false', $commercialTypes, $commercialCats, $commercialTypes, $commercialCats]));
-}, PURCHASE_ROLES);
+}, QC_LORRY_ROLES);
 $router->get('/documents/unmatched', fn() => Response::json(Documents::unmatched()), PURCHASE_ROLES);
-$router->get('/documents/{id}', fn($p) => Response::json(Documents::get((int)$p['id'], true)), PURCHASE_ROLES);
+$router->get('/documents/{id}', fn($p) => Response::json(Documents::get((int)$p['id'], true)), QC_LORRY_ROLES);
 $router->post('/documents/{id}/assign', function ($p) {
     $in = Request::body();
     Response::json(Documents::assign((int)$p['id'], V::int($in, 'po_id'), V::int($in, 'load_id', false)));
@@ -408,7 +461,7 @@ $router->get('/documents/{id}/file', function ($p) {
     header('Cache-Control: private, max-age=3600');
     readfile($abs);
     exit;
-}, PURCHASE_ROLES);
+}, QC_LORRY_ROLES);
 
 // ── Stock and milling ────────────────────────────────────────────────────────
 $router->get('/stock', function () {
@@ -603,24 +656,24 @@ $router->post('/agent/message', function () {
     $cardToken = array_key_exists('card_token', $in) ? V::str($in, 'card_token', false, 200) : false;
     Response::json(Agent::message(isset($in['conversation_id']) ? (int)$in['conversation_id'] : null, $text,
         array_map('intval', (array)($in['attachments'] ?? [])), $in['screen'] ?? null, V::str($in, 'question_step', false, 24), $cardToken));
-});
+}, QC_LORRY_ROLES);
 $router->get('/ai/agent-preferences', fn() => Response::json(\App\Ai\AgentPreferences::get()), OWNER);
 $router->put('/ai/agent-preferences', fn() => Response::json(\App\Ai\AgentPreferences::save(Request::body())), OWNER);
 $router->post('/agent/execute', function () {
     $in = Request::body();
     Response::json(Agent::execute(V::str($in, 'token', true, 64), (array)($in['edits'] ?? [])));
-});
+}, QC_LORRY_ROLES);
 $router->post('/agent/live/session', function () {
     header('Cache-Control: no-store');
     Response::json(LiveVoice::start(Request::body()));
-});
-$router->post('/agent/live/tool', fn() => Response::json(LiveVoice::tool(Request::body())));
+}, QC_LORRY_ROLES);
+$router->post('/agent/live/tool', fn() => Response::json(LiveVoice::tool(Request::body())), QC_LORRY_ROLES);
 $router->post('/agent/live/documents', fn() => Response::json(LiveVoice::registerEvidence(Request::body())), PURCHASE_ROLES);
-$router->post('/agent/live/confirm', fn() => Response::json(LiveVoice::confirm(Request::body())));
-$router->post('/agent/live/end', fn() => Response::json(LiveVoice::end(Request::body())));
-$router->post('/agent/live/usage', fn() => Response::json(LiveVoice::usage(Request::body())));
-$router->post('/agent/live/events', fn() => Response::json(LiveVoice::events(Request::body())));
-$router->post('/agent/live/turn', fn() => Response::json(LiveVoice::turn(Request::body())));
+$router->post('/agent/live/confirm', fn() => Response::json(LiveVoice::confirm(Request::body())), QC_LORRY_ROLES);
+$router->post('/agent/live/end', fn() => Response::json(LiveVoice::end(Request::body())), QC_LORRY_ROLES);
+$router->post('/agent/live/usage', fn() => Response::json(LiveVoice::usage(Request::body())), QC_LORRY_ROLES);
+$router->post('/agent/live/events', fn() => Response::json(LiveVoice::events(Request::body())), QC_LORRY_ROLES);
+$router->post('/agent/live/turn', fn() => Response::json(LiveVoice::turn(Request::body())), QC_LORRY_ROLES);
 $router->get('/agent/corrections', fn() => Response::json(CorrectionFlow::list()), OWNER);
 $router->post('/agent/corrections', fn() => Response::json(CorrectionFlow::create(Request::body()), 201), OWNER);
 $router->post('/agent/corrections/{id}/answer', fn($p) => Response::json(CorrectionFlow::answer((int)$p['id'], Request::body())), OWNER);
@@ -638,13 +691,13 @@ $router->post('/agent/correction-worker/{id}/finish', function ($p) {
     CorrectionFlow::finish((int)$p['id'], Request::body());
     Response::json(['ok' => true]);
 }, []);
-$router->get('/agent/conversations', fn() => Response::json(DB::all('SELECT id, title, updated_at, approval_mode, tokens_in_context FROM ai_conversations WHERE user_id = ? AND NOT archived ORDER BY updated_at DESC LIMIT 100', [Auth::id()])));
+$router->get('/agent/conversations', fn() => Response::json(DB::all('SELECT id, title, updated_at, approval_mode, tokens_in_context FROM ai_conversations WHERE user_id = ? AND NOT archived ORDER BY updated_at DESC LIMIT 100', [Auth::id()])), QC_LORRY_ROLES);
 $router->get('/agent/conversations/{id}', function ($p) {
     $c = DB::one('SELECT * FROM ai_conversations WHERE id = ? AND user_id = ?', [(int)$p['id'], Auth::id()]) ?? throw new HttpError('Not found', 404);
     $msgs = DB::all("SELECT id, role, content, cards, steps, feedback, created_at FROM ai_messages WHERE conversation_id = ? AND role IN ('user','assistant') ORDER BY id", [(int)$p['id']]);
     foreach ($msgs as &$m) { $m['cards'] = $m['cards'] ? json_decode($m['cards'], true) : []; $m['steps'] = $m['steps'] ? json_decode($m['steps'], true) : []; }
     Response::json(['conversation' => $c, 'messages' => $msgs, 'workflow_card' => \App\Ai\PurchaseConversation::currentCard((int)$p['id'])]);
-});
+}, QC_LORRY_ROLES);
 $router->put('/agent/conversations/{id}', function ($p) {
     $in = Request::body();
     $row = array_filter(['title' => V::str($in, 'title', false, 80), 'approval_mode' => V::oneOf($in, 'approval_mode', ['auto', 'manual']),
@@ -652,28 +705,28 @@ $router->put('/agent/conversations/{id}', function ($p) {
     DB::exec('UPDATE ai_conversations SET ' . implode(',', array_map(fn($k) => "$k = ?", array_keys($row))) . ' WHERE id = ? AND user_id = ?',
         [...array_map(fn($v) => is_bool($v) ? ($v ? 't' : 'f') : $v, array_values($row)), (int)$p['id'], Auth::id()]);
     Response::json(['ok' => true]);
-});
+}, QC_LORRY_ROLES);
 // Close the pinned step in chat: the draft is set aside (resumable) or the lorry follow-up goes back to the checklist.
 $router->post('/agent/conversations/{id}/set-aside', function ($p) {
     $closed = \App\Ai\PurchaseConversation::setAside((int)$p['id']);
     Response::json(['closed' => $closed, 'workflow_card' => \App\Ai\PurchaseConversation::currentCard((int)$p['id'])]);
-});
+}, QC_LORRY_ROLES);
 $router->post('/agent/conversations/{id}/compact', function ($p) {
     $c = DB::one('SELECT * FROM ai_conversations WHERE id = ? AND user_id = ?', [(int)$p['id'], Auth::id()]) ?? throw new HttpError('Not found', 404);
     $steps = [];
     Agent::compactIfNeeded($c, $steps, true);
     Response::json(['steps' => $steps, 'pinned_memory' => DB::value('SELECT pinned_memory FROM ai_conversations WHERE id = ?', [(int)$p['id']])]);
-});
+}, QC_LORRY_ROLES);
 $router->post('/agent/messages/{id}/feedback', function ($p) {
     $v = (int)(Request::body()['value'] ?? 0);
     DB::exec('UPDATE ai_messages m SET feedback = ? FROM ai_conversations c WHERE m.id = ? AND c.id = m.conversation_id AND c.user_id = ?', [$v === 1 ? 1 : -1, (int)$p['id'], Auth::id()]);
     Response::json(['ok' => true]);
-});
+}, QC_LORRY_ROLES);
 $router->get('/agent/privacy', function () {
     $cid = (int)(Request::query('conversation_id') ?? DB::value('SELECT id FROM ai_conversations WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1', [Auth::id()]) ?? 0);
     if ($cid && !DB::value('SELECT 1 FROM ai_conversations WHERE id = ? AND user_id = ?', [$cid, Auth::id()])) throw new HttpError('Not found', 404);
     Response::json(['conversation_id' => $cid, 'map' => $cid ? (new Masker($cid))->map() : []]);
-});
+}, QC_LORRY_ROLES);
 
 // ── AI models, routing, wallet (owner) ───────────────────────────────────────
 $router->get('/ai/document-privacy', fn() => Response::json(DocumentPrivacy::settings()), OWNER);
@@ -827,6 +880,9 @@ $router->get('/reports/unit-cost-by-batch', fn() => Response::json(\App\Domain\R
     V::date(['d' => Request::query('from')], 'd', false), V::date(['d' => Request::query('to')], 'd', false))), MONEY);
 $router->get('/reports/monthly-review', fn() => Response::json(OwnerReports::monthlyReview(
     (string)(Request::query('month') ?: date('Y-m', strtotime('first day of previous month'))))), MONEY);
+$router->get('/reports/staff-kpi', fn() => Response::json(StaffKpi::leaderboard(Request::query('from'), Request::query('to'))), ['manager']);
+$router->get('/staff/batta-recommendations', fn() => Response::json(StaffKpi::listBattaRecommendations(Request::query('status'))), OWNER);
+$router->post('/staff/batta-recommendations/{id}/decide', fn($p) => Response::json(StaffKpi::decideBatta((int)$p['id'], Request::body(), Auth::user(), (string)(Request::body()['via'] ?? 'screen'))), OWNER);
 
 // ── Bank statements ──────────────────────────────────────────────────────────
 $router->post('/bank/import', function () {
@@ -943,6 +999,7 @@ $router->get('/jobs', function () {
         ['kind' => 'month_end_ledger_check', 'title' => 'Month-end ledger check', 'when' => 'First day of each month', 'what' => 'Balances to review for the previous month'],
         ['kind' => 'customer_follow_ups', 'title' => 'Customer payment follow-ups', 'when' => 'Daily', 'what' => 'Overdue bills and a reminder draft. Remind each customer at most every ' . max(1, (int)\App\Core\Rules::num('customer_followup_every_days', 3)) . ' days'],
         ['kind' => 'monthly_review', 'title' => 'Monthly buying and selling review', 'when' => 'First day of each month', 'what' => 'Compare purchases and sales with earlier periods, with buying rates and gross margins'],
+        ['kind' => 'operator_compliance_watch', 'title' => 'Operator yard compliance & batta watch', 'when' => 'Every cycle', 'what' => 'Reminds operators of missing GPS/scanner/weight checks and recommends ₹' . (int)\App\Core\Rules::num('operator_batta_deduction_inr', 200) . ' batta cut after ' . (int)\App\Core\Rules::num('operator_check_grace_hours', 2) . ' hours'],
         ['kind' => 'wallet_low', 'title' => 'AI wallet watch', 'when' => 'After every AI call', 'what' => 'Alerts the owner when the AI wallet falls below the low mark'],
     ];
     foreach ($defs as &$d) {

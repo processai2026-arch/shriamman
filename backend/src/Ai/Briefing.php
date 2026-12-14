@@ -69,6 +69,25 @@ final class Briefing
                 $add('Dispatch waiting', "Order {$so['order_no']} · {$so['customer']}", 'Ready', '/sales/orders');
             }
         }
+        if (Auth::is('qc', 'mill', 'manager')) {
+            $qcPending = (int)DB::value("SELECT COUNT(*) FROM loads ld WHERE ld.status <> 'rejected' AND NOT EXISTS (SELECT 1 FROM qc_reports q WHERE q.load_id = ld.id)");
+            $counts['qc_pending'] = $qcPending;
+            if ($qcPending > 0) {
+                $add('QC Queue', "$qcPending lorry" . ($qcPending === 1 ? '' : 'ies') . ' waiting for QC inspection', 'Pending', '/purchase/qc');
+            }
+        }
+        if (Auth::is('owner')) {
+            $incPending = (int)DB::value("SELECT COUNT(*) FROM lorry_incidents WHERE owner_action = 'pending'");
+            $counts['lorry_incidents_pending'] = $incPending;
+            if ($incPending > 0) {
+                $add('Problem Box', "$incPending lorry incident" . ($incPending === 1 ? '' : 's') . ' waiting for owner decision', 'Needs you', '/purchase/incidents');
+            }
+            $battaPending = (int)DB::value("SELECT COUNT(*) FROM staff_batta_recommendations WHERE status = 'pending'");
+            $counts['batta_pending'] = $battaPending;
+            if ($battaPending > 0) {
+                $add('Staff Batta', "$battaPending batta deduction recommendation" . ($battaPending === 1 ? '' : 's') . ' waiting', 'Needs you', '/reports/staff-kpi');
+            }
+        }
         $result = ['pending' => array_map(fn($r) => array_filter($r, fn($v) => $v !== null), $rows), 'counts' => $counts,
             'next' => 'Tell the user the unfinished work first, then what is due today and the rest, then ask which one to do now or whether they want something else.'];
         $defaultLink = Auth::seesMoney() ? '/purchase/checklist'

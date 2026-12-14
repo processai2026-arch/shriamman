@@ -76,8 +76,10 @@ TXT;
                 'Attach documents to lorry', $lines, 'Attach documents');
         }
         if ($action === 'waive_load_evidence') {
-            $kind = V::oneOf($a, 'kind', ['gps_photo','mill_voucher','rc']);
-            $item = array_column($load['evidence']['items'] ?? [], null, 'kind')[$kind] ?? null;
+            $kind = V::oneOf($a, 'kind', ['gps_photo', 'mill_voucher', 'rc', 'gps_arrival_tarpaulin', 'gps_unloading', 'gps_empty_lorry', 'gps_clean_area']);
+            $item = array_column($load['evidence']['items'] ?? [], null, 'kind')[$kind]
+                ?? array_column($load['yard_controls']['gps_slots'] ?? [], null, 'kind')[$kind]
+                ?? null;
             if (!$item || !$item['can_waive']) throw new HttpError('This evidence cannot be waived. Review the lorry checklist.', 422);
             $reason = V::str($a, 'reason', true, 500);
             return self::card($action, ['load_id' => (int)$load['id'], 'kind' => $kind, 'reason' => $reason,

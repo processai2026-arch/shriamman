@@ -16,12 +16,15 @@ const DealCapture = lazy(() => import('@/pages/purchase/DealCapture'))
 const DealDetail = lazy(() => import('@/pages/purchase/DealDetail'))
 const Lorries = lazy(() => import('@/pages/purchase/Lorries'))
 const LorryDetail = lazy(() => import('@/pages/purchase/LorryDetail'))
+const QcQueue = lazy(() => import('@/pages/purchase/QcQueue'))
+const LorryIncidents = lazy(() => import('@/pages/purchase/LorryIncidents'))
 const Stock = lazy(() => import('@/pages/stock/Stock'))
 const Milling = lazy(() => import('@/pages/stock/Milling'))
 const DayBook = lazy(() => import('@/pages/accounts/DayBook'))
 const Ledgers = lazy(() => import('@/pages/accounts/Ledgers'))
 const BankPage = lazy(() => import('@/pages/accounts/Bank'))
 const Reports = lazy(() => import('@/pages/reports/Reports'))
+const StaffKpi = lazy(() => import('@/pages/reports/StaffKpi'))
 const ReportView = lazy(() => import('@/pages/reports/ReportView'))
 const VoucherList = lazy(() => import('@/pages/accounts/VoucherList'))
 const Parties = lazy(() => import('@/pages/accounts/Parties'))
@@ -56,18 +59,28 @@ const Dispatch = lazy(() => import('@/pages/sales/Dispatch'))
 const Visits = lazy(() => import('@/pages/sales/Visits'))
 
 function Gate() {
-  const { me, ready, seesMoney, isOwner } = useAuth()
+  const { me, ready, seesMoney, isOwner, isQc } = useAuth()
   if (!ready) return <PageLoader fullScreen />
   if (!me) return <Routes><Route path="*" element={<Login />} /></Routes>
   const fieldSales = me.role === 'sales'
   const salesOffice = fieldSales || seesMoney
   const dispatch = me.role === 'store' || seesMoney
-  const home = fieldSales ? '/sales/orders' : '/'
+  const qcAccess = isOwner || ['qc', 'mill', 'manager'].includes(me.role)
+  const incidentAccess = isOwner || ['qc', 'mill', 'store', 'manager'].includes(me.role)
+  const staffKpiAccess = isOwner || me.role === 'manager'
+  const home = fieldSales ? '/sales/orders' : isQc ? '/purchase/qc' : '/'
   return (
     <Routes>
         {seesMoney && <Route path="vouchers/:id/print" element={<Suspense fallback={<PageLoader fullScreen />}><VoucherPrint /></Suspense>} />}
         <Route element={<Suspense fallback={<PageLoader fullScreen />}><AppShell /></Suspense>}>
-          {fieldSales && <Route index element={<Navigate to={home} replace />} />}
+          {(fieldSales || isQc) && <Route index element={<Navigate to={home} replace />} />}
+          {!fieldSales && <>
+            <Route path="purchase/lorries" element={<Lorries />} />
+            <Route path="purchase/lorries/:id" element={<LorryDetail />} />
+          </>}
+          {qcAccess && <Route path="purchase/qc" element={<QcQueue />} />}
+          {incidentAccess && <Route path="purchase/incidents" element={<LorryIncidents />} />}
+          {staffKpiAccess && <Route path="reports/staff-kpi" element={<StaffKpi />} />}
           {(salesOffice || dispatch) && <>
             <Route path="sales/orders" element={<Orders />} />
             <Route path="sales/orders/:id" element={<OrderDetail />} />
@@ -86,7 +99,7 @@ function Gate() {
             <Route path="sales/receipts" element={<VoucherList key="rc" kind="receipts" />} />
             <Route path="sales/customers/:id" element={<Statement />} />
           </>}
-          {!fieldSales && <>
+          {!fieldSales && !isQc && <>
           <Route index element={<Dashboard />} />
           <Route path="needs-you" element={<NeedsYou />} />
           <Route path="purchase/deals" element={<Deals />} />
@@ -95,8 +108,6 @@ function Gate() {
           <Route path="purchase/deals/capture/:kind" element={<DealCapture />} />
           <Route path="purchase/deals/:id/edit" element={<DealForm />} />
           <Route path="purchase/deals/:id" element={<DealDetail />} />
-          <Route path="purchase/lorries" element={<Lorries />} />
-          <Route path="purchase/lorries/:id" element={<LorryDetail />} />
           <Route path="purchase/bills" element={<VoucherList key="pb" kind="purchase-bills" />} />
           <Route path="purchase/payments" element={<VoucherList key="sp" kind="supplier-payments" />} />
           <Route path="purchase/suppliers" element={<Parties key="sup" kind="suppliers" />} />

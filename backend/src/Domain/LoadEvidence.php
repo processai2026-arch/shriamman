@@ -18,7 +18,10 @@ final class LoadEvidence
         'theni_weighbridge' => 'Theni weighbridge', 'mill_voucher' => 'Freight voucher', 'gps_photo' => 'GPS unloading photo',
         'declaration_194c' => 'Dated transporter declaration', 'tax_invoice' => 'Original final tax invoice', 'rc' => 'Registration certificate (RC)',
     ];
-    private const WAIVABLE = ['gps_photo', 'mill_voucher', 'rc'];
+    private const WAIVABLE = [
+        'gps_photo', 'mill_voucher', 'rc',
+        'gps_arrival_tarpaulin', 'gps_unloading', 'gps_empty_lorry', 'gps_clean_area',
+    ];
     private const FIELDS = [
         'proforma' => ['proforma_no', 'date', 'vehicle_no', 'seller', 'item', 'bags', 'qty', 'qty_unit', 'handwritten_kg', 'rate', 'rate_unit', 'amount', 'handwritten_amount'],
         'lorry_receipt' => ['lr_no', 'date', 'vehicle_no', 'transporter', 'from', 'to', 'weight_ton', 'freight', 'advance'],
@@ -74,11 +77,23 @@ final class LoadEvidence
                 Audit::log('confirm arrival quality', 'load', $id);
             }
             if ($action === 'review' || $action === 'waive') {
-                $kind = V::oneOf($in, 'kind', array_keys(self::LABELS));
+                $allowedKinds = $action === 'waive'
+                    ? array_keys(self::LABELS + LorryControls::GPS_SLOTS)
+                    : array_keys(self::LABELS);
+                $kind = V::oneOf($in, 'kind', $allowedKinds);
                 if ($kind === null) throw new HttpError('Choose an arrival document.', 422);
-                $row = self::rows($id)[$kind] ?? throw new HttpError('Refresh the checklist and try again.', 409);
-                if ($action === 'waive') self::waive($id, $kind, $row, $in);
-                else self::review($id, $kind, $row, $in);
+                $targetKind = $action === 'waive' && $kind === 'gps_unloading' ? 'gps_photo' : $kind;
+                $rows = self::rows($id);
+                if ($action === 'waive' && !isset($rows[$targetKind]) && isset(LorryControls::GPS_SLOTS[$kind])) {
+                    DB::exec(
+                        'INSERT INTO load_evidence (load_id, kind, status, required) VALUES (?, ?, ?, ?) ON CONFLICT (load_id, kind) DO NOTHING',
+                        [$id, $targetKind, 'missing', LorryControls::isStrictYardGate() ? 't' : 'f']
+                    );
+                    $rows = self::rows($id);
+                }
+                $row = $rows[$targetKind] ?? throw new HttpError('Refresh the checklist and try again.', 409);
+                if ($action === 'waive') self::waive($id, $targetKind, $row, $in);
+                else self::review($id, $targetKind, $row, $in);
             }
             return Loads::crossCheck($id, false);
         });
@@ -126,7 +141,9 @@ final class LoadEvidence
     {
         if (!in_array($doc['mime'], ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'], true) || $doc['status'] === 'reading') return false;
         if (($doc['upload_category'] ?? null) === 'rc') return $kind === 'rc';
-        return $doc['doc_type'] === $kind || ($kind === 'tax_invoice' && $doc['doc_type'] === 'bill_of_supply')
+        return $doc['doc_type'] === $kind
+            || ($kind === 'tax_invoice' && $doc['doc_type'] === 'bill_of_supply')
+            || ($kind === 'gps_photo' && $doc['doc_type'] === 'gps_unloading')
             || in_array($doc['doc_type'], ['unknown', 'other'], true);
     }
 
@@ -164,7 +181,8 @@ final class LoadEvidence
     private static function canWaive(string $kind, array $row): bool
     {
         return !$row['document_id'] && in_array($row['status'], ['missing', 'optional'], true)
-            && in_array($kind, self::WAIVABLE, true) && (in_array($kind, ['gps_photo', 'mill_voucher'], true) || !$row['required']);
+            && in_array($kind, self::WAIVABLE, true)
+            && (in_array($kind, ['gps_photo', 'mill_voucher', 'gps_arrival_tarpaulin', 'gps_unloading', 'gps_empty_lorry', 'gps_clean_area'], true) || !$row['required']);
     }
 
     public static function summary(array $load): ?array
@@ -193,6 +211,7 @@ final class LoadEvidence
         }
         $quality = self::qualityRecorded($load);
         return ['items' => $items, 'counts' => $counts, 'quality_recorded' => $quality,
+            'yard_controls' => LorryControls::summary($load, $rows),
             'stage' => match (true) {
                 $load['status'] === 'posted' => 'posted',
                 $load['status'] === 'rejected' => 'rejected',
@@ -219,6 +238,24 @@ final class LoadEvidence
             }
         }
         if (!self::qualityRecorded($load)) $problems[] = 'Record the arrival quality check or raise a quality claim.';
+        if (($load['scanner_status'] ?? 'pending') === 'issue') {
+            $problems[] = 'Resolve the Lorry Ultra Scanner anomaly or obtain an owner waiver.';
+        }
+        if (LorryControls::isStrictYardGate()) {
+            foreach (LorryControls::evaluateGpsSlots($load, $rows, false) as $slot => $info) {
+                if ($slot === 'gps_unloading') continue;
+                if (in_array($info['status'], ['missing', 'review', 'mismatch'], true)) {
+                    $problems[] = "Complete or waive {$info['label']}.";
+                }
+            }
+            if (($load['scanner_status'] ?? 'pending') === 'pending') {
+                $problems[] = 'Record the Lorry Ultra Scanner check or obtain an owner waiver.';
+            }
+            $weights = LorryControls::evaluateWeights($load);
+            if ($weights['explanation_required']) {
+                $problems[] = 'Submit the mandatory operator explanation for > 50 kg tare/gross weight difference.';
+            }
+        }
         return $problems;
     }
 
@@ -377,8 +414,12 @@ final class LoadEvidence
         $sources = [];
         foreach ($docs as $doc) {
             // Urad is nil-GST: the supplier's final bill is a Bill of Supply. It fills the final invoice slot and, like a
-            // tax invoice, must be the original.
-            $kind = $doc['doc_type'] === 'bill_of_supply' ? 'tax_invoice' : $doc['doc_type'];
+            // tax invoice, must be the original. Legacy gps_photo also aliases gps_unloading.
+            $kind = match ($doc['doc_type']) {
+                'bill_of_supply' => 'tax_invoice',
+                'gps_unloading' => 'gps_photo',
+                default => $doc['doc_type'],
+            };
             if (!isset(self::LABELS[$kind])) continue;
             $fields = json_decode($doc['fields'] ?? 'null', true) ?: [];
             if ($kind === 'mill_voucher' && !empty($fields['purpose']) && !self::isFreightVoucher($fields)) continue;
@@ -651,6 +692,45 @@ final class LoadEvidence
             $hard = true;
             $checks['arrival_quality'] = ['missing', 'Record the arrival quality check or raise a quality claim.'];
         }
+        $strictYard = LorryControls::isStrictYardGate();
+        foreach (LorryControls::evaluateGpsSlots($load, self::rows($id), true) as $slot => $info) {
+            if ($slot === 'gps_unloading') continue;
+            $checks['yard_' . $slot] = match ($info['status']) {
+                'missing' => [$strictYard ? 'missing' : 'warn', "{$info['label']} is pending."],
+                'review' => ['warn', "{$info['label']} — " . implode(' ', $info['issues'])],
+                'mismatch' => ['mismatch', "{$info['label']} — " . implode(' ', $info['issues'])],
+                'waived' => ['match', "{$info['label']} waived by the owner."],
+                default => ['match', "{$info['label']} recorded."],
+            };
+            if ($strictYard && in_array($info['status'], ['missing', 'review', 'mismatch'], true)) {
+                $hard = true;
+            }
+        }
+        $scannerStatus = $load['scanner_status'] ?? 'pending';
+        if ($scannerStatus === 'issue') {
+            $checks['scanner_check'] = ['mismatch', 'Lorry Ultra Scanner flagged an anomaly: ' . ($load['scanner_notes'] ?: 'inspection required.')];
+            $hard = true;
+        } elseif ($scannerStatus === 'pending') {
+            $checks['scanner_check'] = [$strictYard ? 'missing' : 'warn', 'Lorry Ultra Scanner check pending.'];
+            if ($strictYard) $hard = true;
+        } elseif ($scannerStatus === 'waived') {
+            $checks['scanner_check'] = ['match', 'Lorry Ultra Scanner check waived by the owner.'];
+        } else {
+            $checks['scanner_check'] = ['match', 'Lorry Ultra Scanner check OK.'];
+        }
+        $weights = LorryControls::evaluateWeights($load);
+        if ($weights['explanation_required']) {
+            $parts = [];
+            if ($weights['tare_weight_variance']) $parts[] = sprintf('tare diff %+.0f kg', $weights['tare_diff_kg']);
+            if ($weights['gross_weight_variance']) $parts[] = sprintf('gross diff %+.0f kg', $weights['gross_diff_kg']);
+            $checks['weight_variance'] = [$strictYard ? 'mismatch' : 'warn',
+                'Tare/Gross weight difference exceeds +-50 kg (' . implode(', ', $parts) . '). Operator explanation required.'];
+            LorryControls::notifyWeightVarianceIfNeeded($load, $weights);
+            if ($strictYard) $hard = true;
+        } elseif ($weights['variance_detected']) {
+            $checks['weight_variance'] = ['match', 'Tare/Gross variance > 50 kg explained by operator.'];
+        }
+        StaffKpi::evaluateLoad($id);
         return [$load, $checks, $conditions, $hard];
     }
 
@@ -684,8 +764,12 @@ final class LoadEvidence
             'bill_amount' => ['tax_invoice', $bill['amount'] ?? null],
             'bill_tax_amount' => ['tax_invoice', isset($bill['tax_amount']) ? round((float)$bill['tax_amount'], 2) : null],
             'origin_net_kg' => ['origin_weighbridge', $docs['origin_weighbridge']['net'] ?? (($docs['proforma'] ?? []) ? Loads::proformaKg($docs['proforma']) : null)],
+            'origin_gross_kg' => ['origin_weighbridge', $docs['origin_weighbridge']['gross'] ?? null],
+            'origin_tare_kg' => ['origin_weighbridge', $docs['origin_weighbridge']['tare'] ?? null],
             'origin_at' => ['origin_weighbridge', $docs['origin_weighbridge']['at'] ?? null],
             'theni_net_kg' => ['theni_weighbridge', $docs['theni_weighbridge']['net'] ?? null],
+            'theni_gross_kg' => ['theni_weighbridge', $docs['theni_weighbridge']['gross'] ?? null],
+            'theni_tare_kg' => ['theni_weighbridge', $docs['theni_weighbridge']['tare'] ?? null],
             'theni_at' => ['theni_weighbridge', $docs['theni_weighbridge']['at'] ?? null],
             'proforma_no' => ['proforma', $docs['proforma']['proforma_no'] ?? null],
             'lr_no' => ['lorry_receipt', $lr['lr_no'] ?? null],
@@ -709,7 +793,7 @@ final class LoadEvidence
             if ($value === null || ($key === 'origin_net_kg' && !isset($docs['origin_weighbridge']))) continue;
             $same = match ($key) {
                 'origin_at', 'theni_at' => strtotime($load[$key]) === strtotime($value),
-                'origin_net_kg', 'theni_net_kg' => !self::differs((float)$load[$key], $value, 0),
+                'origin_net_kg', 'theni_net_kg', 'origin_gross_kg', 'origin_tare_kg', 'theni_gross_kg', 'theni_tare_kg' => !self::differs((float)$load[$key], $value, 0),
                 'bill_amount', 'freight_amount', 'bill_tax_amount' => !self::moneyDiffers((float)$load[$key], $value),
                 'bill_rate_per_kg' => !self::differs((float)$load[$key], $value, 0, 4),
                 'bags' => (float)$load[$key] === $value,
@@ -717,6 +801,9 @@ final class LoadEvidence
             };
             if (!$same) $review[$kind][] = 'Correct the recorded lorry figure for ' . str_replace('_', ' ', $key) . ' to match the document.';
         }
+        $mergedWeights = LorryControls::evaluateWeights(array_replace($load, $fill));
+        $fill['tare_diff_kg'] = $mergedWeights['tare_diff_kg'];
+        $fill['gross_diff_kg'] = $mergedWeights['gross_diff_kg'];
         $fill['evidence_derived'] = json_encode($next, JSON_THROW_ON_ERROR);
         DB::update('loads', (int)$load['id'], $fill);
         return $fill;
