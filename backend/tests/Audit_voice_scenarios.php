@@ -8,6 +8,7 @@ require __DIR__ . '/../src/bootstrap.php';
 
 use App\Ai\Agent;
 use App\Ai\AgentPreferences;
+use App\Ai\DataSets;
 use App\Ai\LiveVoice;
 use App\Ai\Meta;
 use App\Ai\Providers\GeminiLive;
@@ -19,7 +20,9 @@ use App\Core\HttpError;
 use App\Core\Router;
 use App\Domain\Books;
 use App\Domain\Ledgers;
+use App\Domain\Loads;
 use App\Domain\Purchase;
+use App\Domain\QualityControl;
 
 function verify(bool $ok, string $reason): void
 {
@@ -597,6 +600,199 @@ try {
         // 8. Conv 75 / Conv 68 spoken confirmation phrases work deterministically
         verify(Meta::approval('Yes, confirm panren.') === 'yes', 'Expected "Yes, confirm panren." to resolve to yes');
         verify(Meta::approval('கன்பார்ம் இட்.') === 'yes', 'Expected "கன்பார்ம் இட்." to resolve to yes');
+    });
+
+    $scenario('Live Track 1 fixes: structured QC, bare advance, error claims, DataSets aliases & Tanglish completion/yes', function () {
+        $tag = bin2hex(random_bytes(3));
+        $supName = "Chennai - Mach Impex $tag";
+        $sup = Ledgers::create(['name' => $supName, 'group' => 'Sundry Creditors']);
+        $supId = (int)$sup['id'];
+        $itemName = "LiveTrack1 FAQ Urad $tag";
+        $itemId = (int)DB::insert('stock_items', [
+            'name' => $itemName, 'kind' => 'raw', 'commodity' => 'Urad', 'grade' => 'FAQ',
+            'unit_id' => DB::value("SELECT id FROM units WHERE symbol = 'Bag'"),
+        ]);
+        $po = Purchase::create([
+            'party_ledger_id' => $supId, 'item_id' => $itemId, 'order_date' => date('Y-m-d'),
+            'qty_kg' => 50000, 'rate_input' => 90, 'rate_unit' => 'kg',
+            'delivery_place' => 'theni', 'payment_terms' => 'credit', 'credit_days' => 15,
+        ]);
+        $poId = (int)$po['id'];
+        $plate = 'TN30LT' . random_int(1000, 9999);
+        $load = Loads::create($poId, ['vehicle_no' => $plate, 'theni_net_kg' => 19850, 'bags' => 400], 'screen');
+        $loadId = (int)$load['id'];
+
+        // Issue 1: submit_qc_report exposes shortage_kg, mesh6_g, mesh4_g, severity & suggested_deduction_per_kg cleanly
+        Auth::actAs('qc');
+        verify(!Auth::seesMoney(), 'QC role must not see money');
+        $qcCid = newConv();
+        [, $qcCard] = Agent::runTool(Meta::ACTION_TOOL, [
+            'action' => 'submit_qc_report',
+            'load' => $plate,
+            'qc_status' => 'issues_found',
+            'shortage_kg' => 150,
+            'dust' => 'yes',
+            'small_grain' => 'yes',
+            'moisture_pct' => 13.5,
+            'mesh6_g' => 22.5,
+            'mesh4_g' => 14.0,
+            'severity' => 'moderate',
+            'suggested_deduction_per_kg' => 1.50,
+            'notes' => 'Dust and small grain observed',
+        ], $qcCid);
+        verify(($qcCard['type'] ?? null) === 'confirm' && !empty($qcCard['token']),
+            'Expected submit_qc_report confirm card: ' . json_encode($qcCard));
+        $qcCardMap = array_column($qcCard['lines'], 1, 0);
+        verify(($qcCardMap['Weight shortage (kg)'] ?? null) === '150'
+            && ($qcCardMap['Suggested claim rate (Rs/kg)'] ?? null) === '1.5'
+            && ($qcCardMap['Severity'] ?? null) === 'moderate',
+            'Expected structured shortage/claim/severity lines on QC confirm card: ' . json_encode($qcCard['lines']));
+        $qcExec = Agent::execute($qcCard['token']);
+        verify(!array_key_exists('suggested_deduction_per_kg', $qcExec['record'] ?? [])
+            && !array_key_exists('has_suggested_deduction', $qcExec['record'] ?? []),
+            'QC execution response must strip commercial deduction fields');
+        $qcRead = QualityControl::getForLoad($loadId)['latest'];
+        verify(!array_key_exists('suggested_deduction_per_kg', $qcRead)
+            && !array_key_exists('has_suggested_deduction', $qcRead)
+            && (float)$qcRead['shortage_kg'] === 150.0
+            && (float)$qcRead['claimable_shortage_kg'] === 100.0
+            && !empty($qcRead['defects_json']['dust'])
+            && !empty($qcRead['defects_json']['small_grain'])
+            && (float)$qcRead['defects_json']['mesh6_g'] === 22.5
+            && (float)$qcRead['defects_json']['mesh4_g'] === 14.0
+            && ($qcRead['defects_json']['severity'] ?? null) === 'moderate',
+            'QC report missing structured fields or leaked deduction: ' . json_encode($qcRead));
+        Auth::actAs('owner');
+        $ownerQc = QualityControl::getForLoad($loadId)['latest'];
+        verify((float)($ownerQc['suggested_deduction_per_kg'] ?? 0) === 1.5
+            && ($ownerQc['has_suggested_deduction'] ?? false) === true,
+            'Owner must see QC suggested deduction per kg: ' . json_encode($ownerQc));
+        $excDetail = json_decode((string)DB::value('SELECT detail FROM exceptions WHERE id = ?', [(int)$ownerQc['claim_exception_id']]), true);
+        verify(str_contains((string)($excDetail['basis'] ?? ''), 'Shortage 150 kg')
+            && str_contains((string)($excDetail['basis'] ?? ''), '₹1.50/kg'),
+            'Exception basis did not include structured shortage & QC deduction rate: ' . json_encode($excDetail));
+
+        // Issue 2: Bare "advance" passed in advance_terms when payment_terms is advance never triggers "Not heard: Advance terms."
+        [$sAdv] = startAuditVoice();
+        foreach (['advance', 'advance payment', 'payment terms advance'] as $idx => $bareAdv) {
+            $advRes = LiveVoice::tool($sAdv + [
+                'id' => "adv-$idx",
+                'name' => 'draft_purchase_order',
+                'user_words' => "$supName 50 ton $itemName 90 per kg Theni delivery ETA unknown payment terms advance",
+                'args' => [
+                    'party' => $supName, 'commodity' => $itemName, 'qty_input' => 50, 'qty_unit' => 'ton',
+                    'rate_input' => 90, 'rate_unit' => 'kg', 'delivery_place' => 'theni', 'eta' => 'unknown',
+                    'payment_terms' => 'advance', 'advance_terms' => $bareAdv, 'start_new' => 'yes',
+                ],
+            ]);
+            verify(($advRes['card']['field'] ?? null) === 'advance_terms'
+                && empty($advRes['result']['not_heard'])
+                && empty($advRes['card']['note'])
+                && !str_contains((string)($advRes['result']['say'] ?? ''), 'did not catch'),
+                "Bare advance_terms '$bareAdv' polluted not_heard: " . json_encode($advRes));
+        }
+        // Genuine advance terms in words are still accepted cleanly
+        $advReal = LiveVoice::tool($sAdv + [
+            'id' => 'adv-real',
+            'name' => 'draft_purchase_order',
+            'user_words' => '50000 before loading',
+            'args' => ['advance_terms' => '50000 before loading'],
+        ]);
+        verify(($advReal['card']['field'] ?? null) === 'cd_percent',
+            'Real advance_terms did not advance to cd_percent: ' . json_encode($advReal));
+
+        // Issue 3: Error / failure reporting never false-alarms Meta::claims(), while real unbacked claims still catch
+        foreach (['Adhu error aagiduchu.', 'Save fail aagiduchu.', 'Update panna mudiyala.', 'Adhu problem aagiduchu.',
+            'தப்பு ஆகிவிட்டது.', 'செய்ய முடியாது.', 'Save panna mudiyadhu.'] as $errText) {
+            $c = Meta::claims($errText);
+            verify($c['saved'] === [] && $c['changed'] === [],
+                "Claim guard false positive on error/inability text '$errText': " . json_encode($c));
+        }
+        verify(!empty(Meta::claims('Adhu error aagiduchu, aana order save panniten.')['saved']),
+            'Expected contrast save claim after error clause to still be caught');
+        verify(!empty(Meta::claims('Order update aagiduchu.')['changed']),
+            'Expected unbacked update aagiduchu to still be caught');
+
+        // Issue 4: DataSets::read() accepts natural ID aliases while preserving role checks and 422 on missing id
+        $byId = DataSets::read('supplier_position', ['id' => $supId]);
+        foreach (['party_ledger_id', 'supplier_id', 'ledger_id'] as $alias) {
+            $byAlias = DataSets::read('supplier_position', [$alias => $supId]);
+            verify($byAlias['result']['record']['party'] === $byId['result']['record']['party']
+                && $byAlias['result']['link'] === "/ledgers/$supId",
+                "supplier_position failed with alias $alias");
+            $stmtAlias = DataSets::read('ledger_statement', [$alias => $supId]);
+            verify($stmtAlias['result']['link'] === "/ledgers/$supId",
+                "ledger_statement failed with alias $alias");
+        }
+        foreach (['purchase_order', 'purchase_clearance', 'purchase_verification'] as $poDataset) {
+            $resPo = DataSets::read($poDataset, ['po_id' => $poId]);
+            verify(!empty($resPo['result']['record']) && str_contains((string)($resPo['result']['link'] ?? ''), "/purchase/deals/$poId"),
+                "$poDataset failed with po_id alias");
+        }
+        refused(fn() => DataSets::read('supplier_position', []), 422, 'Supplier position id');
+        Auth::actAs('qc');
+        refused(fn() => DataSets::read('supplier_position', ['party_ledger_id' => $supId]), 403, '');
+        refused(fn() => DataSets::read('purchase_order', ['po_id' => $poId]), 403, '');
+        Auth::actAs('owner');
+
+        // Issue 5a: Tanglish/Tamil completion phrases in PurchaseConversation::isFinishOptional()
+        foreach (['இல்ல, கம்ப்ளீட் பண்ணிக்கோ.', 'கம்ப்ளீட் பண்ணிக்கோ', 'இல்ல கம்ப்ளீட் பண்ணு',
+            'complete panniko', 'complete pannu', 'complete pannunga', 'ok, complete pannu', 'sari complete pannunga'] as $fin) {
+            verify(PurchaseConversation::isFinishOptional($fin), "isFinishOptional missed '$fin'");
+        }
+        foreach (['complete panniko?', 'complete pannalama', 'இல்ல, கம்ப்ளீட் பண்ணிக்கோ?'] as $notFin) {
+            verify(!PurchaseConversation::isFinishOptional($notFin), "isFinishOptional accepted question '$notFin'");
+        }
+        [$sComp] = startAuditVoice();
+        $compDraft = LiveVoice::tool($sComp + [
+            'id' => 'comp-1',
+            'name' => 'draft_purchase_order',
+            'user_words' => "$supName 25 ton $itemName 90 per kg Theni delivery credit 15 days ETA unknown",
+            'args' => [
+                'party' => $supName, 'commodity' => $itemName, 'qty_input' => 25, 'qty_unit' => 'ton',
+                'rate_input' => 90, 'rate_unit' => 'kg', 'delivery_place' => 'theni',
+                'payment_terms' => 'credit', 'credit_days' => 15, 'eta' => 'unknown',
+            ],
+        ]);
+        verify(($compDraft['card']['field'] ?? null) === 'advance_terms', 'Expected optional advance_terms question');
+        $compTurn = LiveVoice::turn($sComp + [
+            'turn_id' => 'comp-turn-1',
+            'text' => 'இல்ல, கம்ப்ளீட் பண்ணிக்கோ.',
+            'question_step' => $compDraft['card']['step_id'],
+        ]);
+        verify(($compTurn['decided'] ?? null) === 'answer'
+            && ($compTurn['reply']['card']['type'] ?? null) === 'confirm'
+            && ($compTurn['reply']['card']['title'] ?? null) === 'Save purchase order?',
+            'Expected Tamil completion phrase to skip optional fields to confirm card: ' . json_encode($compTurn));
+
+        // Issue 5b: Single-candidate fuzzy did-you-mean party/vendor deterministically confirms on "ஆமாம்."
+        $fuzzyCid = newConv();
+        $fuzzySaid = "Chennai Mac Impex $tag";
+        [, $fuzzyPartyCard] = Agent::runTool('draft_purchase_order', ['party' => $fuzzySaid], $fuzzyCid, 'voice', $fuzzySaid);
+        verify(($fuzzyPartyCard['type'] ?? null) === 'purchase_question'
+            && ($fuzzyPartyCard['field'] ?? null) === 'party'
+            && ($fuzzyPartyCard['choices'] ?? []) === [$supName],
+            'Expected single-candidate fuzzy party question: ' . json_encode($fuzzyPartyCard));
+        verify(PurchaseConversation::input($fuzzyCid, 'ஆமாம்?') === null,
+            'Interrogative "ஆமாம்?" must not confirm fuzzy party');
+        verify(PurchaseConversation::input($fuzzyCid, 'ஆமாம்.') === ['draft_purchase_order', ['party' => $supName]],
+            'Single-choice fuzzy party did not resolve deterministically on "ஆமாம்."');
+        $chatFuzzyRes = Agent::message($fuzzyCid, 'ஆமாம்.');
+        verify($chatFuzzyRes['model'] === null && ($chatFuzzyRes['workflow_card']['field'] ?? null) === 'commodity',
+            'Chat "ஆமாம்." did not advance past single-choice fuzzy party deterministically: ' . json_encode($chatFuzzyRes));
+
+        $arrCid = newConv();
+        $fuzzyVendorSaid = "Chennai Mash Impex $tag";
+        [, $fuzzyVendorCard] = Agent::runTool('draft_lorry_arrival', ['vendor' => $fuzzyVendorSaid], $arrCid, 'voice', $fuzzyVendorSaid);
+        verify(($fuzzyVendorCard['type'] ?? null) === 'purchase_question'
+            && ($fuzzyVendorCard['field'] ?? null) === 'vendor'
+            && ($fuzzyVendorCard['choices'] ?? []) === [$supName],
+            'Expected single-candidate fuzzy vendor question: ' . json_encode($fuzzyVendorCard));
+        verify(PurchaseConversation::input($arrCid, 'ஆமாம்.') === ['draft_lorry_arrival', ['vendor' => $supName]],
+            'Single-choice fuzzy vendor did not resolve deterministically on "ஆமாம்."');
+        $arrFuzzyRes = Agent::message($arrCid, 'ஆமாம்.');
+        verify($arrFuzzyRes['model'] === null && ($arrFuzzyRes['workflow_card']['field'] ?? null) === 'vehicle_no',
+            'Chat "ஆமாம்." did not advance past single-choice fuzzy vendor deterministically: ' . json_encode($arrFuzzyRes));
     });
 } catch (Throwable $e) {
     $failures++;

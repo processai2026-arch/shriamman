@@ -509,6 +509,16 @@ final class PurchaseConversation
                 }
             }
             if ($name === 'draft_purchase_order' && $source === 'voice') {
+                // Strip bare/redundant advance_terms before $before snapshot so it never triggers a false "Not heard: Advance terms."
+                if (isset($provided['advance_terms'])) {
+                    $spokenPayment = $words !== '' ? self::statedPayment($words) : null;
+                    $effectivePayment = $spokenPayment ?? $provided['payment_terms'] ?? $fields['payment_terms'] ?? null;
+                    $advClean = trim((string)$provided['advance_terms'], " \t\r\n.!?");
+                    if ($effectivePayment === 'advance'
+                        && preg_match('/^(?:advance(?:\s+(?:payment|terms))?|payment\s+terms(?:\s+is|\s*:)?\s*advance|munpanam|அட்வான்ஸ்)$/iu', $advClean)) {
+                        unset($provided['advance_terms']);
+                    }
+                }
                 $before = $provided;
                 $provided = self::spokenPurchaseTerms($provided, $words, $draft['question'] ?? null, $fields);
                 foreach (array_diff_key($before, $provided) as $key => $_) $notHeard[] = Meta::label($name, $key);
@@ -826,10 +836,6 @@ final class PurchaseConversation
         if ($payment !== null && ($question === 'payment_terms' || (!isset($provided['payment_terms']) && !isset($existing['payment_terms'])))) {
             $provided['payment_terms'] = $payment;
         }
-        if (isset($provided['advance_terms']) && ($provided['payment_terms'] ?? $existing['payment_terms'] ?? null) === 'advance'
-            && preg_match('/^(?:advance(?:\s+payment)?|payment\s+terms\s+advance)$/i', trim((string)$provided['advance_terms']))) {
-            unset($provided['advance_terms']);
-        }
         if (isset($provided['rate_unit'])) {
             $rateUnit = self::purchaseText($words, 'rate')['rate_unit'] ?? null;
             if ($rateUnit === null && $question === 'rate_unit') {
@@ -879,11 +885,11 @@ final class PurchaseConversation
     public static function isFinishOptional(string $words): bool
     {
         $clean = trim(mb_strtolower(preg_replace('/\s+/u', ' ', $words)), " \t\r\n.!?,");
-        if ($clean === '' || str_contains($words, '?')) return false;
+        if ($clean === '' || str_contains($words, '?') || Meta::isInterrogative($words)) return false;
         return (bool)preg_match(
             '/^(?:(?:please\s+)?(?:skip|omit)\s+(?:all\s+)?(?:the\s+)?(?:optional(?:\s+(?:fields|details))?|remaining|rest|others?)'
             . '|(?:(?:no|illa|illai|இல்ல|இல்லை)[,\s]+)?(?:nothing else|no more|vera (?:edhuvum|ethuvum|onnum) illa(?:i)?|வேற (?:எதுவும்|ஒன்னும்) இல்ல(?:ை)?)'
-            . '|(?:(?:sari|seri|ok|okay|சரி)[,\s]+)*(?:generate pannalam|generate pannu|create pannu|create pannunga|proceed to confirm|show confirm(?:ation)?|ready to confirm))$/u',
+            . '|(?:(?:no|illa|illai|இல்ல|இல்லை|sari|seri|ok|okay|சரி)[,\s]+)*(?:generate pannalam|generate pannu|create pannu|create pannunga|complete panniko|complete pannu|complete pannunga|கம்ப்ளீட் பண்ணிக்கோ|கம்ப்ளீட் பண்ணு|கம்ப்ளீட் பண்ணுங்க|proceed to confirm|show confirm(?:ation)?|ready to confirm))$/u',
             $clean
         );
     }
@@ -1809,6 +1815,15 @@ final class PurchaseConversation
         if ($explicit) $words = trim($m[2]);
         if ($tool === 'draft_lorry_arrival' && preg_match('/^ref\s*#?\s*(\d+)$/i', $words, $m)) return [$tool, ['ref_no' => (int)$m[1]]];
         if (!$field) return null;
+        // Single-candidate fuzzy did-you-mean ("Did you mean Chennai - Mach Impex?"): confirm deterministically on Yes.
+        $card = $state[$tool]['card'] ?? self::currentCard($cid);
+        $choices = array_values(array_filter($card['choices'] ?? [], fn($c) => is_string($c) && trim($c) !== ''));
+        if (empty($state[$tool]['phone_review']) && empty($state[$tool]['token'])
+            && ($card['type'] ?? null) === 'purchase_question' && ($card['field'] ?? null) === $field
+            && in_array($field, ['party', 'vendor'], true)
+            && count($choices) === 1 && Meta::approval($words) === 'yes') {
+            return [$tool, [$field => $choices[0]]];
+        }
         $answer = self::answer($field, $words, (bool)$explicit, $tool);
         return $answer ? [$tool, $answer] : null;
     }

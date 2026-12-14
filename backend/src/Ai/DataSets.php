@@ -28,6 +28,7 @@ final class DataSets
 
     public static function read(string $set, array $f): array
     {
+        $f = self::normalizeFilters($set, $f);
         if (!in_array($set, self::BUILTIN, true)) return EntityReader::read($set, $f);
         if ($set === 'briefing') return Briefing::read(null);
         $money = Auth::seesMoney();
@@ -56,6 +57,23 @@ final class DataSets
                 : throw new HttpError('Milling yield breakdown is visible to mill and manager staff only.', 403),
             default => throw new HttpError("Unknown dataset $set", 422),
         };
+    }
+
+    private static function normalizeFilters(string $set, array $f): array
+    {
+        if (isset($f['id']) && $f['id'] !== '' && $f['id'] !== null) return $f;
+        $aliases = match ($set) {
+            'supplier_position', 'ledger_statement' => ['party_ledger_id', 'supplier_id', 'ledger_id'],
+            'purchase_order', 'purchase_clearance', 'purchase_verification', 'purchase_settlement', 'purchase_delivery_schedule' => ['po_id'],
+            default => [],
+        };
+        foreach ($aliases as $key) {
+            if (isset($f[$key]) && $f[$key] !== '' && $f[$key] !== null) {
+                $f['id'] = $f[$key];
+                break;
+            }
+        }
+        return $f;
     }
 
     /**

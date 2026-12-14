@@ -2103,17 +2103,22 @@
         "manager"
       ],
       "route": "POST /purchase/lorries/{load}/qc-report",
-      "description": "Submit a Quality Control (QC) inspection report for a lorry (ok or issues_found, weights, defects like small_grain, mud, dust, damaged_bags, foreign_matter, moisture_pct, notes). Alerts the owner automatically when issues are found.",
+      "description": "Submit a Quality Control (QC) inspection report for a lorry (ok or issues_found, weights, shortage_kg, defects like small_grain, mud, dust, damaged_bags, foreign_matter, moisture_pct, mesh6_g, mesh4_g, severity, suggested_deduction_per_kg, notes). Alerts the owner automatically when issues are found.",
       "body": {
         "status": "{qc_status}",
         "origin_weight_kg": "{origin_weight_kg}",
         "theni_weight_kg": "{theni_weight_kg}",
+        "shortage_kg": "{shortage_kg}",
         "small_grain": "{small_grain}",
         "mud": "{mud}",
         "dust": "{dust}",
         "damaged_bags": "{damaged_bags}",
         "foreign_matter": "{foreign_matter}",
         "moisture_pct": "{moisture_pct}",
+        "mesh6_g": "{mesh6_g}",
+        "mesh4_g": "{mesh4_g}",
+        "severity": "{severity}",
+        "suggested_deduction_per_kg": "{suggested_deduction_per_kg}",
         "notes": "{notes}"
       },
       "done": "QC inspection report saved.",
@@ -2146,6 +2151,12 @@
           "min": 0,
           "description": "Theni net weight in kg if entered during QC."
         },
+        "shortage_kg": {
+          "type": "number",
+          "label": "Weight shortage (kg)",
+          "min": 0,
+          "description": "Reported weight shortage in kg when origin and Theni weights are not both entered (50 kg permissible; excess becomes claimable)."
+        },
         "small_grain": {
           "type": "string",
           "label": "Small grain (Podi)",
@@ -2177,6 +2188,32 @@
           "min": 0,
           "max": 100,
           "description": "Moisture percentage."
+        },
+        "mesh6_g": {
+          "type": "number",
+          "label": "6-mesh sample (g)",
+          "min": 0,
+          "description": "6-mesh sieve sample weight in grams."
+        },
+        "mesh4_g": {
+          "type": "number",
+          "label": "4-mesh sample (g)",
+          "min": 0,
+          "description": "4-mesh sieve sample weight in grams."
+        },
+        "severity": {
+          "type": "string",
+          "label": "Severity",
+          "pattern": "^(minor|moderate|severe)$",
+          "format": "minor, moderate, or severe",
+          "description": "Defect severity: minor, moderate, or severe."
+        },
+        "suggested_deduction_per_kg": {
+          "type": "number",
+          "label": "Suggested claim rate (Rs/kg)",
+          "decimals": 2,
+          "min": 0,
+          "description": "QC suggested quality claim/deduction rate in Rs per kg for owner review."
         },
         "notes": {
           "type": "string",

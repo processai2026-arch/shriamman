@@ -137,9 +137,11 @@ final class QualityControl
             ? V::num($in, 'origin_weight_kg', true, 0) : null;
         $theniIn = array_key_exists('theni_weight_kg', $in) && $in['theni_weight_kg'] !== '' && $in['theni_weight_kg'] !== null
             ? V::num($in, 'theni_weight_kg', true, 0) : null;
-        $suggestedDed = array_key_exists('suggested_deduction_per_kg', $in) && $in['suggested_deduction_per_kg'] !== '' && $in['suggested_deduction_per_kg'] !== null
-            ? V::num($in, 'suggested_deduction_per_kg', true, 0) : null;
-        $notes = V::str($in, 'notes', false, 2000);
+        $shortageKey = self::presentKey($in, ['shortage_kg', 'weight_shortage_kg']);
+        $shortageIn = $shortageKey !== null ? V::num($in, $shortageKey, true, 0) : null;
+        $dedKey = self::presentKey($in, ['suggested_deduction_per_kg', 'suggested_claim_rate_per_kg']);
+        $suggestedDed = $dedKey !== null ? V::num($in, $dedKey, true, 0) : null;
+        $notes = V::str($in, 'notes', false, 2000) ?? V::str($in, 'claim_note', false, 2000);
         $defects = self::cleanDefects($in);
 
         $photoIds = [];
@@ -147,7 +149,7 @@ final class QualityControl
             $photoIds = array_values(array_unique(array_filter(array_map('intval', $in['photo_doc_ids']), fn($v) => $v > 0)));
         }
 
-        $report = DB::tx(function () use ($loadId, $status, $originIn, $theniIn, $suggestedDed, $notes, $defects, $photoIds, $via) {
+        $report = DB::tx(function () use ($loadId, $status, $originIn, $theniIn, $shortageIn, $suggestedDed, $notes, $defects, $photoIds, $via) {
             Loads::lockDeal($loadId);
             $load = DB::one(
                 'SELECT ld.*, p.ref_no, p.party_ledger_id, i.name AS item_name
@@ -182,7 +184,11 @@ final class QualityControl
             $originKg = $originIn ?? ($load['origin_net_kg'] !== null ? (float)$load['origin_net_kg'] : null);
             $theniKg = $theniIn ?? ($load['theni_net_kg'] !== null ? (float)$load['theni_net_kg'] : null);
             $permissible = Rules::num('qc_permissible_shortage_kg', 50);
-            $shortage = ($originKg !== null && $theniKg !== null) ? round(max(0.0, $originKg - $theniKg), 3) : 0.0;
+            $computedShortage = ($originKg !== null && $theniKg !== null) ? round(max(0.0, $originKg - $theniKg), 3) : 0.0;
+            // Use explicitly reported shortage when both origin and Theni weights were not supplied in this submission.
+            $shortage = ($shortageIn !== null && ($originIn === null || $theniIn === null))
+                ? round($shortageIn, 3)
+                : $computedShortage;
             $claimable = round(max(0.0, $shortage - $permissible), 3);
 
             $reportId = DB::insert('qc_reports', [
@@ -330,5 +336,14 @@ final class QualityControl
             $out['severity'] = $src['severity'];
         }
         return $out;
+    }
+
+    /** First non-empty input key among aliases. */
+    private static function presentKey(array $in, array $keys): ?string
+    {
+        foreach ($keys as $k) {
+            if (array_key_exists($k, $in) && $in[$k] !== '' && $in[$k] !== null) return $k;
+        }
+        return null;
     }
 }
