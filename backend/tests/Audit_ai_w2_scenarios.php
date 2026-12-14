@@ -16,9 +16,12 @@ use App\Ai\LiveVoice;
 use App\Ai\Meta;
 use App\Ai\ModelRouter;
 use App\Ai\Providers\GeminiLive;
+use App\Ai\Providers\GeminiProvider;
 use App\Ai\Providers\Http;
+use App\Ai\Providers\ProviderError;
 use App\Ai\PurchaseAssistant;
 use App\Ai\PurchaseConversation;
+use App\Ai\RouteActions;
 use App\Ai\Views;
 use App\Core\Auth;
 use App\Core\DB;
@@ -30,6 +33,7 @@ use App\Domain\Ledgers;
 use App\Domain\Loads;
 use App\Domain\Purchase;
 use App\Domain\Settlement;
+use App\Domain\StaffKpi;
 use App\Domain\Stock;
 
 function verify(bool $ok, string $reason): void
@@ -936,6 +940,190 @@ try {
         verify($held > 0 && abs(App\Ai\Wallet::state()['available_inr'] - ($availBefore - $held)) < 0.01, 'Wallet::reserve did not hold budget');
         App\Ai\Wallet::release($held);
         verify(abs(App\Ai\Wallet::state()['available_inr'] - $availBefore) < 0.01, 'Wallet::release did not restore budget');
+    });
+
+    // Live Track 2 - Issue 1: GeminiProvider 403 Vertex->AI Studio fallback, task timeouts, and ModelRouter cooldown on timeout
+    $scenario('Live-2 Issue 1: AQ. Vertex 403 retries on AI Studio, task timeouts stay crisp, and timed-out agent_chat enters cooldown', function () {
+        verify(GeminiProvider::timeoutFor('agent_chat') === 35, 'agent_chat timeout must be 35s');
+        verify(GeminiProvider::timeoutFor('ocr_document') === 60, 'ocr_document timeout must remain 60s');
+        verify(GeminiProvider::timeoutFor('voice_transcribe') === 150, 'voice_transcribe timeout must remain 150s');
+
+        DB::exec('UPDATE wallet SET balance_inr = GREATEST(balance_inr, 5000), low_alert_inr = 0 WHERE id = 1');
+        $paidProvId = DB::value("SELECT id FROM ai_providers WHERE key = 'gemini_paid' LIMIT 1")
+            ?: DB::insert('ai_providers', ['key' => 'gemini_paid', 'kind' => 'gemini', 'label' => 'Gemini Paid Test', 'is_active' => true]);
+        DB::exec('UPDATE ai_providers SET api_keys_enc = ?, is_active = true WHERE id = ?',
+            [App\Core\Fmt::crypt(json_encode(['AQ.live2-vertex-or-studio-key'])), $paidProvId]);
+        $slowModelId = (int)DB::value("INSERT INTO ai_models (provider_id, model_id, label, context_tokens, tools, is_free_tier, is_active, in_usd, out_usd)
+            VALUES (?, 'gemini-live2-slow', 'Gemini Live2 Slow', 32000, true, false, true, 0, 0)
+            ON CONFLICT (provider_id, model_id) DO UPDATE SET tools = true, is_active = true, is_free_tier = false RETURNING id",
+            [$paidProvId]);
+        $fastModelId = (int)DB::value("INSERT INTO ai_models (provider_id, model_id, label, context_tokens, tools, is_free_tier, is_active, in_usd, out_usd)
+            VALUES (?, 'gemini-live2-fast', 'Gemini Live2 Fast', 32000, true, false, true, 0, 0)
+            ON CONFLICT (provider_id, model_id) DO UPDATE SET tools = true, is_active = true, is_free_tier = false RETURNING id",
+            [$paidProvId]);
+
+        // 1. AQ. key on non-free provider hits Vertex AI -> 403 -> automatically retries once on generativelanguage.googleapis.com
+        $urls = [];
+        Http::setTransport(function (string $url) use (&$urls) {
+            $urls[] = $url;
+            if (count($urls) === 1) {
+                throw new ProviderError('HTTP 403: Generative Language / Vertex AI disabled in project (aiplatform.googleapis.com).', 403);
+            }
+            return ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [['text' => 'Fallback OK']]]]],
+                'usageMetadata' => ['promptTokenCount' => 10, 'candidatesTokenCount' => 4]];
+        });
+        $res403 = ModelRouter::call('agent_chat', [
+            'system' => [], 'messages' => [['role' => 'user', 'parts' => [['text' => 'Hi']]]], 'pin_model' => 'gemini-live2-fast',
+        ], [], null, Auth::id());
+        verify($res403['text'] === 'Fallback OK' && count($urls) === 2
+            && str_starts_with($urls[0], GeminiProvider::VERTEX_URL)
+            && str_starts_with($urls[1], 'https://generativelanguage.googleapis.com/v1beta'),
+            'AQ. 403 did not retry once on AI Studio baseUrl: ' . json_encode($urls));
+
+        // 2. Timed-out slow model on agent_chat fails over to fast model AND enters ai_cooldowns (reason=too slow), skipped on next call
+        DB::exec('DELETE FROM ai_cooldowns WHERE model_id IN (?, ?)', [$slowModelId, $fastModelId]);
+        DB::exec("UPDATE ai_routes SET model_ids = ? WHERE task = 'agent_chat'", [DB::arr([$slowModelId, $fastModelId])]);
+        $hits = [];
+        Http::setTransport(function (string $url) use (&$hits) {
+            $hits[] = $url;
+            if (str_contains($url, 'gemini-live2-slow')) {
+                throw new ProviderError('Network error: Operation timed out after 35001 milliseconds', 0);
+            }
+            return ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [['text' => 'Fast model answered']]]]],
+                'usageMetadata' => ['promptTokenCount' => 8, 'candidatesTokenCount' => 3]];
+        });
+        $res1 = ModelRouter::call('agent_chat', ['system' => [], 'messages' => [['role' => 'user', 'parts' => [['text' => 'Hello']]]]], [], null, Auth::id());
+        verify($res1['text'] === 'Fast model answered' && (int)$res1['model']['id'] === $fastModelId, 'Timeout did not fail over to fast model');
+        $cd = DB::one('SELECT reason, until_at > now() AS active FROM ai_cooldowns WHERE model_id = ?', [$slowModelId]);
+        verify($cd && $cd['reason'] === 'too slow' && $cd['active'], 'Timed-out model did not enter active ai_cooldowns');
+
+        $hits = [];
+        $res2 = ModelRouter::call('agent_chat', ['system' => [], 'messages' => [['role' => 'user', 'parts' => [['text' => 'Hello again']]]]], [], null, Auth::id());
+        verify($res2['text'] === 'Fast model answered' && count($hits) === 1 && str_contains($hits[0], 'gemini-live2-fast')
+            && str_contains(implode(' ', $res2['fallback_notes']), 'resting'),
+            'Second call did not skip cooled-down model: ' . json_encode($hits));
+    });
+
+    // Live Track 2 - Issue 2: staff_kpi chart view renders bar, table, kpis & compare cleanly
+    $scenario('Live-2 Issue 2: staff_kpi read_data with show renders bar, table, kpis and compare charts cleanly', function () {
+        $sup = w2Supplier('KPI');
+        $po = w2Order($sup, w2Item('KPI'));
+        $opA = DB::insert('users', ['name' => 'Op Alpha W2', 'login' => 'op_alpha_w2_' . bin2hex(random_bytes(3)), 'password_hash' => 'x', 'role' => 'mill']);
+        $opB = DB::insert('users', ['name' => 'Op Beta W2', 'login' => 'op_beta_w2_' . bin2hex(random_bytes(3)), 'password_hash' => 'x', 'role' => 'store']);
+        $lA = Loads::create((int)$po['id'], ['vehicle_no' => 'TN30KP101', 'proforma_no' => 'PF-KPI1', 'theni_net_kg' => 5000]);
+        $lB = Loads::create((int)$po['id'], ['vehicle_no' => 'TN30KP102', 'proforma_no' => 'PF-KPI2', 'theni_net_kg' => 5000]);
+        DB::exec("UPDATE loads SET operator_user_id = ?, scanner_status = 'ok' WHERE id = ?", [$opA, $lA['id']]);
+        DB::exec("UPDATE loads SET operator_user_id = ?, scanner_status = 'pending' WHERE id = ?", [$opB, $lB['id']]);
+        foreach (['gps_arrival_tarpaulin', 'gps_unloading', 'gps_empty_lorry', 'gps_clean_area'] as $slot) {
+            DB::insert('documents', [
+                'file_path' => 'w2/kpi-' . $slot . '.jpg', 'mime' => 'image/jpeg', 'sha256' => bin2hex(random_bytes(32)),
+                'uploaded_by' => Auth::id(), 'status' => 'read', 'doc_type' => $slot, 'load_id' => $lA['id'], 'match_status' => 'matched',
+            ]);
+        }
+        StaffKpi::evaluateLoad((int)$lA['id']);
+        StaffKpi::evaluateLoad((int)$lB['id']);
+
+        $cid = w2Chat('KPI chart');
+        [$resBar, $cardBar] = Agent::runTool('read_data', ['dataset' => 'staff_kpi', 'show' => ['kind' => 'bar', 'top' => 5]], $cid);
+        verify(($cardBar['type'] ?? null) === 'view' && ($cardBar['kind'] ?? null) === 'bar'
+            && ($cardBar['link'] ?? null) === '/reports/staff-kpi'
+            && count($cardBar['rows']) >= 2 && str_starts_with($resBar['facts'][0] ?? '', 'Top: '),
+            'staff_kpi bar chart failed: ' . json_encode([$resBar, $cardBar], JSON_UNESCAPED_UNICODE));
+        verify((float)$cardBar['rows'][0]['v'] >= (float)$cardBar['rows'][1]['v'] && str_contains($cardBar['rows'][0]['label'], 'Op Alpha W2'),
+            'staff_kpi bar chart did not rank top operator first');
+
+        [, $cardTable] = Agent::runTool('read_data', ['dataset' => 'staff_kpi', 'show' => ['kind' => 'table', 'measure' => 'lorries_handled']], $cid);
+        [, $cardKpis] = Agent::runTool('read_data', ['dataset' => 'staff_kpi', 'show' => ['kind' => 'kpis']], $cid);
+        [, $cardCmp] = Agent::runTool('read_data', ['dataset' => 'staff_kpi', 'show' => ['kind' => 'compare', 'measure' => 'lorries_handled', 'compare_with' => 'perfect_lorries']], $cid);
+        verify($cardTable['kind'] === 'table' && $cardKpis['kind'] === 'kpis' && $cardCmp['kind'] === 'compare',
+            'staff_kpi table/kpis/compare charts failed');
+
+        Auth::actAs('mill');
+        refused(fn() => Agent::runTool('read_data', ['dataset' => 'staff_kpi', 'show' => ['kind' => 'bar']], w2Chat('KPI mill')), 403, 'access');
+    });
+
+    // Live Track 2 - Issue 3: start_milling item resolution ("FAQ Urad" -> "FAQ Normal Urad" / "50kgs Faq Orid"), lorry fallback & actionable missing prompts
+    $scenario('Live-2 Issue 3: start_milling resolves FAQ Urad against FAQ Normal Urad / 50kgs Faq Orid and returns actionable missing prompts', function () {
+        $sup = w2Supplier('MillLive2');
+        $unitBag = (int)DB::value("SELECT id FROM units WHERE symbol = 'Bag'");
+        $godownId = (int)(DB::value("SELECT id FROM godowns WHERE name = 'Raw store'") ?: DB::value('SELECT id FROM godowns LIMIT 1'));
+        $rawAcc = DB::value("SELECT id FROM ledgers WHERE name = 'Purchase Account' LIMIT 1") ?: Books::ledgerId('Purchase Account', 'Purchase Accounts');
+
+        $tag = bin2hex(random_bytes(3));
+        $itemNormalId = DB::insert('stock_items', ['name' => "FAQ Normal Urad $tag", 'kind' => 'raw', 'commodity' => 'Urad', 'grade' => 'FAQ', 'unit_id' => $unitBag, 'pack_kg' => 50, 'is_active' => true]);
+        $itemOridId = DB::insert('stock_items', ['name' => "50kgs Faq Orid $tag", 'kind' => 'raw', 'commodity' => 'Raw pulses', 'grade' => 'FAQ', 'unit_id' => $unitBag, 'pack_kg' => 50, 'is_active' => true]);
+
+        // RouteActions item resolver matches "FAQ Urad" against both "FAQ Normal Urad" and "50kgs Faq Orid"
+        $resolved = RouteActions::resolve(['item' => ['raw']], 'FAQ Urad');
+        $resolvedIds = array_column($resolved, 'id');
+        verify(in_array($itemNormalId, $resolvedIds, true) && in_array($itemOridId, $resolvedIds, true),
+            'RouteActions::resolve(item) failed to match FAQ Urad against FAQ Normal Urad and 50kgs Faq Orid: ' . json_encode($resolved));
+
+        // 1. Posted lorry TN30BS3659 with "FAQ Normal Urad" and model call with item="FAQ Urad" + stale guessed load_id
+        $po1 = w2Order($sup, ['id' => $itemNormalId, 'name' => "FAQ Normal Urad $tag"], 40000, 90);
+        $plate1 = 'TN30BS' . rand(1000, 9999);
+        $load1 = Loads::create((int)$po1['id'], ['vehicle_no' => $plate1, 'proforma_no' => 'PF-L2M1', 'theni_net_kg' => 30000]);
+        $v1 = Books::post(['type' => 'Purchase', 'date' => date('Y-m-d'), 'party_ledger_id' => $sup['id'], 'po_id' => $po1['id'], 'load_id' => $load1['id'],
+            'narration' => 'Live2 milling 1', 'created_by' => Auth::id()],
+            [[$sup['id'], -2700000, 'new', 'B-L2M1'], [$rawAcc, 2700000]],
+            [[$itemNormalId, $godownId, 'raw', 1, 600, 30000, 90, 2700000, $load1['id']]]);
+        DB::exec("UPDATE loads SET status = 'posted', purchase_voucher_id = ? WHERE id = ?", [$v1, $load1['id']]);
+
+        Auth::actAs('mill');
+        $cid = w2Chat('Live2 start_milling');
+        [$res1, $card1, $act1] = Agent::runTool('start_milling', [
+            'vehicle_no' => $plate1, 'source' => 'lots', 'load_id' => 999999, 'input_kg' => 30000, 'item' => 'FAQ Urad',
+        ], $cid);
+        verify($act1 && ($card1['type'] ?? null) === 'confirm' && !empty($card1['token'])
+            && str_contains(json_encode($card1['lines']), $plate1) && str_contains(json_encode($card1['lines']), '30,000 kg'),
+            'start_milling failed on item="FAQ Urad" against FAQ Normal Urad: ' . json_encode([$res1, $card1], JSON_UNESCAPED_UNICODE));
+
+        // 2. Posted lorry with Tally name "50kgs Faq Orid" + item="FAQ Urad"
+        Auth::actAs('owner');
+        $po2 = w2Order($sup, ['id' => $itemOridId, 'name' => "50kgs Faq Orid $tag"], 30000, 90);
+        $plate2 = 'TN30OR' . rand(1000, 9999);
+        $load2 = Loads::create((int)$po2['id'], ['vehicle_no' => $plate2, 'proforma_no' => 'PF-L2M2', 'theni_net_kg' => 15000]);
+        $v2 = Books::post(['type' => 'Purchase', 'date' => date('Y-m-d'), 'party_ledger_id' => $sup['id'], 'po_id' => $po2['id'], 'load_id' => $load2['id'],
+            'narration' => 'Live2 milling 2', 'created_by' => Auth::id()],
+            [[$sup['id'], -1350000, 'new', 'B-L2M2'], [$rawAcc, 1350000]],
+            [[$itemOridId, $godownId, 'raw', 1, 300, 15000, 90, 1350000, $load2['id']]]);
+        DB::exec("UPDATE loads SET status = 'posted', purchase_voucher_id = ? WHERE id = ?", [$v2, $load2['id']]);
+
+        Auth::actAs('mill');
+        [$res2, $card2, $act2] = Agent::runTool('start_milling', [
+            'vehicle_no' => $plate2, 'source' => 'lots', 'load_id' => (int)$load2['id'], 'input_kg' => 15000, 'item' => 'FAQ Urad',
+        ], $cid);
+        verify($act2 && ($card2['type'] ?? null) === 'confirm' && str_contains(json_encode($card2['lines']), $plate2),
+            'start_milling failed on item="FAQ Urad" against 50kgs Faq Orid: ' . json_encode([$res2, $card2], JSON_UNESCAPED_UNICODE));
+
+        // 2b. Informal descriptor ("FAQ Normal Urad") with explicit lorry matching Tally item ("50kgs Faq Orid") also resolves cleanly
+        [$res2b, $card2b, $act2b] = Agent::runTool('start_milling', [
+            'vehicle_no' => $plate2, 'source' => 'lots', 'input_kg' => 15000, 'item' => 'FAQ Normal Urad',
+        ], $cid);
+        verify($act2b && ($card2b['type'] ?? null) === 'confirm' && str_contains(json_encode($card2b['lines']), $plate2),
+            'start_milling failed on item="FAQ Normal Urad" against 50kgs Faq Orid: ' . json_encode([$res2b, $card2b], JSON_UNESCAPED_UNICODE));
+
+        // 3. Unposted lorry or missing input_kg returns clear actionable missing + question + say (never opaque empty card=null)
+        Auth::actAs('owner');
+        $plateUnposted = 'TN30UN' . rand(1000, 9999);
+        $loadUnposted = Loads::create((int)$po1['id'], ['vehicle_no' => $plateUnposted, 'proforma_no' => 'PF-L2M3', 'theni_net_kg' => 10000]);
+        Auth::actAs('mill');
+        [$resUnp, $cardUnp, $actUnp] = Agent::runTool('start_milling', [
+            'vehicle_no' => $plateUnposted, 'load_id' => (int)$loadUnposted['id'], 'input_kg' => 10000, 'item' => 'FAQ Urad',
+        ], $cid);
+        verify(!$actUnp && $cardUnp === null && !empty($resUnp['missing']) && !empty($resUnp['question']) && !empty($resUnp['say'])
+            && str_contains($resUnp['question'], 'not been posted'),
+            'Unposted lorry did not return actionable explanation: ' . json_encode($resUnp, JSON_UNESCAPED_UNICODE));
+
+        [$resNoKg, $cardNoKg] = Agent::runTool('start_milling', ['vehicle_no' => $plate1], $cid);
+        verify($cardNoKg === null && !empty($resNoKg['missing']) && !empty($resNoKg['question']) && !empty($resNoKg['say']),
+            'Missing input_kg did not return actionable question: ' . json_encode($resNoKg, JSON_UNESCAPED_UNICODE));
+
+        [$resConflict, $cardConflict] = Agent::runTool('start_milling', [
+            'vehicle_no' => $plate1, 'input_kg' => 5000, 'item' => 'Toor',
+        ], $cid);
+        verify($cardConflict === null && !empty($resConflict['question']) && str_contains($resConflict['question'], $plate1),
+            'Conflicting item did not ask for confirmation: ' . json_encode($resConflict, JSON_UNESCAPED_UNICODE));
     });
 } finally {
     Http::setTransport(null);

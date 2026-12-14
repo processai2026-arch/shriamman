@@ -1098,7 +1098,62 @@
         "owner",
         "manager"
       ],
-      "description": "Ranked yard compliance KPI leaderboard per loading operator: compliance score, missed GPS/scanner/weight checks, 1st lorry vs 2nd/3rd+ lorry scores, and Rs 200 batta cuts."
+      "description": "Ranked yard compliance KPI leaderboard per loading operator: compliance score, missed GPS/scanner/weight checks, 1st lorry vs 2nd/3rd+ lorry scores, and Rs 200 batta cuts.",
+      "view": {
+        "rows": "",
+        "label": "name",
+        "label2": "role",
+        "measures": {
+          "avg_score": {
+            "label": "Compliance score (%)",
+            "unit": "count"
+          },
+          "lorries_handled": {
+            "label": "Lorries handled",
+            "unit": "count"
+          },
+          "perfect_lorries": {
+            "label": "100% compliant lorries",
+            "unit": "count"
+          },
+          "missed_gps_count": {
+            "label": "Missed GPS checks",
+            "unit": "count"
+          },
+          "missed_scanner_count": {
+            "label": "Missed scanner checks",
+            "unit": "count"
+          },
+          "missed_weight_explanations": {
+            "label": "Missed weight explanations",
+            "unit": "count"
+          },
+          "first_lorry_score": {
+            "label": "1st lorry score (%)",
+            "unit": "count"
+          },
+          "later_lorry_score": {
+            "label": "2nd/3rd+ lorry score (%)",
+            "unit": "count"
+          },
+          "pending_batta_cuts": {
+            "label": "Pending batta cuts",
+            "unit": "count"
+          },
+          "approved_batta_cuts_inr": {
+            "label": "Approved batta cuts",
+            "unit": "inr"
+          }
+        },
+        "default": "bar",
+        "measure": "avg_score",
+        "kinds": [
+          "bar",
+          "compare",
+          "kpis",
+          "table"
+        ]
+      }
     },
     "batta_recommendations": {
       "label": "Batta deduction recommendations",
