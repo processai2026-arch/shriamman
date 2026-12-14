@@ -121,7 +121,7 @@ final class AgentState
             $label = (string)$line[0];
             $value = (string)$line[1];
             $isPrivate = in_array($label, $extraLabels, true)
-                || (bool)preg_match('/^(?:phone|mobile|gstin|gst\s+number|pan|email|e-mail|postal\s+address|address|bank|account(?:\s+(?:no|number))?|ifsc|aadhaar)$/i', trim($label));
+                || (bool)preg_match('/^(?:phone|mobile|gstin|gst\s+number|pan|email|e-mail|postal\s+address|address|state(?:_name)?|bank|account(?:\s+(?:no|number))?|ifsc|aadhaar)$/i', trim($label));
             if ($isPrivate && !in_array($value, ['Skipped', '—', 'Unregistered', ''], true)) {
                 $line[1] = 'entered';
             }

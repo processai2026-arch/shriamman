@@ -16,6 +16,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import time
 
 DEFAULT_SUPPORT = Path.home() / ".local/share/shriamman-test-php"
 SCENARIO_TIMEOUT = 300
@@ -147,9 +148,39 @@ def run_suite(checkout, log, support=DEFAULT_SUPPORT, stop_event=None):
             with log.open("a", encoding="utf-8") as handle:
                 handle.write(f"\n$ {path.name}\n")
             try:
-                done = subprocess.run((*php, str(path)), cwd=backend, env=env, capture_output=True, text=True,
-                                      timeout=SCENARIO_TIMEOUT)
-                output, code = done.stdout + done.stderr, done.returncode
+                if stop_event is None:
+                    done = subprocess.run((*php, str(path)), cwd=backend, env=env, capture_output=True, text=True,
+                                          timeout=SCENARIO_TIMEOUT)
+                    output, code = done.stdout + done.stderr, done.returncode
+                else:
+                    proc = subprocess.Popen((*php, str(path)), cwd=backend, env=env,
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    deadline = time.monotonic() + SCENARIO_TIMEOUT
+                    while True:
+                        if stop_event.is_set():
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait()
+                            raise SuiteError("Test suite aborted after lease loss.")
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait()
+                            partial = proc.stdout.read() if proc.stdout else ""
+                            raise subprocess.TimeoutExpired((*php, str(path)), SCENARIO_TIMEOUT, output=partial)
+                        try:
+                            code = proc.wait(timeout=min(0.25, remaining))
+                            output = proc.stdout.read() if proc.stdout else ""
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
             except subprocess.TimeoutExpired as error:
                 output = ((error.stdout or b"").decode(errors="replace") if isinstance(error.stdout, bytes)
                           else (error.stdout or ""))

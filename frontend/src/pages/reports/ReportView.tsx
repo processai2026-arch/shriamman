@@ -52,17 +52,23 @@ export default function ReportView() {
       setRange([linkedFrom, linkedTo])
       setAsOn(linkedTo)
       setMonth(linkedFrom.slice(0, 7))
+    } else if (linkedFrom) {
+      const today = iso(new Date())
+      setPreset('custom')
+      setRange([linkedFrom, today])
+      setAsOn(today)
+      setMonth(linkedFrom.slice(0, 7))
     } else if (linkedTo) {
+      setPreset('fy')
+      setRange([presetDates('fy')[0], linkedTo])
       setAsOn(linkedTo)
-    } else if (params.toString() === '') {
+    } else {
       setPreset('fy')
       setRange(presetDates('fy'))
       setAsOn(iso(new Date()))
-      setMonth(monthKey())
-      setFy(fyOf())
     }
-    if (linkedMonth) setMonth(linkedMonth)
-    if (linkedFy) setFy(linkedFy)
+    setMonth(linkedMonth ?? monthKey())
+    setFy(linkedFy ?? fyOf())
   }, [key, linkedFrom, linkedTo, linkedMonth, linkedFy, params])
   if (!def || (def.money && !seesMoney)) return <Navigate to="/reports" replace />
 

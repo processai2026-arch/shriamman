@@ -68,6 +68,16 @@ final class ModelRouter
                 $req['models_failed'] = $failed;
             }
             foreach ($m['kind'] === 'scripted' ? [''] : $keys as $key) {
+                $reserved = 0.0;
+                if ($paid) {
+                    $estUsd = (max(1000, (int)($req['max_tokens'] ?? 2048)) * (float)$m['out_usd'] + 4000 * (float)$m['in_usd']) / 1_000_000;
+                    $estInr = max(0.05, min(5.0, $estUsd * 100.0));
+                    $reserved = Wallet::reserve($estInr);
+                    if ($reserved <= 0.0) {
+                        $errors[] = "{$m['label']}: wallet empty";
+                        break;
+                    }
+                }
                 $t0 = microtime(true);
                 try {
                     try {
@@ -85,23 +95,30 @@ final class ModelRouter
                         'input_tokens' => $res['usage']['in'], 'output_tokens' => $res['usage']['out'], 'cache_read_tokens' => $res['usage']['cache_read'],
                         'cache_write_tokens' => $res['usage']['cache_write'], 'cost_usd' => $cost, 'ms' => $ms, 'ok' => true,
                         'thinking_tokens' => $res['usage']['thinking'] ?? null, 'tools_sent' => count($req['tools'] ?? []), 'hop' => $req['hop'] ?? null]);
+                    if ($reserved > 0.0) { Wallet::release($reserved); $reserved = 0.0; }
                     $res['charge_inr'] = Wallet::charge($callId, $cost, "$task - {$m['label']}");
                     $res['model'] = ['id' => $mid, 'label' => $m['label'], 'kind' => $m['kind'], 'context_tokens' => (int)$m['context_tokens']];
                     $res['fallback_notes'] = $errors;
                     return $res;
                 } catch (ProviderError $e) {
+                    if ($reserved > 0.0) { Wallet::release($reserved); $reserved = 0.0; }
                     $u = $e->usage;
                     $failCost = $u ? Wallet::costUsd($m, $u) : 0.0;
-                    DB::insert('ai_model_calls', ['task' => $task, 'model_id' => $mid, 'conversation_id' => $conversationId, 'user_id' => $userId,
+                    $failCallId = DB::insert('ai_model_calls', ['task' => $task, 'model_id' => $mid, 'conversation_id' => $conversationId, 'user_id' => $userId,
                         'live_session_id' => $liveSessionId,
                         'input_tokens' => $u['in'] ?? 0, 'output_tokens' => $u['out'] ?? 0, 'cache_read_tokens' => $u['cache_read'] ?? 0,
                         'cache_write_tokens' => $u['cache_write'] ?? 0, 'cost_usd' => $failCost,
                         'thinking_tokens' => $u['thinking'] ?? null,
                         'ms' => (int)((microtime(true) - $t0) * 1000), 'ok' => false, 'error' => mb_substr($e->getMessage(), 0, 500)]);
+                    if ($failCost > 0.0) {
+                        Wallet::charge($failCallId, $failCost, "$task (failed) - {$m['label']}");
+                    }
                     $errors[] = "{$m['label']}: " . mb_substr($e->getMessage(), 0, 120);
                     $failed = true;
                     if ($e->isRateLimit()) continue; // next key, same model
                     break; // other errors: next model
+                } finally {
+                    if ($reserved > 0.0) Wallet::release($reserved);
                 }
             }
             $last = end($errors) ?: '';

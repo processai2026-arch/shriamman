@@ -80,6 +80,9 @@ final class RecordFinder
 
     private static function documents(?string $query): array
     {
+        $money = Auth::seesMoney();
+        $commercialTypes = DB::arr(Documents::COMMERCIAL_TYPES);
+        $commercialCats = DB::arr(Documents::COMMERCIAL_CATEGORIES);
         return DB::all("SELECT d.id, replace(d.doc_type, '_', ' ') || ' #' || d.id AS name,
                 concat_ws(' · ', 'Ref ' || p.ref_no, l.vehicle_no, d.status) AS detail,
                 CASE WHEN l.id IS NOT NULL THEN '/purchase/lorries/' || l.id ELSE '/purchase/deals/' || p.id || '?tab=documents' END AS link
@@ -87,9 +90,12 @@ final class RecordFinder
             JOIN purchase_orders p ON p.id = COALESCE(l.po_id, d.po_id)
             WHERE d.evidence_superseded_at IS NULL AND d.status <> 'redacted'
               AND d.doc_type NOT IN ('bank_statement','bank_page','voice_note')
-              AND (?::boolean OR d.doc_type <> 'supplier_payment_voucher')
+              AND (?::boolean OR (
+                  NOT (d.doc_type = ANY(?::text[]))
+                  AND (d.upload_category IS NULL OR NOT (d.upload_category = ANY(?::text[])))
+              ))
               AND strpos(lower(concat_ws(' ', replace(d.doc_type, '_', ' '), 'Ref', p.ref_no, l.vehicle_no, l.bill_no, l.proforma_no)), lower(?)) > 0
-            ORDER BY d.id DESC LIMIT 21", [Auth::seesMoney() ? 'true' : 'false', $query ?? '']);
+            ORDER BY d.id DESC LIMIT 21", [$money ? 'true' : 'false', $commercialTypes, $commercialCats, $query ?? '']);
     }
 
     private static function parties(string $kind, ?string $query): array

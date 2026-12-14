@@ -542,6 +542,9 @@ final class Meta
             // isolates negation to its own clause.
             foreach (preg_split('/\s+(?:but|however|aana|ana|aanaa|ஆனால்)\s+/iu', $sentence, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $segment) {
                 $conditional = false;
+                // Also split right after Tamil post-negation particles when another clause follows without punctuation
+                // ("shortage illa payment save panniten" -> "shortage illa, payment save panniten").
+                $segment = (string)preg_replace('/(?<![\pL\pN])(illa|illai|illaye|vendam|venda|இல்லை|இல்ல|வேண்டாம்)(?![\pL\pN])\s+(?=\S)/iu', '$1, ', $segment);
                 foreach (preg_split('/\s*[,;]\s*/u', $segment, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $clause) {
                     if ($conditional) continue;
                     $flat = ' ' . trim(preg_replace("/[^\\pL\\pN\\pM']+/u", ' ', mb_strtolower($clause))) . ' ';
@@ -581,9 +584,10 @@ final class Meta
             . '|' . $term . '\\s+(?:' . self::alternation($n['after']) . ')(?![\\pL\\pN])/u', mb_strtolower($text));
     }
 
-    /** True when the whole reply only says to skip. */
+    /** True when the whole reply only says to skip (never on an interrogative like "no?" or "skip?"). */
     public static function isSkip(string $words): bool
     {
+        if (self::isInterrogative($words)) return false;
         $words = mb_strtolower(trim($words, " \t\r\n.!?,"));
         return in_array($words, self::glossary()['skip'], true) || self::approval($words) === 'no';
     }
@@ -807,9 +811,9 @@ final class Meta
         $yearNow = (int)substr($base, 0, 4);
         $day = $mon = 0;
         $explicitYr = null;
-        if (preg_match('/^(\d{1,2})\s+(' . $mAlt . ')(?:\s+(\d{4}))?$/u', $spoken, $m)) {
+        if (preg_match('/(?<![\pL\pN])(\d{1,2})\s+(' . $mAlt . ')(?:\s+(\d{4}))?(?![\pL\pN])/u', $spoken, $m)) {
             [$day, $mon, $explicitYr] = [(int)$m[1], $monthMap[$m[2]] ?? 0, isset($m[3]) ? (int)$m[3] : null];
-        } elseif (preg_match('/^(' . $mAlt . ')\s+(\d{1,2})(?:\s+(\d{4}))?$/u', $spoken, $m)) {
+        } elseif (preg_match('/(?<![\pL\pN])(' . $mAlt . ')\s+(\d{1,2})(?:\s+(\d{4}))?(?![\pL\pN])/u', $spoken, $m)) {
             [$mon, $day, $explicitYr] = [$monthMap[$m[1]] ?? 0, (int)$m[2], isset($m[3]) ? (int)$m[3] : null];
         }
         if (!$mon) return null;

@@ -335,6 +335,9 @@ s6.holdStart()
 msg(w6a, { goAway: { timeLeft: '10s' } }); await sleep(30)
 const deferredDuringHold = sockets.length === h6Start + 1
 s6.holdEnd(); await sleep(30)
+// Socket must stay open right after holdEnd so trailing transcription arrives before reconnecting.
+const keptOpenForTranscript = sockets.length === h6Start + 1
+msg(w6a, { serverContent: { inputTranscription: { text: 'held utterance', finished: true }, turnComplete: true } }); await sleep(50)
 const resumedAfterRelease = sockets.length === h6Start + 2
 const w6b = sockets[h6Start + 1]; msg(w6b, { setupComplete: {} })
 s6.holdStart()
@@ -346,8 +349,8 @@ const orphanEnd = w6c.sent.some((m) => m.realtimeInput?.activityEnd)
 msg(w6c, { sessionResumptionUpdate: { resumable: true, newHandle: 'h6-downgrade' } })
 h6ResumeListening = 'auto'
 w6c.onclose({ code: 1006 }); await sleep(30)
-check(deferredDuringHold && resumedAfterRelease && !orphanEnd && h6State.phase !== 'live' && String(h6DoneError).includes('Hold-to-talk'),
-  'H6: goAway defers during hold, disconnect during hold emits no orphan activityEnd, and hold downgrade stops cleanly')
+check(deferredDuringHold && keptOpenForTranscript && resumedAfterRelease && !orphanEnd && h6State.phase !== 'live' && String(h6DoneError).includes('Hold-to-talk'),
+  'H6: goAway defers during hold and trailing transcript, disconnect during hold emits no orphan activityEnd, and hold downgrade stops cleanly')
 s6.stop(); await sleep(20)
 
 // H7: Durable session proactively renews before expires_at without failing on short TTL.
@@ -374,23 +377,27 @@ check(h7Sessions === 2 && sockets.length === h7Start + 2, 'H7: durable Live sess
 s7.stop(); await sleep(20)
 setHandler(handlerRef)
 
-// H27: Private values (phone, postal address, GSTIN, PAN, email) never leak into [ERP update] messages sent to Google.
+// H27: Private values (phone, postal address, GSTIN, PAN, email) never leak into [ERP update] messages sent to Google,
+// even when the server advances workflowCard to a non-private next field (e.g. opening_balance).
 const h27Start = sockets.length
+let h27ToolSeq = 0
 setHandler((path, body) => {
   if (path === '/agent/live/tool' && body.name === 'purchase_answer') {
+    h27ToolSeq++
+    const nextField = h27ToolSeq === 1 ? 'address' : 'opening_balance'
     return {
-      result: { status: 'question', record_saved: false, erp_state: { question: { field: 'phone', text: 'Phone?' } } },
-      card: { type: 'purchase_question', field: 'phone', text: 'Phone?', step_id: 'step-phone' },
-      voice_confirmation: null, sequence: 1, workflow: true, screen: null,
+      result: { status: 'question', record_saved: false, erp_state: { question: { field: nextField, text: nextField + '?' } } },
+      card: { type: 'purchase_question', field: nextField, text: nextField + '?', step_id: 'step-' + nextField },
+      voice_confirmation: null, sequence: h27ToolSeq, workflow: true, screen: null,
     }
   }
   if (path === '/agent/live/turn') {
     return {
       decided: 'answer', call_id: 'h27-turn', answer: 'Postal address: 12 Secret Masi Street',
       reply: {
-        result: { status: 'question', record_saved: false, erp_state: { question: { field: 'gst_status', text: 'GST?' } } },
-        card: { type: 'purchase_question', field: 'gst_status', text: 'GST?', step_id: 'step-gst' },
-        voice_confirmation: null, sequence: 2, workflow: true, screen: null,
+        result: { status: 'question', record_saved: false, erp_state: { question: { field: 'opening_balance', text: 'Opening?' } } },
+        card: { type: 'purchase_question', field: 'opening_balance', text: 'Opening?', step_id: 'step-open' },
+        voice_confirmation: null, sequence: 3, workflow: true, screen: null,
       },
     }
   }
@@ -405,22 +412,75 @@ msg(w27, { serverContent: { turnComplete: true } })
 msg(w27, { serverContent: { inputTranscription: { text: '12 Secret Masi Street', finished: true } } }); await sleep(1300)
 const u27 = updates(w27).join('\n')
 check(updates(w27).length >= 3 && !u27.includes('9876543210') && !u27.includes('42 Private Avenue') && !u27.includes('Secret Masi Street'),
-  'H27: screen & spoken private answers send no raw phone or address values into [ERP update] frames')
+  'H27: screen & spoken private answers send no raw phone or address values into [ERP update] frames even when next card is opening_balance')
 s27.stop(); await sleep(20)
 setHandler(handlerRef)
 
-// M3: Clause-level claim guard in liveVoice.ts catches post-negation save claims while ignoring negative/conditional lines.
+// H6: holdEnd() during goAwayPending does NOT synchronously close the socket before trailing transcription arrives.
+const h6HoldStart = sockets.length
+setHandler((path, body) => {
+  if (path === '/agent/live/session') {
+    return { ...handlerRef(path, body), listening: 'hold', durable: true }
+  }
+  return handlerRef(path, body)
+})
+const s6Hold = new VoiceSession({ state() {}, done() {}, userTurn() {} })
+await s6Hold.start(null, 'manual'); await sleep(5)
+const w6Hold = sockets[h6HoldStart]; msg(w6Hold, { setupComplete: {} })
+msg(w6Hold, { sessionResumptionUpdate: { resumable: true, newHandle: 'h6-handle' } })
+s6Hold.holdStart()
+msg(w6Hold, { goAway: { timeLeft: '10s' } })
+s6Hold.holdEnd()
+check(sockets.length === h6HoldStart + 1 && w6Hold.readyState === 1,
+  'H6: holdEnd() keeps socket open for trailing transcription instead of synchronously reconnecting')
+s6Hold.stop(); await sleep(20)
+setHandler(handlerRef)
+
+// H1 & H7: working state reflects in-flight tools, and HTTP 410 from /turn stops the session immediately.
+const h7bStart = sockets.length
+let sawWorkingTrue = false
+let stoppedOn410 = false
+setHandler((path, body) => {
+  if (path === '/agent/live/turn') {
+    const err = new Error('Live voice has ended.')
+    err.status = 410
+    throw err
+  }
+  if (path === '/agent/live/tool') {
+    return new Promise((resolve) => setTimeout(() => resolve({
+      result: { status: 'answered', ok: true }, card: null, voice_confirmation: null, sequence: 1, workflow: false, screen: null,
+    }), 30))
+  }
+  return handlerRef(path, body)
+})
+const s7b = new VoiceSession({
+  state(st) { if (st.working) sawWorkingTrue = true },
+  done(_cid, err) { if (err && err.includes('ended')) stoppedOn410 = true },
+  userTurn() {},
+})
+await s7b.start(null, 'manual'); await sleep(5)
+const w7b = sockets[h7bStart]; msg(w7b, { setupComplete: {} })
+msg(w7b, { toolCall: { functionCalls: [{ id: 'w1', name: 'draft_purchase_plan', args: { load_id: 1, disposition: 'storage' } }] } })
+await sleep(60)
+check(sawWorkingTrue, 'H1: VoiceState.working becomes true while a tool call is in flight')
+msg(w7b, { serverContent: { inputTranscription: { text: 'yes', finished: true }, turnComplete: true } })
+await sleep(100)
+check(stoppedOn410, 'H7: HTTP 410 from /turn stops the Live session cleanly instead of leaving mic open')
+setHandler(handlerRef)
+
+// M3: Clause-level claim guard in liveVoice.ts catches post-negation save claims (with or without comma) while ignoring negative/conditional lines.
 const m3Lists = {
   saved: ['saved', 'confirmed', 'save panniten', 'பதிவு செய்தேன்', 'பதிவு பண்ணிட்டேன்'],
   changed: ['updated', 'done'],
   not: ['not', 'not confirmed', 'illa', 'இல்லை', 'once', 'if you', 'will', '?'],
 }
 check(claims('Shortage illa, payment save panniten.', m3Lists).saved.length === 1
+  && claims('Shortage illa payment save panniten', m3Lists).saved.length === 1
   && claims('இல்லை, பதிவு செய்தேன்.', m3Lists).saved.length === 1
   && claims('பதிவு பண்ணிட்டேன்.', m3Lists).saved.length === 1
   && claims('PO not confirmed.', m3Lists).saved.length === 0
   && claims('Once you confirm, it will be saved.', m3Lists).saved.length === 0,
-  'M3: clause-level claim guard handles Tamil/Tanglish corrections, negation and conditionals accurately')
+  'M3: clause-level claim guard handles Tamil/Tanglish corrections (punctuated & unpunctuated), negation and conditionals accurately')
 
 for (const [ok, what] of results) console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`)
 console.log(`${results.filter(([ok]) => ok).length} of ${results.length} browser checks passed`)

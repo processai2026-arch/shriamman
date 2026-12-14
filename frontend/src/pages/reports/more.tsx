@@ -84,13 +84,16 @@ export function MonthlyReview({ month }: { month: string }) {
 
 const profitFields = [
   ['sales', 'Taxable sales'], ['cogs', 'Cost of goods sold'], ['gross_margin', 'Gross margin'],
-  ['indirect_expenses', 'Indirect expenses'], ['net', 'Net profit'],
+  ['direct_freight', 'Direct freight'], ['indirect_expenses', 'Indirect expenses'],
+  ['cash_discount_income', 'Cash cutting'], ['claim_recoveries', 'Claim recoveries'],
+  ['operating_margin', 'Operating margin'],
 ] as const
-type DailyRow = { day: string } & Record<(typeof profitFields)[number][0], string>
+type DailyRow = { day: string; scope_note?: string } & Record<(typeof profitFields)[number][0], string>
 
 export function DailyProfit({ from, to }: { from: string; to: string }) {
   const q = useApi<DailyRow[]>(`/reports/daily-profit?from=${from}&to=${to}`)
   const rows = q.data ?? []
+  const scopeNote = rows[0]?.scope_note
   const labels = ['Day', ...profitFields.map(([, label]) => label)]
   if (q.error) return <ErrorBox>{q.error}</ErrorBox>
   return (
@@ -99,12 +102,13 @@ export function DailyProfit({ from, to }: { from: string; to: string }) {
       <Table head={labels} empty={!q.loading && !rows.length}>
         {rows.map((r) => <tr key={r.day}>
           <td className={cn(td, 'whitespace-nowrap')}>{date(r.day)}</td>
-          {profitFields.map(([key]) => <td key={key} className={cn(tdNum, key === 'net' && 'font-semibold')}>{inr(r[key], 2)}</td>)}
+          {profitFields.map(([key]) => <td key={key} className={cn(tdNum, key === 'operating_margin' && 'font-semibold')}>{inr(r[key], 2)}</td>)}
         </tr>)}
         {rows.length > 0 && <tr className="border-t-2 font-semibold"><td className={td}>Total</td>
           {profitFields.map(([key]) => <td key={key} className={tdNum}>{inr(sum(rows, key), 2)}</td>)}
         </tr>}
       </Table>
+      {scopeNote && <p className="border-t px-4 py-2.5 text-xs text-muted-foreground">{scopeNote}</p>}
     </Section>
   )
 }

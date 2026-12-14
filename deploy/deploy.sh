@@ -36,7 +36,7 @@ echo "== pack ($SHA)"
 git archive "$LOCAL_SHA" backend | tar -x -C "$TMP/rel/app" --strip-components=1
 git archive "$LOCAL_SHA" database | tar -x -C "$TMP/rel"
 if command -v composer >/dev/null 2>&1 && [ -f "$TMP/rel/app/composer.lock" ]; then
-  composer install --working-dir="$TMP/rel/app" --no-dev --no-interaction --no-scripts --prefer-dist -q || cp -r backend/vendor "$TMP/rel/app/vendor"
+  composer install --working-dir="$TMP/rel/app" --no-dev --no-interaction --no-scripts --prefer-dist -q
 elif [ -d backend/vendor ]; then
   cp -r backend/vendor "$TMP/rel/app/vendor"
 else
@@ -58,14 +58,17 @@ set -euo pipefail
 mkdir -p "$D/backups"
 exec 9>"$D/.deploy.lock"
 flock -n 9 || { echo "!! another deployment is already in progress" >&2; exit 1; }
-if [ -n "${EXPECTED_PRIOR:-}" ] && [ -f "$D/app/RELEASE" ]; then
+if [ -n "${EXPECTED_PRIOR:-}" ]; then
+  [ -f "$D/app/RELEASE" ] || { echo "!! $D/app/RELEASE missing while EXPECTED_PRIOR ($EXPECTED_PRIOR) was requested; aborting" >&2; exit 1; }
   CURRENT=$(tr -d '[:space:]' < "$D/app/RELEASE")
   case "$CURRENT" in
     "$EXPECTED_PRIOR"*) ;;
     *) echo "!! live release ($CURRENT) does not match expected prior ($EXPECTED_PRIOR); aborting" >&2; exit 1 ;;
   esac
 fi
-TS=$(date +%Y%m%d-%H%M%S); NEW=$(mktemp -d /root/amman-new-XXXX)
+TS=$(date +%Y%m%d-%H%M%S); NEW=$(mktemp -d "$D/.staging-XXXX")
+chown root:site_amman "$NEW"
+chmod 0750 "$NEW"
 cleanup_failed() {
   rm -rf "$NEW" "/root/amman-rel-$SHA.tgz"
 }

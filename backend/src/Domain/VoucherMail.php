@@ -22,7 +22,8 @@ final class VoucherMail
         if ($to === '') throw new HttpError('No email on this party\'s ledger. Type the address to send to.', 422);
         $title = match ($v['base_type']) { 'Sales' => 'Tax Invoice', 'Debit Note' => 'Debit Note', 'Credit Note' => 'Credit Note', 'Payment' => 'Payment Advice', default => 'Receipt' };
         $subject = "$title No. {$v['voucher_no']} dated " . date('d-m-Y', strtotime($v['voucher_date'])) . ' - Shri Amman Dhall Mill';
-        $res = Mailer::queue($to, $subject, self::html($v, $title), strtolower(str_replace(' ', '_', $title)), $voucherId, true, $deliveryKey);
+        $effectiveKey = $deliveryKey ?? ('voucher-mail:' . $voucherId . ':' . sha1(strtolower($to) . ':' . date('Y-m-d')));
+        $res = Mailer::queue($to, $subject, self::html($v, $title), strtolower(str_replace(' ', '_', $title)), $voucherId, true, $effectiveKey);
         // Remember the address on the ledger for next time if it had none.
         if (!$v['party_email'] && $v['party_ledger_id']) DB::exec('UPDATE ledgers SET email = ? WHERE id = ? AND email IS NULL', [$to, $v['party_ledger_id']]);
         return $res + ['to' => $to];

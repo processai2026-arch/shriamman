@@ -453,7 +453,7 @@ final class LiveVoice
             // Dictated phone digits and postal details are kept out of the saved model history.
             $latest = (string)array_slice(explode("\n", trim($words)), -1)[0];
             $privateReply = $tool === 'draft_vendor' && PurchaseConversation::phoneNumber($latest) !== null ? PurchaseConversation::VENDOR_PHONE_REPLY_MASK : null;
-            if ($typed && $tool === 'draft_vendor' && (isset($fields['address']) || isset($fields['state_name']))) {
+            if ($tool === 'draft_vendor' && (isset($fields['address']) || isset($fields['state_name']))) {
                 $privateReply = PurchaseConversation::VENDOR_POSTAL_REPLY_MASK;
             }
             $calls[$id] = ['name' => $name, 'args' => $args, 'response' => $response, 'rule_stage' => $step, 'tool' => $tool]
@@ -623,7 +623,7 @@ final class LiveVoice
                 $masked = $masker->mask($private === true ? PurchaseConversation::VENDOR_POSTAL_REPLY_MASK : ($private ?? $text));
                 $note = $notes[$index] ?? '';
                 DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => $role, 'content' => $text . $note, 'masked_content' => $masked . $note,
-                    'source_channel' => 'voice']);
+                    'source_channel' => 'voice', 'ref_no' => Agent::resolveMessageRefNo($cid, $text)]);
                 if ($role === 'user') $title ??= mb_substr($text, 0, 60);
             }
             // Keep tool cards that arrived after the browser started stopping the session.
@@ -960,6 +960,9 @@ final class LiveVoice
         $request = trim((string)($args['request'] ?? ''));
         if ($request === '' || mb_strlen($request) > 2000) throw new HttpError('Say what the user asked.', 422);
         $clientSeq = isset($in['client_seq']) && is_int($in['client_seq']) && $in['client_seq'] >= 0 ? $in['client_seq'] : null;
+        if (self::overDailyCap()) {
+            throw new HttpError('Live voice has reached today’s spend limit. Try again tomorrow or ask the owner to adjust it.', 429);
+        }
 
         $reserved = DB::tx(function () use ($in, $id, $args) {
             $s = self::activeTalk($in);
@@ -1067,7 +1070,13 @@ final class LiveVoice
                 $kind = $e['kind'] ?? null;
                 $data = $e['data'] ?? [];
                 if (!in_array($kind, self::BROWSER_EVENTS, true) || !is_array($data)) continue;
-                if (isset($data['text']) && is_string($data['text'])) $data['text'] = $masker->mask(mb_substr($data['text'], 0, 2000));
+                if (isset($data['text']) && is_string($data['text'])) {
+                    $rawText = mb_substr($data['text'], 0, 2000);
+                    $maskedText = $kind === 'user_turn'
+                        ? PurchaseConversation::maskVendorReply((int)$s['conversation_id'], $rawText)
+                        : $rawText;
+                    $data['text'] = $masker->mask($maskedText);
+                }
                 if (strlen(json_encode($data, JSON_INVALID_UTF8_SUBSTITUTE)) > 6000) $data = ['truncated' => true];
                 $ts = is_string($e['at'] ?? null) ? self::parseIsoTime($e['at']) : null;
                 $at = $ts !== null ? self::formatIsoTime($ts + $skew) : null;
@@ -1114,13 +1123,15 @@ final class LiveVoice
         $notes = [];
         $saved = false;
         $tool = false;
+        $readOnlyTools = ['read_data', 'find_records', 'open_screen'];
         foreach ($transcript as $i => $entry) {
             $role = $entry['role'] ?? null;
             if ($role === 'user') { $saved = $tool = false; continue; }
             if ($role === 'tool') {
                 $id = (string)($entry['id'] ?? '');
                 if (str_starts_with($id, 'confirm-') && ($calls[substr($id, 8)]['saved'] ?? false)) $saved = true;
-                $tool = true;
+                $name = (string)($entry['name'] ?? ($calls[$id]['name'] ?? ''));
+                if (!in_array($name, $readOnlyTools, true)) $tool = true;
                 continue;
             }
             if ($role !== 'assistant' || !is_string($entry['text'] ?? null)) continue;

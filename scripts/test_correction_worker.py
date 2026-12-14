@@ -388,6 +388,73 @@ class CorrectionWorkerTests(unittest.TestCase):
             self.assertTrue(any("Immutable baseline" in p for p in ctx.exception.problems),
                             f"Expected immutable baseline failure, got {ctx.exception.problems}")
 
+    def test_h33_heartbeat_marks_lost_on_persistent_5xx_past_ttl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, _, _, cfg, _ = self.make_repo_and_history(tmp)
+            lease = {"lease_token": "66666666-6666-4666-8666-666666666666"}
+            attempts = 0
+
+            def always_500(_cfg, path, _payload):
+                nonlocal attempts
+                if path == "606/renew":
+                    attempts += 1
+                    raise cw.EndpointError(500)
+                return {"ok": True}
+
+            with patch.object(cw, "call", side_effect=always_500):
+                hb = cw.LeaseHeartbeat(cfg, 606, lease, interval=0.02, lease_ttl=0.08).start()
+                try:
+                    self.assertTrue(hb.lost.wait(timeout=2.0), "Persistent 5xx past TTL must mark lease lost")
+                finally:
+                    hb.stop()
+            self.assertGreaterEqual(attempts, 2)
+            self.assertIn("TTL", hb.lost_reason or "")
+
+    def test_h34_sensitive_paths_held_for_review_and_node_env_isolated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo, state_root, history, cfg, base_sha = self.make_repo_and_history(tmp)
+            (repo / "backend/src/Core").mkdir(parents=True)
+            (repo / "backend/src/Core/Auth.php").write_text("<?php\nclass Auth {}\n", encoding="utf-8")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-m", "Add Auth.php")
+            new_base = git(repo, "rev-parse", "HEAD")
+            git(history, "fetch", str(repo), f"{new_base}:{cw.STAGED_REF}")
+            report = {"id": 707, "lease_token": "77777777-7777-4777-8777-777777777777", "kind": "fix"}
+
+            def touch_auth(_cfg, _folder, checkout, _report, _spec, **_kw):
+                (checkout / "backend/src/Core/Auth.php").write_text("<?php\nclass Auth { /* tweak */ }\n", encoding="utf-8")
+                return {"status": "fixed", "summary": "Adjusted Auth", "question": None}
+
+            fake_suite = {"ok": True, "passed": 1, "failed": 0, "files": {"Sample_scenarios.php": {"passed": 1, "scenarios": ["1. Strict invariant"], "failures": [], "exit": 0}}}
+            node_envs = []
+            calls = []
+
+            def track_run(args, **kwargs):
+                if args[0] == "git":
+                    return subprocess.run(args, cwd=kwargs["cwd"], check=True, text=True, capture_output=True)
+                if args[0] in ("npm", "npx"):
+                    node_envs.append(kwargs.get("env", {}))
+                return SimpleNamespace(returncode=0, stdout="")
+
+            with patch.object(cw, "require_terminal", return_value=None), \
+                 patch.object(cw, "staging_health", return_value=({"db": True, "release": new_base[:7]}, new_base[:7])), \
+                 patch.object(cw, "database_tests", return_value=fake_suite), \
+                 patch.object(cw, "draft", side_effect=touch_auth), \
+                 patch.object(cw, "run", side_effect=track_run), \
+                 patch.object(cw, "stage") as mock_stage, \
+                 patch.object(cw, "call", side_effect=lambda _c, p, d: (calls.append((p, d)) or {"ok": True})):
+                cw.handle(cfg, state_root, history, report, "spec", heartbeat_interval=60)
+
+            mock_stage.assert_not_called()
+            self.assertEqual(git(history, "rev-parse", cw.STAGED_REF), new_base)
+            finish_calls = [d for p, d in calls if p == "707/finish"]
+            self.assertEqual(finish_calls[0]["status"], "needs_input")
+            self.assertIn("Auth.php", finish_calls[0]["question"])
+            self.assertTrue(node_envs, "Expected Node verify commands to run")
+            for env in node_envs:
+                self.assertNotIn("CODEX_HOME", env)
+                self.assertNotEqual(env.get("HOME"), os.environ.get("HOME"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

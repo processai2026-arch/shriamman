@@ -181,8 +181,12 @@ final class SalesOrders
             if ($kg <= 0 || $kg > 99999999999.999 || $bags > 999999999.999 || ($pack > 0 ? $bags <= 0 : $bags > 0)) {
                 throw new HttpError("Check the quantity for {$item['name']}. Enter bags for a packed item or kg for a loose item.", 422);
             }
+            $rate = self::number($line['rate_per_kg'] ?? null, 'rate per kg', 4, 0.0001, 99999999.9999);
+            if ($rate === null || round($kg * $rate, 2) <= 0) {
+                throw new HttpError("Enter a rate greater than zero for {$item['name']}.", 422);
+            }
             $rows[] = ['item_id' => $itemId, 'bags' => $bags, 'kg' => $kg,
-                'rate_per_kg' => self::number($line['rate_per_kg'] ?? null, 'rate per kg', 4, 0, 99999999.9999),
+                'rate_per_kg' => $rate,
                 'note' => V::str($line, 'note', false, 500)];
         }
         return $rows;

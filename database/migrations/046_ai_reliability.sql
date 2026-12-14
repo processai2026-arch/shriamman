@@ -30,7 +30,8 @@ CREATE INDEX IF NOT EXISTS ai_model_calls_user_live_at
 
 ALTER TABLE ai_messages
   ADD COLUMN IF NOT EXISTS source_channel text NOT NULL DEFAULT 'chat'
-  CHECK (source_channel IN ('chat', 'voice'));
+  CHECK (source_channel IN ('chat', 'voice')),
+  ADD COLUMN IF NOT EXISTS ref_no integer;
 
 UPDATE ai_messages m
    SET source_channel = c.channel
@@ -40,3 +41,11 @@ UPDATE ai_messages m
 
 CREATE INDEX IF NOT EXISTS ai_messages_conv_channel
   ON ai_messages (conversation_id, source_channel, id);
+
+CREATE INDEX IF NOT EXISTS ai_messages_conv_ref
+  ON ai_messages (conversation_id, ref_no) WHERE ref_no IS NOT NULL;
+
+-- M13: Seed non-zero context-cache read pricing for paid Gemini models where left at 0.
+UPDATE ai_models
+   SET cache_read_usd = round(in_usd * 0.25, 4)
+ WHERE cache_read_usd = 0 AND in_usd > 0 AND model_id LIKE 'gemini-%';

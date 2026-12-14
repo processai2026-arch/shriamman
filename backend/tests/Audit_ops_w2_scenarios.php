@@ -168,7 +168,7 @@ try {
         };
 
         $commercialTypes = [
-            'tax_invoice', 'bill_of_supply', 'proforma', 'lorry_receipt',
+            'tax_invoice', 'bill_of_supply', 'proforma', 'lorry_receipt', 'mill_voucher',
             'supplier_payment_voucher', 'bank_page', 'bank_statement',
             'purchase_register', 'settlement_sheet',
         ];
@@ -192,7 +192,7 @@ try {
         // Operational-only documents and operational-only multipage PDF
         $operationalTypes = [
             'theni_weighbridge', 'origin_weighbridge', 'gps_photo',
-            'rc', 'declaration_194c', 'mill_voucher', 'material_report',
+            'rc', 'declaration_194c', 'material_report',
         ];
         $operationalIds = [];
         foreach ($operationalTypes as $ot) {

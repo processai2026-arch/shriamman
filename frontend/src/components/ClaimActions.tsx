@@ -20,8 +20,8 @@ const EVENT: Record<string, string> = {
 const DECISION: Record<string, string> = { yes: 'Recover', no: 'Let go', alter: 'Recover an adjusted amount' }
 type Event = { id: number; action: string; at: string; note: string | null; actor: string; delivery_status: string | null
   after?: { status?: string; amount?: number; voucher_id?: number; follow_up_on?: string; draft_id?: number; text?: string } }
-type History = { events: Event[]; voucher_id: number | null; has_email: boolean; follow_up_on: string | null; follow_up_note: string | null }
-type Letter = { id: number; text: string }
+type History = { events: Event[]; voucher_id: number | null; has_email: boolean; supplier_email?: string | null; follow_up_on: string | null; follow_up_note: string | null }
+type Letter = { id: number; text: string; supplier_email?: string | null }
 type Mode = 'defer' | 'reopen' | 'reply' | 'letter'
 const TITLES: Record<Mode, string> = { defer: 'Defer claim', reopen: 'Reopen claim', reply: 'Record supplier reply', letter: 'Supplier letter' }
 
@@ -98,7 +98,8 @@ export function ClaimActions({ id, status, amount, canLetter, initialHistory = f
   }
   const send = () => run(async () => {
     const draft = await persistLetter()
-    if (draft) await api(`${path}/letter/send`, { body: { draft_id: draft.id } })
+    const recipient = draft?.supplier_email ?? history.data?.supplier_email ?? undefined
+    if (draft) await api(`${path}/letter/send`, { body: { draft_id: draft.id, ...(recipient ? { expected_supplier_email: recipient } : {}) } })
   }, 'Letter queued for email')
   const print = () => {
     const page = window.open('', '_blank')

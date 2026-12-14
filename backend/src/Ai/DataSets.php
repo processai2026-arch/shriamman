@@ -62,9 +62,9 @@ final class DataSets
         $from = is_string($f['from'] ?? null) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $f['from']) ? $f['from'] : '1900-01-01';
         $to = is_string($f['to'] ?? null) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $f['to']) ? $f['to'] : '2999-12-31';
         if ($q === '' && !$ref && $name === '') throw new HttpError('Say what to look for in the notes: words, a Ref or a party.', 422);
-        // Non-money roles see operational material plan notes only; exclude any commercial/rate/rupee/payment phrases at source.
+        // Non-money roles see operational material plan notes only; exclude any commercial/rate/rupee/payment/deduction phrases at source.
         $planMoneyFilter = $money ? ''
-            : " AND pl.notes !~* '(₹|\\y(?:rs|inr|rupees?|rubai|rooba|ரூபாய்)\\y|/\\s*(?:kg|qtl|mt|ton)|\\y(?:discount|reduction|cutting|cd|tds|freight\\s+charge|rate\\s+of|settlement|payment|advance\\s+amount|per\\s+(?:kg|qtl|quintal|ton))\\y)'";
+            : " AND pl.notes !~* '(₹|\\y(?:rs|inr|rupees?|rubai|rooba|ரூபாய்)\\y|/\\s*(?:kg|qtl|mt|ton)|\\y(?:rate|price)\\s*(?:of|is|=|:|@|\\d)|\\y(?:debit\\s*note|credit\\s*note|deduct(?:ion)?|rebate|discount|reduction|cutting|cd|tds|gst|freight\\s*(?:charge|amount|rs|₹|\\d)|settlement|payment|balance|advance\\s+amount|per\\s+(?:kg|qtl|quintal|ton))\\y|விலை|குறைப்பு|தள்ளுபடி|கழிவு|வாடகை|பணம்)'";
         $sources = ["SELECT 'Material plan' AS source, pl.updated_at AS at, p.ref_no, l.name AS party, pl.notes AS text, '/purchase/lorries/' || ld.id AS link
               FROM purchase_load_plans pl JOIN loads ld ON ld.id = pl.load_id JOIN purchase_orders p ON p.id = ld.po_id JOIN ledgers l ON l.id = p.party_ledger_id
               WHERE pl.notes IS NOT NULL$planMoneyFilter"];
@@ -81,7 +81,7 @@ final class DataSets
         $uid = Auth::id();
         $sources[] = "SELECT CASE WHEN COALESCE(m.source_channel, c.channel) = 'voice' THEN 'Voice call note' ELSE 'Chat note' END,
                 m.created_at,
-                substring(m.masked_content FROM '(?i)\\yref\\s*#?\\s*(\\d{1,8})\\y')::integer,
+                COALESCE(m.ref_no, substring(m.masked_content FROM '(?i)\\yref\\s*#?\\s*(\\d{1,8})\\y')::integer),
                 COALESCE(c.title, ''),
                 m.masked_content,
                 ''
@@ -119,7 +119,8 @@ final class DataSets
         $deals = array_values(array_filter($list['deals'], fn($deal) => !$ref || $deal['ref_no'] === $ref));
         $due = array_filter($tasks, fn($task) => $task['due']);
         $rows = array_slice($tasks, 0, 20);
-        return ['result' => ['date' => $list['date'], 'due_count' => count($due), 'tasks' => $rows, 'deals' => array_slice($deals, 0, 10)],
+        return ['result' => ['date' => $list['date'], 'due_count' => count($due), 'tasks' => $rows,
+                'deals' => array_slice($deals, 0, 10), 'total_rows' => count($deals), 'partial_coverage' => count($deals) > 10],
             'card' => ['type' => 'table', 'title' => 'Purchase checklist', 'link' => '/purchase/checklist',
                 'columns' => ['Ref', 'Task', 'When'], 'rows' => array_map(fn($task) => [$task['ref_no'], $task['detail'],
                     $task['due'] ? 'Due' : 'Upcoming'], $rows)]];

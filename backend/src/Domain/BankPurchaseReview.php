@@ -142,6 +142,7 @@ final class BankPurchaseReview
             $knownReferences = self::labelledReferences((string)$row['narration']);
             $referenceConflict = $refs && $knownReferences && !$reference;
             $typed = in_array($row['base_type'], [(float)$amount > 0 ? 'Receipt' : 'Payment', 'Contra'], true);
+            if ($row['status'] === 'cancelled') continue;
             if ($row['used'] || $row['status'] !== 'active' || !$typed || !$row['exact_amount'] || (int)$row['bank_entries'] !== 1) {
                 $blocked = $blocked || (bool)$reference || (int)$row['days'] === 0 || ($row['used'] && !$refs);
                 continue;

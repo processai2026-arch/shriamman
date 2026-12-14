@@ -88,6 +88,15 @@ final class RouteActions
                 $lines[] = ['Pending terms', $pending ? implode(', ', $pending) : 'All already checked'];
             }
         }
+        if ($action === 'email_voucher' && isset($values['voucher']) && empty($values['to'])) {
+            $partyEmail = trim((string)DB::value('SELECT l.email FROM vouchers v LEFT JOIN ledgers l ON l.id = v.party_ledger_id WHERE v.id = ?', [(int)$values['voucher']]));
+            if ($partyEmail === '') {
+                return [['action' => $action, 'missing' => ['Email address: no email is saved on this party ledger'],
+                    'ask' => 'Ask the user for the email address to send this voucher to.'], null, false];
+            }
+            $values['to'] = $partyEmail;
+            $lines[] = ['Email to', $partyEmail];
+        }
         [$result, $card, $isAction] = PurchaseAssistant::card($action, ['action' => $action, 'values' => $values,
             'expected_hash' => self::snapshotHash($def, $values, false)], $cid, $def['title'], $lines);
         return [$result + ['action' => $action], $card + ['workflow' => $def['label']], $isAction];
@@ -107,7 +116,9 @@ final class RouteActions
         [$method, $route] = explode(' ', $def['route'], 2);
         $path = preg_replace_callback('/\{(\w+)\}/', fn($m) => rawurlencode((string)($values[$m[1]]
             ?? throw new HttpError('This card is missing a value. Ask again.', 409))), $route);
-        $data = Router::call($method, $path, [], self::fill($def['body'], $values))['data'];
+        $body = self::fill($def['body'], $values);
+        if (is_array($body)) $body['via'] ??= 'agent';
+        $data = Router::call($method, $path, [], $body)['data'];
         $vars = $values + (is_array($data) ? array_filter($data, 'is_scalar') : []);
         $open = isset($def['open']) ? preg_replace_callback('/\{(\w+)\}/', fn($m) => (string)($vars[$m[1]] ?? $m[0]), $def['open']) : null;
         return ['text' => $def['done'], 'action' => $action, 'record' => is_array($data) ? array_filter($data, 'is_scalar') : []]
@@ -144,8 +155,11 @@ final class RouteActions
             } elseif (isset($f['resolve']['claim'])) {
                 $snap[$key] = DB::one("SELECT id, status, kind, amount, detail FROM exceptions WHERE id = ?$suffix", [$id]);
             } elseif (isset($f['resolve']['voucher'])) {
-                $snap[$key] = DB::one("SELECT v.id, v.status, v.voucher_no, v.voucher_date, v.party_ledger_id, l.email AS party_email
-                    FROM vouchers v LEFT JOIN ledgers l ON l.id = v.party_ledger_id WHERE v.id = ?$suffix", [$id]);
+                $v = DB::one("SELECT id, status, voucher_no, voucher_date, party_ledger_id
+                    FROM vouchers WHERE id = ?$suffix", [$id]);
+                $partyEmail = ($v && $v['party_ledger_id'])
+                    ? DB::value('SELECT email FROM ledgers WHERE id = ?', [(int)$v['party_ledger_id']]) : null;
+                $snap[$key] = $v ? $v + ['party_email' => $partyEmail] : null;
             }
         }
         return $snap;

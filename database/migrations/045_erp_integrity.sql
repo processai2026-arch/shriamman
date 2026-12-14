@@ -18,11 +18,12 @@ ALTER TABLE purchase_orders
         AND short_close_reason IS NOT NULL AND length(trim(short_close_reason)) > 0)
   );
 
--- H12: Support multiple logical documents on the same photo/page via item_no.
+-- H12: Support multiple logical documents on the same photo/page via item_no (versioned on re-read).
 ALTER TABLE documents ADD COLUMN item_no smallint NOT NULL DEFAULT 1 CHECK (item_no >= 1);
 DROP INDEX IF EXISTS documents_same_file;
 CREATE UNIQUE INDEX documents_same_file ON documents (sha256, coalesce(page_no, 0)) WHERE parent_id IS NULL;
-CREATE UNIQUE INDEX documents_child_item ON documents (parent_id, coalesce(page_no, 0), item_no) WHERE parent_id IS NOT NULL;
+CREATE UNIQUE INDEX documents_child_item ON documents (parent_id, coalesce(page_no, 0), item_no)
+  WHERE parent_id IS NOT NULL AND evidence_superseded_at IS NULL;
 
 -- H20: Key active freight duplicates by load_id and normalized (vehicle_no, lr_no), not (vehicle_no, po_id).
 DROP INDEX IF EXISTS freight_once_per_lorry_per_deal;
@@ -46,10 +47,10 @@ ALTER TABLE bank_lines
   ADD COLUMN unwind_note text,
   ADD COLUMN last_voucher_id bigint REFERENCES vouchers(id);
 
--- H19: Auditable 194Q TDS adjustment notices when an earlier purchase voucher is cancelled.
+-- H19: Auditable 194Q TDS adjustment notices when an earlier purchase voucher is cancelled or opening basis changes.
 CREATE TABLE purchase_tds_adjustments (
   id bigserial PRIMARY KEY,
-  cancelled_source_voucher_id bigint NOT NULL REFERENCES vouchers(id),
+  cancelled_source_voucher_id bigint REFERENCES vouchers(id),
   affected_source_voucher_id bigint NOT NULL REFERENCES vouchers(id),
   po_id bigint NOT NULL REFERENCES purchase_orders(id),
   supplier_key text NOT NULL,
@@ -59,6 +60,10 @@ CREATE TABLE purchase_tds_adjustments (
   excess_tds numeric(16,2) NOT NULL,
   status text NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'adjusted', 'waived', 'superseded')),
   note text NOT NULL,
+  adjustment_voucher_id bigint REFERENCES vouchers(id),
+  resolved_by bigint REFERENCES users(id),
+  resolved_at timestamptz,
+  resolution_note text,
   created_by bigint REFERENCES users(id),
   created_at timestamptz NOT NULL DEFAULT now()
 );

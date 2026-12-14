@@ -40,6 +40,9 @@ final class Books
      */
     public static function post(array $v, array $entries, array $moves = [], string $via = 'screen'): int
     {
+        if ($via === 'screen' && isset($v['via']) && in_array($v['via'], ['screen', 'agent', 'voice', 'auto', 'import'], true)) {
+            $via = (string)$v['via'];
+        }
         $total = round(array_sum(array_map(fn($e) => (float)$e[1], $entries)), 2);
         if (abs($total) > 0.004) throw new HttpError('Voucher debit and credit do not match (off by ' . $total . ')', 422);
         $typeId = self::voucherTypeId($v['type']);
@@ -73,13 +76,16 @@ final class Books
     }
 
     /** Post a voucher from Voucher Entry, distinguishing freight obligation bookings from paying existing Freight Payable. */
-    public static function postManual(array $v, array $entries, array $freight): int
+    public static function postManual(array $v, array $entries, array $freight, string $via = 'screen'): int
     {
+        if ($via === 'screen' && isset($v['via']) && in_array($v['via'], ['screen', 'agent', 'voice', 'auto', 'import'], true)) {
+            $via = (string)$v['via'];
+        }
         $ids = DB::arr(array_map(fn($e) => (int)$e[0], $entries));
         $freightRows = DB::all("SELECT l.id, l.name, g.nature, g.name AS group_name
             FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
             WHERE l.id = ANY(?::bigint[]) AND l.name ILIKE '%freight%'", [$ids]);
-        if (!$freightRows) return DB::tx(fn() => self::post($v, $entries));
+        if (!$freightRows) return DB::tx(fn() => self::post($v, $entries, [], $via));
         $byLedger = array_column($freightRows, null, 'id');
 
         // Booking a freight obligation debits a freight expense OR credits a freight payable liability.
@@ -96,8 +102,8 @@ final class Books
             }
         }
         if (!$booking) {
-            return DB::tx(function () use ($v, $entries, $dr) {
-                $id = self::post($v, $entries);
+            return DB::tx(function () use ($v, $entries, $dr, $via) {
+                $id = self::post($v, $entries, [], $via);
                 if (!empty($v['po_id']) && !empty($v['source_voucher_id'])) {
                     DB::insert('purchase_bank_allocations', ['voucher_id' => $id, 'source_voucher_id' => (int)$v['source_voucher_id'],
                         'po_id' => (int)$v['po_id'], 'amount' => round($dr, 2)], false);
@@ -109,14 +115,14 @@ final class Books
         $lr = V::str($freight, 'lr_no', false, 60);
         if ($vehicle === null || $lr === null) throw new HttpError('Enter the lorry number and LR number for this freight Voucher', 422);
 
-        return DB::tx(function () use ($v, $entries, $vehicle, $lr, $dr, $cr) {
+        return DB::tx(function () use ($v, $entries, $vehicle, $lr, $dr, $cr, $via) {
             $loads = DB::all("SELECT id, po_id, lr_no FROM loads WHERE vehicle_no = ? AND status <> 'rejected' ORDER BY id DESC", [$vehicle]);
             $exact = array_values(array_filter($loads, fn($l) => strcasecmp(trim($l['lr_no'] ?? ''), $lr) === 0));
             $candidates = $exact ?: $loads;
             $poIds = array_unique(array_column($candidates, 'po_id'));
             $poId = count($poIds) === 1 ? (int)reset($poIds) : null;
             $loadId = count($candidates) === 1 ? (int)$candidates[0]['id'] : null;
-            $id = self::post($v, $entries);
+            $id = self::post($v, $entries, [], $via);
             self::bookFreight($id, $vehicle, $lr, max($dr, $cr), 'mill_cost', $poId, $loadId);
             return $id;
         });
@@ -231,7 +237,8 @@ final class Books
         foreach (DB::all('SELECT id, status, suggestion FROM bank_lines WHERE voucher_id = ? FOR UPDATE', [$voucherId]) as $bl) {
             $nextStatus = $bl['suggestion'] ? 'suggested' : 'unmatched';
             $unwindNote = "Voucher {$v['voucher_no']} cancelled: $reason";
-            DB::exec("UPDATE bank_lines SET status = ?, voucher_id = NULL, last_voucher_id = ?, unwind_note = ?,
+            DB::exec("UPDATE bank_lines SET status = ?, voucher_id = NULL, category = NULL,
+                review_ledger_id = NULL, review_po_id = NULL, last_voucher_id = ?, unwind_note = ?,
                 review_record = jsonb_set(COALESCE(review_record, '{}'::jsonb), '{unwound}', ?::jsonb, true)
                 WHERE id = ?",
                 [$nextStatus, $voucherId, $unwindNote,

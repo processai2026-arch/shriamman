@@ -35,8 +35,9 @@ const QUALITY_REASONS = [
 
 function QualityClaimDialog({ id, onClose, onSaved }: { id: number; onClose: () => void; onSaved: () => void }) {
   const { isOwner } = useAuth()
-  const q = useApi<{ report: Record<string, string> | null }>(`/purchase/lorries/${id}/material-report`)
+  const q = useApi<{ report: Record<string, string> | null; supplier_email?: string | null }>(`/purchase/lorries/${id}/material-report`)
   const r = q.data?.report
+  const supplierEmail = q.data?.supplier_email ?? null
   const [reason, setReason] = useState('')
   const [note, setNote] = useState('')
   const [basis, setBasis] = useState('amount')
@@ -50,7 +51,7 @@ function QualityClaimDialog({ id, onClose, onSaved }: { id: number; onClose: () 
   const save = async () => {
     setBusy(true)
     try {
-      await api(`/purchase/lorries/${id}/quality-review`, { body: { outcome: 'claim', reason, note, basis, amount, kg: weight, rate, send_supplier_email: emailReport } })
+      await api(`/purchase/lorries/${id}/quality-review`, { body: { outcome: 'claim', reason, note, basis, amount, kg: weight, rate, send_supplier_email: emailReport, ...(emailReport && supplierEmail ? { expected_supplier_email: supplierEmail } : {}) } })
       toast.success(emailReport ? 'Quality claim raised and report queued for email' : 'Quality claim raised')
       onSaved(); onClose()
     } catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
@@ -85,7 +86,7 @@ function QualityClaimDialog({ id, onClose, onSaved }: { id: number; onClose: () 
             <p className="text-sm">Claim amount {inr(claim, 2)}</p>
           </>}
           {isOwner && <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={emailReport}
-            onChange={(e) => setEmailReport(e.target.checked)} />Approve emailing the generated report to the supplier</label>}
+            onChange={(e) => setEmailReport(e.target.checked)} />Approve emailing the generated report to the supplier{supplierEmail ? ` (${supplierEmail})` : ''}</label>}
         </div>
         <DialogFooter>
           <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>

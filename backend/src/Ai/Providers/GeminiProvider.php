@@ -183,7 +183,12 @@ final class GeminiProvider implements Provider
         if (($res['candidates'][0]['finishReason'] ?? '') === 'MAX_TOKENS' && $empty($res)) {
             $retried = true;
             $body['generationConfig']['maxOutputTokens'] = min(16384, 2 * (int)$body['generationConfig']['maxOutputTokens']);
-            $res = Http::postJson($url, $body, ['x-goog-api-key: ' . $apiKey], self::TIMEOUT);
+            try {
+                $res = Http::postJson($url, $body, ['x-goog-api-key: ' . $apiKey], self::TIMEOUT);
+            } catch (ProviderError $retryErr) {
+                // Preserve attempt 1 token usage if the retry fails at HTTP/network level.
+                throw new ProviderError($retryErr->getMessage(), $retryErr->status, $totalUsage);
+            }
             $u2 = $usageOf($res);
             foreach ($totalUsage as $k => $v) $totalUsage[$k] = $v + $u2[$k];
         }
@@ -200,7 +205,7 @@ final class GeminiProvider implements Provider
                             'args' => $p['functionCall']['args'] ?? [], 'signature' => $p['thoughtSignature'] ?? null];
             }
         }
-        if ($text === '' && !$calls) {
+        if (trim($text) === '' && !$calls) {
             throw new ProviderError("Gemini returned no answer ($finish).", 0, $totalUsage);
         }
         return ['text' => $text, 'tool_calls' => $calls, 'usage' => $totalUsage];

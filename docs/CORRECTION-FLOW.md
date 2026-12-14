@@ -38,7 +38,7 @@ stays with you. The other build PC's staging deploy refuses while staging runs a
 2. Set `CORRECTION_STAGING_URL` to the separate staging origin. Use the same URL for the worker's `--stage-url`.
 3. Set `CORRECTION_WORKER_TOKEN` to a dedicated random token of at least 32 characters. Keep the token in the reporting site's backend environment and in a private environment file on the local computer. The worker does not pass it to Codex or the staging adapter.
 
-Each correction is assigned to one worker at a time. Closing the correction terminal returns an unfinished draft to the queue. If the connection is lost during shutdown, the lease expires after 35 minutes. When a staging deployment was already submitted, the next terminal checks the deployed release before starting more work. Keep one worker per staging site and keep its state folder between sessions.
+Each correction is assigned to one worker at a time. While a correction runs, a continuous lease heartbeat renews the lease in the background (retrying transient errors within the lease TTL and stopping immediately if a `409` lease conflict occurs so another worker's state is never overwritten; database test subprocesses poll the stop flag so they terminate promptly on lease loss or shutdown). Closing the correction terminal returns an unfinished draft to the queue. If the connection is lost during shutdown, the lease expires after 35 minutes. When a staging deployment was already submitted, the next terminal checks the deployed release before starting more work. Keep one worker per staging site and keep its state folder between sessions.
 
 ## Connect a staging adapter
 
@@ -86,18 +86,18 @@ python3 scripts/correction_worker.py \
 
 - Use `--codex-command` to select a local account launcher that accepts Codex CLI arguments. The default is `["codex"]`.
 - For sequential account switching, use the same `--context-session` and `--state-dir` each time. Set `--context-home` to the selected launcher's Codex home and `--initial-context-home` to the Codex home with the original conversation. Both flags are optional for a single account.
-- Optionally pass `--verify-command` as a JSON argument array for an extra project check. Built-in checks restrict the diff, lint changed PHP, type-check and build the frontend, and run the database tests before the adapter can run.
-- The initial `--base` is copied into private state. Successful corrections advance the staging history for later fixes. The app branch and other developers' worktrees stay separate. If the team resets staging onto a different app base, stop the worker and start it with a fresh private state directory and the intended `--base`.
+- Optionally pass `--verify-command` as a JSON argument array for an extra project check, `--no-deploy` for a review-only run (verifies and stores the candidate ref without invoking the staging adapter), or `--allow-sensitive` only when an explicit human review permits touching sensitive auth/accounting/migration/deploy paths (`SENSITIVE_PATHS` otherwise fails the run for review instead of auto-deploying). Built-in checks restrict the diff, scan for secrets, lint changed PHP, run `meta_check.php` and `agent_eval.php --check`, run frontend `tsc`, `npm run check:live` and Vite build inside an isolated `HOME` (with `CODEX_HOME` stripped), and run the database tests before the adapter can run.
+- The initial `--base` is copied into private state. Each run commits to its own isolated candidate ref first; `corrections-staging` advances **only** after verification and staging deployment succeed, so failed candidates never pollute later runs. The app branch and other developers' worktrees stay separate. If the team resets staging onto a different app base, stop the worker and start it with a fresh private state directory and the intended `--base`.
 - The private state folder defaults to `~/.local/state/shriamman-corrections`. It contains candidate checkouts and logs, including `terminal-worker.log`. Keep it private.
 
-The worker gives Codex a disposable checkout, runs it with workspace write restrictions and disabled shell network access, and limits automatic stage candidates to app source and tests. Changes to migration, deploy, dependency or host configuration need a separate review.
+The worker gives Codex a disposable checkout, runs it with workspace write restrictions and disabled shell network access, and limits automatic stage candidates to app source and tests. Changes to migration, deploy, dependency, auth, accounting or host configuration (`SENSITIVE_PATHS`) are blocked by default unless `--allow-sensitive` is explicitly passed after review.
 
 ## Database tests (compulsory)
 
 Codex's sandbox cannot reach a database, so the worker runs the database tests itself, outside the sandbox. No setting turns them off.
 
-1. Before Codex starts, the worker runs every `backend/tests/*_scenarios.php` on the untouched staging release. This baseline records how many scenarios pass in each file.
-2. After Codex's fix passes the lint and build checks, the worker creates a fresh, throwaway PostgreSQL cluster. It has no TCP port, and its socket is in a private temporary folder. The worker applies every migration, seeds the test logins and runs every scenario file again. The cluster is deleted afterwards.
+1. Before Codex starts, the worker runs every `backend/tests/*_scenarios.php` on the untouched staging release. This baseline records how many scenarios pass in each file and snapshots the baseline test files.
+2. After Codex's fix passes the lint, metadata, eval, secret-scan and frontend checks, the worker creates a fresh, throwaway PostgreSQL cluster. It has no TCP port, and its socket is in a private temporary folder. The worker applies every migration, seeds the test logins and runs every scenario file again—checking both the candidate's tests and an immutable overlay of the baseline test files so Codex cannot weaken or skip existing assertions. The cluster is deleted afterwards.
 3. The fix goes to staging only if every scenario passes, no scenario file is removed and no file has fewer passing scenarios than the baseline. The staged summary and the commit message give the number of scenarios that passed.
 4. If the tests fail, Codex gets one repair round with the failing lines. If they still fail, the correction is marked failed with those lines and is not deployed. The full output is in `tests.log` and `baseline-tests.log` in the correction's state folder.
 

@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Domain;
 
+use App\Core\Auth;
 use App\Core\DB;
 use App\Core\Fmt;
 
@@ -108,12 +109,13 @@ final class PurchaseChecklist
                 $tasks[] = self::task($ref, 'claim', ucfirst($kind) . "$estimate.$when", "/needs-you?claim={$claim['id']}",
                     !$claim['follow_up_on'] || $claim['follow_up_on'] <= $day);
             }
-            $uncovered = round((float)$deal['qty_kg'] - (float)$deal['billed_kg'], 3);
+            $shortClosed = !empty($deal['short_closed_at']);
+            $uncovered = $shortClosed ? 0.0 : round((float)$deal['qty_kg'] - (float)$deal['billed_kg'], 3);
             if ($uncovered > 0 && $deal['status'] !== 'draft' && (int)$deal['pending_loads'] === 0
                 && !array_filter($tasks, fn($task) => $task['ref_no'] === $ref && $task['kind'] === 'arrival')) {
                 $tasks[] = self::task($ref, 'arrival', number_format($uncovered, 3) . ' kg still awaiting verification. Record the delivery or confirm a revised order quantity.', $href);
             }
-            $verified = $deal['status'] !== 'draft' && $uncovered <= 0 && (int)$deal['pending_loads'] === 0
+            $verified = $deal['status'] !== 'draft' && ($shortClosed || $uncovered <= 0) && (int)$deal['pending_loads'] === 0
                 && !array_filter($tasks, fn($task) => $task['ref_no'] === $ref);
             $rows[] = ['id' => $id, 'ref_no' => $ref, 'party' => $deal['party'], 'item' => $deal['item'],
                 'status' => $deal['status'], 'verification' => $verified ? 'verified' : 'unverified',
@@ -126,7 +128,12 @@ final class PurchaseChecklist
 
     public static function plan(int $loadId): ?array
     {
-        return DB::one('SELECT load_id, disposition, planned_on, notes, completed_at FROM purchase_load_plans WHERE load_id = ?', [$loadId]);
+        $row = DB::one('SELECT load_id, disposition, planned_on, notes, completed_at FROM purchase_load_plans WHERE load_id = ?', [$loadId]);
+        if ($row && !Auth::seesMoney() && $row['notes'] !== null
+            && preg_match('/₹|\b(?:rs|inr|rupees?|rubai|rooba)\b|\/\s*(?:kg|qtl|mt|ton)|\b(?:rate|price)\s*(?:of|is|=|:|@|\d)|\b(?:debit\s*note|credit\s*note|deduct(?:ion)?|rebate|discount|reduction|cutting|cd|tds|gst|freight\s*(?:charge|amount|rs|₹|\d)|settlement|payment|balance|advance\s+amount|per\s+(?:kg|qtl|quintal|ton))\b|விலை|குறைப்பு|தள்ளுபடி|கழிவு|வாடகை|பணம்/iu', (string)$row['notes'])) {
+            $row['notes'] = null;
+        }
+        return $row;
     }
 
     private static function task(int $ref, string $kind, string $detail, string $link, bool $due = true): array

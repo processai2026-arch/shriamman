@@ -778,6 +778,80 @@ try {
             'OwnerReports::monthlyReview omitted dispatch-based sales stock costs!');
         assertTrue((float)$review['cost_coverage']['percent'] === 100.0, 'Expected 100% margin cost coverage.');
     });
+
+    scenario('Verifier regressions: C7 variance trail, C8 order zero-rate, H14 short-close checklist & late claim reopen, H17 advance dispute block, H19 resolveAdjustment, H22 Bank::post after cancel, H24 graded/ungraded repack', function () use ($newDeal, $seller, $party, $bank, $customer, $rawItem, $finishedDal, $smallDal, $tag) {
+        // C8: SalesOrders rejects zero rate and Sales rejects sub-paisa ₹0 taxable
+        assertStatus(422, fn() => SalesOrders::save(null, ['customer_ledger_id' => $customer, 'order_date' => '2093-07-01', 'delivery_place' => 'Theni',
+            'lines' => [['item_id' => $finishedDal, 'bags' => 1, 'rate_per_kg' => 0]]]), 'rate per kg');
+        assertStatus(422, fn() => Sales::create(['party_ledger_id' => $customer, 'date' => '2093-07-01',
+            'lines' => [['item_id' => $finishedDal, 'bags' => 1, 'kg' => 50, 'rate_per_kg' => 0.00001]]]), '0.01');
+
+        // C7: Partial-output variance override persists loss_reason & loss_approved_by
+        $rm = (int)DB::value("SELECT id FROM godowns WHERE name = 'Raw store'");
+        Books::post(['type' => 'Stock Journal', 'date' => '2093-07-01'], [], [[$rawItem, $rm, 'raw', 1, 20, 1000, 80, 80000]]);
+        $batch = Stock::startMilling(['input_item_id' => $rawItem, 'godown_id' => $rm, 'input_kg' => 500]);
+        $fin = Stock::finishMilling((int)$batch['id'], ['dal' => 300, 'loss' => 50], 'screen', [
+            'total_loss_approved' => true, 'loss_reason' => 'Hopper spill approved by owner',
+        ]);
+        assertTrue($fin['batch']['loss_reason'] === 'Hopper spill approved by owner' && (int)$fin['batch']['loss_approved_by'] === Auth::id(),
+            'Partial-output variance override dropped loss_reason/loss_approved_by');
+
+        // H14: Short-closed deal shows verified in PurchaseChecklist without bogus arrival task
+        $poSC = $newDeal(100, 1000);
+        $pSC = nextPlate();
+        $lSC = (int)Loads::create($poSC, ['vehicle_no' => $pSC])['id'];
+        foreach (fullDocs($lSC, $pSC, $seller, 100, 500, 500) as $t => $f) addDoc($lSC, $t, $f);
+        LoadEvidence::change($lSC, ['action' => 'quality_ok']);
+        Loads::crossCheck($lSC);
+        Loads::post($lSC);
+        Purchase::shortClose($poSC, 'Remaining cancelled');
+        Settlement::postTransfer(['type' => 'Payment', 'date' => '2026-11-08', 'party_ledger_id' => $party],
+            [[$party, 50000], [$bank, -50000]], ['po_id' => $poSC, 'payment_kind' => 'advance']);
+        assertTrue(Purchase::get($poSC)['status'] === 'settled', 'Short-closed paid deal should settle');
+        $chk = App\Domain\PurchaseChecklist::read(date('Y-m-d'), $poSC);
+        $refSC = (int)Purchase::get($poSC)['ref_no'];
+        assertTrue(!array_filter($chk['tasks'], fn($t) => $t['ref_no'] === $refSC && $t['kind'] === 'arrival'),
+            'Short-closed deal emitted impossible arrival task');
+        // Late quality claim on settled deal must reopen it to complete
+        Claims::raiseQuality($lSC, ['reason' => 'damaged', 'note' => 'Late spoilage found', 'basis' => 'amount', 'amount' => 1000]);
+        assertTrue(Purchase::get($poSC)['status'] === 'complete', 'Late quality claim did not reopen settled deal');
+
+        // H17: On a completed deal with open dispute, payment_kind=advance cannot bypass dispute holdback
+        $po17 = $newDeal(100, 1000);
+        $p17 = nextPlate();
+        $l17 = (int)Loads::create($po17, ['vehicle_no' => $p17])['id'];
+        foreach (fullDocs($l17, $p17, $seller, 100, 1000, 1000) as $t => $f) addDoc($l17, $t, $f);
+        LoadEvidence::change($l17, ['action' => 'quality_ok']);
+        Loads::crossCheck($l17);
+        Loads::post($l17);
+        Claims::raiseQuality($l17, ['reason' => 'damaged', 'note' => 'Open dispute', 'basis' => 'amount', 'amount' => 10000]);
+        Auth::actAs('accountant');
+        assertStatus(409, fn() => Settlement::postTransfer(['type' => 'Payment', 'date' => '2026-11-08', 'party_ledger_id' => $party],
+            [[$party, 100000], [$bank, -100000]], ['po_id' => $po17, 'payment_kind' => 'advance']), 'Unresolved disputes');
+        Auth::actAs('owner');
+
+        // H22: After cancelling a matched payment voucher, Bank::review()['can_post'] is true so direct re-posting works
+        $po22 = $newDeal(100, 500);
+        $ref22 = (int)Purchase::get($po22)['ref_no'];
+        $pay22 = PurchasePayment::post(['po_id' => $po22, 'party_ledger_id' => $party, 'bank_ledger_id' => $bank,
+            'amount' => 12000, 'voucher_date' => '2026-11-09', 'payment_reference' => 'UTR-H22-REPOST', 'payment_kind' => 'advance']);
+        $stmt22 = DB::insert('bank_statements', ['bank_ledger_id' => $bank, 'review_required' => true]);
+        $bl22 = DB::insert('bank_lines', ['statement_id' => $stmt22, 'line_date' => '2026-11-09',
+            'description' => "RTGS $seller Ref $ref22 UTR-H22-REPOST", 'debit' => 12000]);
+        $rev22a = Bank::review($bl22);
+        Bank::resolveReview($bl22, ['action' => 'match', 'review_token' => $rev22a['review_token'], 'voucher_id' => (int)$pay22['id'],
+            'po_id' => $po22, 'counterparty_ledger_id' => $party, 'category' => 'Advance', 'note' => 'Match before cancel']);
+        Books::cancelStandalone((int)$pay22['id'], 'Wrong amount');
+        $rev22b = Bank::review($bl22);
+        assertTrue($rev22b['can_post'] === true, 'Cancelled voucher still blocked Bank::review can_post');
+
+        // H24: Graded vs ungraded item repack rejected
+        $gradedDal = DB::insert('stock_items', ['name' => "Graded SQ Urad Dal $tag", 'kind' => 'finished', 'commodity' => 'urad',
+            'grade' => 'SQ', 'pack_kg' => 50, 'unit_id' => (int)DB::value("SELECT id FROM units WHERE symbol = 'Bag'"), 'hsn' => '0713', 'gst_rate' => 0]);
+        $ungradedDal = DB::insert('stock_items', ['name' => "Ungraded Urad Dal $tag", 'kind' => 'finished', 'commodity' => 'urad',
+            'grade' => null, 'pack_kg' => 25, 'unit_id' => (int)DB::value("SELECT id FROM units WHERE symbol = 'Bag'"), 'hsn' => '0713', 'gst_rate' => 0]);
+        assertStatus(422, fn() => Stock::repack($gradedDal, 1, $ungradedDal), 'same grade');
+    });
 } catch (Throwable $e) {
     $failures++;
     echo "FAIL setup — {$e->getMessage()}\n";

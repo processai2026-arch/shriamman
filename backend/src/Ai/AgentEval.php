@@ -45,6 +45,7 @@ final class AgentEval
                     if ($arg === 'dataset') foreach ((array)$value as $d) if (!isset(Meta::datasets()[$d])) $problems[] = "$at: unknown dataset $d.";
                 }
             }
+            if (!empty($case['needs_review'])) $problems[] = "$at: unreviewed draft case (verify and remove needs_review).";
             if (!($case['expect']['tool'] ?? null)) $problems[] = "$at: expect.tool is required.";
             foreach ($case['never'] ?? [] as $tool) if (!isset($schemas[$tool])) $problems[] = "$at: unknown tool $tool in never.";
         }
@@ -103,6 +104,18 @@ final class AgentEval
         foreach ($case['expect']['args'] ?? [] as $key => $want) {
             $have = $key === 'dataset' || !isset($args['filters'][$key]) ? ($args[$key] ?? null) : $args['filters'][$key];
             if (!self::matches($key, $want, $have)) return ['pass' => false, 'got' => $got, 'why' => "$key should be " . json_encode($want, JSON_UNESCAPED_UNICODE)];
+        }
+        foreach ((array)($case['expect']['forbid_args'] ?? []) as $badKey) {
+            if (array_key_exists($badKey, $args) && $args[$badKey] !== null && $args[$badKey] !== '') {
+                return ['pass' => false, 'got' => $got, 'why' => "unexpected argument $badKey"];
+            }
+        }
+        if (!empty($case['expect']['strict_args'])) {
+            $allowed = array_keys($case['expect']['args'] ?? []);
+            foreach ($args as $k => $v) {
+                if ($v === null || $v === '' || in_array($k, $allowed, true)) continue;
+                return ['pass' => false, 'got' => $got, 'why' => "unexpected argument $k"];
+            }
         }
         return ['pass' => true, 'got' => $got, 'why' => ''];
     }

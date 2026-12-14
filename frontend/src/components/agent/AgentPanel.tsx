@@ -315,7 +315,11 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
       const ids: number[] = []
       const heard: string[] = []
       for (const attachment of sending) {
-        const d = await uploadDocument(attachment, { source: 'agent' })
+        const d = await uploadDocument(attachment, {
+          source: 'agent',
+          ...(targetCid ? { conversation_id: String(targetCid) } : {}),
+          ...(approval === 'manual' ? { manual_mode: '1' } : {}),
+        })
         if (convGen.current !== sendGen) return
         if (d.status !== 'read' || d.error) {
           setMsgs((m) => [...m, { role: 'assistant', content: d.error ?? 'The file was stored on the server.' }])
@@ -347,12 +351,12 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
     } catch (e: any) {
       if (convGen.current !== sendGen) return
       setMsgs((m) => [...m, { role: 'assistant', content: e.message, cards: [{ type: 'notice', tone: 'warn', text: e.status === 402 ? 'The AI wallet is empty. Top up to continue with paid models.' : 'That did not go through. Try again in a moment.' }] }])
-      if ((questionStep || cardToken !== null) && targetCid && e.status === 409) {
+      if (targetCid && e.status === 409) {
         const current = await api<{ workflow_card: Card | null }>(`/agent/conversations/${targetCid}`).catch(() => null)
         if (current && convGen.current === sendGen) setChatWorkflow(current.workflow_card)
       }
     } finally { setPending(null) }
-  }, [text, files, pending, cid, loadingConv, chatWorkflow, location.pathname, loadConvs, msgs, reportCorrection, showSavedRecord, goTo, follow])
+  }, [text, files, pending, cid, loadingConv, chatWorkflow, approval, location.pathname, loadConvs, msgs, reportCorrection, showSavedRecord, goTo, follow])
 
   // The shell can receive a question before this panel has loaded or restored the saved chat.
   useEffect(() => {
@@ -395,8 +399,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
       if (voiceRef.current) voiceRef.current.answer(t, step)
       else void send(t, undefined, step)
     },
-    busy: !!pending || loadingConv || !!voice?.answering || (!!voice && voice.phase !== 'live'),
-  }), [send, showSavedRecord, pending, loadingConv, voice?.answering, voice?.phase])
+    busy: !!pending || loadingConv || !!voice?.answering || !!voice?.working || (!!voice && voice.phase !== 'live'),
+  }), [send, showSavedRecord, pending, loadingConv, voice?.answering, voice?.working, voice?.phase])
   const currentWorkflow = voice ? voice.workflowCard ?? voice.followUp?.card : chatWorkflow
   // Close the pinned step to move on: the server sets the draft aside (asking resumes it) or returns a lorry follow-up to the checklist.
   const closeWorkflow = useCallback(async () => {

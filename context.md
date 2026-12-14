@@ -1480,4 +1480,88 @@ Continues AY on the owner's instruction to finish the remaining code gaps and de
 - **Still the owner's:** Live Talk on a paid key; password rotation, making GitHub private and cleaning git history;
   real Tamil/Tanglish voice clips & Claude judge; production deploy (only on explicit owner OK); Android APK (parked).
 
+## BA. Full Astra security, accounting & Live Talk audit resolved (14 Dec 2026)
+
+A comprehensive read-only reliability, security, accounting and Live Talk audit identified 64 findings (`C1–C8`, `H1–H34`,
+`M1–M16`, `L1–L6`) plus deployment staging hardening (`deploy/deploy.sh`). All 64 findings and `deploy/deploy.sh` were
+implemented across two coordinated waves, independently verified against the code by three read-only verifiers, and every
+remaining gap was closed with regression coverage before commit. Production (`amman.kynetropo.com` @ `9ba9e08`) is
+untouched; nothing has been pushed or deployed yet pending owner OK.
+
+- **Voice & Live Talk reliability (`C1–C3`, `H1–H7`, `M3`, `H27`, `M12`):**
+  - **Durable turn arbitration (migration 044, `ai_live_turn_decisions`):** `POST /agent/live/turn` claims each
+    `(session_id, turn_id)` transactionally so duplicate retries cannot double-confirm, and a browser reconnect/resume
+    never abandons in-flight tool calls or forgets the pending card (`working` busy state surfaced in `liveVoice.ts` &
+    `AgentPanel.tsx`, unconditional 409 refresh, `holdEnd` defers reconnect until after `endUserTurn`/`decideTurn`, HTTP
+    `410` stops expired sessions cleanly).
+  - **Approval & skip safety:** `Meta::approval()` and `Meta::isSkip()` reject interrogative sentences (`?` and question
+    words checked before punctuation stripping) and high-risk actions require their explicit confirmation phrase rather
+    than bare "yes"/"ok".
+  - **Safe Talker/Thinker (`ask_erp`):** runs in `live_propose` read-and-propose mode only—never confirms or executes
+    writes inside `ask_erp`, enforces `overDailyCap()`, and hands back cards for explicit user confirmation.
+  - **Claim guard & private redaction:** clause-level Tamil/Tanglish/English post-negation splitting in `Meta::claims()`
+    and `liveVoice.ts` (ignoring read-only tools); private field labels (`phone`, `gstin`, `pan`, `email`, `address`,
+    `state`) are captured before advancing cards and masked in `LiveVoice`, `PurchaseConversation`, `AgentState`, and
+    history compaction (`M4`).
+- **Core ERP accounting, stock & purchase integrity (`C4–C8`, `H10–H12`, `H14–H25`, `H31`, `M8–M11`, `L4`, `L6`):**
+  - **Migrations 045 (`045_erp_integrity.sql`):** partial unique index on active superseded-aware child document items,
+    atomic lorry/bill locking, `purchase_tds_adjustments` resolution columns (`adjustment_voucher_id`, `resolved_by`,
+    `resolved_at`, `resolution_note`, nullable `cancelled_source_voucher_id`), and voucher/claim concurrency guards.
+  - **Double-entry, payment & TDS integrity:** atomic deal/lorry locks prevent concurrent overpayment, duplicate lorry
+    posting or race-induced negative stock; completed deals reject `payment_kind='advance'` bypassing open dispute
+    holdbacks and invalidate stale `approval_basis` without `'disputes'`; `PurchaseTax::reconcileFy()` shares threshold
+    catch-up across opening balances and cancellations with `GET/POST /purchase/tds/adjustments`; cancelled vouchers no
+    longer block `Bank::review()['can_post']` and unwind clears stale review links; `via='agent'` propagates cleanly
+    through `PurchasePayment → Settlement → Books::postManual → Books::post` and audit logs.
+  - **Milling, sales & stock integrity:** milling partial-output variance override persists `loss_reason` &
+    `loss_approved_by` with an audit trail and owner UI control (`Milling.tsx`); `SalesOrders` rejects `rate_per_kg = 0`
+    and `Sales` rejects sub-paisa `taxable <= 0`; `Stock::repack()` rejects graded-vs-ungraded mixing;
+    `StockCounts::allocateRawLots()` caps unassigned bag deductions; `Stock::allocateExpenses()` excludes `'Lorry Freight
+    Inward'`; P&L/margins (`more.tsx`) render `direct_freight`, `cash_discount_income`, `claim_recoveries`,
+    `operating_margin` and `scope_note`.
+  - **Documents, evidence & role boundaries:** `COMMERCIAL_TYPES` (including `mill_voucher`) blocked from non-money roles
+    in `Documents::read()` and `RecordFinder::documents()`, `withoutMoney()` strips `seller_gstin` and `round_off`, and
+    `PurchaseChecklist::plan()` filters commercial notes; manual-mode chat uploads pass `conversation_id`/`manual_mode`
+    and persist `require_manual_post`; `Documents::saveRead()` supersedes existing children before writing new versions
+    and re-checks all previously linked loads; `Claims::reopen()` and `raiseQuality()` call `Purchase::recomputeStatus()`.
+  - **Outbox & PDF hardening:** `DB::tx()` flushes deferred mail post-commit and discards on rollback (`Mailer::flushDeferred`
+    is safe inside nested transactions); `RouteActions::email_voucher` locks `vouchers` without `LEFT JOIN ... FOR UPDATE`
+    (fixing a Postgres `0A000` error) and shows the resolved party email on the card; `Claims::queueLetter` and
+    `VoucherMail::send` carry deterministic `delivery_key`s; `chromiumPdf()` enforces a 15 s timeout and `findUnicodeFont()`
+    verifies both Latin and Tamil cmaps; claim letters expose `supplier_email` into `ClaimActions.tsx` & `LorryDetail.tsx`.
+- **AI reliability, evals, wallet & UI polish (`H8`, `H9`, `H13`, `H26`, `H28–H30`, `M1–M7`, `M12–M16`, `L1–L3`, `L5`):**
+  - **Migration 046 (`046_ai_reliability.sql`):** structured `ai_messages.ref_no` column + index (L2) and non-zero
+    `cache_read_usd` backfill on paid Gemini models (M13).
+  - **Workflow & grounding hardening:** deterministic `step_id` on read-only `followUp()` + locked `paymentStart()` (M1);
+    paused payment falls through to `'planning'` without repeating `'payment'` (M2); unanchored spoken dates, decimal &
+    cross-turn negation fixes, last `rate_unit` preservation (H8); PO/vehicle-scoped `proformaGrounded()` (H9); `LIMIT 50`
+    + deduped unidentifiable document offers (H13); `post_lorry` confirmation binds `bill_amount`, `origin_net_kg`, and
+    `exceptions_hash` and detects `null → non-null` claim drift (H28); alias provenance + `GET/DELETE /masters/ledgers/aliases`
+    (H29); `purchase_checklist` `total_rows`/`partial_coverage` and visible-vs-full totals in `Views::facts()` (H30);
+    stock lot vs opening-stock prompt (M5); `payment_kind` OCR disagreement & `ocr_override_reason` (M7); `Wallet::reserve()`
+    / `release()` in `ModelRouter` and billing of failed/retried token usage (M12/M13); re-checking `$questionStep` under
+    lock (M14); XML data-tag sanitization on state, tool results and `realtimeInput.text` (M15); `live_report.php` seq
+    ordering & strict `AgentEval::validate()` (M16); `ReportView` period param reset on mode switch (L3); chart number
+    verification with unit-typed currency checks and 1-shot strict rewrite (L5).
+- **Correction worker & deploy hardening (`H32–H34`, `deploy/deploy.sh`):**
+  - `scripts/correction_worker.py` & `scripts/db_scenarios.py` (synced to `develop` worktree): isolated candidate refs
+    so failed runs never pollute `corrections-staging`, continuous lease heartbeat with 30 s retry & TTL deadline + `409`
+    conflict preservation and subprocess `stop_event` polling, immutable baseline test enforcement, isolated Node `HOME` /
+    stripped `CODEX_HOME`, and a `SENSITIVE_PATHS` review gate (`--allow-sensitive`).
+  - `deploy/deploy.sh`: stages inside `$D/.staging-XXXX` (`root:site_amman` `0750`) so `sudo -u site_amman php migrate.php`
+    can read it, fails loudly on `composer install` errors, and requires `$D/app/RELEASE` when `EXPECTED_PRIOR` is set.
+- **Verification:**
+  - `python3 -B scripts/db_scenarios.py .`: **226 of 226** database scenarios pass (`0` files failed), including 59 new
+    audit scenarios across `Audit_voice_scenarios.php` (8), `Audit_domain_scenarios.php` (19), `Audit_ops_w2_scenarios.php`
+    (6), and `Audit_ai_w2_scenarios.php` (26).
+  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **42 of 42** Live Talk
+    browser checks pass; TypeScript and Vite build clean.
+  - `python3 -B scripts/test_correction_worker.py`: **10 of 10** Python unit tests pass (verified on both
+    `develop-purchase-workflow` and `develop`).
+  - `meta_check.php` OK (20 tools, 63 datasets); `agent_eval.php --check` OK (54 cases); `bash -n deploy/deploy.sh` OK;
+    secret scan clean.
+- **Not yet deployed:** awaiting explicit owner OK before pushing `develop-purchase-workflow` / `develop` or deploying to
+  staging (`dallmill-test.kynetropo.com`). Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched; Android APK remains
+  parked.
+
 

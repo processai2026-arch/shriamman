@@ -77,6 +77,8 @@ export type VoiceState = {
   confirmationMessage?: string
   workflowCard?: Card
   answering?: boolean
+  /** True while a tool call or spoken turn decision is in flight (disables stale card taps). */
+  working?: boolean
   workflowError?: string
   receipt?: { text: string; destination?: string | null }
   followUp?: ArrivalFollowUp
@@ -102,7 +104,9 @@ export function claims(text: string, lists: ClaimLists = claimLists) {
     if (lists.not.some((w) => w.trim() === '?') && sentence.includes('?')) continue
     for (const segment of sentence.split(/\s+(?:but|however|aana|ana|aanaa|ஆனால்)\s+/iu).filter(Boolean)) {
       let conditional = false
-      for (const clause of segment.split(/\s*[,;]\s*/u).filter(Boolean)) {
+      // Split right after Tamil post-negation particles when another clause follows without punctuation.
+      const splitSeg = segment.replace(/(?<![\p{L}\p{N}])(illa|illai|illaye|vendam|venda|இல்லை|இல்ல|வேண்டாம்)(?![\p{L}\p{N}])\s+(?=\S)/giu, '$1, ')
+      for (const clause of splitSeg.split(/\s*[,;]\s*/u).filter(Boolean)) {
         if (conditional) continue
         const flat = ` ${clause.toLowerCase().replace(/[^\p{L}\p{N}\p{M}']+/gu, ' ').trim()} `
         if (flat.trim() === '') continue
@@ -753,10 +757,9 @@ export class VoiceSession {
       this.activityOpen = false
     }
     this.update({ holding: false })
-    // The last words can arrive just after the release.
+    // The last words can arrive just after the release; wait for endUserTurn/decideTurn before any GoAway reconnect.
     window.clearTimeout(this.userTurnTimeout)
     this.userTurnTimeout = window.setTimeout(() => this.endUserTurn(), 900)
-    this.reconnectNow()
   }
 
   /** Google is ending this connection: reconnect with the resumption handle at a quiet moment, before it closes. */
@@ -783,7 +786,8 @@ export class VoiceSession {
   answer(text: string, step?: string) {
     if (this.state.phase !== 'live') return
     if (!/^[a-z_ ]+:\s/i.test(text)) {
-      this.send({ realtimeInput: { text } })
+      const clean = text.replace(/\[\s*(?:erp\s+update|erp|system)\s*[^\]]*\]/gi, '').trim()
+      if (clean) this.send({ realtimeInput: { text: clean } })
       return
     }
     if (!this.state.answering) this.track(this.answerQuestion(text, step))
@@ -791,11 +795,14 @@ export class VoiceSession {
 
   /** Never interpolate raw private field values (phone, address, PAN, GSTIN, email, bank) into Google [ERP update] strings. */
   private safeUpdateAnswer(rawText: string, how: 'on screen' | 'aloud', explicitField?: string | null): string {
-    const field = (explicitField || this.state.workflowCard?.field || this.state.workflowCard?.reply_label || rawText.split(':')[0] || '').trim()
-    const isPrivateField = /^(?:phone|mobile|gstin|pan|email|e-mail|postal\s+address|address|state(?:_name)?|bank|account(?:\s+(?:no|number))?|ifsc|aadhaar)$/i.test(field)
+    const candidates = [explicitField, this.state.workflowCard?.field, this.state.workflowCard?.reply_label, rawText.split(':')[0]]
+      .map((v) => (v ?? '').trim())
+      .filter(Boolean)
+    const privateRe = /^(?:phone|mobile|gstin|pan|email|e-mail|postal\s+address|address|state(?:_name)?|bank|account(?:\s+(?:no|number))?|ifsc|aadhaar)$/i
+    const privateMatch = candidates.find((c) => privateRe.test(c))
     const looksPrivate = /[A-Z]{5}\d{4}[A-Z]|\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]|[^\s@]+@[^\s@]+\.[^\s@]+|(?:\+?\d[\d\s-]{6,}\d)/i.test(rawText)
-    if (isPrivateField || looksPrivate) {
-      return `The user answered the ${field || 'details'} question ${how}`
+    if (privateMatch || looksPrivate) {
+      return `The user answered the ${privateMatch || candidates[0] || 'details'} question ${how}`
     }
     return `The user answered ${how}: "${rawText}"`
   }
@@ -807,12 +814,17 @@ export class VoiceSession {
     this.transcript.push({ role: 'tool', id, name })
     this.update({ answering: true, workflowError: undefined })
     try {
+      const prevField = this.state.workflowCard?.field ?? this.state.workflowCard?.reply_label ?? null
       const response = await post<ToolReply>('tool', this.body({ id, name, user_words: text, question_step: step, client_seq: this.eventSeq }))
+      const summary = this.safeUpdateAnswer(text, spoken ? 'aloud' : 'on screen', prevField)
       this.showTool(id, response)
-      const summary = this.safeUpdateAnswer(text, spoken ? 'aloud' : 'on screen')
       this.erpUpdate(`${summary}. ${response.result.phone_confirmation_pending
         ? 'Ask the user to check the number shown on the card and say yes or no.' : 'A draft update does not save a record.'} ${JSON.stringify(response.result)}`)
     } catch (e) {
+      if (e instanceof ApiError && e.status === 410) {
+        this.stop(e.message || 'Live voice session expired. Tap Talk to start again.')
+        return
+      }
       const message = e instanceof ApiError && e.status < 500 ? e.message : 'Could not save that answer. Try again.'
       this.update({ workflowError: message })
     } finally {
@@ -940,6 +952,7 @@ export class VoiceSession {
     const line = this.lastLine.user
     this.completeUserTurn()
     if (this.lastLine.user === line) delete this.lastLine.user
+    if (this.goAwayPending) this.reconnectNow()
   }
 
   private completeUserTurn() {
@@ -963,11 +976,17 @@ export class VoiceSession {
     this.track(decision.decided)
   }
 
+  private syncWorking() {
+    const working = this.toolsRunning > 0 || this.decidingTurns > 0
+    if (!!this.state.working !== working) this.update({ working })
+  }
+
   /** Sends a finished user turn to the ERP's decider; true when the ERP handled it (the model must not act on it). */
   private async decideTurn(line: Line, turnId: string): Promise<boolean> {
     const card = this.state.workflowCard
     const approval = card?.type === 'confirm'
     this.decidingTurns++
+    this.syncWorking()
     try {
       const decision = await post<TurnDecision>('turn', this.body({
         turn_id: turnId,
@@ -982,16 +1001,20 @@ export class VoiceSession {
         return true
       }
       if (decision.decided === 'answer' && decision.reply) {
+        const prevField = decision.answer?.split(':')[0]?.trim() || card?.field || card?.reply_label || null
         this.transcript.push({ role: 'tool', id: decision.call_id!, name: 'purchase_answer' })
+        const summary = this.safeUpdateAnswer(line.text, 'aloud', prevField)
         this.showTool(decision.call_id!, decision.reply)
         this.turnTool = true
-        const answerLabel = decision.answer?.split(':')[0]?.trim() || null
-        const summary = this.safeUpdateAnswer(line.text, 'aloud', answerLabel)
         this.erpUpdate(`${summary}. ${decision.reply.result.phone_confirmation_pending
           ? 'Ask the user to check the number shown on the card and say yes or no.' : 'A draft update does not save a record.'} ${JSON.stringify(decision.reply.result)}`)
         return true
       }
     } catch (e) {
+      if (e instanceof ApiError && e.status === 410) {
+        this.stop(e.message || 'Live voice session expired. Tap Talk to start again.')
+        return true
+      }
       // A refused answer to the card on screen (it changed, it expired) is still the ERP's to report, not the model's.
       if (e instanceof ApiError && e.status < 500) {
         this.update(approval ? { confirmation: this.proposal?.phrase ?? undefined, confirmationMessage: e.message } : { workflowError: e.message })
@@ -1000,6 +1023,9 @@ export class VoiceSession {
       }
     } finally {
       this.decidingTurns--
+      this.syncWorking()
+      this.flushUpdates()
+      if (this.goAwayPending) this.reconnectNow()
     }
     this.events.userTurn?.(line.text, this.state, this.conversationId)
     return false
@@ -1037,6 +1063,7 @@ export class VoiceSession {
     // never sends an orphaned toolResponse onto a newer socket.
     const callSocketGen = this.socketGen
     this.toolsRunning++
+    this.syncWorking()
     const replies: (CompletedToolReply | null)[] = []
     try {
       // A tool call means the user's turn is over: let the ERP decide it first.
@@ -1090,13 +1117,17 @@ export class VoiceSession {
             const reply = await post<ToolReply>('tool', this.body({ id, name, args: args ?? {}, user_words: this.recentWords(), client_seq: this.eventSeq }))
             if (reply.screen && reply.card?.type !== 'open_screen') this.events.follow?.(reply.screen)
             this.showTool(id, reply)
-            this.turnTool = true
+            if (!['read_data', 'find_records', 'open_screen'].includes(name)) this.turnTool = true
             response = reply.result
             // Google cancelled the call, but the ERP already put a card on screen: the model must still know about it.
             if (this.cancelled.has(id) && reply.card) {
               this.erpUpdate(`A card from a request you cancelled is on screen: ${String(reply.card.title ?? reply.card.text ?? reply.card.type)}. Ask the user about it, or say it is not needed. Nothing was saved.`)
             }
           } catch (e) {
+            if (e instanceof ApiError && e.status === 410) {
+              this.stop(e.message || 'Live voice session expired. Tap Talk to start again.')
+              return null
+            }
             const message = e instanceof ApiError && e.status < 500 ? e.message : 'Could not finish that action. Try again in the ERP.'
             // Every failure goes back to the model with a status and the words to say, so it never reports success.
             response = { status: 'failed', error: message, record_saved: false, say: `Tell the user: ${message} Nothing was saved.` }
@@ -1116,6 +1147,7 @@ export class VoiceSession {
       }
     } finally {
       this.toolsRunning--
+      this.syncWorking()
     }
     const functionResponses = replies.filter((r): r is CompletedToolReply => !!r)
     if (!this.stopping && functionResponses.length) {

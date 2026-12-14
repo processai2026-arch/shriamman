@@ -152,7 +152,7 @@ TXT;
               AND d.evidence_superseded_at IS NULL AND d.doc_type NOT IN ('voice_note','bank_statement','bank_page')
               AND (?::boolean OR d.doc_type <> 'supplier_payment_voucher')
               AND (cardinality(?::bigint[]) = 0 OR d.id = ANY(?::bigint[]))
-            ORDER BY d.id DESC LIMIT 20", [$cid, Auth::id(), Auth::seesMoney() ? 'true' : 'false', DB::arr($ids), DB::arr($ids)]);
+            ORDER BY d.id DESC LIMIT 50", [$cid, Auth::id(), Auth::seesMoney() ? 'true' : 'false', DB::arr($ids), DB::arr($ids)]);
         foreach ($rows as &$r) {
             $r['doc_fields'] = is_string($r['doc_fields'] ?? null) ? (json_decode($r['doc_fields'], true) ?: []) : ($r['doc_fields'] ?? []);
         }
@@ -226,11 +226,17 @@ TXT;
                     $disagreements['vendor'] = "Entered supplier $enteredVendor, voucher reads $ocrVendor";
                 }
             }
+            if (isset($a['payment_kind'], $ocr['payment_kind'])
+                && strtolower(trim((string)$a['payment_kind'])) !== '' && strtolower(trim((string)$ocr['payment_kind'])) !== ''
+                && strcasecmp(trim((string)$a['payment_kind']), trim((string)$ocr['payment_kind'])) !== 0) {
+                $disagreements['payment_kind'] = "Entered {$a['payment_kind']}, voucher reads {$ocr['payment_kind']}";
+            }
             // Only fill fields that the user/model did not supply; explicit disagreements are surfaced below.
             $a += $ocr;
         }
         $reason = V::str($a, 'override_reason', false, 500);
-        if ($disagreements && !$reason) {
+        $ocrReason = V::str($a, 'ocr_override_reason', false, 500);
+        if ($disagreements && !$ocrReason && !$reason) {
             return [[
                 'missing' => ['Confirm whether to use the voucher OCR figures or your entered values'],
                 'ocr_disagreements' => $disagreements,
@@ -294,7 +300,7 @@ TXT;
             $lines[] = ['Supplier purchases in FY ' . $tax['financial_year'], Fmt::inr($tax['purchase_total'], 2)];
             $lines[] = ['Purchase TDS threshold', Fmt::inr($tax['threshold'], 2) . ' · ' . $tax['rate'] . '% above the threshold'];
         }
-        if ($disagreements) $lines[] = ['Voucher OCR override', implode('; ', $disagreements)];
+        if ($disagreements) $lines[] = ['Voucher OCR override', implode('; ', $disagreements) . ($ocrReason ? " ($ocrReason)" : '')];
         if ($reason) $lines[] = ['Reason for additional payment', $reason];
         if ($document !== null) $lines[] = ['Evidence', "Supplier payment voucher #$document"];
         return self::card('record_purchase_payment', $fields, $cid, 'Record supplier payment', $lines);
@@ -381,7 +387,7 @@ TXT;
                     $l = DB::one('SELECT status FROM loads WHERE id = ? FOR UPDATE', [(int)$payload['load_id']]);
                     if (!$l || $l['status'] !== $payload['expected_load_status']) throw new HttpError($changed, 409);
                 }
-                $review = Claims::reviewArrival((int)$payload['load_id'], $payload);
+                $review = Claims::reviewArrival((int)$payload['load_id'], $payload + ['via' => 'agent']);
                 return ['text' => $review['claim_id']
                     ? "Quality claim {$review['claim_id']} saved. " . ($review['outbox_id'] ? 'The approved report was queued for email.' : 'The supplier letter is ready to review.')
                     : 'Arrival quality review saved. No dispute was recorded.'];
@@ -389,8 +395,9 @@ TXT;
                 $claim = DB::one('SELECT status, amount FROM exceptions WHERE id = ? FOR UPDATE', [(int)$payload['claim_id']]);
                 if (!$claim
                     || (isset($payload['expected_claim_status']) && $claim['status'] !== $payload['expected_claim_status'])
-                    || (array_key_exists('expected_claim_amount', $payload) && $payload['expected_claim_amount'] !== null
-                        && abs((float)$claim['amount'] - (float)$payload['expected_claim_amount']) >= 0.01)) {
+                    || (array_key_exists('expected_claim_amount', $payload)
+                        && ((($claim['amount'] === null) !== ($payload['expected_claim_amount'] === null))
+                            || ($claim['amount'] !== null && abs((float)$claim['amount'] - (float)$payload['expected_claim_amount']) >= 0.01)))) {
                     throw new HttpError($changed, 409);
                 }
                 $mail = Claims::sendLetter((int)$payload['claim_id'], (int)$payload['draft_id'], $payload['expected_supplier_email'] ?? null);
@@ -420,12 +427,19 @@ TXT;
                 $load = Loads::crossCheck($loadId, !Documents::isLiveEvidence($payload['document_ids']));
                 return ['text' => 'Documents attached and the lorry checklist updated.', 'card' => ['type' => 'lorry', 'load' => Agent::lorryCard($load)]];
             case 'post_lorry':
-                $loadRow = DB::one('SELECT ld.status, ld.theni_net_kg, ld.origin_net_kg, ld.arrival_delivery_place, p.rate_per_kg, p.status AS po_status
+                $loadRow = DB::one('SELECT ld.status, ld.theni_net_kg, ld.origin_net_kg, ld.bill_amount, ld.arrival_delivery_place, p.rate_per_kg, p.status AS po_status
                     FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id WHERE ld.id = ? FOR UPDATE', [(int)$payload['load_id']]);
+                $excNow = DB::all("SELECT id, kind, status, amount FROM exceptions WHERE load_id = ? AND status <> 'cleared' ORDER BY id", [(int)$payload['load_id']]);
+                $excHashNow = hash('sha256', json_encode($excNow, JSON_UNESCAPED_UNICODE));
                 if (!$loadRow
                     || (isset($payload['expected_load_status']) && $loadRow['status'] !== $payload['expected_load_status'])
                     || (isset($payload['expected_rate_per_kg']) && abs((float)$loadRow['rate_per_kg'] - (float)$payload['expected_rate_per_kg']) >= 0.0001)
                     || (isset($payload['expected_theni_net_kg']) && abs((float)$loadRow['theni_net_kg'] - (float)$payload['expected_theni_net_kg']) >= 0.001)
+                    || (array_key_exists('expected_origin_net_kg', $payload) && ((($loadRow['origin_net_kg'] === null) !== ($payload['expected_origin_net_kg'] === null))
+                        || ($loadRow['origin_net_kg'] !== null && abs((float)$loadRow['origin_net_kg'] - (float)$payload['expected_origin_net_kg']) >= 0.001)))
+                    || (array_key_exists('expected_bill_amount', $payload) && ((($loadRow['bill_amount'] === null) !== ($payload['expected_bill_amount'] === null))
+                        || ($loadRow['bill_amount'] !== null && abs((float)$loadRow['bill_amount'] - (float)$payload['expected_bill_amount']) >= 0.01)))
+                    || (isset($payload['expected_exceptions_hash']) && $excHashNow !== $payload['expected_exceptions_hash'])
                     || (isset($payload['expected_po_status']) && $loadRow['po_status'] !== $payload['expected_po_status'])) {
                     throw new HttpError($changed, 409);
                 }
@@ -436,8 +450,9 @@ TXT;
                 $exc = DB::one('SELECT status, amount, detail FROM exceptions WHERE id = ? FOR UPDATE', [(int)$payload['exception_id']]);
                 if (!$exc
                     || (isset($payload['expected_status']) && $exc['status'] !== $payload['expected_status'])
-                    || (array_key_exists('expected_amount', $payload) && $payload['expected_amount'] !== null
-                        && abs((float)$exc['amount'] - (float)$payload['expected_amount']) >= 0.01)
+                    || (array_key_exists('expected_amount', $payload)
+                        && ((($exc['amount'] === null) !== ($payload['expected_amount'] === null))
+                            || ($exc['amount'] !== null && abs((float)$exc['amount'] - (float)$payload['expected_amount']) >= 0.01)))
                     || (array_key_exists('expected_detail_hash', $payload)
                         && hash('sha256', (string)($exc['detail'] ?? '')) !== $payload['expected_detail_hash'])) {
                     throw new HttpError($changed, 409);

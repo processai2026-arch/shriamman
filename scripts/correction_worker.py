@@ -70,6 +70,7 @@ PRODUCTION_HOST = "amman.kynetropo.com"
 DEPLOY_TIMEOUT = 240
 ACCOUNT_LIMIT_RETRY = 300
 HEARTBEAT_INTERVAL = 600
+LEASE_TTL = 1950
 REPAIR_ROUNDS = 1
 CODEX_TIMEOUT = 2400
 # Corrections change a live ERP, so Codex reasons carefully; "none" made quick but shallow fixes.
@@ -124,6 +125,20 @@ def clean_env():
     keep = {"HOME", "PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "CODEX_HOME", "XDG_CONFIG_HOME",
             "XDG_DATA_HOME", "XDG_CACHE_HOME", "TERM", "NVM_BIN"}
     return {name: value for name, value in os.environ.items() if name in keep}
+
+
+def isolated_verify_env(folder):
+    """Run candidate frontend/Node verification without exposing personal HOME or CODEX_HOME."""
+    home = folder / "verify-home"
+    home.mkdir(exist_ok=True, mode=0o700)
+    env = clean_env()
+    env.pop("CODEX_HOME", None)
+    env["HOME"] = str(home)
+    env["XDG_CONFIG_HOME"] = str(home / ".config")
+    env["XDG_DATA_HOME"] = str(home / ".local/share")
+    env["XDG_CACHE_HOME"] = str(home / ".cache")
+    env["npm_config_cache"] = str(home / ".npm")
+    return env
 
 
 def run(args, *, cwd, capture=False, stdin=None, timeout=60, log=None, env=None, stop_event=None):
@@ -185,11 +200,12 @@ def run(args, *, cwd, capture=False, stdin=None, timeout=60, log=None, env=None,
 
 
 class LeaseHeartbeat:
-    def __init__(self, cfg, job, lease, interval=HEARTBEAT_INTERVAL):
+    def __init__(self, cfg, job, lease, interval=HEARTBEAT_INTERVAL, lease_ttl=LEASE_TTL):
         self.cfg = cfg
         self.job = job
         self.lease = lease
         self.interval = interval
+        self.lease_ttl = lease_ttl
         self.stop_event = threading.Event()
         self.lost = threading.Event()
         self.lost_reason = None
@@ -201,17 +217,29 @@ class LeaseHeartbeat:
         return self
 
     def _run(self):
-        while not self.stop_event.wait(self.interval):
+        wait_for = self.interval
+        last_renewed = time.monotonic()
+        while not self.stop_event.wait(wait_for):
             try:
                 call(self.cfg, f"{self.job}/renew", self.lease)
+                last_renewed = time.monotonic()
+                wait_for = self.interval
             except EndpointError as error:
                 if error.code in (401, 403, 404, 409):
                     self.lost_reason = str(error)
                     self.lost.set()
                     return
-            except WorkerError:
-                if self.stop_event.wait(min(30, self.interval)):
+                if time.monotonic() - last_renewed >= self.lease_ttl:
+                    self.lost_reason = f"Lease renewal failed past TTL ({error})."
+                    self.lost.set()
                     return
+                wait_for = min(30, self.interval)
+            except WorkerError as error:
+                if time.monotonic() - last_renewed >= self.lease_ttl:
+                    self.lost_reason = f"Lease renewal failed past TTL ({error})."
+                    self.lost.set()
+                    return
+                wait_for = min(30, self.interval)
 
     def stop(self):
         self.stop_event.set()
@@ -441,6 +469,16 @@ Product requirements
 
 
 SECRET_PATTERN = re.compile(r"AQ\.Ab8|AIza[0-9A-Za-z_-]{20,}|BEGIN (?:RSA|OPENSSH|PRIVATE)|root@[0-9]{1,3}\.[0-9]{1,3}")
+SENSITIVE_PATHS = frozenset({
+    "backend/src/Core/Auth.php",
+    "backend/src/routes.php",
+    "backend/src/Domain/Books.php",
+    "backend/src/Domain/Loads.php",
+    "backend/src/Domain/Settlement.php",
+    "backend/src/Domain/Sales.php",
+    "backend/src/Domain/Stock.php",
+    "backend/src/Domain/PurchaseTax.php",
+})
 
 
 def validate_diff(checkout, base):
@@ -515,13 +553,14 @@ def verify(cfg, folder, checkout, paths, baseline, subject, base=None, stop_even
         if target.is_file() and target.suffix == ".php":
             run(("php", "-l", str(target)), cwd=checkout, timeout=15, log=log, stop_event=stop_event)
     web = checkout / "frontend"
-    run(("npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"), cwd=web, timeout=240, log=log, stop_event=stop_event)
+    node_env = isolated_verify_env(folder)
+    run(("npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"), cwd=web, timeout=240, log=log, env=node_env, stop_event=stop_event)
     if (web / "tsconfig.app.json").is_file():
-        run(("npx", "tsc", "--noEmit", "-p", "tsconfig.app.json"), cwd=web, timeout=180, log=log, stop_event=stop_event)
+        run(("npx", "tsc", "--noEmit", "-p", "tsconfig.app.json"), cwd=web, timeout=180, log=log, env=node_env, stop_event=stop_event)
     pkg = json.loads((web / "package.json").read_text(encoding="utf-8")) if (web / "package.json").is_file() else {}
     if "check:live" in pkg.get("scripts", {}):
-        run(("npm", "run", "check:live"), cwd=web, timeout=120, log=log, stop_event=stop_event)
-    run(("npm", "run", "build"), cwd=web, timeout=180, log=log, stop_event=stop_event)
+        run(("npm", "run", "check:live"), cwd=web, timeout=120, log=log, env=node_env, stop_event=stop_event)
+    run(("npm", "run", "build"), cwd=web, timeout=180, log=log, env=node_env, stop_event=stop_event)
     if cfg.verify_command:
         run(cfg.verify_command, cwd=checkout, timeout=240, log=log, stop_event=stop_event)
     # H34: Never trust candidate-modified tests alone; verify unmodified base tests against candidate code first.
@@ -802,11 +841,19 @@ def handle(cfg, root, history, report, spec, heartbeat_interval=HEARTBEAT_INTERV
             outcome = {"status": "failed", "summary": result["summary"][:1800]}
         else:
             checked = f" Database tests: {tests['passed']} scenarios passed on a fresh database."
-            if cfg.no_deploy:
+            touched_sensitive = [p for p in paths if p in SENSITIVE_PATHS]
+            require_sensitive_review = bool(touched_sensitive) and not getattr(cfg, "allow_sensitive", False)
+            if cfg.no_deploy or require_sensitive_review:
                 ref = record_candidate(history, checkout, job, release)
-                note = f" Verified locally on {ref} as {release[:7]} (not deployed: --no-deploy)."
+                if require_sensitive_review:
+                    listed = ", ".join(touched_sensitive[:4])
+                    note = f" Verified locally on {ref} as {release[:7]} (held for review: touches sensitive path(s) {listed})."
+                    question = f"Release {release[:7]} modifies sensitive auth/accounting path(s) ({listed}). Review and deploy to staging?"
+                else:
+                    note = f" Verified locally on {ref} as {release[:7]} (not deployed: --no-deploy)."
+                    question = f"Release {release[:7]} passed all checks. Review and deploy to staging?"
                 outcome = {"status": "needs_input",
-                           "question": f"Release {release[:7]} passed all checks. Review and deploy to staging?",
+                           "question": question,
                            "summary": result["summary"][:1800 - len(checked) - len(note)] + checked + note}
             else:
                 outcome = {"status": "staged", "summary": result["summary"][:1800 - len(checked)] + checked,
@@ -853,6 +900,7 @@ def main():
     parser.add_argument("--app-branch", help="App branch to build on when it holds the staging release, and to add staged work to")
     parser.add_argument("--app-worktree", type=Path, help="Checkout of --app-branch that receives staged work by fast-forward")
     parser.add_argument("--no-deploy", action="store_true", help="Verify and commit locally without deploying to staging")
+    parser.add_argument("--allow-sensitive", action="store_true", help="Allow auto-staging diffs that modify auth, routes, or core accounting files")
     parser.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/shriamman-corrections")
     cfg = parser.parse_args()
     if (cfg.context_home is None) != (cfg.initial_context_home is None):

@@ -141,15 +141,16 @@ final class PurchaseConversation
     {
         $state = self::state($cid);
         $follow = $state['arrival_question'] ?? null;
-        $id = (int)($follow['load_id'] ?? 0);
+        $id = (int)($follow['load_id'] ?? (empty($state['active']) ? ($state['pending_payment_load'] ?? 0) : 0));
         $load = $id ? DB::one("SELECT ld.id, ld.status, ld.quality_checked_at, ld.vehicle_no, ld.po_id, p.ref_no, s.name AS party
             FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id JOIN ledgers s ON s.id = p.party_ledger_id
             WHERE ld.id = ? AND ld.status <> 'rejected'", [$id]) : null;
         $posted = ($load['status'] ?? null) === 'posted';
         $next = null;
+        $paymentPaused = ($follow === null && !empty($state['pending_payment_load']) && (int)$state['pending_payment_load'] === $id);
         if ($load && !$posted && Auth::seesMoney() && !\App\Domain\LoadEvidence::qualityRecorded($load)) {
             $next = ['quality', 'Quality', Meta::ask('draft_arrival_quality', 'outcome'), ['No dispute'], 'Arrival quality'];
-        } elseif ($load && $posted && !in_array($id, $state['payments_offered'] ?? [], true) && Auth::seesMoney()
+        } elseif ($load && $posted && !$paymentPaused && !in_array($id, $state['payments_offered'] ?? [], true) && Auth::seesMoney()
             && ($breakdown = \App\Domain\Settlement::breakdown((int)$load['po_id']))['balance'] > 0) {
             // Every document is verified and the purchase is booked: offer to record the supplier payment, showing how the
             // balance is made up (TDS, freight, claims, cash cutting) and what is still open.
@@ -177,7 +178,8 @@ final class PurchaseConversation
             $card = self::question($field, $text, $choices)['card'];
             $card['reply_label'] = $field;
             $card['workflow'] = $workflow;
-            $card['step_id'] = bin2hex(random_bytes(12));
+            // Deterministic step_id from logical card state so read-only currentCard() and assertStep() always agree without DB writes.
+            $card['step_id'] = 'f-' . substr(sha1(json_encode([$cid, $id, $step, $field, $text], JSON_UNESCAPED_UNICODE)), 0, 22);
             if ($persist) {
                 $state['arrival_question'] = ['load_id' => $id, 'step' => $step, 'card' => $card] + array_intersect_key($follow ?? [], ['disposition' => true]);
                 self::save($cid, $state);
@@ -229,6 +231,15 @@ final class PurchaseConversation
         $prevArrivalAt = $load ? DB::value("SELECT max(used_at) FROM ai_confirm_tokens
             WHERE conversation_id = ? AND action = 'record_lorry_arrival' AND used_at IS NOT NULL
               AND COALESCE((result->'card'->'load'->>'id')::bigint, 0) <> ?", [$cid, $loadId]) : null;
+        $earlierOffered = $prevArrivalAt ? array_flip(array_map('intval', DB::all(
+            "SELECT DISTINCT (jsonb_array_elements_text(payload->'document_ids'))::bigint AS id
+             FROM ai_confirm_tokens WHERE conversation_id = ? AND action = 'assign_load_documents'
+               AND COALESCE((payload->>'load_id')::bigint, 0) <> ?", [$cid, $loadId]
+        ) ? array_column(DB::all(
+            "SELECT DISTINCT (jsonb_array_elements_text(payload->'document_ids'))::bigint AS id
+             FROM ai_confirm_tokens WHERE conversation_id = ? AND action = 'assign_load_documents'
+               AND COALESCE((payload->>'load_id')::bigint, 0) <> ?", [$cid, $loadId]
+        ), 'id') : [])) : [];
         $norm = static fn(?string $v): string => strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string)$v));
         $exactIds = [];
         $recentIds = [];
@@ -252,8 +263,8 @@ final class PurchaseConversation
                 || (is_numeric($f['purchase_ref'] ?? $f['ref_no'] ?? null) && (int)($f['purchase_ref'] ?? $f['ref_no']) === (int)$load['ref_no'])
                 || ((int)($doc['doc_po_id'] ?? 0) > 0 && (int)$doc['doc_po_id'] === (int)$load['po_id'])
                 || ($norm($f['proforma_no'] ?? null) !== '' && $norm($f['proforma_no'] ?? null) === $norm($load['proforma_no'] ?? null));
-            if (!$isExactMatch && $prevArrivalAt && isset($doc['doc_created_at']) && $doc['doc_created_at'] < $prevArrivalAt) {
-                $conflicts[] = ucfirst(str_replace('_', ' ', $doc['type'])) . " #$docId (uploaded before prior arrival)";
+            if (!$isExactMatch && $prevArrivalAt && (isset($earlierOffered[$docId]) || (isset($doc['doc_created_at']) && $doc['doc_created_at'] < $prevArrivalAt))) {
+                $conflicts[] = ucfirst(str_replace('_', ' ', $doc['type'])) . " #$docId (belongs to an earlier arrival batch)";
                 continue;
             }
             if ($isExactMatch) $exactIds[] = $docId;
@@ -460,19 +471,27 @@ final class PurchaseConversation
                 $latest = $words === '' ? '' : (string)array_slice(explode("\n", trim($words)), -1)[0];
                 $provided += self::purchaseText($latest ?: (string)$a['text']);
             }
-            if (in_array($name, ['draft_purchase_order', 'draft_purchase_revision'], true) && $words !== '') {
+            if (in_array($name, ['draft_purchase_order', 'draft_purchase_revision', 'draft_lorry_arrival'], true) && $words !== '') {
                 $latest = (string)array_slice(explode("\n", trim($words)), -1)[0];
                 $spokenLatest = Meta::spoken($latest);
                 if (self::stripNegatedNumbers($spokenLatest) !== trim(preg_replace('/\s+/u', ' ', $spokenLatest))) {
                     $corrected = self::purchaseText($latest);
-                    if (isset($corrected['qty_input'])) {
-                        $provided['qty_input'] = $corrected['qty_input'];
-                        if (isset($corrected['qty_unit'])) $provided['qty_unit'] = $corrected['qty_unit'];
-                        unset($provided['qty_kg']);
-                    }
-                    if (isset($corrected['rate_input'])) {
-                        $provided['rate_input'] = $corrected['rate_input'];
-                        if (isset($corrected['rate_unit'])) $provided['rate_unit'] = $corrected['rate_unit'];
+                    if ($name === 'draft_lorry_arrival') {
+                        if (isset($corrected['qty_input'])) {
+                            $unit = (string)($corrected['qty_unit'] ?? 'kg');
+                            $factor = match ($unit) { 't' => 1000.0, 'qtl' => 100.0, default => 1.0 };
+                            $provided['theni_net_kg'] = round((float)$corrected['qty_input'] * $factor, 3);
+                        }
+                    } else {
+                        if (isset($corrected['qty_input'])) {
+                            $provided['qty_input'] = $corrected['qty_input'];
+                            if (isset($corrected['qty_unit'])) $provided['qty_unit'] = $corrected['qty_unit'];
+                            unset($provided['qty_kg']);
+                        }
+                        if (isset($corrected['rate_input'])) {
+                            $provided['rate_input'] = $corrected['rate_input'];
+                            if (isset($corrected['rate_unit'])) $provided['rate_unit'] = $corrected['rate_unit'];
+                        }
                     }
                 }
             }
@@ -482,10 +501,13 @@ final class PurchaseConversation
                 foreach (array_diff_key($before, $provided) as $key => $_) $notHeard[] = Meta::label($name, $key);
             }
             // Ground proforma_no on draft_lorry_arrival: never accept an invented unheard proforma number unless heard in
-            // words, already on this draft, read from an uploaded doc in this conversation, or on the matched active lorry.
+            // words, already on this draft, read from a matching doc in this conversation, or on the matched PO/lorry.
             if ($name === 'draft_lorry_arrival' && isset($provided['proforma_no'])) {
                 $pf = trim((string)$provided['proforma_no']);
-                if (!self::proformaGrounded($pf, $cid, $words, $fields['proforma_no'] ?? null)) {
+                $scopeRef = isset($provided['ref_no']) ? (int)$provided['ref_no'] : (isset($fields['ref_no']) ? (int)$fields['ref_no'] : null);
+                $scopePoId = $draft['po_id'] ?? ($scopeRef ? (int)(DB::value('SELECT id FROM purchase_orders WHERE ref_no = ?', [$scopeRef]) ?: 0) : null);
+                $scopeVehicle = V::vehicle(V::str($provided, 'vehicle_no', false, 30) ?? V::str($fields, 'vehicle_no', false, 30));
+                if (!self::proformaGrounded($pf, $cid, $words, $fields['proforma_no'] ?? null, $scopePoId ?: null, $scopeVehicle)) {
                     unset($provided['proforma_no']);
                     $notHeard[] = Meta::label($name, 'proforma_no');
                 }
@@ -576,6 +598,7 @@ final class PurchaseConversation
             $draft['skip'] = array_keys(array_diff_key($skip, $provided));
             $draft['fields'] = $fields;
             $draft['source'] ??= $source;
+            $draft['cid'] = $cid;
             try {
                 $proposal = match ($name) {
                     'draft_purchase_order' => self::purchase($draft),
@@ -646,10 +669,12 @@ final class PurchaseConversation
         'draft_lorry_arrival' => ['theni_net_kg' => 'Received on this lorry'],
     ];
 
-    /** Unit-aware & negation-aware heard check: "25 kg" never passes for 25,000 kg, and negated numbers never count. */
+    /** Unit-aware & negation-aware heard check: "25 kg" never passes for 25,000 kg, and negated/dropped-decimal numbers never count. */
     private static function heardNumber(float $value, string $words, ?string $expectedUnit = null, string $fieldKey = ''): bool
     {
-        $clean = self::stripNegatedNumbers($words) . ' ' . self::stripNegatedNumbers(Meta::spoken($words));
+        $spoken = Meta::spoken($words);
+        $negated = self::extractNegatedValues($spoken);
+        $clean = self::stripNegatedNumbers($spoken);
         $unitWeight = ['kg' => 1.0, 'kgs' => 1.0, 'kilo' => 1.0, 'kilos' => 1.0, 'kilogram' => 1.0, 'kilograms' => 1.0, 'கிலோ' => 1.0,
             'qtl' => 100.0, 'quintal' => 100.0, 'quintals' => 100.0, 'குவிண்டால்' => 100.0,
             't' => 1000.0, 'ton' => 1000.0, 'tons' => 1000.0, 'tonne' => 1000.0, 'tonnes' => 1000.0, 'mt' => 1000.0, 'டன்' => 1000.0];
@@ -668,6 +693,8 @@ final class PurchaseConversation
 
         foreach ($matches as $m) {
             $n = (float)str_replace(',', '', $m[1]);
+            // If a later turn explicitly negated this exact figure ("25 ton\n25 ton illa 20 ton"), do not count earlier mentions.
+            if ($negated && in_array(round($n, 4), $negated, true)) continue;
             $isPer = trim($m[2] ?? '') !== '';
             $u = mb_strtolower(trim($m[3] ?? ''));
             if ($isRate) {
@@ -711,20 +738,25 @@ final class PurchaseConversation
         return false;
     }
 
-    /** True only when a lorry proforma number is spoken/typed by the user, on this draft, from a doc in chat, or on an active lorry. */
-    private static function proformaGrounded(string $pf, int $cid, string $words, ?string $draftPf): bool
+    /** True only when a lorry proforma number is spoken/typed by the user, on this draft, from a non-conflicting doc in chat, or on this PO/lorry. */
+    private static function proformaGrounded(string $pf, int $cid, string $words, ?string $draftPf, ?int $poId = null, ?string $vehicleNo = null): bool
     {
         if ($pf === '') return false;
         if ($draftPf !== null && strcasecmp($pf, trim($draftPf)) === 0) return true;
         if ($words !== '' && Meta::heard($pf, $words)) return true;
         $code = Meta::code($pf);
         if ($code === '') return false;
+        $scopeLoad = array_filter(['po_id' => $poId, 'vehicle_no' => $vehicleNo], fn($v) => $v !== null);
         foreach (PurchaseAssistant::attachmentDetails($cid) as $doc) {
+            if ($scopeLoad && PurchaseAssistant::conflictReason($doc, $scopeLoad) !== null) continue;
             $docPf = (string)($doc['doc_fields']['proforma_no'] ?? '');
             if ($docPf !== '' && Meta::code($docPf) === $code) return true;
         }
+        if ($poId === null && $vehicleNo === null) return false;
         return (bool)DB::value("SELECT 1 FROM loads WHERE status <> 'rejected' AND proforma_no IS NOT NULL
-            AND upper(regexp_replace(proforma_no, '[^A-Za-z0-9]', '', 'g')) = ?", [$code]);
+            AND (?::bigint IS NULL OR po_id = ?) AND (?::text IS NULL OR vehicle_no = ?)
+            AND upper(regexp_replace(proforma_no, '[^A-Za-z0-9]', '', 'g')) = ?",
+            [$poId, $poId, $vehicleNo, $vehicleNo, $code]);
     }
 
     private static function spokenPurchaseTerms(array $provided, string $words, ?string $question): array
@@ -1278,7 +1310,8 @@ final class PurchaseConversation
             ['po_id' => $id, 'vehicle_no' => $vehicle, 'proforma_no' => $proforma, 'theni_net_kg' => $kg,
                 'load_id' => $load ? (int)$load['id'] : null, 'await' => $missing, 'remaining_kg' => $before,
                 'ordered_kg' => (float)$order['qty_kg'], 'party_ledger_id' => (int)$order['party_ledger_id'], 'item_id' => (int)$order['item_id'], 'plan_id' => $planId,
-                'arrival_delivery_place' => $delivery, 'expected_arrival_delivery_place' => $recordedDelivery]);
+                'arrival_delivery_place' => $delivery, 'expected_arrival_delivery_place' => $recordedDelivery,
+                'conversation_id' => $draft['cid'] ?? null]);
     }
 
     private static function deliveryLabel(string $delivery): string
@@ -1415,6 +1448,10 @@ final class PurchaseConversation
             if ($existing) throw new HttpError('Attach the new evidence on the lorry screen.', 409);
             $load = Loads::create($id, $input, 'agent');
         }
+        if (!empty($p['conversation_id']) && DB::value('SELECT approval_mode FROM ai_conversations WHERE id = ?', [(int)$p['conversation_id']]) === 'manual') {
+            Loads::requireManualPost((int)$load['id'], 'agent');
+            $load = Loads::get((int)$load['id']);
+        }
         if (!empty($p['plan_id'])) PurchaseDeliverySchedule::link($id, (int)$p['plan_id'],
             ['actual_load_id' => (int)$load['id'], 'confirmed' => true], 'agent');
         return ['text' => "Arrival recorded for {$load['vehicle_no']} on Ref {$load['ref_no']}. "
@@ -1473,7 +1510,7 @@ final class PurchaseConversation
         if ($phone = self::phoneInput($cid, $words, $state)) return $phone;
         if ($skip = self::skipInput($cid, $words, $state)) return $skip;
         // The arrival follow-up card: a labelled answer from its buttons or box, or a bare answer when no draft is open.
-        $next = isset($state['arrival_question']) ? self::followUp($cid) : null;
+        $next = (isset($state['arrival_question']) || (!empty($state['pending_payment_load']) && !$tool)) ? self::followUp($cid, false) : null;
         if ($next) {
             [$label, $value] = array_pad(explode(':', $words, 2), 2, null);
             $labelled = $value !== null && strcasecmp(trim($label), $next['card']['field']) === 0;
@@ -1483,7 +1520,7 @@ final class PurchaseConversation
                 if ($next['step'] === 'payment') {
                     $choices = array_map(fn($c) => mb_strtolower($c, 'UTF-8'), Meta::agent()['payment_follow_up']['choices']);
                     if ($answer === $choices[0] || Meta::approval($answer) === 'yes') {
-                        self::paymentStart($cid, $load);
+                        DB::tx(function () use ($cid, $load) { self::lock($cid); self::paymentStart($cid, $load); });
                         return ['draft_purchase_payment', ['vendor' => $next['party'], 'ref_no' => $next['ref_no']]];
                     }
                     if ($answer === $choices[1] || Meta::approval($answer) === 'no') return [self::FOLLOW_UP_TOOL, ['load_id' => $load]];
@@ -1594,10 +1631,30 @@ final class PurchaseConversation
         if (self::phoneNumber($text) !== null && self::phoneInput($cid, $text) !== null) {
             return self::VENDOR_PHONE_REPLY_MASK;
         }
+        $state = self::state($cid);
+        if (($state['active'] ?? null) === 'draft_vendor'
+            && in_array($state['draft_vendor']['question'] ?? null, ['address', 'state_name'], true)
+            && trim($text) !== '' && !Meta::isSkip($text)) {
+            return self::VENDOR_POSTAL_REPLY_MASK;
+        }
         if (!preg_match('/^\s*(?:postal address|address|state(?:[ _]name)?)\s*:/i', $text)) return $text;
         [$tool, $fields] = self::input($cid, $text) ?? [null, []];
         return $tool === 'draft_vendor' && (isset($fields['address']) || isset($fields['state_name']))
             ? self::VENDOR_POSTAL_REPLY_MASK : $text;
+    }
+
+    /** Extract numeric values explicitly negated ("not 25 ton", "25 ton illa") so earlier turns do not keep them heard. */
+    private static function extractNegatedValues(string $text): array
+    {
+        $pre = '/(?<![\pL\pM\pN])(?:not|no|instead of|rather than)\s+(?:₹|rs\.?\s*)?(\d[\d,]*(?:\.\d+)?)/iu';
+        $post = '/(?:₹|rs\.?\s*)?(\d[\d,]*(?:\.\d+)?)(?:\s*(?:%|kg|kgs|kilo|kilos|kilogram|kilograms|t|ton|tons|tonne|tonnes|mt|qtl|quintal|quintals|bag|bags|mootai|moottai|டன்|குவிண்டால்|கிலோ|மூட்டை|rupees?|rubai|ரூபாய்))?(?:\s*(?:per\s+|\/\s*)(?:kg|kilo|qtl|quintals?|mt|tonnes?|ton))?(?:\s*-?\s*(?:ku|kku|ukku|க்கு))?(?:\s*[-–,]?\s*(?:illa|illai|illae|alla|vendam|vendaam|venam|venaam|kidaiyathu|kidaiyadhu|kedayathu|இல்லை|வேண்டாம்|அல்ல|கிடையாது))(?![\pL\pM\pN])/iu';
+        $vals = [];
+        foreach ([$pre, $post] as $rx) {
+            if (preg_match_all($rx, $text, $ms)) {
+                foreach ($ms[1] as $raw) $vals[] = round((float)str_replace(',', '', $raw), 4);
+            }
+        }
+        return array_values(array_unique($vals));
     }
 
     /** A figure and a quantity unit, in any of the glossary's unit words (kg, ton, quintal, bag, mootai, டன்…). */
@@ -1638,9 +1695,12 @@ final class PurchaseConversation
             $fields['rate_input'] = (float)str_replace(',', '', $r[1]);
         }
         $rateUnits = Meta::alternation(array_merge(...array_values(Meta::glossary()['units']['rate'])));
-        if ($field !== 'quantity' && $field !== 'qty' && (preg_match('/(?:per\s+|\/\s*)(' . $rateUnits . ')(?![\p{L}\p{M}\p{N}])/iu', $text, $u)
-            || preg_match('/(?<![\p{L}\p{M}\p{N}])(' . $rateUnits . ')-?(?:ku|kku|ukku|க்கு)(?![\p{L}\p{M}\p{N}])/iu', $text, $u))) {
-            $fields['rate_unit'] = Drafts::unit($u[1], true);
+        if ($field !== 'quantity' && $field !== 'qty') {
+            if (preg_match_all('/(?:per\s+|\/\s*)(' . $rateUnits . ')(?![\p{L}\p{M}\p{N}])/iu', $text, $um) && $um[1]) {
+                $fields['rate_unit'] = Drafts::unit(end($um[1]), true);
+            } elseif (preg_match_all('/(?<![\p{L}\p{M}\p{N}])(' . $rateUnits . ')-?(?:ku|kku|ukku|க்கு)(?![\p{L}\p{M}\p{N}])/iu', $text, $um) && $um[1]) {
+                $fields['rate_unit'] = Drafts::unit(end($um[1]), true);
+            }
         }
         if ($field) return $fields;
         $text = $original;

@@ -864,6 +864,78 @@ try {
         $loadId = (int)DB::value('SELECT id FROM loads WHERE vehicle_no = ?', ['TN30L6001']);
         verify(DB::value("SELECT via FROM audit_log WHERE entity = 'load' AND entity_id = ? AND action = 'create' ORDER BY id DESC LIMIT 1", [$loadId]) === 'agent',
             'Typed confirmation audit log did not preserve via=agent');
+
+        // Also verify record_purchase_payment propagates via='agent' through PurchasePayment -> Settlement -> Books
+        $bank = Books::ledgerId('W2 L6 Bank', 'Bank Accounts');
+        [, $payCard] = Agent::runTool('draft_purchase_payment', [
+            'vendor' => $sup['name'], 'ref_no' => (int)$po['ref_no'], 'amount' => 10000,
+            'voucher_date' => date('Y-m-d'), 'payment_reference' => 'UTR-L6-AGENT',
+            'bank_ledger_id' => $bank, 'payment_kind' => 'advance',
+        ], $cid);
+        verify(($payCard['type'] ?? null) === 'confirm', 'L6 payment card not prepared');
+        $payRes = Agent::execute($payCard['token']);
+        $vid = (int)($payRes['voucher_id'] ?? 0);
+        verify($vid > 0 && DB::value('SELECT via FROM vouchers WHERE id = ?', [$vid]) === 'agent',
+            'record_purchase_payment stamped via!=agent on vouchers');
+        verify(DB::value("SELECT via FROM audit_log WHERE entity = 'voucher' AND entity_id = ? AND action = 'post' ORDER BY id DESC LIMIT 1", [$vid]) === 'agent',
+            'record_purchase_payment stamped via!=agent on audit_log');
+    });
+
+    // Verifier regression guard: email_voucher PG FOR UPDATE OF v, deterministic M1 step_id, M5 lot+opening ambiguity,
+    // H26 plan endpoint note redaction, M4 compaction masking, C2 Meta::isSkip interrogative, L5 bare single-digit & signed figures
+    $scenario('Verifier regressions: email_voucher execution, M1 step_id, M5 ambiguity, H26 plan notes, M4 masking, C2 isSkip, L5 signed/single-digit', function () {
+        // C2: Meta::isSkip rejects interrogatives
+        verify(!Meta::isSkip('no?') && !Meta::isSkip('skip?') && !Meta::isSkip('illa?') && Meta::isSkip('skip'),
+            'Meta::isSkip accepted an interrogative');
+
+        // H28 / M8: email_voucher executes cleanly against PG (FOR UPDATE OF v) and shows recipient when to is omitted
+        $buyer = Books::ledgerId('Theni - W2 Email Buyer', 'Sundry Debtors');
+        DB::exec("UPDATE ledgers SET email = 'buyer-w2@example.test' WHERE id = ?", [$buyer]);
+        $vid = Books::post(['type' => 'Receipt', 'voucher_no' => 'W2MAIL-9901', 'date' => date('Y-m-d'), 'party_ledger_id' => $buyer, 'narration' => 'Email test receipt'],
+            [[Books::ledgerId('W2 Email Bank', 'Bank Accounts'), 5000], [$buyer, -5000]]);
+        $vNo = (string)DB::value('SELECT voucher_no FROM vouchers WHERE id = ?', [$vid]);
+        $cid = w2Chat('VerifierReg');
+        [, $mailCard] = Agent::runTool(Meta::ACTION_TOOL, ['action' => 'email_voucher', 'voucher' => $vNo], $cid);
+        verify(($mailCard['type'] ?? null) === 'confirm' && str_contains(json_encode($mailCard['lines']), 'buyer-w2@example.test'),
+            'email_voucher card omitted resolved party email');
+        $mailExec = Agent::execute($mailCard['token']);
+        verify(!empty($mailExec['record']['id']) && (string)DB::value('SELECT delivery_key FROM email_outbox WHERE id = ?', [$mailExec['record']['id']]) !== '',
+            'email_voucher failed or omitted delivery_key');
+
+        // M1: read-only followUp produces deterministic step_id that passes assertStep()
+        $sup = w2Supplier('VRegM1');
+        $po = w2Order($sup, w2Item('VRegM1'));
+        $load = Loads::create((int)$po['id'], ['vehicle_no' => 'TN30VR001', 'proforma_no' => 'PF-VR', 'theni_net_kg' => 5000]);
+        $cidM1 = w2Chat('VRegM1');
+        PurchaseConversation::setFollowUp($cidM1, ['load_id' => (int)$load['id']]);
+        $cardA = PurchaseConversation::currentCard($cidM1);
+        PurchaseConversation::assertStep($cidM1, $cardA['step_id']);
+
+        // H26: GET /purchase/lorries/{id}/plan strips commercial notes for mill role
+        DB::exec("INSERT INTO purchase_load_plans (load_id, disposition, notes, updated_by) VALUES (?, 'storage', 'Hold until ₹5000 debit note settled', ?)",
+            [$load['id'], Auth::id()]);
+        Auth::actAs('mill');
+        $planMill = App\Domain\PurchaseChecklist::plan((int)$load['id']);
+        verify($planMill['notes'] === null, 'Mill saw commercial notes on PurchaseChecklist::plan()');
+        Auth::actAs('owner');
+        verify(str_contains((string)App\Domain\PurchaseChecklist::plan((int)$load['id'])['notes'], 'debit note'),
+            'Owner lost commercial notes on PurchaseChecklist::plan()');
+
+        // L5: bare single-digit, signed profit/loss mismatch, and unit mismatch
+        $cardPos = ['type' => 'view', 'unit' => 'inr', 'facts' => ['Top: Alpha, ₹5,000 (100% of the total).'],
+            'total' => '₹5,000', 'rows' => [['label' => 'Alpha', 'v' => 5000, 'display' => '₹5,000']]];
+        verify(Views::unknownNumbers('Profit is 7.', [$cardPos]) === ['7'], 'Bare single-digit figure was not flagged');
+        verify(Views::unknownNumbers('Loss is -5000.', [$cardPos]) === ['-5000'], 'Negative sign falsely matched positive figure');
+        $cardKg = ['type' => 'view', 'unit' => 'kg', 'facts' => ['Top: Alpha, 250 kg (100% of the total).'],
+            'total' => '250 kg', 'rows' => [['label' => 'Alpha', 'v' => 250, 'display' => '250 kg']]];
+        verify(Views::unknownNumbers('Value is ₹250.', [$cardKg]) === ['250'], 'Currency ₹250 falsely matched 250 kg chart');
+
+        // M12: Wallet::reserve holds reserved_inr and releases cleanly
+        $availBefore = App\Ai\Wallet::state()['available_inr'];
+        $held = App\Ai\Wallet::reserve(1.50);
+        verify($held > 0 && abs(App\Ai\Wallet::state()['available_inr'] - ($availBefore - $held)) < 0.01, 'Wallet::reserve did not hold budget');
+        App\Ai\Wallet::release($held);
+        verify(abs(App\Ai\Wallet::state()['available_inr'] - $availBefore) < 0.01, 'Wallet::release did not restore budget');
     });
 } finally {
     Http::setTransport(null);

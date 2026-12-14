@@ -59,6 +59,7 @@ final class Sales
             if ($rate === null && isset($l['rate_per_bag']) && $packKg > 0) $rate = (float)$l['rate_per_bag'] / $packKg;
             if ($rate === null || $rate <= 0) throw new HttpError("Enter a rate greater than zero for {$item['name']}.", 422);
             $taxable = round($kg * $rate, 2);
+            if ($taxable <= 0) throw new HttpError("Line value must be at least ₹0.01 for {$item['name']}.", 422);
             $g = (float)$item['gst_rate'];
             $tax = round($taxable * $g / 100, 2);
             $rows[] = ['item' => $item, 'bags' => $bags, 'kg' => $kg, 'rate' => $rate, 'taxable' => $taxable, 'gst' => $g,

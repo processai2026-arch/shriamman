@@ -247,9 +247,15 @@ final class Stock
                     throw new HttpError('Measured saleable output must be greater than zero, or obtain owner total-loss approval with a reason.', 422);
                 }
             }
-            if ($unaccounted > $maxUnaccounted && !($totalLossApproved && $lossReason !== null && Auth::is('owner'))) {
-                throw new HttpError(sprintf('Outputs and process loss (%s kg) leave %s kg unaccounted against %s kg input. Reconcile weights or obtain owner approval.',
-                    number_format($total, 3), number_format($unaccounted, 3), number_format($input, 3)), 422);
+            $needsVarianceOverride = $unaccounted > $maxUnaccounted;
+            if ($needsVarianceOverride) {
+                if ($totalLossApproved && !Auth::is('owner')) {
+                    throw new HttpError('Only the owner can approve a milling batch with unaccounted weight variance.', 403);
+                }
+                if (!($totalLossApproved && $lossReason !== null && Auth::is('owner'))) {
+                    throw new HttpError(sprintf('Outputs and process loss (%s kg) leave %s kg unaccounted against %s kg input. Reconcile weights or obtain owner approval.',
+                        number_format($total, 3), number_format($unaccounted, 3), number_format($input, 3)), 422);
+                }
             }
 
             $endedAt = (string)DB::value('SELECT clock_timestamp()');
@@ -287,7 +293,8 @@ final class Stock
             $vid = Books::post(['type' => 'Processing', 'date' => $day, 'narration' => 'Milling output ' . $b['batch_no'], 'created_by' => Auth::id()], [], $moves, $via);
             $batchUpdate = ['status' => 'done', 'ended_at' => $endedAt, 'output_voucher_id' => $vid,
                 'expense_value' => $expense, 'cost_per_kg_dal' => $dalCost];
-            if ($saleable <= 0 && $totalLossApproved) {
+            $overrideUsed = ($saleable <= 0 || $needsVarianceOverride) && $totalLossApproved;
+            if ($overrideUsed) {
                 $batchUpdate += ['total_loss_approved' => true, 'loss_reason' => $lossReason, 'loss_approved_by' => Auth::id()];
             }
             DB::update('milling_batches', $batchId, $batchUpdate);
@@ -295,15 +302,20 @@ final class Stock
             $dalPct = round($dal / $input * 100, 2);
             $expected = (float)($b['expected_dal_pct'] ?? $std['dal']['pct']);
             $variance = round($dalPct - $expected, 2);
-            if ($saleable <= 0 && $totalLossApproved) {
+            if ($overrideUsed) {
                 DB::insert('exceptions', ['kind' => 'yield', 'status' => 'yes', 'decided_by' => Auth::id(), 'decided_at' => date('c'),
                     'decision_note' => $lossReason,
-                    'detail' => ['batch_id' => $batchId, 'dal_pct' => $dalPct, 'expected' => $expected, 'variance' => $variance, 'total_loss_approved' => true]]);
+                    'detail' => ['batch_id' => $batchId, 'dal_pct' => $dalPct, 'expected' => $expected, 'variance' => $variance,
+                        'total_loss_approved' => $saleable <= 0, 'variance_override_approved' => $needsVarianceOverride,
+                        'unaccounted_kg' => $unaccounted]]);
             } elseif (abs($variance) > (float)$std['dal']['tolerance_pct']) {
                 DB::insert('exceptions', ['kind' => 'yield', 'detail' => ['batch_id' => $batchId, 'dal_pct' => $dalPct, 'expected' => $expected, 'variance' => $variance]]);
             }
             $batch = DB::one('SELECT * FROM milling_batches WHERE id = ?', [$batchId]);
-            Audit::log('finish', 'milling_batch', $batchId, null, ['outputs' => $weights, 'expense_value' => $expense, 'cost_per_kg_dal' => $dalCost], $via);
+            Audit::log('finish', 'milling_batch', $batchId, null, [
+                'outputs' => $weights, 'expense_value' => $expense, 'cost_per_kg_dal' => $dalCost,
+                'unaccounted_kg' => $unaccounted, 'loss_override' => $overrideUsed, 'loss_reason' => $overrideUsed ? $lossReason : null,
+            ], $via, $overrideUsed ? $lossReason : null);
             return ['batch' => $batch, 'dal_pct' => $dalPct, 'expected' => $expected, 'variance' => $variance,
                 'hidden_kg' => round($dal - $input * $expected / 100, 1), 'unaccounted_kg' => round($input - $total, 1)];
         });
@@ -417,6 +429,7 @@ final class Stock
                AND (v.voucher_date >= LEAST(?::date, p.last_finish::date) OR v.created_at > p.last_finish)
                AND (p.legacy_finish IS NULL OR v.voucher_date > p.legacy_finish::date OR v.created_at > p.legacy_finish)
                AND e.amount <> COALESCE(a.amount, 0)
+               AND l.name <> 'Lorry Freight Inward'
                AND NOT EXISTS (SELECT 1 FROM freight_bookings f WHERE f.voucher_id = v.id)
              ORDER BY e.id", [$batch['id'], $day, $batch['started_at']]);
         $total = 0.0;
@@ -449,7 +462,7 @@ final class Stock
                 }
                 $fromGrade = strtolower(trim((string)($from['grade'] ?? '')));
                 $toGrade = strtolower(trim((string)($to['grade'] ?? '')));
-                if ($fromGrade !== '' && $toGrade !== '' && $fromGrade !== $toGrade) {
+                if ($fromGrade !== $toGrade) {
                     throw new HttpError('Source and destination items must have the same grade to repack.', 422);
                 }
 

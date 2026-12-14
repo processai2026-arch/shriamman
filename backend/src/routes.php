@@ -315,7 +315,11 @@ $router->post('/purchase/lorries/{id}/plan/complete', fn($p) => Response::json(P
 $router->get('/agent/purchase-rules', fn() => Response::json(PurchaseRules::all()), OWNER);
 $router->post('/agent/purchase-rules', fn() => Response::json(PurchaseRules::save(Request::body()), 201), OWNER);
 $router->put('/agent/purchase-rules/{id}', fn($p) => Response::json(PurchaseRules::save(Request::body(), (int)$p['id'])), OWNER);
-$router->get('/purchase/lorries/{id}/material-report', fn($p) => Response::json(['report' => Claims::materialReport((int)$p['id'])]), MONEY);
+$router->get('/purchase/lorries/{id}/material-report', function ($p) {
+    $id = (int)$p['id'];
+    $email = DB::value('SELECT s.email FROM loads l JOIN purchase_orders p ON p.id = l.po_id JOIN ledgers s ON s.id = p.party_ledger_id WHERE l.id = ?', [$id]);
+    Response::json(['report' => Claims::materialReport($id), 'supplier_email' => trim((string)$email) ?: null]);
+}, MONEY);
 $router->post('/purchase/lorries/{id}/quality-claim', fn($p) => Response::json(Claims::raiseQuality((int)$p['id'], Request::body()), 201), MONEY);
 $router->get('/claim-debit-notes/{id}', function ($p) {
     $id = (int)$p['id'];
@@ -342,8 +346,13 @@ $router->post('/documents', function () {
     }
     $load = isset($_POST['load_id']) && $_POST['load_id'] !== '' ? (int)$_POST['load_id'] : null;
     $po = isset($_POST['po_id']) && $_POST['po_id'] !== '' ? (int)$_POST['po_id'] : null;
+    $manualMode = ($_POST['manual_mode'] ?? '') === '1';
+    if (!$manualMode && isset($_POST['conversation_id']) && ctype_digit((string)$_POST['conversation_id'])) {
+        $manualMode = DB::value('SELECT approval_mode FROM ai_conversations WHERE id = ? AND user_id = ?',
+            [(int)$_POST['conversation_id'], Auth::id()]) === 'manual';
+    }
     Response::json(Documents::upload($_FILES['file'], $load, $po, (string)($_POST['source'] ?? 'upload'),
-        V::str($_POST, 'category', false, 30), ($_POST['send_once'] ?? '') === '1'), 201);
+        V::str($_POST, 'category', false, 30), ($_POST['send_once'] ?? '') === '1', null, $manualMode), 201);
 }, PURCHASE_ROLES);
 $router->get('/documents/reading-mode', fn() => Response::json(['mode' => DocumentPrivacy::settings()['mode']]), PURCHASE_ROLES);
 $router->get('/documents/draft-options', fn() => Response::json(Drafts::options()), MONEY);
@@ -482,7 +491,10 @@ $router->get('/vouchers/{id}', function ($p) {
     $v['lines'] = DB::all('SELECT s.*, i.name AS item, i.pack_kg FROM sales_lines s JOIN stock_items i ON i.id = s.item_id WHERE s.voucher_id = ? ORDER BY s.sort', [(int)$p['id']]);
     Response::json($v);
 }, MONEY);
-$router->post('/vouchers/{id}/email', fn($p) => Response::json(\App\Domain\VoucherMail::send((int)$p['id'], V::str(Request::body(), 'to', false, 120))), MONEY);
+$router->post('/vouchers/{id}/email', function ($p) {
+    $in = Request::body();
+    Response::json(\App\Domain\VoucherMail::send((int)$p['id'], V::str($in, 'to', false, 120), V::str($in, 'delivery_key', false, 120)));
+}, MONEY);
 $router->get('/settings/email', function () {
     $r = DB::one('SELECT * FROM email_settings WHERE id = 1');
     Response::json(['smtp_host' => $r['smtp_host'], 'smtp_port' => (int)$r['smtp_port'], 'smtp_secure' => $r['smtp_secure'], 'smtp_user' => $r['smtp_user'],
@@ -801,6 +813,10 @@ $router->get('/reports/tds-194q', function () {
 }, MONEY);
 $router->get('/reports/tds-194q/opening', fn() => Response::json(PurchaseTax::opening(Request::query('fy') ?? Books::fy(date('Y-m-d')))), OWNER);
 $router->put('/reports/tds-194q/opening', fn() => Response::json(PurchaseTax::saveOpening(Request::body())), OWNER);
+$router->get('/purchase/tds/adjustments', fn() => Response::json(PurchaseTax::adjustments(Request::query('fy'), Request::query('status') ?? 'open')), MONEY);
+$router->post('/purchase/tds/adjustments/{id}/resolve', fn($p) => Response::json(PurchaseTax::resolveAdjustment((int)$p['id'], Request::body())), OWNER);
+$router->get('/masters/ledgers/aliases', fn() => Response::json(Ledgers::aliases(Request::query('ledger_id') ? (int)Request::query('ledger_id') : null)), MONEY);
+$router->delete('/masters/ledgers/aliases/{id}', fn($p) => Response::json(Ledgers::deleteAlias((int)$p['id'])), OWNER);
 $router->get('/reports/outstandings/{kind}', fn($p) => Response::json(\App\Domain\Reports::outstandings($p['kind'] === 'payables' ? 'payables' : 'receivables')), MONEY);
 $router->get('/reports/gstr1', fn() => Response::json(\App\Domain\Gst::gstr1(V::date(['d' => Request::query('from') ?: date('Y-m-01')], 'd'), V::date(['d' => Request::query('to') ?: date('Y-m-t')], 'd'))), MONEY);
 $router->get('/reports/gstr3b', fn() => Response::json(\App\Domain\Gst::gstr3b(V::date(['d' => Request::query('from') ?: date('Y-m-01')], 'd'), V::date(['d' => Request::query('to') ?: date('Y-m-t')], 'd'))), MONEY);

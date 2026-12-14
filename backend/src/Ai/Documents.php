@@ -28,7 +28,7 @@ final class Documents
     private const MAX_AUDIO_BYTES = 100 * 1024 * 1024;
     private const UPLOAD_CATEGORIES = ['general', 'bank_page', 'rc', 'purchase_register', 'store_only', 'bank_statement'];
     public const COMMERCIAL_TYPES = [
-        'tax_invoice', 'bill_of_supply', 'proforma', 'lorry_receipt',
+        'tax_invoice', 'bill_of_supply', 'proforma', 'lorry_receipt', 'mill_voucher',
         'supplier_payment_voucher', 'bank_page', 'bank_statement',
         'purchase_register', 'settlement_sheet', 'voice_note',
     ];
@@ -38,7 +38,7 @@ final class Documents
         'purchase_register', 'settlement_sheet', 'voice_note',
     ];
 
-    public static function upload(array $file, ?int $loadId, ?int $poId, string $source = 'upload', ?string $category = null, bool $sendOnce = false, ?int $liveConversationId = null): array
+    public static function upload(array $file, ?int $loadId, ?int $poId, string $source = 'upload', ?string $category = null, bool $sendOnce = false, ?int $liveConversationId = null, bool $manualMode = false): array
     {
         [$mime, $bytes] = self::validateUpload($file);
         if ($category === 'bank_statement') {
@@ -100,7 +100,7 @@ final class Documents
             }
             if ($category && $category !== 'store_only' && ($existing['status'] !== 'read'
                 || ($category === 'purchase_register' && $existing['doc_type'] !== 'purchase_register'))) {
-                return ['duplicate' => true] + self::read($id, $category, $sendOnce);
+                return ['duplicate' => true] + self::read($id, $category, $sendOnce, $manualMode);
             }
             if ($audio && ($existing['status'] !== 'read' || empty($existing['fields']['transcript']))) {
                 return ['duplicate' => true] + self::transcribe($id);
@@ -112,7 +112,7 @@ final class Documents
             return ['duplicate' => true] + $existing;
         }
         if (($category === null && !$audio) || $category === 'store_only') return self::get($id);
-        return $audio ? self::transcribe($id) : self::read($id, $category, $sendOnce);
+        return $audio ? self::transcribe($id) : self::read($id, $category, $sendOnce, $manualMode);
     }
 
     private static function bindLiveUpload(int $id, int $cid): void
@@ -270,10 +270,11 @@ TXT;
     }
 
     /** OCR one stored file (a PDF bundle becomes one child document per page). */
-    public static function read(int $id, ?string $category = null, bool $sendOnce = false): array
+    public static function read(int $id, ?string $category = null, bool $sendOnce = false, bool $manualMode = false): array
     {
         $doc = DB::one('SELECT * FROM documents WHERE id = ?', [$id]) ?? throw new HttpError('Document not found', 404);
-        if (!Auth::seesMoney() && (in_array($doc['doc_type'], self::PRIVATE_COMMERCIAL_TYPES, true)
+        if (!Auth::seesMoney() && (self::hasCommercialAccessRestriction($doc)
+            || in_array($doc['doc_type'], self::COMMERCIAL_TYPES, true)
             || in_array($doc['upload_category'], self::COMMERCIAL_CATEGORIES, true)
             || in_array($category, self::COMMERCIAL_CATEGORIES, true))) {
             throw new HttpError('Ask the accounts team to read this document.', 403);
@@ -333,7 +334,7 @@ TXT;
             self::failRead($doc, 'Ask the owner to connect AI for document reading, or enter the figures by hand.');
             return self::get($id);
         }
-        return DB::tx(fn() => self::saveRead($doc, $docs, $res['model']['label'] ?? null));
+        return DB::tx(fn() => self::saveRead($doc, $docs, $res['model']['label'] ?? null, $manualMode));
     }
 
     private static function startReading(int $id, string $status): bool
@@ -443,7 +444,7 @@ amounts without commas and signed balances (negative for debit balances). Use an
 cells. Do not infer missing amounts or repeat page headers.
 TXT;
 
-    private static function saveRead(array $doc, array $docs, ?string $model): array
+    private static function saveRead(array $doc, array $docs, ?string $model, bool $forceManual = false): array
     {
         $id = (int)$doc['id'];
         // H12: Lock and validate every affected lorry (parent OR any individually assigned child) before mutating.
@@ -462,6 +463,11 @@ TXT;
         $pages = [];
         $seenOnPage = [];
         $hasChildren = (bool)DB::value('SELECT 1 FROM documents WHERE parent_id = ? LIMIT 1', [$id]);
+        // H12: Supersede existing active children BEFORE inserting fresh versioned children so swapped OCR order
+        // never mutates a child row in place under a different lorry's load_id.
+        if ($hasChildren) {
+            DB::exec('UPDATE documents SET evidence_superseded_at = now() WHERE parent_id = ? AND evidence_superseded_at IS NULL', [$id]);
+        }
         foreach ($docs as $i => $d) {
             $type = in_array($d['doc_type'] ?? '', self::DOC_TYPES, true) ? $d['doc_type'] : 'other';
             $fields = self::redact($type === 'purchase_register'
@@ -481,30 +487,20 @@ TXT;
                 $page = is_numeric($d['page'] ?? null) && (int)$d['page'] > 0 ? (int)$d['page'] : ($i + 1);
                 $seenOnPage[$page] = ($seenOnPage[$page] ?? 0) + 1;
                 $itemNo = $seenOnPage[$page];
-                $targetId = DB::value('SELECT id FROM documents WHERE parent_id = ? AND page_no = ? AND item_no = ?', [$id, $page, $itemNo]);
                 $row = ['doc_type' => $type, 'status' => 'read', 'fields' => $fields, 'confidence' => $confidence, 'error' => null, 'evidence_superseded_at' => null];
-                if ($targetId) {
-                    DB::update('documents', (int)$targetId, $row);
-                } else {
-                    $targetId = DB::insert('documents', $row + ['parent_id' => $id, 'load_id' => $doc['load_id'], 'po_id' => $doc['po_id'],
-                        'file_path' => $doc['file_path'], 'original_name' => $doc['original_name'], 'mime' => $doc['mime'], 'sha256' => $doc['sha256'],
-                        'page_no' => $page, 'item_no' => $itemNo, 'uploaded_by' => $doc['uploaded_by']]);
-                }
+                $targetId = DB::insert('documents', $row + ['parent_id' => $id, 'load_id' => $doc['load_id'], 'po_id' => $doc['po_id'],
+                    'file_path' => $doc['file_path'], 'original_name' => $doc['original_name'], 'mime' => $doc['mime'], 'sha256' => $doc['sha256'],
+                    'page_no' => $page, 'item_no' => $itemNo, 'uploaded_by' => $doc['uploaded_by']]);
             }
             $first = false;
             $pages[] = ['id' => (int)$targetId, 'type' => $type, 'fields' => $fields];
-        }
-        if ($hasChildren) {
-            DB::exec('UPDATE documents SET evidence_superseded_at = now()
-                WHERE parent_id = ? AND evidence_superseded_at IS NULL AND NOT (id = ANY(?::bigint[]))',
-                [$id, DB::arr(array_column($pages, 'id'))]);
         }
         // A bill can establish the lorry for other pages in the same upload.
         $priority = ['bill_of_supply' => 0, 'tax_invoice' => 0, 'proforma' => 1];
         usort($pages, fn($a, $b) => ($priority[$a['type']] ?? 2) <=> ($priority[$b['type']] ?? 2));
         $liveEvidence = self::isLiveEvidence([$id]);
-        $manualMode = self::hasManualConversation([$id]);
-        $touched = [];
+        $manualMode = $forceManual || self::hasManualConversation([$id]);
+        $touched = array_fill_keys($affectedLoads, true);
         foreach ($pages as $page) {
             if ($page['type'] === 'purchase_register') continue;
             $loadId = self::matchRead($page['id'], !$liveEvidence);
@@ -515,7 +511,7 @@ TXT;
             if ($manualMode) Loads::requireManualPost($lid, 'agent');
             Loads::crossCheck($lid, !$liveEvidence && !$manualMode);
         }
-        return self::get($id) + ['children' => DB::all('SELECT id, doc_type, page_no, item_no, load_id FROM documents WHERE parent_id = ? ORDER BY page_no, item_no, id', [$id]),
+        return self::get($id) + ['children' => DB::all('SELECT id, doc_type, page_no, item_no, load_id FROM documents WHERE parent_id = ? AND evidence_superseded_at IS NULL ORDER BY page_no, item_no, id', [$id]),
                                  'loads' => array_keys($touched), 'model' => $model];
     }
 

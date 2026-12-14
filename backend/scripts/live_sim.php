@@ -93,7 +93,7 @@ try {
         'args' => ['ref_no' => $ref, 'vehicle_no' => $plate, 'theni_net_kg' => 24800, 'proforma_no' => 'INVENTED-UNHEARD-PF', 'delivery_place' => 'theni']]);
     $step('Unheard invented proforma is NOT silently accepted into a confirm card',
         ($unheardArr['card']['type'] ?? null) !== 'confirm'
-        && in_array('Proforma invoice number', $unheardArr['result']['not_heard'] ?? [], true));
+        && in_array('Proforma invoice', $unheardArr['result']['not_heard'] ?? [], true));
 
     $pf = 'SIM-PF-999';
     $say('user_turn', "Proforma $pf, Ref $ref lorry $plate 24800 kg Theni delivery", 5);

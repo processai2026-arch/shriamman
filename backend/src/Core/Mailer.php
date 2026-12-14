@@ -81,9 +81,10 @@ final class Mailer
     /** Deliver outbox rows deferred during an active transaction, after the transaction commits cleanly. */
     public static function flushDeferred(): int
     {
+        if (!self::$deferred || DB::pdo()->inTransaction()) return 0;
         $ids = array_values(array_unique(self::$deferred));
         self::$deferred = [];
-        if (!$ids || !self::configured() || DB::pdo()->inTransaction()) return 0;
+        if (!$ids || !self::configured()) return 0;
         $sent = 0;
         foreach ($ids as $id) {
             if (self::deliver((int)$id)) $sent++;

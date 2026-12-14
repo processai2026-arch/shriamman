@@ -84,7 +84,8 @@ final class Claims
         foreach ($events as &$event) $event['after'] = json_decode((string)$event['after'], true);
         return ['id' => $id, 'status' => $ex['status'], 'amount' => $ex['amount'], 'kind' => $ex['kind'],
             'follow_up_on' => $ex['follow_up_on'], 'follow_up_note' => $ex['follow_up_note'],
-            'voucher_id' => $ex['active_voucher'], 'can_letter' => (bool)$ex['vehicle_no'], 'has_email' => (bool)trim((string)$ex['email']),
+            'voucher_id' => $ex['active_voucher'], 'can_letter' => (bool)$ex['vehicle_no'],
+            'has_email' => (bool)trim((string)$ex['email']), 'supplier_email' => trim((string)$ex['email']) ?: null,
             'events' => $events];
     }
 
@@ -114,9 +115,12 @@ final class Claims
                         WHERE c.status = 'approved' AND dl.source_ref->>'exception_id' = ?))
                     ORDER BY v.id FOR UPDATE", [$before['voucher_id'], (string)$id]);
             foreach ($vouchers as $v) Books::cancel((int)$v['id'], $reason);
-            return self::change($before, 'reopen', $reason, ['status' => 'open', 'voucher_id' => null, 'decided_by' => null,
+            $after = self::change($before, 'reopen', $reason, ['status' => 'open', 'voucher_id' => null, 'decided_by' => null,
                 'decided_at' => null, 'decision_note' => null, 'alter_values' => null, 'follow_up_on' => null,
                 'follow_up_note' => null, 'reopened_count' => (int)$before['reopened_count'] + 1]);
+            $poId = (int)($before['po_id'] ?: ($before['load_id'] ? DB::value('SELECT po_id FROM loads WHERE id = ?', [$before['load_id']]) : 0));
+            if ($poId) Purchase::recomputeStatus($poId, false);
+            return $after;
         });
     }
 
@@ -181,6 +185,7 @@ final class Claims
                     'basis' => $basis, 'report' => self::materialReport($loadId)]]);
             $after = DB::one('SELECT * FROM exceptions WHERE id = ?', [$id]);
             self::event($id, 'raised', $note, null, $after);
+            Purchase::recomputeStatus((int)$load['po_id'], false);
             return $after;
         });
     }
@@ -224,7 +229,8 @@ final class Claims
                 'outbox_id' => $mail['id'] ?? null,
                 'delivery_mode' => $mail ? 'queued' : 'draft',
             ];
-            Audit::log('arrival quality review', 'load', $loadId, null, $after);
+            $via = in_array($in['via'] ?? null, ['screen', 'agent', 'voice', 'auto'], true) ? (string)$in['via'] : 'screen';
+            Audit::log('arrival quality review', 'load', $loadId, null, $after, $via);
             if ($load['evidence_started_at'] && in_array($load['status'], Loads::CHECKABLE, true)) Loads::crossCheck($loadId, false);
             return $after;
         });
@@ -249,11 +255,11 @@ final class Claims
             $c = self::context($exceptionId);
             if (!$c['vehicle_no']) throw new HttpError('Open the lorry claim to prepare a supplier letter.', 422);
             $latest = self::latestLetter($exceptionId);
-            if ($editedText === null && $latest) return $latest;
+            if ($editedText === null && $latest) return $latest + ['supplier_email' => trim((string)$c['email']) ?: null];
             if ($editedText !== null && !Auth::is('owner')) throw new HttpError('Ask the owner to edit and approve the letter.', 403);
             $text = $editedText === null ? self::letterText($c) : V::str(['letter' => $editedText], 'letter', true, 12000);
             $id = self::event($exceptionId, 'letter_drafted', null, $latest ? ['text' => $latest['text']] : null, ['text' => $text]);
-            return ['id' => $id, 'text' => $text];
+            return ['id' => $id, 'text' => $text, 'supplier_email' => trim((string)$c['email']) ?: null];
         });
     }
 
@@ -292,7 +298,15 @@ final class Claims
             $url = rtrim((string)env('PUBLIC_APP_URL', 'https://amman.kynetropo.com'), '/') . "/api/claim-debit-notes/$vid?token=$token";
             $html .= '<p><a href="' . htmlspecialchars($url, ENT_QUOTES) . '">Download the Debit Note (PDF)</a></p>';
         }
-        $mail = Mailer::queue($email, "Claim on Ref {$c['ref_no']} - {$c['vehicle_no']} - Shri Amman Dhall Mill", $html, 'claim_letter', $vid, false);
+        $mail = Mailer::queue(
+            $email,
+            "Claim on Ref {$c['ref_no']} - {$c['vehicle_no']} - Shri Amman Dhall Mill",
+            $html,
+            'claim_letter',
+            $vid,
+            false,
+            "claim-letter:{$id}:draft:{$draftId}"
+        );
         self::event($id, 'letter_sent', null, null, ['draft_id' => $draftId, 'outbox_id' => $mail['id'],
             'voucher_id' => $vid, 'pdf_hash' => $hash]);
         return $mail;
@@ -373,12 +387,28 @@ final class Claims
                 ['HOME' => $tmp, 'PATH' => getenv('PATH') ?: '/usr/local/bin:/usr/bin:/bin', 'LANG' => 'C.UTF-8']);
             if (!is_resource($proc)) return null;
             fclose($pipes[0]);
-            stream_get_contents($pipes[1]);
-            stream_get_contents($pipes[2]);
+            stream_set_blocking($pipes[1], false);
+            stream_set_blocking($pipes[2], false);
+            $deadline = microtime(true) + 15.0;
+            $timedOut = false;
+            while (true) {
+                $status = proc_get_status($proc);
+                @fread($pipes[1], 8192);
+                @fread($pipes[2], 8192);
+                if (!$status['running']) break;
+                if (microtime(true) >= $deadline) {
+                    $timedOut = true;
+                    @proc_terminate($proc, 9);
+                    break;
+                }
+                usleep(50000);
+            }
+            @stream_get_contents($pipes[1]);
+            @stream_get_contents($pipes[2]);
             fclose($pipes[1]);
             fclose($pipes[2]);
             $code = proc_close($proc);
-            if ($code !== 0 || !is_file($pdfPath) || filesize($pdfPath) < 100) return null;
+            if ($timedOut || $code !== 0 || !is_file($pdfPath) || filesize($pdfPath) < 100) return null;
             $bytes = file_get_contents($pdfPath);
             return ($bytes !== false && str_starts_with($bytes, '%PDF-')) ? $bytes : null;
         } finally {
@@ -397,23 +427,81 @@ final class Claims
         @rmdir($dir);
     }
 
-    private static function findUnicodeFont(): ?string
+    private static function findUnicodeFont(bool $needsTamil = true): ?string
     {
-        foreach ([
+        $candidates = [
             '/usr/share/fonts/truetype/freefont/FreeSans.ttf',
             '/usr/share/fonts/truetype/freefont/FreeSerif.ttf',
             '/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf',
             '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
-        ] as $path) {
-            if (is_file($path) && is_readable($path)) return $path;
+        ];
+        $fallback = null;
+        foreach ($candidates as $path) {
+            if (!is_file($path) || !is_readable($path)) continue;
+            $ttf = @file_get_contents($path);
+            if ($ttf === false || strlen($ttf) < 64) continue;
+            $hasLatin = self::fontHasCodepoint($ttf, 0x0041);
+            $hasTamil = self::fontHasCodepoint($ttf, 0x0B85);
+            if ($hasLatin && (!$needsTamil || $hasTamil)) return $path;
+            if ($fallback === null && ($hasLatin || $hasTamil)) $fallback = $path;
         }
-        return null;
+        return $fallback;
+    }
+
+    private static function fontHasCodepoint(string $ttf, int $cp): bool
+    {
+        $len = strlen($ttf);
+        if ($len < 12) return false;
+        $u16 = static fn(int $o): int => unpack('n', substr($ttf, $o, 2))[1];
+        $s16 = static function (int $o) use ($u16): int { $v = $u16($o); return $v >= 0x8000 ? $v - 0x10000 : $v; };
+        $u32 = static fn(int $o): int => unpack('N', substr($ttf, $o, 4))[1];
+        $numTables = $u16(4);
+        $cmapOff = null;
+        for ($i = 0; $i < $numTables && 12 + $i * 16 + 16 <= $len; $i++) {
+            $off = 12 + $i * 16;
+            if (substr($ttf, $off, 4) === 'cmap') {
+                $cmapOff = $u32($off + 8);
+                break;
+            }
+        }
+        if ($cmapOff === null || $cmapOff + 4 > $len) return false;
+        $numSub = $u16($cmapOff + 2);
+        $subOff = null;
+        for ($i = 0; $i < $numSub; $i++) {
+            $entry = $cmapOff + 4 + $i * 8;
+            if ($entry + 8 > $len) break;
+            $p = $u16($entry);
+            $e = $u16($entry + 2);
+            $o = $u32($entry + 4);
+            if ((($p === 3 && $e === 1) || ($p === 0 && $e === 3)) && $cmapOff + $o + 14 <= $len && $u16($cmapOff + $o) === 4) {
+                $subOff = $cmapOff + $o;
+                break;
+            }
+        }
+        if ($subOff === null) return false;
+        $segCount = intdiv($u16($subOff + 6), 2);
+        $endOff = $subOff + 14;
+        $startOff = $endOff + 2 + 2 * $segCount;
+        $deltaOff = $startOff + 2 * $segCount;
+        $rangeOff = $deltaOff + 2 * $segCount;
+        for ($j = 0; $j < $segCount; $j++) {
+            $end = $u16($endOff + 2 * $j);
+            if ($cp > $end) continue;
+            $start = $u16($startOff + 2 * $j);
+            if ($cp < $start) return false;
+            $ro = $u16($rangeOff + 2 * $j);
+            $d = $s16($deltaOff + 2 * $j);
+            $g = $ro === 0 ? (($cp + $d) & 0xFFFF) : (($u16($rangeOff + 2 * $j + $ro + 2 * ($cp - $start)) ?: 0) ? (($u16($rangeOff + 2 * $j + $ro + 2 * ($cp - $start)) + $d) & 0xFFFF) : 0);
+            return $g > 0;
+        }
+        return false;
     }
 
     /** Pure-PHP TrueType Unicode Type0/CIDFont PDF builder (works without any external binary). */
     private static function trueTypeUnicodePdf(array $lines): string
     {
-        $fontPath = self::findUnicodeFont() ?? throw new HttpError('No Unicode Tamil TrueType font is available for PDF generation.', 500);
+        $needsTamil = (bool)preg_match('/[\x{0B80}-\x{0BFF}]/u', implode("\n", $lines));
+        $fontPath = self::findUnicodeFont($needsTamil) ?? throw new HttpError('No Unicode Tamil TrueType font is available for PDF generation.', 500);
         $ttf = file_get_contents($fontPath);
         if ($ttf === false || strlen($ttf) < 64) throw new HttpError('Failed to read TrueType font.', 500);
 

@@ -115,9 +115,11 @@ final class DB
         try {
             $out = $fn();
             $pdo->commit();
+            Mailer::flushDeferred();
             return $out;
         } catch (\Throwable $e) {
             if ($pdo->inTransaction()) $pdo->rollBack();
+            Mailer::clearDeferred();
             throw $e;
         }
     }

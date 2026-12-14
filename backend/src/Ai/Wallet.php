@@ -24,6 +24,30 @@ final class Wallet
         return self::state()['available_inr'] > 0;
     }
 
+    /** Atomically reserve budget before an outbound paid model call so concurrent calls cannot overspend the wallet. */
+    public static function reserve(float $estimateInr): float
+    {
+        $want = round(max(0.01, $estimateInr), 4);
+        return DB::tx(function () use ($want) {
+            $w = DB::one('SELECT balance_inr, reserved_inr FROM wallet WHERE id = 1 FOR UPDATE');
+            if (!$w) return 0.0;
+            $avail = round((float)$w['balance_inr'] - (float)$w['reserved_inr'], 4);
+            if ($avail <= 0.0) return 0.0;
+            $hold = min($want, $avail);
+            DB::exec('UPDATE wallet SET reserved_inr = reserved_inr + ? WHERE id = 1', [$hold]);
+            return $hold;
+        });
+    }
+
+    /** Release a previously reserved wallet hold after the paid model call completes or fails. */
+    public static function release(float $reservedInr): void
+    {
+        if ($reservedInr <= 0.0) return;
+        DB::tx(function () use ($reservedInr) {
+            DB::exec('UPDATE wallet SET reserved_inr = GREATEST(0, reserved_inr - ?) WHERE id = 1', [round($reservedInr, 4)]);
+        });
+    }
+
     /** Cost of one call in USD from the model's price card (per 1M tokens). */
     public static function costUsd(array $model, array $usage): float
     {

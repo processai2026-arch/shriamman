@@ -89,10 +89,12 @@ final class Views
         $total = array_sum(array_column($series, 'v'));
         $totalSeriesRows = count($series);
         $partialCoverage = !empty($sourceMeta['partial_coverage']);
+        $timeTruncated = false;
         if ($time) {
             usort($series, fn($x, $y) => strcmp($x['sort_key'], $y['sort_key']));
             if (count($series) > self::MAX_ROWS) {
                 $partialCoverage = true;
+                $timeTruncated = true;
                 $series = array_slice($series, -self::MAX_ROWS);
             }
         } else {
@@ -116,9 +118,12 @@ final class Views
         }
         unset($row);
 
-        $facts = self::facts($series, $spec, $total, $time, $highlight, $tonnes);
-        if ($partialCoverage && !empty($sourceMeta['total_rows'])) {
-            $facts[] = "Showing " . count($rows) . " of {$sourceMeta['total_rows']} source rows.";
+        $visibleTotal = $timeTruncated ? array_sum(array_column($series, 'v')) : $total;
+        $facts = self::facts($series, $spec, $total, $time, $highlight, $tonnes, $timeTruncated ? $visibleTotal : null, $timeTruncated ? $totalSeriesRows : null);
+        if ($timeTruncated) {
+            $facts[] = 'Showing latest ' . count($series) . " of $totalSeriesRows days.";
+        } elseif ($partialCoverage && !empty($sourceMeta['total_rows']) && (int)$sourceMeta['total_rows'] > count($rows)) {
+            $facts[] = 'Showing ' . count($rows) . " of {$sourceMeta['total_rows']} source rows.";
         }
         $id ??= 'view-' . bin2hex(random_bytes(6));
         $request = ['dataset' => $dataset, 'kind' => $kind, 'measure' => $measure, 'filters' => $filters, 'top' => $top, 'highlight' => $highlight]
@@ -187,7 +192,7 @@ final class Views
     }
 
     /** A few facts the model may say, every figure computed here. */
-    private static function facts(array $series, array $spec, float $total, bool $time, string $highlight, bool $tonnes): array
+    private static function facts(array $series, array $spec, float $total, bool $time, string $highlight, bool $tonnes, ?float $visibleTotal = null, ?int $totalPeriods = null): array
     {
         $real = array_values(array_filter($series, fn($r) => $r['key'] !== 'other'));
         if (!$real) return ['No figures for this choice.'];
@@ -197,7 +202,13 @@ final class Views
             $first = $real[0];
             $last = end($real);
             $best = array_reduce($real, fn($c, $r) => $c === null || $r['v'] > $c['v'] ? $r : $c);
-            $facts[] = "{$spec['label']} from {$first['label']} to {$last['label']}: total " . self::format($total, $unit, $tonnes || abs($total) >= 10000) . '.';
+            if ($visibleTotal !== null && $totalPeriods !== null) {
+                $facts[] = "{$spec['label']} from {$first['label']} to {$last['label']} (last " . count($real) . " of $totalPeriods days): "
+                    . self::format($visibleTotal, $unit, $tonnes || abs($visibleTotal) >= 10000)
+                    . ' (full period total ' . self::format($total, $unit, $tonnes || abs($total) >= 10000) . ').';
+            } else {
+                $facts[] = "{$spec['label']} from {$first['label']} to {$last['label']}: total " . self::format($total, $unit, $tonnes || abs($total) >= 10000) . '.';
+            }
             $facts[] = "Highest on {$best['label']}: {$best['display']}.";
             $facts[] = "Latest, {$last['label']}: {$last['display']}.";
         } else {
@@ -214,17 +225,27 @@ final class Views
         return $facts;
     }
 
-    /** Figures in a reply (including single-digit quantities/currency) that appear nowhere on the charts shown with it. */
+    /** Figures in a reply (including single-digit figures, signed values, and unit-typed amounts) not on the shown charts. */
     public static function unknownNumbers(string $reply, array $cards): array
     {
         $views = array_filter($cards, fn($c) => ($c['type'] ?? null) === 'view');
         if (!$views || $reply === '') return [];
-        $norm = static fn(string|float $n): string => is_numeric($n = str_replace(',', '', (string)$n))
-            ? (str_contains((string)$n, '.') ? rtrim(rtrim(number_format((float)$n, 4, '.', ''), '0'), '.') : (ltrim((string)$n, '0') ?: '0'))
-            : (string)$n;
+        $norm = static function (string|float $n): string {
+            $s = str_replace(',', '', trim((string)$n));
+            if (!is_numeric($s)) return $s;
+            $f = (float)$s;
+            if (abs($f) < 0.00005) return '0';
+            $sign = $f < 0 ? '-' : '';
+            $a = abs($f);
+            $body = str_contains($s, '.') || abs($a - round($a)) >= 0.00005
+                ? rtrim(rtrim(number_format($a, 4, '.', ''), '0'), '.')
+                : (string)(int)round($a);
+            return $sign . $body;
+        };
         $knownTokens = [];
         $knownKg = [];
         $knownTonnes = [];
+        $knownCurrency = [];
         $knownScaled = [];
         foreach ($views as $c) {
             $text = implode(' ', [
@@ -234,15 +255,21 @@ final class Views
                 implode(' ', array_column($c['rows'] ?? [], 'display2')),
                 implode(' ', array_column($c['rows'] ?? [], 'label')),
             ]);
-            if (preg_match_all('/(?<![\pL\pN._])\d[\d,]*(?:\.\d+)?(?![\pL\pN_]|\.\d)/u', $text, $km)) {
+            if (preg_match_all('/(?<![\pL\pN._])-?\d[\d,]*(?:\.\d+)?(?![\pL\pN_]|\.\d)/u', $text, $km)) {
                 foreach ($km[0] as $k) {
                     $kNorm = $norm($k);
                     $knownTokens[$kNorm] = true;
                     $knownScaled[$kNorm] = true;
                 }
             }
+            if (preg_match_all('/(?:₹|rs\.?|inr)\s*(-?\d[\d,]*(?:\.\d+)?)|(-?)(?:₹|rs\.?|inr)\s*(\d[\d,]*(?:\.\d+)?)/iu', $text, $cm, PREG_SET_ORDER)) {
+                foreach ($cm as $m) {
+                    $val = $m[1] !== '' ? $m[1] : ($m[2] . $m[3]);
+                    $knownCurrency[$norm($val)] = true;
+                }
+            }
             // Capture scaled mentions already written in chart facts/labels (e.g. "25 t", "25,000 kg", "5 lakh").
-            if (preg_match_all('/(\d[\d,]*(?:\.\d+)?)\s*(t|ton|tons|tonne|tonnes|kg|kgs|kilo|kilos|lakh|lakhs|crore|crores|k)\b/iu', $text, $sm, PREG_SET_ORDER)) {
+            if (preg_match_all('/(-?\d[\d,]*(?:\.\d+)?)\s*(t|ton|tons|tonne|tonnes|kg|kgs|kilo|kilos|lakh|lakhs|crore|crores|k)\b/iu', $text, $sm, PREG_SET_ORDER)) {
                 foreach ($sm as $s) {
                     $num = (float)str_replace(',', '', $s[1]);
                     $u = mb_strtolower($s[2]);
@@ -254,43 +281,64 @@ final class Views
                         $knownTonnes[$norm($num / 1000)] = true;
                     } elseif (in_array($u, ['lakh', 'lakhs'], true)) {
                         $knownScaled[$norm($num * 100000)] = true;
+                        $knownCurrency[$norm($num * 100000)] = true;
                     } elseif (in_array($u, ['crore', 'crores'], true)) {
                         $knownScaled[$norm($num * 10000000)] = true;
+                        $knownCurrency[$norm($num * 10000000)] = true;
                     } elseif ($u === 'k') {
                         $knownScaled[$norm($num * 1000)] = true;
                     }
                 }
             }
-            $isKg = ($c['unit'] ?? null) === 'kg';
+            $unit = $c['unit'] ?? null;
+            $isKg = $unit === 'kg';
+            $isInr = $unit === 'inr';
+            $rowSum = 0.0;
             foreach ($c['rows'] ?? [] as $row) {
                 foreach (['v', 'v2'] as $vk) {
                     if (!isset($row[$vk])) continue;
-                    $val = abs((float)$row[$vk]);
+                    $val = (float)$row[$vk];
+                    if ($vk === 'v') $rowSum += $val;
                     $knownScaled[$norm($val)] = true;
+                    if ($isInr) $knownCurrency[$norm($val)] = true;
                     if ($isKg) {
                         $knownKg[$norm($val)] = true;
                         $knownTonnes[$norm($val / 1000.0)] = true;
                     }
                 }
             }
+            if ($isInr) $knownCurrency[$norm($rowSum)] = true;
+            if ($isKg) {
+                $knownKg[$norm($rowSum)] = true;
+                $knownTonnes[$norm($rowSum / 1000.0)] = true;
+            }
         }
-        $pattern = '/(?<![\pL\pN._])(?:(₹|rs\.?|inr)\s*)?(\d[\d,]*(?:\.\d+)?)(?:\s*(%|percent|lakh|lakhs|crore|crores|thousand|k|t|ton|tons|tonne|tonnes|kg|kgs|kilo|kilos|qtl|quintal|quintals|bag|bags))?(?![\pL\pN_]|\.\d)/iu';
-        if (!preg_match_all($pattern, $reply, $m, PREG_SET_ORDER)) return [];
+        $pattern = '/(?<![\pL\pN._])(?:(-?)(₹|rs\.?|inr)\s*|(?:(-?)))(\d[\d,]*(?:\.\d+)?)(?:\s*(%|percent|lakh|lakhs|crore|crores|thousand|k|t|ton|tons|tonne|tonnes|kg|kgs|kilo|kilos|qtl|quintal|quintals|bag|bags))?(?![\pL\pN_]|\.\d)/iu';
+        if (!preg_match_all($pattern, $reply, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) return [];
         $unknown = [];
         foreach ($m as $match) {
-            $currency = trim($match[1] ?? '');
-            $rawNum = $match[2];
-            $unitWord = mb_strtolower(trim($match[3] ?? ''));
+            $offset = (int)$match[0][1];
+            $sign = ($match[1][0] !== '' ? $match[1][0] : $match[3][0]);
+            $currency = trim($match[2][0] ?? '');
+            $digits = $match[4][0];
+            $rawNum = $sign . $digits;
+            $unitWord = mb_strtolower(trim($match[5][0] ?? ''));
+            // Skip ordinary list bullets ("1. ...", "2) ...") and explicit date/ref/ordinal prefixes ("top 3", "last 5").
+            $before = mb_substr($reply, max(0, $offset - 12), min(12, $offset));
+            $after = substr($reply, $offset + strlen($match[0][0]), 2);
+            if ($currency === '' && $unitWord === '' && strlen(str_replace('.', '', $digits)) === 1) {
+                if (($offset === 0 || preg_match('/(?:^|\n)\s*$/', $before)) && ($after !== '' && ($after[0] === '.' || $after[0] === ')'))) continue;
+                if (preg_match('/\b(?:top|last|next|first|ref|no\.?|#)\s*$/iu', $before)) continue;
+            }
             $clean = $norm($rawNum);
-            $hasExplicitContext = $currency !== '' || $unitWord !== '';
-            if (strlen(str_replace('.', '', $clean)) < 2 && !$hasExplicitContext) continue;
             $val = (float)str_replace(',', '', $rawNum);
             $matched = match (true) {
                 in_array($unitWord, ['kg', 'kgs', 'kilo', 'kilos'], true) => isset($knownKg[$clean]),
                 in_array($unitWord, ['t', 'ton', 'tons', 'tonne', 'tonnes'], true) => isset($knownTonnes[$clean]) || isset($knownKg[$norm($val * 1000)]),
-                in_array($unitWord, ['lakh', 'lakhs'], true) => isset($knownTokens[$clean]) || isset($knownScaled[$norm($val * 100000)]),
-                in_array($unitWord, ['crore', 'crores'], true) => isset($knownTokens[$clean]) || isset($knownScaled[$norm($val * 10000000)]),
-                in_array($unitWord, ['thousand', 'k'], true) => isset($knownTokens[$clean]) || isset($knownScaled[$norm($val * 1000)]),
+                in_array($unitWord, ['lakh', 'lakhs'], true) => isset($knownCurrency[$norm($val * 100000)]) || isset($knownScaled[$norm($val * 100000)]),
+                in_array($unitWord, ['crore', 'crores'], true) => isset($knownCurrency[$norm($val * 10000000)]) || isset($knownScaled[$norm($val * 10000000)]),
+                in_array($unitWord, ['thousand', 'k'], true) => isset($knownScaled[$norm($val * 1000)]),
+                $currency !== '' => isset($knownCurrency[$clean]),
                 default => isset($knownTokens[$clean]),
             };
             if (!$matched && !in_array($rawNum, $unknown, true)) {

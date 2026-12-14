@@ -74,18 +74,20 @@ export default function Milling() {
   const unaccounted = Math.round((finishInput - total) * 1000) / 1000
   const maxUnaccounted = Math.max(1, Math.round(finishInput * 0.005 * 1000) / 1000)
   const needsTotalLossOverride = saleable <= 0
+  const needsVarianceOverride = saleable > 0 && unaccounted > maxUnaccounted
+  const needsOwnerOverride = needsTotalLossOverride || needsVarianceOverride
   const canCloseBatch = !!finish && parsedValid && lossEntered
     && total <= finishInput * 1.001
-    && (needsTotalLossOverride
+    && (needsOwnerOverride
       ? (isOwner && totalLossApproved && lossReason.trim().length > 0)
-      : unaccounted <= maxUnaccounted)
+      : true)
   const doFinish = async () => {
     if (!canCloseBatch) return
     setBusy(true)
     try {
       const outputs = Object.fromEntries(enteredEntries.map((s) => [s.output_kind, Number(s.raw)]))
       const body: Record<string, any> = { outputs }
-      if (needsTotalLossOverride) {
+      if (needsOwnerOverride) {
         body.total_loss_approved = true
         body.loss_reason = lossReason.trim()
       }
@@ -189,9 +191,17 @@ export default function Milling() {
             ) : (
               <p className="text-xs text-destructive">Measured saleable output must exceed 0 kg, or ask the owner to approve a total-loss exception.</p>
             ))}
-            {lossEntered && saleable > 0 && unaccounted > maxUnaccounted && (
-              <p className="text-xs text-destructive">Outputs and process loss leave {num(unaccounted, 3)} kg unaccounted. Enter all weighed outputs and process loss.</p>
-            )}
+            {lossEntered && saleable > 0 && unaccounted > maxUnaccounted && (isOwner ? (
+              <div className="space-y-2 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-xs">
+                <label className="flex items-center gap-2 font-medium text-amber-900">
+                  <input type="checkbox" checked={totalLossApproved} onChange={(e) => setTotalLossApproved(e.target.checked)} />
+                  Owner approval: close batch with {num(unaccounted, 3)} kg unaccounted variance
+                </label>
+                {totalLossApproved && <Input value={lossReason} onChange={(e) => setLossReason(e.target.value)} placeholder="Reason for unaccounted variance…" maxLength={500} />}
+              </div>
+            ) : (
+              <p className="text-xs text-destructive">Outputs and process loss leave {num(unaccounted, 3)} kg unaccounted. Enter all weighed outputs and process loss, or ask the owner to approve the variance.</p>
+            ))}
           </div>
           <DialogFooter><Button variant="outline" onClick={() => setFinish(null)}>Cancel</Button><Button disabled={busy || !canCloseBatch} onClick={doFinish}><BusyLabel busy={busy}>Close batch</BusyLabel></Button></DialogFooter>
         </DialogContent>

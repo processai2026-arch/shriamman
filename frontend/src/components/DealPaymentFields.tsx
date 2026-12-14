@@ -33,7 +33,7 @@ export function DealPaymentFields({ ledger, type, amount, value, onChange }: {
   const basis = Number(selected.cashBasis || (amount * 100 / (100 - rate)).toFixed(2))
   const cut = canCut && selected.cashCutting === 'apply' ? Math.round(basis * rate) / 100 : 0
   const limit = deal ? (final ? Math.max(0, deal.balance) : deal.advance_available) : null
-  const hasOpenDisputes = final && !!deal && Number(deal.open_disputes ?? 0) > 0
+  const hasOpenDisputes = (final || deal?.status === 'complete') && !!deal && Number(deal.open_disputes ?? 0) > 0
   const exceeds = payment && limit !== null && amount + cut > limit
   const needsOverride = exceeds || hasOpenDisputes
   return (
@@ -41,7 +41,11 @@ export function DealPaymentFields({ ledger, type, amount, value, onChange }: {
       <div className="space-y-1.5">
         <Label>Deal</Label>
         <Choice value={selected.deal} placeholder={q.loading ? 'Loading deals…' : 'Pick a deal…'}
-          onChange={(deal) => set({ deal, kind: deal ? (final ? 'final' : 'advance') : '', reason: '', cashCutting: '', cashBasis: '' })}
+          onChange={(dealId) => {
+            const picked = q.data?.find((d) => String(d.id) === dealId)
+            const defaultKind = !dealId ? '' : (payment && picked?.status === 'complete' ? 'final' : (final ? 'final' : 'advance'))
+            set({ deal: dealId, kind: defaultKind, reason: '', cashCutting: '', cashBasis: '' })
+          }}
           options={(q.data ?? []).map((d) => ({ value: d.id, label: `Ref ${d.ref_no} · ${d.item}`,
             meta: `${date(d.date)} · ${kg(d.qty_kg)} · ${inr(d.balance, 2)} balance` }))} />
         {q.error && <p className="text-xs text-destructive">{q.error}</p>}

@@ -129,6 +129,7 @@ final class PurchaseTax
                 note = EXCLUDED.note, updated_by = EXCLUDED.updated_by, updated_at = now() RETURNING *',
                 [...$keys, $party, $purchases, $deducted, $note, Auth::id()]);
             Audit::log('opening purchase TDS', 'ledger', $party, $before, $after);
+            $after['adjustments'] = self::reconcileFy($position['supplier_key'], $position['pan'], $party, $fy, null, "Opening TDS basis updated: $note");
             return $after;
         });
     }
@@ -143,6 +144,14 @@ final class PurchaseTax
         $pan = DB::value("SELECT NULLIF(upper(trim(pan)), '') FROM ledgers WHERE id = ?", [$supplier]);
         $key = $pan ?: "NO-PAN:$supplier";
         $fy = Books::fy($v['voucher_date']);
+        $context = sprintf('Cancelling purchase voucher #%d reduced cumulative FY %s 194Q basis%s',
+            $cancelledVoucherId, $fy, $reason !== '' ? " ($reason)" : '');
+        return self::reconcileFy($key, $pan ?: null, $supplier, $fy, $cancelledVoucherId, $context);
+    }
+
+    /** Recompute cumulative FY 194Q deductions for surviving bills and flag any excess TDS for resolution. */
+    private static function reconcileFy(string $key, ?string $pan, int $supplier, string $fy, ?int $cancelledVoucherId, string $context): array
+    {
         $start = substr($fy, 0, 4) . '-04-01';
         $end = ((int)substr($fy, 0, 4) + 1) . '-03-31';
         DB::value("SELECT pg_advisory_xact_lock(hashtext('purchase_tds'), hashtext(?))", [$key]);
@@ -176,13 +185,12 @@ final class PurchaseTax
             $excess = round($previous - $recalculated, 2);
             if ($excess <= 0) continue;
             $affectedId = (int)$ev['source_voucher_id'];
-            if (DB::value('SELECT 1 FROM purchase_tds_adjustments WHERE cancelled_source_voucher_id = ? AND affected_source_voucher_id = ?',
+            if ($cancelledVoucherId !== null && DB::value('SELECT 1 FROM purchase_tds_adjustments WHERE cancelled_source_voucher_id = ? AND affected_source_voucher_id = ?',
                 [$cancelledVoucherId, $affectedId])) continue;
             DB::exec("UPDATE purchase_tds_adjustments SET status = 'superseded' WHERE affected_source_voucher_id = ? AND status = 'open'", [$affectedId]);
             $note = sprintf(
-                'Cancelling purchase voucher #%d reduced cumulative FY %s 194Q basis; bill %s (%d) TDS recalculated from ₹%.2f to ₹%.2f (excess ₹%.2f).%s',
-                $cancelledVoucherId, $fy, $ev['voucher_no'], $affectedId, $previous, $recalculated, $excess,
-                $reason !== '' ? " Reason: $reason" : ''
+                '%s; bill %s (%d) TDS recalculated from ₹%.2f to ₹%.2f (excess ₹%.2f).',
+                $context, $ev['voucher_no'], $affectedId, $previous, $recalculated, $excess
             );
             $adjId = DB::insert('purchase_tds_adjustments', [
                 'cancelled_source_voucher_id' => $cancelledVoucherId, 'affected_source_voucher_id' => $affectedId,
@@ -193,10 +201,64 @@ final class PurchaseTax
             Audit::log('tds_adjustment_notice', 'purchase_tds_adjustment', $adjId, null, [
                 'cancelled_source_voucher_id' => $cancelledVoucherId, 'affected_source_voucher_id' => $affectedId, 'excess_tds' => $excess,
             ]);
-            Notify::send('tds_adjustment', 'Review 194Q TDS after purchase cancellation', $note, 'warn', "/purchase/deals/{$ev['po_id']}");
+            Notify::send('tds_adjustment', 'Review 194Q TDS after purchase change', $note, 'warn', "/purchase/deals/{$ev['po_id']}");
             $created[] = DB::one('SELECT * FROM purchase_tds_adjustments WHERE id = ?', [$adjId]);
         }
         return $created;
+    }
+
+    /** Resolve an open 194Q excess-TDS notice by posting a reversing Journal or waiving it with a reason. */
+    public static function resolveAdjustment(int $id, array $in): array
+    {
+        if (!Auth::is('owner')) throw new HttpError('Only the owner can resolve 194Q TDS adjustment notices.', 403);
+        $action = V::oneOf($in, 'action', ['adjust', 'waive']);
+        $note = V::str($in, 'note', $action === 'waive', 500) ?? '';
+        $date = V::date($in, 'date', false) ?? date('Y-m-d');
+        return DB::tx(function () use ($id, $action, $note, $date) {
+            $adj = DB::one('SELECT * FROM purchase_tds_adjustments WHERE id = ? FOR UPDATE', [$id])
+                ?? throw new HttpError('TDS adjustment notice not found.', 404);
+            if ($adj['status'] !== 'open') {
+                throw new HttpError('This TDS adjustment notice is already resolved.', 409);
+            }
+            if ($action === 'waive') {
+                DB::update('purchase_tds_adjustments', $id, [
+                    'status' => 'waived', 'resolved_by' => Auth::id(), 'resolved_at' => date('c'), 'resolution_note' => $note,
+                ]);
+                Audit::log('tds_adjustment_waive', 'purchase_tds_adjustment', $id, $adj, ['status' => 'waived', 'note' => $note], 'screen', $note);
+                return DB::one('SELECT * FROM purchase_tds_adjustments WHERE id = ?', [$id]);
+            }
+            $source = DB::one('SELECT id, party_ledger_id, po_id, load_id, supplier_inv_no, voucher_no FROM vouchers WHERE id = ? FOR UPDATE',
+                [$adj['affected_source_voucher_id']]) ?? throw new HttpError('Affected purchase voucher not found.', 404);
+            $excess = round((float)$adj['excess_tds'], 2);
+            if ($excess <= 0) throw new HttpError('Excess TDS must be positive to post an adjustment.', 422);
+            $supplier = (int)$source['party_ledger_id'];
+            $tdsLedger = Books::ledgerId('TDS Payable (194Q)', 'Duties & Taxes');
+            $bill = $source['supplier_inv_no'] ?: null;
+            $narration = sprintf('194Q TDS excess reversal for bill %s%s', $bill ?: $source['voucher_no'], $note !== '' ? " — $note" : '');
+            $vid = Books::post([
+                'type' => 'Journal', 'date' => $date, 'party_ledger_id' => $supplier,
+                'po_id' => (int)$adj['po_id'], 'load_id' => $source['load_id'] ? (int)$source['load_id'] : null,
+                'narration' => $narration,
+            ], [[$tdsLedger, $excess], [$supplier, -$excess, $bill ? 'agst' : null, $bill]], [], 'screen');
+            $pan = DB::value("SELECT NULLIF(upper(trim(pan)), '') FROM ledgers WHERE id = ?", [$supplier]);
+            $rate = Rules::num('tds_194q_rate', 0.1);
+            $baseAdj = $rate > 0 ? round(-$excess * 100 / $rate, 2) : 0.0;
+            DB::insert('tds_entries', [
+                'section' => '194Q', 'fy' => $adj['fiscal_year'], 'party_ledger_id' => $supplier, 'pan' => $pan ?: null,
+                'voucher_id' => $vid, 'source_voucher_id' => (int)$adj['affected_source_voucher_id'],
+                'base_amount' => $baseAdj, 'rate_pct' => $rate, 'tds_amount' => -$excess,
+            ]);
+            DB::exec('UPDATE purchase_tds_events SET tax_due = ? WHERE source_voucher_id = ?',
+                [(float)$adj['recalculated_tax_due'], (int)$adj['affected_source_voucher_id']]);
+            DB::update('purchase_tds_adjustments', $id, [
+                'status' => 'adjusted', 'adjustment_voucher_id' => $vid,
+                'resolved_by' => Auth::id(), 'resolved_at' => date('c'), 'resolution_note' => $note !== '' ? $note : null,
+            ]);
+            Purchase::recomputeStatus((int)$adj['po_id'], false);
+            Audit::log('tds_adjustment_post', 'purchase_tds_adjustment', $id, $adj,
+                ['status' => 'adjusted', 'adjustment_voucher_id' => $vid, 'excess_tds' => $excess], 'screen', $note ?: null);
+            return DB::one('SELECT * FROM purchase_tds_adjustments WHERE id = ?', [$id]);
+        });
     }
 
     public static function adjustments(?string $fiscalYear = null, ?string $status = 'open'): array

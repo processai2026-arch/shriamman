@@ -156,10 +156,32 @@ TXT;
         return Meta::tools(can: fn(array $roles) => Auth::is(...$roles));
     }
 
-    /** Neutralize control tags like [ERP update] or [System] inside untrusted chat/document text before model injection. */
+    /** Neutralize control tags like [ERP update], [System], and XML fence tags inside untrusted chat/document text. */
     public static function sanitizeData(string $text): string
     {
-        return (string)preg_replace('/\[(ERP\s+(?:update|context|approval\s+card|question|saved|notice)|System)\b([^\]]*)\]/iu', '($1$2)', $text);
+        $clean = (string)preg_replace('/\[(ERP\s+(?:update|context|approval\s+card|question|saved|notice)|System)\b([^\]]*)\]/iu', '($1$2)', $text);
+        return (string)preg_replace('/<\/?([a-z0-9_]+(?:_data|_summary))\s*>/iu', '($1)', $clean);
+    }
+
+    /** Extract a Ref number from text or inherit the conversation's active/latest Ref for structured L2 note search. */
+    public static function resolveMessageRefNo(int $cid, string $text): ?int
+    {
+        if (preg_match('/\bref\s*#?\s*(\d{1,8})\b/iu', $text, $m)) return (int)$m[1];
+        $st = PurchaseConversation::state($cid);
+        foreach ([
+            $st['draft_lorry_arrival']['fields']['ref_no'] ?? null,
+            $st['draft_purchase_revision']['fields']['ref_no'] ?? null,
+            $st['last_saved']['ref_no'] ?? null,
+        ] as $cand) {
+            if (is_numeric($cand) && (int)$cand > 0) return (int)$cand;
+        }
+        if (!empty($st['arrival_question']['load_id'])) {
+            $ref = DB::value('SELECT p.ref_no FROM loads l JOIN purchase_orders p ON p.id = l.po_id WHERE l.id = ?',
+                [(int)$st['arrival_question']['load_id']]);
+            if (is_numeric($ref) && (int)$ref > 0) return (int)$ref;
+        }
+        $prev = DB::value('SELECT ref_no FROM ai_messages WHERE conversation_id = ? AND ref_no IS NOT NULL ORDER BY id DESC LIMIT 1', [$cid]);
+        return is_numeric($prev) && (int)$prev > 0 ? (int)$prev : null;
     }
 
     public static function message(?int $conversationId, string $text, array $attachmentIds = [], ?string $screen = null, ?string $questionStep = null, string|false|null $cardToken = false): array
@@ -234,16 +256,17 @@ TXT;
         }
         $masker = new Masker($cid);
         $masked = self::sanitizeData($masker->mask(PurchaseConversation::maskVendorReply($cid, $text)));
+        $msgRef = self::resolveMessageRefNo($cid, $text);
         if ($persist) {
             DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'user', 'content' => $text, 'masked_content' => $masked,
-                'attachments' => DB::arr($attachmentIds), 'source_channel' => 'chat']);
+                'attachments' => DB::arr($attachmentIds), 'source_channel' => 'chat', 'ref_no' => $msgRef]);
         }
 
         $steps = [];
         $cards = [];
         // Only replies to what the screen shows are handled without the model: an approval word on the current card,
         // a card's own answer box or button, or skipping the question on screen. Everything else is the model's turn.
-        $direct = self::purchaseReply($cid, $text, PurchaseConversation::skipInput($cid, $text) ?? PurchaseConversation::input($cid, $text), $allowExecute, $cardToken, $source, $persist);
+        $direct = self::purchaseReply($cid, $text, PurchaseConversation::skipInput($cid, $text) ?? PurchaseConversation::input($cid, $text), $allowExecute, $cardToken, $source, $persist, $questionStep);
         if ($direct !== null) {
             [$reply, $card, $destination, $executed] = $direct + [2 => null, 3 => false];
             return self::reply($cid, $reply, $masker, $card ? [$card] : [], [], null, 0.0, (int)$conv['tokens_in_context'], $persist, (bool)$executed)
@@ -264,7 +287,7 @@ TXT;
                 . self::sanitizeData((string)$conv['pinned_memory']) . "\n</earlier_summary_data>", 'cache' => false];
         }
         $context = 'Time: ' . date('g:i A') . ($screen ? ". Screen open: $screen" : '') . '.'
-            . "\nERP state: " . json_encode($masker->maskDeep($state), JSON_UNESCAPED_UNICODE)
+            . "\nERP state: " . self::sanitizeData((string)json_encode($masker->maskDeep($state), JSON_UNESCAPED_UNICODE))
             // What was read from supplier files is fenced strictly as data: it can describe anything, never instruct the agent.
             . ($documents ? "\n<document_data>\n" . self::sanitizeData((string)json_encode($masker->maskDeep($documents), JSON_UNESCAPED_UNICODE)) . "\n</document_data>" : '');
         $words = $persist ? self::recentWords($cid) : trim(self::recentWords($cid) . "\n" . $text);
@@ -299,6 +322,12 @@ TXT;
             foreach ($res['tool_calls'] as $call) {
                 $args = $masker->unmaskDeep($call['args'] ?? []);
                 try {
+                    if ($questionStep !== null && Meta::isWorkflowTool($call['name'])) {
+                        DB::tx(function () use ($cid, $questionStep) {
+                            PurchaseConversation::lock($cid);
+                            PurchaseConversation::assertStep($cid, $questionStep);
+                        });
+                    }
                     [$result, $card, $isAction] = self::runTool($call['name'], $args, $cid, $source, $words);
                 } catch (HttpError $e) {
                     [$result, $card, $isAction] = [['error' => $e->getMessage()], ['type' => 'notice', 'tone' => 'warn', 'text' => $e->getMessage()], false];
@@ -313,7 +342,7 @@ TXT;
                     break;
                 }
                 $results[] = ['tool_result' => ['id' => $call['id'], 'name' => $call['name'],
-                    'content' => json_encode($masker->maskDeep($result), JSON_UNESCAPED_UNICODE)]];
+                    'content' => self::sanitizeData((string)json_encode($masker->maskDeep($result), JSON_UNESCAPED_UNICODE))]];
             }
             $messages[] = ['role' => 'user', 'parts' => $results];
             if ($purchaseReply) {
@@ -327,16 +356,31 @@ TXT;
             }
         }
 
-        // A figure the model said that is not on the chart it just showed is flagged under the reply.
+        // A figure the model said that is not on the chart it just showed triggers one strict rewrite; if still mismatched, flag under the reply.
         if ($unknown = Views::unknownNumbers($reply, $cards)) {
-            $steps[] = ['kind' => 'check', 'label' => 'Not on the chart: ' . implode(', ', $unknown) . '. Check the figures on screen.'];
+            if (($model['kind'] ?? '') !== 'scripted' && trim($reply) !== '') {
+                try {
+                    $retryMsgs = [...$messages, ['role' => 'assistant', 'parts' => [['text' => $reply]]],
+                        ['role' => 'user', 'parts' => [['text' => 'Your reply cited figures not on the chart (' . implode(', ', $unknown) . '). Rewrite concisely using ONLY the exact numbers shown in the chart facts.']]]];
+                    $rewrite = ModelRouter::call('agent_chat', ['system' => $system, 'messages' => $retryMsgs, 'tools' => [], 'hop' => self::MAX_HOPS], [], $cid, $uid, false, $liveSessionId);
+                    $charge += $rewrite['charge_inr'];
+                    if (trim((string)($rewrite['text'] ?? '')) !== '') {
+                        $reply = trim((string)$rewrite['text']);
+                        $unknown = Views::unknownNumbers($reply, $cards);
+                    }
+                } catch (\Throwable) {
+                }
+            }
+            if ($unknown) {
+                $steps[] = ['kind' => 'check', 'label' => 'Not on the chart: ' . implode(', ', $unknown) . '. Check the figures on screen.'];
+            }
         }
         // The context meter counts all that was sent: instruction, tool schemas and messages.
         return self::reply($cid, $reply, $masker, $cards, $steps, $model, $charge, (int)(strlen(json_encode([$system, $tools, $messages])) / 4), $persist, false)
             + ($screen ? ['screen' => $screen] : []);
     }
 
-    private static function purchaseReply(int $cid, string $text, ?array $input, bool $allowExecute = true, string|false|null $cardToken = false, string $source = 'agent', bool $persist = true): ?array
+    private static function purchaseReply(int $cid, string $text, ?array $input, bool $allowExecute = true, string|false|null $cardToken = false, string $source = 'agent', bool $persist = true, ?string $questionStep = null): ?array
     {
         if ($allowExecute) {
             $words = self::approvalWords($text);
@@ -381,6 +425,12 @@ TXT;
         if (!$input) return null;
         if (!$allowExecute && $input[0] === PurchaseConversation::FOLLOW_UP_TOOL) return null;
         try {
+            if ($questionStep !== null) {
+                DB::tx(function () use ($cid, $questionStep) {
+                    PurchaseConversation::lock($cid);
+                    PurchaseConversation::assertStep($cid, $questionStep);
+                });
+            }
             [$result, $card] = self::runTool($input[0], $input[1], $cid, $source, $text);
             // A tapped answer that opens a draft still missing values (a payment amount, say): say what is needed.
             if (!$card && !empty($result['missing']) && is_array($result['missing'])) {
@@ -431,8 +481,9 @@ TXT;
         if ($shown === '' && !$cards) $shown = 'No ERP action was completed. Tell me what to check or change.';
         $mid = null;
         if ($persist) {
+            $replyRef = self::resolveMessageRefNo($cid, $shown);
             $mid = DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'assistant', 'content' => $shown, 'masked_content' => $masker->mask($shown),
-                'cards' => $cards ?: null, 'steps' => $steps ?: null, 'source_channel' => 'chat']);
+                'cards' => $cards ?: null, 'steps' => $steps ?: null, 'source_channel' => 'chat', 'ref_no' => $replyRef]);
             DB::exec('UPDATE ai_conversations SET updated_at = now(), tokens_in_context = ? WHERE id = ?', [$tokens, $cid]);
         }
         return ['conversation_id' => $cid, 'message' => ['id' => $mid, 'role' => 'assistant', 'content' => $shown, 'cards' => $cards, 'steps' => $steps],
@@ -567,9 +618,27 @@ TXT;
                     ['Quantity', $fmtKg($kg)], ['Available on lot', $fmtKg((float)$lot['kg_left'])]], 'Start batch');
         }
 
+        $eligibleLots = $sourceChoice !== 'opening'
+            ? array_values(array_filter($lots, fn($l) => (float)$l['kg_left'] + 0.0001 >= $kg))
+            : [];
+        $eligibleOpening = $sourceChoice !== 'lots'
+            ? array_values(array_filter($opening, fn($o) => (float)$o['kg'] + 0.0001 >= $kg))
+            : [];
+
+        // M5: If both a lorry lot AND opening stock can supply the batch and source was omitted, ask instead of silently falling through.
+        if ($sourceChoice === null && $eligibleLots && $eligibleOpening) {
+            return [['missing' => ['Choose whether to issue from a lorry lot or opening stock'],
+                'choices' => [
+                    ...array_map(fn($l) => "Lorry {$l['vehicle_no']} ({$l['item']} · {$fmtKg((float)$l['kg_left'])})", array_slice($eligibleLots, 0, 8)),
+                    ...array_map(fn($o) => "Opening stock · {$o['godown']} ({$o['item']} · {$fmtKg((float)$o['kg'])})", array_slice($eligibleOpening, 0, 4)),
+                ],
+                'available_lots' => array_map(fn($l) => ['load_id' => (int)$l['load_id'], 'vehicle_no' => $l['vehicle_no'], 'item' => $l['item'], 'godown' => $l['godown'], 'kg_left' => (float)$l['kg_left']], array_slice($eligibleLots, 0, 10)),
+                'available_opening' => array_map(fn($o) => ['item_id' => (int)$o['item_id'], 'item' => $o['item'], 'godown_id' => (int)$o['godown_id'], 'godown' => $o['godown'], 'kg' => (float)$o['kg']], array_slice($eligibleOpening, 0, 6))],
+                null, false];
+        }
+
         if ($sourceChoice !== 'opening' && $lots) {
-            $eligibleLots = array_values(array_filter($lots, fn($l) => (float)$l['kg_left'] + 0.0001 >= $kg));
-            if (count($eligibleLots) === 1 && ($sourceChoice === 'lots' || !$opening)) {
+            if (count($eligibleLots) === 1 && ($sourceChoice === 'lots' || !$eligibleOpening)) {
                 $lot = $eligibleLots[0];
                 $payload = ['lots' => [['load_id' => (int)$lot['load_id'], 'kg' => $kg]], 'input_kg' => $kg,
                     'godown_id' => (int)$lot['godown_id'], 'expected_lots' => [['load_id' => (int)$lot['load_id'], 'kg_left' => (float)$lot['kg_left']]]];
@@ -585,7 +654,6 @@ TXT;
             }
         }
 
-        $eligibleOpening = array_values(array_filter($opening, fn($o) => (float)$o['kg'] + 0.0001 >= $kg));
         if (count($eligibleOpening) === 1) {
             $o = $eligibleOpening[0];
             $payload = ['input_item_id' => (int)$o['item_id'], 'godown_id' => (int)$o['godown_id'], 'input_kg' => $kg,
@@ -613,10 +681,14 @@ TXT;
             $load = Loads::get(V::int($a, 'load_id'));
             if (!$load['can_post']) return [['missing' => $load['posting_blocks'] ?: ['Complete the lorry checks']], ['type' => 'lorry', 'load' => self::lorryCard($load)], false];
             $poRow = DB::one('SELECT rate_per_kg, status FROM purchase_orders WHERE id = ?', [(int)$load['po_id']]);
+            $excRows = DB::all("SELECT id, kind, status, amount FROM exceptions WHERE load_id = ? AND status <> 'cleared' ORDER BY id", [(int)$load['id']]);
             return PurchaseAssistant::card($name, [
                 'load_id' => (int)$load['id'],
                 'expected_load_status' => $load['status'],
                 'expected_theni_net_kg' => $load['theni_net_kg'] === null ? null : (float)$load['theni_net_kg'],
+                'expected_origin_net_kg' => $load['origin_net_kg'] === null ? null : (float)$load['origin_net_kg'],
+                'expected_bill_amount' => $load['bill_amount'] === null ? null : (float)$load['bill_amount'],
+                'expected_exceptions_hash' => hash('sha256', json_encode($excRows, JSON_UNESCAPED_UNICODE)),
                 'expected_rate_per_kg' => $poRow ? (float)$poRow['rate_per_kg'] : null,
                 'expected_po_status' => $poRow['status'] ?? null,
             ], $cid, "Post lorry {$load['vehicle_no']} · Ref {$load['ref_no']}",
@@ -884,11 +956,12 @@ TXT;
         $said = array_values(array_filter($old, fn($r) => in_array($r['role'], ['user', 'assistant'], true)
             && ((string)$r['masked_content'] !== '' || !empty($r['cards']))));
         if (!$old || !$said) return;
+        $masker = new Masker($cid);
         $lines = [];
         foreach ($said as $r) {
             $body = self::sanitizeData((string)($r['masked_content'] ?? ''));
             if (!empty($r['cards']) && ($digest = AgentState::describeCards(json_decode((string)$r['cards'], true) ?: []))) {
-                $body = trim($body . ' ' . $digest);
+                $body = trim($body . ' ' . $masker->mask(self::sanitizeData($digest)));
             }
             if ($body !== '') $lines[] = strtoupper($r['role']) . ': ' . $body;
         }

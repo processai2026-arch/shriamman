@@ -16,7 +16,8 @@ use App\Core\DB;
 $arg = $argv[1] ?? '7';
 if (in_array('--cases', $argv, true)) {
     $events = DB::all("SELECT e.session_id, e.kind, e.data FROM ai_live_events e JOIN ai_live_sessions s ON s.id = e.session_id
-        WHERE s.started_at > now() - make_interval(days => ?) AND e.kind IN ('user_turn', 'tool_call') ORDER BY e.session_id, e.id", [max(1, (int)$arg)]);
+        WHERE s.started_at > now() - make_interval(days => ?) AND e.kind IN ('user_turn', 'tool_call')
+        ORDER BY e.session_id, COALESCE(e.seq, (e.data->>'client_seq')::bigint, e.id), e.id", [max(1, (int)$arg)]);
     $cases = [];
     $said = null;
     foreach ($events as $e) {

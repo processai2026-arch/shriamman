@@ -210,7 +210,20 @@ final class Settlement
                     }
                     $balance = max(0, $values['balance_payable']);
                 } elseif ($payment && $kind === 'advance') {
-                    $balance = self::advanceAvailable($po, $values);
+                    $openDisputes = self::unresolvedDisputes($poId);
+                    if (($po['status'] ?? null) === 'complete' && $openDisputes) {
+                        $unpriced = (bool)array_filter($openDisputes, fn($d) => $d['amount'] === null);
+                        $held = round(array_sum(array_map(fn($d) => max(0.0, (float)($d['amount'] ?? 0)), $openDisputes)), 2);
+                        $safeCap = $unpriced ? 0.0 : max(0.0, round((float)$values['balance_payable'] - $held, 2));
+                        if (round($amount + ($discount['amount'] ?? 0), 2) > $safeCap) {
+                            $disputeReason = V::str($in, 'dispute_override_reason', false) ?? V::str($in, 'override_reason', false);
+                            if (!Auth::is('owner') || !$disputeReason) {
+                                throw new HttpError('Unresolved disputes exist on this completed deal. Resolve them first, pay only the undisputed balance, or ask the owner to enter an override reason.', 409);
+                            }
+                            $disputeOverride = ['reason' => $disputeReason, 'disputes' => $openDisputes];
+                        }
+                    }
+                    $balance = self::advanceAvailable($po, $values, $openDisputes);
                 }
                 $applied = round($amount + ($discount['amount'] ?? 0), 2);
                 if (isset($balance) && $applied > $balance) {
@@ -229,9 +242,10 @@ final class Settlement
                     }
                 }
             }
-            $final = array_replace($voucher, ['po_id' => $poId, 'payment_kind' => $kind ?? 'on_account']);
+            $via = in_array($voucher['via'] ?? null, ['screen', 'agent', 'voice', 'auto', 'import'], true) ? (string)$voucher['via'] : 'screen';
+            $final = array_replace($voucher, ['po_id' => $poId, 'payment_kind' => $kind ?? 'on_account', 'via' => $via]);
             // Freight ledgers on a payment go through the same once-per-lorry guard as lorry posting.
-            $vid = $moves ? Books::post($final, $entries, $moves) : Books::postManual($final, $entries, (array)($in['freight'] ?? []));
+            $vid = $moves ? Books::post($final, $entries, $moves, $via) : Books::postManual($final, $entries, (array)($in['freight'] ?? []), $via);
             if ($discount !== null) {
                 $bill = null;
                 foreach ($entries as $entry) if ((int)$entry[0] === $party && ($entry[2] ?? null) === 'agst') $bill = $entry[3] ?? null;
@@ -244,10 +258,10 @@ final class Settlement
             if (!empty($disputeOverride)) {
                 Audit::log('final_payment_open_dispute_override', 'voucher', $vid,
                     ['po_id' => $poId, 'open_disputes' => $disputeOverride['disputes']],
-                    ['amount' => round($amount + ($discount['amount'] ?? 0), 2)], 'screen', $disputeOverride['reason']);
+                    ['amount' => round($amount + ($discount['amount'] ?? 0), 2)], $via, $disputeOverride['reason']);
             }
             if ($override) Audit::log($override['kind'] . '_payment_override', 'voucher', $vid, ['po_id' => $poId, 'balance_to_pay' => $override['balance_to_pay']],
-                ['amount' => $override['amount']], 'screen', $override['reason']);
+                ['amount' => $override['amount']], $via, $override['reason']);
             return $vid;
         });
     }
@@ -267,17 +281,21 @@ final class Settlement
         return ['cash_discount' => $cd, 'purchase_tds' => $tax, 'cash_discount_mode' => $po['cash_discount_mode'],
             'po_status' => $po['status'], 'open_disputes' => $openDisputes,
             'balance' => $values['balance_payable'], 'available' => $kind === 'final'
-                ? max(0, $values['balance_payable']) : self::advanceAvailable($po, $values)];
+                ? max(0, $values['balance_payable']) : self::advanceAvailable($po, $values, $openDisputes)];
     }
 
     /**
-     * C6: On completed deals, cap all payments (including advances) at net balance_payable after recoveries.
-     * On partially delivered open deals, allow net balance_payable plus undelivered order exposure.
+     * C6 / H17: On completed deals, cap advances at undisputed net balance_payable (holding open disputes).
+     * On partially delivered open deals, allow net balance_payable + undelivered order exposure minus open disputes.
      */
-    private static function advanceAvailable(array $po, array $values): float
+    private static function advanceAvailable(array $po, array $values, ?array $openDisputes = null): float
     {
+        $disputes = $openDisputes ?? self::unresolvedDisputes((int)$po['id']);
+        $disputeHold = round(array_sum(array_map(fn($d) => max(0.0, (float)($d['amount'] ?? 0)), $disputes)), 2);
+        $hasUnpriced = (bool)array_filter($disputes, fn($d) => $d['amount'] === null);
         if (($po['status'] ?? null) === 'complete') {
-            return max(0.0, round((float)$values['balance_payable'], 2));
+            if ($hasUnpriced) return 0.0;
+            return max(0.0, round((float)$values['balance_payable'] - $disputeHold, 2));
         }
         $poValue = round((float)$po['qty_kg'] * (float)$po['rate_per_kg'], 2);
         $billedKg = (float)DB::value('SELECT COALESCE(billed_kg, 0) FROM po_progress WHERE po_id = ?', [$po['id']]);
@@ -285,7 +303,7 @@ final class Settlement
             ? round($billedKg * (float)$po['rate_per_kg'], 2)
             : min($poValue, round((float)$values['billed'], 2));
         $undeliveredExposure = max(0.0, round($poValue - $deliveredBasis, 2));
-        return max(0.0, round((float)$values['balance_payable'] + $undeliveredExposure, 2));
+        return max(0.0, round((float)$values['balance_payable'] + $undeliveredExposure - $disputeHold, 2));
     }
 
     /**
@@ -551,7 +569,7 @@ final class Settlement
         $expected = self::approvalFingerprint($poId, $sources);
         if (is_array($stored) && array_key_exists('disputes', $stored)) {
             if ($stored != $expected) return false;
-        } elseif ($stored != $expected['sources']) {
+        } elseif ($stored != $expected['sources'] || $expected['disputes']) {
             return false;
         }
         return !DB::value("SELECT 1 FROM deduction_lines l JOIN vouchers v ON v.id = l.approval_voucher_id
