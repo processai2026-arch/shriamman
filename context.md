@@ -1667,6 +1667,18 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
     Google Cloud keys.
   - Updated the `free` preset in `routes.php` to put fast `gemini-3.5-flash-lite` ahead of `gemini-3.5-flash`, and switched
     all staging (`dallmill-test.kynetropo.com`) routes to free-tier Gemini only while clearing and deactivating `gemini_paid`.
+- **Real-human Gemini 4 Live E2E test findings & fixes (`LorryControls.php`, `RouteActions.php`, `PurchaseConversation.php`, `glossary.json`, `workflows.json`, `Agent.php`):**
+  - Ran 7 real end-to-end Live Talk sessions against Google `gemini-4-live` on staging (modeling past Convs `68`/`74`/`75`
+    and Client Audio 1 & 2) and fixed 6 live issues surfaced:
+    1. Fixed PHP warning in `LorryControls::reportIncident()` when logging an incident by `vehicle_no` without `load_id`.
+    2. `RouteActions` `purchase_order: "payable"` resolver now accepts a PO database `id` fallback when no `ref_no` matches
+       (fixing `allocate_bank_payment` when the model passes `po_id` from `find_records`).
+    3. `PurchaseConversation::spokenPurchaseTerms()` auto-captures unambiguous spoken `payment_terms` / `delivery_place` even
+       when the model omits them (and strips bare `"advance"` from `advance_terms`).
+    4. Added Conv 75/68 spoken confirmations (`Yes, confirm panren`, `கன்பார்ம் இட்`, `confirm pannu`) to `glossary.json`
+       `approval.yes` and `register aayiduchu` / `பதிவு ஆயிடுச்சு` to `claims.saved`.
+    5. Clarified `record_supplier_dispute` in `workflows.json` (supplier/PO level, no lorry arrival required) and told
+       `Agent::LIVE` never to read the literal `[ERP update]` prefix aloud.
 - **Verification:**
   - `python3 -B scripts/db_scenarios.py .`: **258 / 258** database scenarios passed (`0` files failed).
   - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **42 / 42** Live Talk
@@ -1674,7 +1686,7 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
   - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (56 cases); secret scan clean.
 - **Deployed to staging (`dallmill-test.kynetropo.com`, 14 Dec 2026):** `da354c5` (migrations `044–049`), `c7ef8e9`
   (greeting/pending list), `43d7b11` (broker loop/skip reliability), `e4be337` (272k cap + `#9`/`#8`, migration `050`),
-  `8f9607b` (arrival-document auto-extraction + claim guard), and this free-tier Gemini routing fix. Production
-  (`amman.kynetropo.com` @ `9ba9e08`) is untouched; Android APK remains parked.
+  `8f9607b` (arrival-document auto-extraction + claim guard), `e6a551c` (free-tier Gemini routing), and this Live Voice
+  E2E hardening release. Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched; Android APK remains parked.
 
 

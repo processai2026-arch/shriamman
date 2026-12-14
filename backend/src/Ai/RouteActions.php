@@ -299,9 +299,13 @@ final class RouteActions
         if (isset($spec['purchase_order'])) {
             if ($spec['purchase_order'] === 'payable') {
                 if (!preg_match('/^(?:(?:ref|po)\s*)?#?\s*(\d+)$/i', $q, $m)) return [];
-                return DB::all("SELECT p.id, 'Ref ' || p.ref_no || ' · ' || l.name AS name
+                $byRef = DB::all("SELECT p.id, 'Ref ' || p.ref_no || ' · ' || l.name AS name
                     FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id
                     WHERE p.status IN ('open','complete') AND p.ref_no::text = ?", [$m[1]]);
+                if ($byRef || preg_match('/^ref\b/i', $q)) return $byRef;
+                return DB::all("SELECT p.id, 'Ref ' || p.ref_no || ' · ' || l.name AS name
+                    FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id
+                    WHERE p.status IN ('open','complete') AND p.id::text = ?", [$m[1]]);
             }
             $ref = preg_replace('/\D+/', '', $q);
             return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], DB::all("SELECT p.id, 'Ref ' || p.ref_no || ' · ' || l.name AS name

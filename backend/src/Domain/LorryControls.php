@@ -66,7 +66,7 @@ final class LorryControls
         $description = V::str($in, 'description', true, 2000);
         $driverName = V::str($in, 'driver_name', false, 120);
         $transporterId = V::int($in, 'transporter_id', false)
-            ?? ($loadRow['transporter_id'] ? (int)$loadRow['transporter_id'] : null);
+            ?? (!empty($loadRow['transporter_id']) ? (int)$loadRow['transporter_id'] : null);
         $docIds = [];
         if (isset($in['document_ids']) && is_array($in['document_ids'])) {
             $docIds = array_values(array_unique(array_filter(array_map('intval', $in['document_ids']), fn($v) => $v > 0)));

@@ -820,8 +820,16 @@ final class PurchaseConversation
         $payment = self::statedPayment($words);
         if ($delivery !== ($provided['delivery_place'] ?? null)) unset($provided['delivery_place']);
         if ($payment !== ($provided['payment_terms'] ?? null)) unset($provided['payment_terms']);
-        if ($question === 'delivery_place' && $delivery !== null) $provided['delivery_place'] = $delivery;
-        if ($question === 'payment_terms' && $payment !== null) $provided['payment_terms'] = $payment;
+        if ($delivery !== null && ($question === 'delivery_place' || (!isset($provided['delivery_place']) && !isset($existing['delivery_place'])))) {
+            $provided['delivery_place'] = $delivery;
+        }
+        if ($payment !== null && ($question === 'payment_terms' || (!isset($provided['payment_terms']) && !isset($existing['payment_terms'])))) {
+            $provided['payment_terms'] = $payment;
+        }
+        if (isset($provided['advance_terms']) && ($provided['payment_terms'] ?? $existing['payment_terms'] ?? null) === 'advance'
+            && preg_match('/^(?:advance(?:\s+payment)?|payment\s+terms\s+advance)$/i', trim((string)$provided['advance_terms']))) {
+            unset($provided['advance_terms']);
+        }
         if (isset($provided['rate_unit'])) {
             $rateUnit = self::purchaseText($words, 'rate')['rate_unit'] ?? null;
             if ($rateUnit === null && $question === 'rate_unit') {

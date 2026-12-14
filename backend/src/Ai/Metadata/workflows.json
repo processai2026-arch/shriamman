@@ -2003,7 +2003,7 @@
         "owner"
       ],
       "route": "POST /purchase/disputes",
-      "description": "Track an agreed supplier recovery or dispute. Only include a purchase Ref if the user links one. No voucher is posted.",
+      "description": "Track an agreed supplier recovery or dispute at supplier or PO level (no lorry arrival required). Only include a purchase Ref if the user links one. No voucher is posted.",
       "body": {
         "party_ledger_id": "{party_ledger_id}",
         "po_id": "{po_id}",

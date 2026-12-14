@@ -591,7 +591,12 @@ try {
         verify(!empty(Meta::claims('உங்கள் கோரிக்கையை பதிவு செய்துவிட்டேன்.')['saved']), 'Missed Tamil பதிவு செய்துவிட்டேன்');
         verify(!empty(Meta::claims('Developer-ku petition record pannen.')['saved']), 'Missed Tanglish record pannen');
         verify(!empty(Meta::claims('Developer-ku request panniten, anuppiten.')['saved']), 'Missed Tanglish request panniten / anuppiten');
+        verify(!empty(Meta::claims('Ref 3791 lorry register aayiduchu.')['saved']), 'Missed Tanglish register aayiduchu');
         verify(!empty(Meta::claims('Kandippa panniten, update panniten.')['changed']), 'Missed Tanglish kandippa panniten / update panniten');
+
+        // 8. Conv 75 / Conv 68 spoken confirmation phrases work deterministically
+        verify(Meta::approval('Yes, confirm panren.') === 'yes', 'Expected "Yes, confirm panren." to resolve to yes');
+        verify(Meta::approval('கன்பார்ம் இட்.') === 'yes', 'Expected "கன்பார்ம் இட்." to resolve to yes');
     });
 } catch (Throwable $e) {
     $failures++;
