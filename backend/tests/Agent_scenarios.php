@@ -355,6 +355,7 @@ try {
         $gemini = 'https://generativelanguage.googleapis.com/v1beta';
         check(App\Ai\Providers\GeminiProvider::url($gemini, 'AQ.test-cloud-key', 'gemini-3.8-flash')
             === 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.8-flash:generateContent'
+            && App\Ai\Providers\GeminiProvider::url($gemini, 'AQ.test-free-studio-key', 'gemini-3.5-flash-lite', true) === "$gemini/models/gemini-3.5-flash-lite:generateContent"
             && App\Ai\Providers\GeminiProvider::url($gemini, 'AIza-test-studio-key', 'gemini-3.5-flash') === "$gemini/models/gemini-3.5-flash:generateContent",
             'Keys are not sent to the right Google endpoint.');
         $live = DB::value("SELECT model_ids FROM ai_routes WHERE task = 'voice_live'");

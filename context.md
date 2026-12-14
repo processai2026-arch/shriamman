@@ -1660,6 +1660,13 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
   - Updated Chat/Live prompts and `workflows.json` to invite document uploads instead of forcing voice dictation of lorry/proforma
     numbers, and expanded `glossary.json` `claims` (`பதிவு செய்துவிட்டேன்`, `record pannen`, `request panniten`,
     `anuppiten`, `kandippa panniten`) plus explicit `draft_erp_action request_capability` guidance in `Agent::LIVE`.
+- **Free-tier Gemini key routing fix & staging paid-key removal (`GeminiProvider.php`, `LiveVoice.php`, `routes.php`):**
+  - Fixed `GeminiProvider::url()` / `chat()` / `generate()` and `LiveVoice::models()` so free-tier Google AI Studio keys on
+    provider `gemini` (including newer `AQ.`-prefixed AI Studio keys) always route to `generativelanguage.googleapis.com`
+    instead of Vertex AI (`aiplatform.googleapis.com`), avoiding HTTP 403 errors while preserving Vertex AI routing for paid
+    Google Cloud keys.
+  - Updated the `free` preset in `routes.php` to put fast `gemini-3.5-flash-lite` ahead of `gemini-3.5-flash`, and switched
+    all staging (`dallmill-test.kynetropo.com`) routes to free-tier Gemini only while clearing and deactivating `gemini_paid`.
 - **Verification:**
   - `python3 -B scripts/db_scenarios.py .`: **258 / 258** database scenarios passed (`0` files failed).
   - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **42 / 42** Live Talk
@@ -1667,7 +1674,7 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
   - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (56 cases); secret scan clean.
 - **Deployed to staging (`dallmill-test.kynetropo.com`, 14 Dec 2026):** `da354c5` (migrations `044–049`), `c7ef8e9`
   (greeting/pending list), `43d7b11` (broker loop/skip reliability), `e4be337` (272k cap + `#9`/`#8`, migration `050`),
-  and this arrival-document auto-extraction + claim-guard release. Production (`amman.kynetropo.com` @ `9ba9e08`) is
-  untouched; Android APK remains parked.
+  `8f9607b` (arrival-document auto-extraction + claim guard), and this free-tier Gemini routing fix. Production
+  (`amman.kynetropo.com` @ `9ba9e08`) is untouched; Android APK remains parked.
 
 

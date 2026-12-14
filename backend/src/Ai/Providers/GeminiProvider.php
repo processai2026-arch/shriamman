@@ -16,19 +16,20 @@ final class GeminiProvider implements Provider
 
     public function __construct(private string $baseUrl) {}
 
-    /** Google Cloud keys ("AQ." keys from Vertex AI) only work on Vertex AI; AI Studio keys ("AIza") use the Gemini API. */
+    /** Google Cloud keys ("AQ." keys from Vertex AI) only work on Vertex AI; AI Studio keys ("AIza", and newer free-tier "AQ." keys on provider 'gemini') use the Gemini API. */
     public static function isVertexKey(string $key): bool
     {
         return str_starts_with($key, 'AQ.');
     }
 
-    public static function url(string $baseUrl, string $key, string $modelId): string
+    public static function url(string $baseUrl, string $key, string $modelId, bool $preferAiStudio = false): string
     {
-        return (self::isVertexKey($key) ? self::VERTEX_URL : rtrim($baseUrl, '/')) . '/models/' . rawurlencode($modelId) . ':generateContent';
+        return (!$preferAiStudio && self::isVertexKey($key) ? self::VERTEX_URL : rtrim($baseUrl, '/')) . '/models/' . rawurlencode($modelId) . ':generateContent';
     }
 
     public function chat(array $model, array $req, string $apiKey): array
     {
+        $preferAiStudio = (($model['provider_key'] ?? null) === 'gemini') || !empty($model['is_free_tier']);
         $uploaded = [];
         try {
             foreach ($req['messages'] as &$message) {
@@ -40,7 +41,7 @@ final class GeminiProvider implements Provider
                         continue;
                     }
                     // Vertex AI has no file upload for API keys: long recordings need an AI Studio key.
-                    if (self::isVertexKey($apiKey)) throw new ProviderError('This Google Cloud key reads recordings up to 14 MB. Use a shorter recording.', 0);
+                    if (!$preferAiStudio && self::isVertexKey($apiKey)) throw new ProviderError('This Google Cloud key reads recordings up to 14 MB. Use a shorter recording.', 0);
                     $file = $this->uploadAudio($audio, $apiKey);
                     $uploaded[] = $file['name'];
                     $file = $this->waitForAudio($file, $apiKey);
@@ -159,7 +160,8 @@ final class GeminiProvider implements Provider
             $body['generationConfig']['thinkingConfig'] = ['thinkingLevel' => $req['effort']];
         }
 
-        $url = self::url($this->baseUrl, $apiKey, $model['model_id']);
+        $preferAiStudio = (($model['provider_key'] ?? null) === 'gemini') || !empty($model['is_free_tier']);
+        $url = self::url($this->baseUrl, $apiKey, $model['model_id'], $preferAiStudio);
         $isAudio = ($req['task'] ?? '') === 'voice_transcribe';
         $res = Http::postJson($url, $body, ['x-goog-api-key: ' . $apiKey], $isAudio ? self::AUDIO_TIMEOUT : self::TIMEOUT);
         $usageOf = static function (array $r): array {
