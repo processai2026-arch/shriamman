@@ -23,6 +23,8 @@ final class Loads
         'bill_of_supply' => 'Bill of Supply', 'tax_invoice' => 'Tax Invoice', 'proforma' => 'Proforma',
         'origin_weighbridge' => 'Origin slip', 'theni_weighbridge' => 'Theni slip', 'lorry_receipt' => 'Lorry Receipt',
         'declaration_194c' => '194C declaration', 'rc' => 'Registration Certificate', 'gps_photo' => 'GPS photo',
+        'gps_arrival_tarpaulin' => 'GPS tarpaulin arrival', 'gps_unloading' => 'GPS unloading',
+        'gps_empty_lorry' => 'GPS empty lorry', 'gps_clean_area' => 'GPS clean area',
         'mill_voucher' => 'Mill Voucher', 'bank_page' => 'Bank page', 'material_report' => 'Material Report',
         'purchase_register' => 'Purchase Register', 'settlement_sheet' => 'Settlement sheet',
         'bank_statement' => 'Bank statement', 'other' => 'Other document',
@@ -31,6 +33,9 @@ final class Loads
         'lorry_number' => 'Lorry number', 'declaration' => '194C declaration', 'commodity' => 'Commodity',
         'bill_vs_proforma' => 'Bill against proforma', 'travel_time' => 'Travel time', 'gps_photo' => 'GPS photo',
         'theni_weight' => 'Theni weight', 'rate' => 'Bill rate', 'reading_confidence' => 'Document readings',
+        'scanner_check' => 'Lorry Ultra Scanner', 'weight_variance' => 'Tare/Gross weight check',
+        'yard_gps_arrival_tarpaulin' => 'GPS tarpaulin arrival', 'yard_gps_empty_lorry' => 'GPS empty lorry',
+        'yard_gps_clean_area' => 'GPS clean area',
     ];
     private const EXCEPTION_LABELS = [
         'weight_shortage' => 'Weight shortage', 'rate_difference' => 'Rate difference', 'gps_missing' => 'GPS photo',
@@ -51,20 +56,37 @@ final class Loads
             $policy = V::oneOf($in, 'approval_policy', ['auto', 'manual']);
             $manualPost = !empty($in['require_manual_post']) || $policy === 'manual';
             $policy = $policy ?? ($manualPost ? 'manual' : null);
+            $creator = Auth::user();
+            $opId = V::int($in, 'operator_user_id', false);
+            if ($opId === null && $creator && in_array($creator['role'] ?? '', ['mill', 'store'], true)) {
+                $opId = (int)$creator['id'];
+            }
+            $seqToday = (int)DB::value(
+                "SELECT COALESCE(MAX(lorry_sequence_of_day), 0) + 1 FROM loads
+                 WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date = (now() AT TIME ZONE 'Asia/Kolkata')::date"
+            );
+            $bagsIn = V::int($in, 'bags', false);
+            $theniNetIn = V::num($in, 'theni_net_kg', false, 0);
             $id = DB::insert('loads', ['po_id' => $poId, 'load_no' => $no, 'vehicle_no' => $vehicle,
                 'proforma_no' => V::str($in, 'proforma_no', false, 120),
                 'arrival_delivery_place' => $delivery,
-                'bags' => V::int($in, 'bags', false), 'origin_net_kg' => V::num($in, 'origin_net_kg', false, 0),
-                'theni_net_kg' => V::num($in, 'theni_net_kg', false, 0), 'bill_no' => V::str($in, 'bill_no', false),
+                'bags' => $bagsIn, 'origin_net_kg' => V::num($in, 'origin_net_kg', false, 0),
+                'theni_net_kg' => $theniNetIn, 'bill_no' => V::str($in, 'bill_no', false),
                 'bill_rate_per_kg' => V::num($in, 'bill_rate_per_kg', false, 0), 'bill_amount' => V::num($in, 'bill_amount', false, 0),
                 'evidence_started_at' => $tracked ? date('c') : null,
                 'require_manual_post' => $manualPost,
                 'approval_policy' => $policy,
+                'operator_user_id' => $opId,
+                'lorry_sequence_of_day' => $seqToday,
                 'evidence_derived' => $via === 'auto' && isset($in['origin_net_kg']) ? ['origin_net_kg' => 'auto'] : '{}']);
             DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$poId]);
             DB::exec('INSERT INTO vehicles (regn_no) VALUES (?) ON CONFLICT DO NOTHING', [$vehicle]);
             Audit::log('create', 'load', $id, null, ['po_id' => $poId, 'vehicle_no' => $vehicle, 'require_manual_post' => $manualPost], $via);
             if ($delivery !== null) self::auditArrivalDelivery($id, null, $po['delivery_place'], $delivery);
+            if ($tracked) {
+                QualityControl::notifyArrival(['id' => $id, 'po_id' => $poId, 'vehicle_no' => $vehicle, 'bags' => $bagsIn, 'theni_net_kg' => $theniNetIn]);
+                LorryControls::checkWatchlistOnArrival($vehicle, $id, $poId);
+            }
             return $tracked ? self::crossCheck($id, false) : self::get($id);
         });
     }
@@ -77,7 +99,7 @@ final class Loads
             if (($po['status'] ?? null) !== 'open') throw new HttpError('Choose an open purchase Ref for this arrival.', 409);
 
             $matchedId = $in['load_id'] ?? null;
-            $rows = DB::all("SELECT id, vehicle_no, proforma_no, theni_net_kg, status, evidence_started_at, arrival_delivery_place FROM loads
+            $rows = DB::all("SELECT id, vehicle_no, proforma_no, theni_net_kg, status, evidence_started_at, arrival_delivery_place, operator_user_id FROM loads
                 WHERE po_id = ? AND (id = ? OR (?::bigint IS NULL AND (lower(proforma_no) = lower(?) OR
                     (vehicle_no = ? AND proforma_no IS NULL AND status IN ('arriving','reading','needs_you','accepted')))))
                 ORDER BY id FOR UPDATE", [$poId, $matchedId, $matchedId, $in['proforma_no'], $in['vehicle_no']]);
@@ -106,6 +128,8 @@ final class Loads
                 self::auditArrivalDelivery($id, $recorded, $po['delivery_place'], $delivery);
             }
             if (!empty($in['await']) || ($load['proforma_no'] !== null && $load['theni_net_kg'] !== null && ($load['evidence_started_at'] || !$checkable))) {
+                QualityControl::notifyArrival($load);
+                LorryControls::checkWatchlistOnArrival($load['vehicle_no'], $id, $poId);
                 return $termsChanged && $checkable && $load['evidence_started_at'] ? self::crossCheck($id, false) : self::get($id);
             }
             if (!$checkable) {
@@ -113,10 +137,18 @@ final class Loads
             }
             $fields = ['proforma_no' => $load['proforma_no'] ?? $in['proforma_no'], 'theni_net_kg' => $in['theni_net_kg']];
             if (!$load['evidence_started_at']) $fields['evidence_started_at'] = date('c');
+            if ($load['operator_user_id'] === null) {
+                $creator = Auth::user();
+                if ($creator && in_array($creator['role'] ?? '', ['mill', 'store'], true)) {
+                    $fields['operator_user_id'] = (int)$creator['id'];
+                }
+            }
             DB::update('loads', $id, $fields);
             DB::exec("UPDATE loads SET evidence_derived = evidence_derived - 'theni_net_kg' - 'proforma_no' WHERE id = ?", [$load['id']]);
             DB::exec('UPDATE purchase_orders SET last_activity_at = now() WHERE id = ?', [$poId]);
             Audit::log('update', 'load', $id, array_intersect_key($load, $fields), $fields, 'agent');
+            QualityControl::notifyArrival(array_replace($load, $fields));
+            LorryControls::checkWatchlistOnArrival($load['vehicle_no'], $id, $poId);
             return self::crossCheck($id, false);
         });
     }
@@ -132,12 +164,38 @@ final class Loads
     {
         $l = self::row($id);
         $l['documents'] = DB::all('SELECT id, doc_type, original_name, mime, status, error, fields, confidence, page_no, created_at, upload_category FROM documents WHERE load_id = ? AND evidence_superseded_at IS NULL ORDER BY id', [$id]);
+        if ((Auth::user()['role'] ?? '') === 'qc') {
+            $l['documents'] = array_values(array_filter($l['documents'], fn($d) => !\App\Ai\Documents::isCommercialRow($d)));
+            unset($l['bill_no']);
+        }
         foreach ($l['documents'] as &$d) $d['fields'] = $d['fields'] ? json_decode($d['fields'], true) : null;
         $l['checks'] = DB::all('SELECT check_key, found, result, detail FROM cross_checks WHERE load_id = ? ORDER BY id', [$id]);
         foreach ($l['checks'] as &$c) $c['detail'] = $c['detail'] ? json_decode($c['detail'], true) : null;
         $l['exceptions'] = DB::all('SELECT id, kind, amount, status, detail, decision_note FROM exceptions WHERE load_id = ? ORDER BY id', [$id]);
         foreach ($l['exceptions'] as &$e) $e['detail'] = $e['detail'] ? json_decode($e['detail'], true) : null;
         $l['evidence'] = LoadEvidence::summary($l);
+        $l['yard_controls'] = $l['evidence']['yard_controls'] ?? LorryControls::summary($l);
+        $watch = DB::one(
+            'SELECT v.watchlisted, v.watchlist_reason, v.watchlisted_at, u.name AS watchlisted_by
+               FROM vehicles v LEFT JOIN users u ON u.id = v.watchlisted_by
+              WHERE v.regn_no = ? AND v.watchlisted = TRUE',
+            [$l['vehicle_no']]
+        );
+        $l['watchlist_alert'] = $watch ? [
+            'watchlisted' => true,
+            'reason' => $watch['watchlist_reason'],
+            'watchlisted_at' => $watch['watchlisted_at'],
+            'watchlisted_by' => $watch['watchlisted_by'],
+        ] : null;
+        $latestQc = DB::one(
+            'SELECT q.*, u.name AS inspected_by_name, rev.name AS owner_reviewed_by_name
+               FROM qc_reports q
+               JOIN users u ON u.id = q.inspected_by
+               LEFT JOIN users rev ON rev.id = q.owner_reviewed_by
+              WHERE q.load_id = ? ORDER BY q.id DESC LIMIT 1',
+            [$id]
+        );
+        $l['qc_report'] = QualityControl::formatReport($latestQc ?: null);
         $eligible = in_array($l['status'], self::CHECKABLE, true);
         if (!Auth::seesMoney()) {
             unset($l['evidence_derived']);
@@ -264,10 +322,11 @@ final class Loads
         $loadId = (int)$load['id'];
         $docs = $confidence = [];
         foreach (DB::all("SELECT doc_type, fields, confidence, status FROM documents WHERE load_id = ?
-            AND evidence_superseded_at IS NULL AND ((status = 'read' AND fields IS NOT NULL) OR doc_type = 'gps_photo') ORDER BY id", [$loadId]) as $d) {
+            AND evidence_superseded_at IS NULL AND ((status = 'read' AND fields IS NOT NULL) OR doc_type IN ('gps_photo', 'gps_unloading')) ORDER BY id", [$loadId]) as $d) {
             $read = $d['status'] === 'read';
-            $docs[$d['doc_type']] = $read ? (json_decode((string)$d['fields'], true) ?: []) : [];
-            $confidence[$d['doc_type']] = $read ? $d['confidence'] : null;
+            $key = $d['doc_type'] === 'gps_unloading' && !isset($docs['gps_photo']) ? 'gps_photo' : $d['doc_type'];
+            $docs[$key] = $read ? (json_decode((string)$d['fields'], true) ?: []) : [];
+            $confidence[$key] = $read ? $d['confidence'] : null;
         }
         $v = $load['vehicle_no'];
         $checks = [];
@@ -538,7 +597,7 @@ final class Loads
             if (isset($conditions[$e['kind']])) continue;
             if ($e['kind'] === 'gps_missing') {
                 if (in_array($e['status'], ['open', 'deferred'], true) && DB::value(
-                    "SELECT 1 FROM load_evidence WHERE load_id = ? AND kind = 'gps_photo' AND status IN ('verified', 'waived')", [$load['id']])) {
+                    "SELECT 1 FROM load_evidence WHERE load_id = ? AND kind IN ('gps_photo', 'gps_unloading') AND status IN ('verified', 'waived')", [$load['id']])) {
                     DB::exec("UPDATE exceptions SET status = 'cleared', decided_at = now(), decision_note = 'GPS evidence resolved', follow_up_on = NULL, follow_up_note = NULL WHERE id = ?", [$e['id']]);
                     Claims::event((int)$e['id'], 'clear', 'GPS evidence resolved', $e, ['status' => 'cleared']);
                 }
@@ -560,7 +619,11 @@ final class Loads
     {
         $reasons = [];
         foreach ($checks as $c) {
-            if ($c['result'] === 'match' || ($c['check_key'] === 'theni_weight' && $c['result'] === 'warn')) continue;
+            if ($c['result'] === 'match') continue;
+            if ($c['result'] === 'warn' && (
+                in_array($c['check_key'], ['theni_weight', 'weight_variance', 'scanner_check'], true)
+                || str_starts_with($c['check_key'], 'yard_gps_')
+            )) continue;
             $label = self::CHECK_LABELS[$c['check_key']] ?? null;
             $reasons[] = $label ? "$label — {$c['found']}" : $c['found'];
         }
@@ -869,6 +932,7 @@ final class Loads
                 'decision_note' => $note, 'alter_values' => $alter ?: null, 'amount' => $amount, 'follow_up_on' => null, 'follow_up_note' => null]);
             Claims::event($exceptionId, 'decide', $note, $ex, DB::one('SELECT * FROM exceptions WHERE id = ?', [$exceptionId]));
             self::bookRecovery($exceptionId);
+            QualityControl::markReviewedByException($exceptionId, Auth::id());
             return DB::one('SELECT * FROM exceptions WHERE id = ?', [$exceptionId]);
         });
     }

@@ -309,7 +309,7 @@ final class Purchase
 
     public static function isMoneyField(string $key): bool
     {
-        return (bool)preg_match('/amount|rate|freight|value|price|cost|(^|_)advance($|_)|^cd_percent$|^posting_error$|^approval_note$|^seller_gstin$|^round_off$/i', $key);
+        return (bool)preg_match('/amount|rate|freight|value|price|cost|deduction|batta|(^|_)advance($|_)|^cd_percent$|^posting_error$|^approval_note$|^seller_gstin$|^round_off$/i', $key);
     }
 
     /** Remove commercial figures, including nested document fields. */

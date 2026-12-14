@@ -1,8 +1,9 @@
 import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { LayoutGrid, Star } from 'lucide-react'
+import { useNavigate, Link } from 'react-router-dom'
+import { Award, LayoutGrid, Star } from 'lucide-react'
 import { Page, PageHeader } from '@/components/page'
 import { SearchInput } from '@/components/shared/SearchInput'
+import { Button } from '@/components/ui/button'
 import { useAuth } from '@/contexts/Auth'
 import { cn } from '@/lib/utils'
 import { CATEGORIES, REPORTS, type ReportDef } from './catalog'
@@ -20,7 +21,7 @@ function loadFavourites(): string[] {
  */
 export default function Reports() {
   const nav = useNavigate()
-  const { seesMoney } = useAuth()
+  const { me, seesMoney, isOwner } = useAuth()
   const [search, setSearch] = useState('')
   const [cat, setCat] = useState('all')
   const [favs, setFavs] = useState<string[]>(loadFavourites)
@@ -44,7 +45,10 @@ export default function Reports() {
   return (
     <Page>
       <PageHeader title="Reports" sub="Pick a report, choose the period, then print it or save it to Excel"
-        actions={<SearchInput value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search reports…" containerClassName="w-full sm:w-64" />} />
+        actions={<div className="flex flex-wrap items-center gap-2">
+          {(isOwner || me?.role === 'manager') && <Button asChild variant="outline"><Link to="/reports/staff-kpi"><Award className="h-4 w-4 text-primary" />Staff KPI & Batta</Link></Button>}
+          <SearchInput value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search reports…" containerClassName="w-full sm:w-64" />
+        </div>} />
       <div className="grid gap-5 lg:grid-cols-[240px_minmax(0,1fr)]">
         <nav aria-label="Report categories" className="flex gap-1 overflow-x-auto rounded-xl border bg-card p-2 shadow-sm lg:flex-col lg:self-start">
           {menu.map((n) => (

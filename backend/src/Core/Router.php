@@ -31,7 +31,7 @@ final class Router
         return Request::with($body, $query, fn() => Response::capture(fn() => $router->dispatch($method, $path)));
     }
 
-    /** $roles: null = regular signed-in staff (sales requires explicit access), [] = public */
+    /** $roles: null = regular signed-in staff (sales and qc require explicit access), [] = public */
     public function add(string $method, string $path, callable $handler, ?array $roles = null): void
     {
         $pattern = '#^' . preg_replace('/\{(\w+)\}/', '(?P<$1>[^/]+)', $path) . '$#';
@@ -43,7 +43,7 @@ final class Router
     public function put(string $p, callable $h, ?array $r = null): void { $this->add('PUT', $p, $h, $r); }
     public function delete(string $p, callable $h, ?array $r = null): void { $this->add('DELETE', $p, $h, $r); }
 
-    /** Roles a route allows besides owner and super_admin: null for any staff except sales, [] for public, false when no route. */
+    /** Roles a route allows besides owner and super_admin: null for any staff except sales/qc, [] for public, false when no route. */
     public function roles(string $method, string $path): array|null|false
     {
         foreach ($this->routes as [$m, $pattern, , $roles]) if ($m === $method && preg_match($pattern, $path)) return $roles;
@@ -67,8 +67,8 @@ final class Router
             $params = array_filter($match, 'is_string', ARRAY_FILTER_USE_KEY);
             if ($roles !== []) {
                 $user = Auth::user();
-                // Sales staff use the field sales routes and explicitly shared account routes.
-                $denied = $roles === null ? $user['role'] === 'sales' : !in_array($user['role'], [...$roles, 'owner', 'super_admin'], true);
+                // Sales and QC staff only access their explicit routes and shared account endpoints.
+                $denied = $roles === null ? in_array($user['role'], ['sales', 'qc'], true) : !in_array($user['role'], [...$roles, 'owner', 'super_admin'], true);
                 if ($denied) {
                     throw new HttpError('You do not have access to this', 403);
                 }

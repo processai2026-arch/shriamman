@@ -1,7 +1,7 @@
 import {
   LayoutDashboard, BellRing, ShoppingCart, Truck, BookOpen, Users, Boxes, Factory, Bot, Wallet, SlidersHorizontal, ScrollText,
   ArrowLeftRight, ReceiptIndianRupee, Landmark, BarChart3, Mail, MessageCircle, Settings, Calculator, FileText, HandCoins, Package,
-  Warehouse, PackageOpen, Gauge, AlarmClock, Percent, Scale, ClipboardCheck, CalendarDays, FileQuestion,
+  Warehouse, PackageOpen, Gauge, AlarmClock, Percent, Scale, ClipboardCheck, CalendarDays, FileQuestion, AlertTriangle, Award,
 } from 'lucide-react'
 
 /** The ERP menu: the sidebar, the header search, the open-page tabs and the shortcuts list all read this. */
@@ -11,7 +11,7 @@ const SALES_ROLES = ['sales', 'manager', 'accountant']
 const DISPATCH_ROLES = ['store', 'manager', 'accountant']
 
 export function allowedItem(i: Item, role: string, seesMoney: boolean, isOwner: boolean) {
-  const roleAllowed = isOwner || (i.roles ? i.roles.includes(role) : role !== 'sales')
+  const roleAllowed = isOwner || (i.roles ? i.roles.includes(role) : role !== 'sales' && role !== 'qc')
   return roleAllowed && (!i.money || seesMoney) && (!i.owner || isOwner)
 }
 
@@ -23,7 +23,9 @@ export const MODULES: Module[] = [
   { label: 'Purchase', icon: ShoppingCart, items: [
     { to: '/purchase/deals', label: 'Deals', icon: ShoppingCart },
     { to: '/purchase/checklist', label: 'Purchase checklist', icon: ClipboardCheck, money: true },
-    { to: '/purchase/lorries', label: 'Lorries & documents', icon: Truck },
+    { to: '/purchase/lorries', label: 'Lorries & documents', icon: Truck, roles: ['manager', 'accountant', 'mill', 'store', 'qc'] },
+    { to: '/purchase/qc', label: 'QC queue', icon: ClipboardCheck, roles: ['qc', 'mill', 'manager'] },
+    { to: '/purchase/incidents', label: 'Problem Box & Watchlist', icon: AlertTriangle, roles: ['manager', 'mill', 'store', 'qc'] },
     { to: '/purchase/bills', label: 'Purchase bills', icon: FileText, money: true },
     { to: '/purchase/payments', label: 'Supplier payments', icon: HandCoins, money: true },
     { to: '/purchase/suppliers', label: 'Suppliers', icon: Users },
@@ -57,6 +59,7 @@ export const MODULES: Module[] = [
   ] },
   { label: 'Reports', icon: BarChart3, items: [
     { to: '/reports', label: 'All reports', icon: BarChart3 },
+    { to: '/reports/staff-kpi', label: 'Staff KPI & Batta', icon: Award, roles: ['manager'] },
     { to: '/reports/gstr1', label: 'GST returns', icon: Percent, money: true },
     { to: '/reports/trial-balance', label: 'Trial balance', icon: Scale, money: true },
     { to: '/reports/receivables', label: 'Outstandings', icon: HandCoins, money: true },

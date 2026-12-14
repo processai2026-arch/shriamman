@@ -56,6 +56,18 @@
     "party_ledger_id": {
       "type": "integer",
       "description": "Supplier ledger id from supplier lookup."
+    },
+    "vehicle_no": {
+      "type": "string",
+      "description": "Lorry registration number, for example TN60AB1234."
+    },
+    "load_id": {
+      "type": "integer",
+      "description": "Lorry id."
+    },
+    "owner_action": {
+      "type": "string",
+      "description": "Incident decision filter: pending, ignored, or watchlisted."
     }
   },
   "datasets": {
@@ -68,12 +80,26 @@
       "builtin": true,
       "link": "/needs-you",
       "label": "Needs you",
+      "roles": [
+        "owner",
+        "manager",
+        "accountant",
+        "mill",
+        "store"
+      ],
       "description": "Decisions waiting for the owner: claims, lorries on hold, approvals. Includes bank_allocations_pending with candidate purchase orders and supplier_disputes for accounts staff."
     },
     "open_deals": {
       "builtin": true,
       "link": "/purchase/deals",
       "label": "Open deals",
+      "roles": [
+        "owner",
+        "manager",
+        "accountant",
+        "mill",
+        "store"
+      ],
       "description": "Open purchase orders with ordered and received weight. Does not prove whether a supplier exists; use find_records for that.",
       "view": {
         "rows": "deals",
@@ -112,6 +138,13 @@
       "builtin": true,
       "link": "/purchase/deals",
       "label": "Deal",
+      "roles": [
+        "owner",
+        "manager",
+        "accountant",
+        "mill",
+        "store"
+      ],
       "description": "One purchase order with its clearance.",
       "params": [
         "ref_no"
@@ -121,6 +154,13 @@
       "builtin": true,
       "link": "/stock",
       "label": "Stock",
+      "roles": [
+        "owner",
+        "manager",
+        "accountant",
+        "mill",
+        "store"
+      ],
       "description": "Stock by item and state, with totals and items below reorder level.",
       "view": {
         "rows": "rows",
@@ -931,6 +971,13 @@
       "builtin": true,
       "label": "Notes search",
       "link": "/purchase/deals",
+      "roles": [
+        "owner",
+        "manager",
+        "accountant",
+        "mill",
+        "store"
+      ],
       "params": [
         "q",
         "ref_no",
@@ -950,6 +997,13 @@
       "builtin": true,
       "label": "Deal checklist points",
       "link": "/purchase/checklist",
+      "roles": [
+        "owner",
+        "manager",
+        "accountant",
+        "mill",
+        "store"
+      ],
       "description": "The permanent checklist points every deal carries, in order, with what each one means."
     },
     "document": {
@@ -989,6 +1043,74 @@
       ],
       "link": "/needs-you",
       "description": "Agreed supplier disputes with amounts still outstanding. Use status pending for open and partially settled disputes."
+    },
+    "qc_queue": {
+      "label": "QC inspection queue",
+      "route": "/purchase/qc/queue",
+      "link": "/purchase/qc",
+      "roles": [
+        "owner",
+        "manager",
+        "qc",
+        "mill"
+      ],
+      "description": "Lorries waiting for Quality Control inspection and recent QC reports with shortage and defect summary (zero price fields)."
+    },
+    "lorry_incidents": {
+      "label": "Problem Box incidents",
+      "route": "/purchase/lorry-incidents",
+      "params": [
+        "vehicle_no",
+        "load_id",
+        "owner_action"
+      ],
+      "link": "/purchase/incidents",
+      "roles": [
+        "owner",
+        "manager",
+        "mill",
+        "store",
+        "qc"
+      ],
+      "description": "Lorry Problem Creating Box incident log (torn tarpaulin, rain wet, damaged bags, late arrival, drunk driver, theft suspicion, other) and owner decisions."
+    },
+    "watchlist": {
+      "label": "Watchlisted lorries",
+      "route": "/purchase/watchlist",
+      "link": "/purchase/incidents",
+      "roles": [
+        "owner",
+        "manager",
+        "mill",
+        "store"
+      ],
+      "description": "Vehicles currently flagged on the owner's watchlist because of earlier Problem Box incidents."
+    },
+    "staff_kpi": {
+      "label": "Staff KPI leaderboard",
+      "route": "/reports/staff-kpi",
+      "params": [
+        "from",
+        "to"
+      ],
+      "link": "/reports/staff-kpi",
+      "roles": [
+        "owner",
+        "manager"
+      ],
+      "description": "Ranked yard compliance KPI leaderboard per loading operator: compliance score, missed GPS/scanner/weight checks, 1st lorry vs 2nd/3rd+ lorry scores, and Rs 200 batta cuts."
+    },
+    "batta_recommendations": {
+      "label": "Batta deduction recommendations",
+      "route": "/staff/batta-recommendations",
+      "params": [
+        "status"
+      ],
+      "link": "/reports/staff-kpi",
+      "roles": [
+        "owner"
+      ],
+      "description": "Rs 200 operator batta deduction recommendations (pending, approved, or waived) triggered when mandatory GPS, scanner, or weight explanation checks miss the grace window."
     }
   }
 }

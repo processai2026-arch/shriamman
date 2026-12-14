@@ -31,6 +31,9 @@ final class DataSets
         if (!in_array($set, self::BUILTIN, true)) return EntityReader::read($set, $f);
         if ($set === 'briefing') return Briefing::read(null);
         $money = Auth::seesMoney();
+        if ((Auth::user()['role'] ?? '') === 'qc' && !in_array($set, ['lorries_recent'], true)) {
+            throw new HttpError('Your role does not have access to this data.', 403);
+        }
         return match ($set) {
             'needs_you' => $money ? self::needsYou() : (function () { $m = self::needsYouFor(); return ['result' => $m, 'card' => ['type' => 'needs_you', 'items' => $m['items'], 'accepted_silently' => $m['accepted_silently_7d']]]; })(),
             'open_deals' => self::openDeals($money),
@@ -235,6 +238,25 @@ final class DataSets
                     'text' => "Batch {$mb['batch_no']} ({$mb['item']} · {$kgStr}) reached {$hrs}h — confirm yield breakdown to finish",
                     'link' => "/milling/{$mb['id']}",
                 ];
+            }
+        }
+        if (Auth::is('manager', 'mill', 'store', 'qc')) {
+            foreach (DB::all("SELECT i.id, i.vehicle_no, i.category, i.load_id FROM lorry_incidents i WHERE i.owner_action = 'pending' ORDER BY i.id") as $inc) {
+                $items[] = ['kind' => 'lorry_incident', 'incident_id' => (int)$inc['id'], 'load_id' => $inc['load_id'] ? (int)$inc['load_id'] : null,
+                    'text' => 'Problem Box incident pending: ' . $inc['vehicle_no'] . ' (' . str_replace('_', ' ', $inc['category']) . ')'];
+            }
+            foreach (DB::all("SELECT ld.id AS load_id, ld.vehicle_no, v.watchlist_reason, p.ref_no FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id
+                               JOIN vehicles v ON v.regn_no = ld.vehicle_no WHERE v.watchlisted = TRUE AND ld.status IN ('arriving','reading','needs_you','accepted') ORDER BY ld.id DESC LIMIT 20") as $wl) {
+                $items[] = ['kind' => 'watchlist_lorry_arrival', 'load_id' => (int)$wl['load_id'], 'ref_no' => $wl['ref_no'],
+                    'text' => "Watchlisted lorry {$wl['vehicle_no']} in yard (Ref {$wl['ref_no']}) — {$wl['watchlist_reason']}"];
+            }
+        }
+        if (Auth::is('owner')) {
+            foreach (DB::all("SELECT r.id, r.load_id, r.recommended_amount, ld.vehicle_no, u.name AS op_name FROM staff_batta_recommendations r
+                               JOIN loads ld ON ld.id = r.load_id LEFT JOIN users u ON u.id = r.operator_user_id WHERE r.status = 'pending' ORDER BY r.id") as $b) {
+                $items[] = ['kind' => 'batta_recommendation', 'batta_id' => (int)$b['id'], 'load_id' => (int)$b['load_id'],
+                    'amount' => (float)$b['recommended_amount'],
+                    'text' => sprintf('Batta cut review: %s (%s) · %s', $b['op_name'] ?: 'Operator', $b['vehicle_no'], Fmt::inr((float)$b['recommended_amount'], 0))];
             }
         }
         $accepted = (int)DB::value("SELECT COUNT(*) FROM loads WHERE accepted_by = 'auto' AND created_at > now() - interval '7 days'");

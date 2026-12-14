@@ -20,11 +20,11 @@ final class RecordFinder
         'stock_items' => ['Stock items', '/inventory/items', ['manager', 'accountant', 'mill', 'store']],
         'godowns' => ['Godowns', '/inventory/godowns', ['manager', 'accountant', 'mill', 'store']],
         'purchase_orders' => ['Purchase orders', '/purchase/deals', ['manager', 'accountant', 'mill', 'store']],
-        'lorries' => ['Lorries', '/purchase/lorries', ['manager', 'accountant', 'mill', 'store']],
+        'lorries' => ['Lorries', '/purchase/lorries', ['manager', 'accountant', 'mill', 'store', 'qc']],
         'sales_orders' => ['Sales orders', '/sales/orders', ['sales', 'store', 'manager', 'accountant']],
         'vouchers' => ['Vouchers', '/vouchers', ['manager', 'accountant']],
         'milling_batches' => ['Milling batches', '/milling', ['manager', 'accountant', 'mill', 'store']],
-        'documents' => ['Purchase documents', '/purchase/lorries', ['manager', 'accountant', 'mill', 'store']],
+        'documents' => ['Purchase documents', '/purchase/lorries', ['manager', 'accountant', 'mill', 'store', 'qc']],
     ];
 
     public static function tool(): array

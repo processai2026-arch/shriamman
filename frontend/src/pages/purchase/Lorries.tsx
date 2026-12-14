@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import { api, fileUrl } from '@/lib/api'
 import { useApi } from '@/lib/useApi'
+import { useAuth } from '@/contexts/Auth'
 import { dateTime, num, words } from '@/lib/format'
 import { Choice, Page, PageHeader, Pill, ErrorBox, Section, Table, td } from '@/components/page'
 import { Button } from '@/components/ui/button'
@@ -18,8 +19,9 @@ import { useClientList } from '@/hooks/useClientList'
 const TABS = [['', 'All'], ['needs_you', 'Needs you'], ['reading', 'Reading'], ['arriving', 'Arriving'], ['accepted', 'Accepted'], ['posted', 'Posted']] as const
 
 export default function Lorries() {
+  const { isQc } = useAuth()
   const q = useApi<any[]>('/purchase/lorries')
-  const waiting = useApi<any[]>('/documents/unmatched')
+  const waiting = useApi<any[]>(isQc ? null : '/documents/unmatched')
   const [document, setDocument] = useState<any>(null)
   const [dealId, setDealId] = useState('')
   const [loadId, setLoadId] = useState('')
@@ -46,7 +48,7 @@ export default function Lorries() {
   const rows = q.data ?? []
   const list = useClientList(rows, {
     loading: q.loading && !q.data,
-    search: (l) => [l.vehicle_no, l.ref_no, l.party, l.bill_no],
+    search: (l) => [l.vehicle_no, l.ref_no, l.party, isQc ? '' : l.bill_no],
     filters: { status: (l, v) => l.status === v, party: (l, v) => l.party === v },
     tabKeys: ['status'],
     sort: { lorry: (l) => l.vehicle_no, party: (l) => l.party, origin: (l) => Number(l.origin_net_kg), theni: (l) => Number(l.theni_net_kg), short: (l) => Number(l.shortage_kg), came: (l) => l.created_at },
@@ -57,12 +59,18 @@ export default function Lorries() {
   const count = (s: string) => list.beforeTabs.filter((r) => !s || r.status === s).length
 
   const columns: Column<any>[] = [
-    { key: 'lorry', label: 'Lorry', sortKey: 'lorry', render: (l) => <StackedCell primary={l.vehicle_no} secondary={`Ref ${l.ref_no} · Load ${l.load_no}`} /> },
-    { key: 'party', label: 'Party', sortKey: 'party', render: (l) => <StackedCell primary={l.party} secondary={l.bill_no ? `Bill ${l.bill_no}` : undefined} /> },
+    { key: 'lorry', label: 'Lorry', sortKey: 'lorry', render: (l) => (
+      <div>
+        <StackedCell primary={l.vehicle_no} secondary={`Ref ${l.ref_no} · Load ${l.load_no}`} />
+        {l.watchlisted && <span className="mt-0.5 inline-block rounded bg-destructive/10 px-1.5 py-0.5 text-[10px] font-semibold text-destructive">Watchlisted</span>}
+      </div>
+    ) },
+    { key: 'party', label: 'Party', sortKey: 'party', render: (l) => <StackedCell primary={l.party} secondary={!isQc && l.bill_no ? `Bill ${l.bill_no}` : undefined} /> },
     { key: 'bags', label: 'Bags', align: 'right', render: (l) => l.bags ?? '—' },
     { key: 'origin', label: 'Origin kg', sortKey: 'origin', align: 'right', render: (l) => num(l.origin_net_kg) },
     { key: 'theni', label: 'Theni kg', sortKey: 'theni', align: 'right', render: (l) => num(l.theni_net_kg) },
     { key: 'short', label: 'Short', sortKey: 'short', align: 'right', render: (l) => (Number(l.shortage_kg) ? <span className="font-medium text-warning">{num(l.shortage_kg)}</span> : '—') },
+    { key: 'qc', label: 'QC', render: (l) => <Pill s={l.qc_status ?? 'pending'} label={l.qc_status === 'issues_found' ? 'Issues' : l.qc_status === 'ok' ? 'OK' : 'Pending'} /> },
     { key: 'docs', label: 'Docs', align: 'right', render: (l) => <>{l.docs}{l.mismatches > 0 && <span className="ml-1 text-xs font-medium text-destructive">· {l.mismatches} ✗</span>}</> },
     { key: 'status', label: 'Status', render: (l) => <Pill s={l.status} /> },
     { key: 'came', label: 'Came', sortKey: 'came', className: 'whitespace-nowrap text-muted-foreground', render: (l) => dateTime(l.created_at) },
@@ -81,7 +89,7 @@ export default function Lorries() {
             rowHref={(l) => `/purchase/lorries/${l.id}`} empty="No lorries yet" />
         </div>
       )}
-      <Section title="Documents waiting for a lorry" flush>
+      {!isQc && <Section title="Documents waiting for a lorry" flush>
         {waiting.error ? <ErrorBox>{waiting.error}</ErrorBox> : <Table head={['Document', 'Lorry number', 'Why it is waiting', '']} empty={!waiting.loading && !waiting.data?.length}>
           {(waiting.data ?? []).map((d) => <tr key={d.id}>
             <td className={td}><a href={fileUrl(d.id)} target="_blank" rel="noreferrer" className="font-medium text-primary hover:underline">{d.original_name || words(d.doc_type)}</a>
@@ -91,7 +99,7 @@ export default function Lorries() {
             <td className={td}><Button variant="outline" size="sm" onClick={() => { setDocument(d); setDealId(d.po_id ? String(d.po_id) : ''); setLoadId('') }}>Assign</Button></td>
           </tr>)}
         </Table>}
-      </Section>
+      </Section>}
       <Dialog open={!!document} onOpenChange={(open) => { if (!open && !busy) setDocument(null) }}>
         <DialogContent>
           <DialogHeader><DialogTitle>Assign document to a lorry</DialogTitle></DialogHeader>

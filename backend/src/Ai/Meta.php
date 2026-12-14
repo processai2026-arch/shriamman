@@ -18,7 +18,7 @@ final class Meta
     private const FILES = ['workflows', 'entities', 'glossary', 'agent'];
     private const KINDS = ['conversation', 'action', 'utility', 'read'];
     private const TYPES = ['string', 'number', 'integer', 'delivery_plans', 'integer_list'];
-    private const ROLES = ['owner', 'manager', 'accountant', 'mill', 'store', 'sales', 'super_admin'];
+    private const ROLES = ['owner', 'manager', 'accountant', 'mill', 'store', 'sales', 'qc', 'super_admin'];
     private const EXECUTORS = ['purchase_assistant', 'agent'];
     private const PARAM_TYPES = ['integer', 'string', 'date', 'month'];
     private const ACTION_FIELD_TYPES = ['string', 'number', 'integer', 'date'];
@@ -35,6 +35,7 @@ final class Meta
         'record_expense_payment',
         'post_lorry',
         'decide_exception',
+        'decide_batta_recommendation',
         'send_supplier_claim',
         'email_voucher',
         'create_vendor',
@@ -934,8 +935,8 @@ final class Meta
                 if (isset($f['pattern']) && (@preg_match('/' . $f['pattern'] . '/', '') === false || !isset($f['format']))) $problems[] = "$at.fields.$key: a pattern must be valid and have a format.";
                 foreach (['label', 'description'] as $k) if (!is_string($f[$k] ?? null) || $f[$k] === '') $problems[] = "$at.fields.$key: $k is required.";
                 $resolve = $f['resolve'] ?? null;
-                if ($resolve !== null && !(is_array($resolve) && count($resolve) === 1 && in_array(array_key_first($resolve), ['ledger', 'item', 'milling_batch', 'claim', 'sales_order', 'voucher', 'purchase_order'], true))) {
-                    $problems[] = "$at.fields.$key: resolve must be one of ledger, item, milling_batch, claim, sales_order, voucher or purchase_order.";
+                if ($resolve !== null && !(is_array($resolve) && count($resolve) === 1 && in_array(array_key_first($resolve), ['ledger', 'item', 'milling_batch', 'claim', 'sales_order', 'voucher', 'purchase_order', 'load', 'lorry_incident', 'batta_recommendation'], true))) {
+                    $problems[] = "$at.fields.$key: resolve must be one of ledger, item, milling_batch, claim, sales_order, voucher, purchase_order, load, lorry_incident or batta_recommendation.";
                 }
             }
             preg_match_all('/\{(\w+)\}/', json_encode($a['body'] ?? null) . ' ' . $route[2] . ' ' . ($a['unique_ledger'] ?? ''), $used);

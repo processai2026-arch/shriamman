@@ -18,7 +18,8 @@ final class MoneyGuard
         'debit_notes', 'freight_recovered', 'cash_cutting', 'net_payable', 'to_pay', 'net_receivable', 'ledger_balance', 'position_summary',
         'total_invoiced', 'total_paid', 'total_tds', 'total_debit_notes', 'total_cash_discount', 'agreed_disputes_pending',
         'agreed_disputes', 'open_load_claims', 'invoiced', 'supplier_disputes', 'bank_allocations_pending', 'adjustments',
-        'profit_credit_inr', 'remaining_credit_inr', 'adjusted_rate_per_kg', 'resale_rate', 'settled_amount_inr', 'pending_inr'];
+        'profit_credit_inr', 'remaining_credit_inr', 'adjusted_rate_per_kg', 'resale_rate', 'settled_amount_inr', 'pending_inr',
+        'suggested_deduction_per_kg', 'deduction_per_kg', 'recommended_amount', 'approved_batta_cuts_inr', 'bill_tax_amount'];
 
     public static function strip(mixed $data): mixed
     {

@@ -1564,4 +1564,74 @@ untouched; nothing has been pushed or deployed yet pending owner OK.
   staging (`dallmill-test.kynetropo.com`). Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched; Android APK remains
   parked.
 
+## BB. Client meeting workflow, milling yield box & mill-floor controls (14 Dec 2026)
+
+Cross-verified all 15 operational requirements from the owner's meeting transcripts (Audio 1 + Audio 2) against `b907199`
+(1 already clean — WhatsApp dispatch scraping intentionally skipped; 9 partial; 5 missing) and built all 14 remaining
+requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6.3-astra xhigh`, `agy2`, and `agy3` on
+`gemini-4-hydrogen-xhigh`), merged cleanly into `develop-purchase-workflow`:
+
+- **Track A — Commercial adjustments, daily bank allocation, supplier position & 24h disputes (migration `047_client_finance_adjustments.sql`):**
+  - **Occasional resale / cross-bill profit adjustments (`PurchaseAdjustments.php`, `po_rate_adjustments`):** owner/manager
+    can log an approved resale profit or rate credit (e.g., 30 MT resold at ₹93 vs ₹90 PO → ₹90,000 benefit → next 30 MT
+    bill at ₹87/kg) via Deal Detail or agent action `record_purchase_adjustment`; `LoadEvidence`, `Loads`, and
+    `Documents::matchLoad()` recognize the authorized credit rate without raising a nagging `rate_difference` dispute,
+    consume credit on posting (supporting split tranches), and restore credit if a posting is cancelled.
+  - **Daily bank statement supplier identification & voice/chat PO tranche allocation (`Bank.php`, `BankPurchaseReview.php`,
+    `PurchaseBankPosting.php`, `Bank.tsx`, `BankLineReview.tsx`):** unmatched supplier debits attach open PO candidates
+    even without `Ref #` in narration, emit one proactive owner notification (`bank_allocation_needed`), surface in
+    `Briefing` & `NeedsYou`, accept optional `tranche_kg` and `allocation_note` via UI or `allocate_bank_payment`,
+    reconcile exact unique posted transfers automatically, and emit `bank_supplier_tallied` when a PO or supplier clears
+    to ₹0.
+  - **Combined supplier position & 24h recurring receivable disputes (`SupplierDisputes.php`, `Settlement::supplierPosition()`,
+    `supplier_disputes`, `NeedsYou.tsx`):** `GET /purchase/suppliers/{id}/position` and upgraded `party_balances` report
+    paid vs invoiced vs ledger balance combined with agreed pending disputes (e.g. ₹20k Dr + ₹25k dispute = ₹45k
+    receivable); owner can record/settle disputes (`record_supplier_dispute`, `settle_supplier_dispute`), reversing a
+    linked Receipt reopens the instalment, and `Automations::supplierReceivableFollowUps()` alerts the owner every 24
+    hours until settled.
+- **Track B — Concise lorry approval, silent PO balance, processing wait-timer, 48h milling timer & Yield Breakdown Box (migration `048_milling_schedule_yield_box.sql`):**
+  - **Concise PO-progress approval (`Agent.php`, `PurchaseAssistant.php`, `Cards.tsx`):** `post_lorry` confirm cards and
+    `LorryCard` summarize ordered kg, this lorry's verified kg, and remaining kg cleanly.
+  - **Silent remaining PO tracking (`PurchaseChecklist.php`, `Automations.php`, `Rules.tsx`):** configurable rule
+    `po_silent_remaining_tracking = true` keeps remaining PO kg tracked silently in `po_progress` / `deal` / `open_deals`
+    without nagging daily on partially received POs unless a delivery schedule milestone is overdue.
+  - **Post-arrival processing wait-timer (`PurchasePlanning.php`, `PurchaseConversation.php`, `LiveVoice.php`, `liveVoice.ts`,
+    `MaterialPlan.tsx`):** supports `Process immediately` (auto-chaining `start_milling` confirm card via `next_call`),
+    `Wait 1 day`, `Wait 2 days`, custom wait days, and `POST /purchase/lorries/{id}/plan/snooze`;
+    `Automations::millingScheduleDueWatch()` alerts the owner when exact wait days elapse.
+  - **48-hour milling timer & interactive Yield Breakdown Box (`Stock.php`, `YieldBreakdownEditor.tsx`, `Cards.tsx`,
+    `Milling.tsx`, `MillingDetail.tsx`):** default milling timer switched from 60h to configurable `milling_alert_hours = 48`;
+    `Automations::millingReadyWatch()` alerts after 48h (with `POST /stock/milling/{id}/snooze` for delays);
+    `GET /stock/milling/{id}/yield-proposal` and `MillingYieldBoxCard` / `YieldBreakdownEditor` pre-fill standard `%` and
+    `kg` for Uruttu (whole urad), Paththai (split), Kurunai (broken), Dust, Husk, and Loss with bidirectional inline
+    editing and two-step stock update confirmation.
+- **Track C — Zero-price Quality Controller role, Problem Creating Box + Watchlist, Ultra Scanner, ±50 kg Gross/Tare cross-check, 4 GPS slots & Staff KPI / ₹200 Batta (migration `049_lorry_controls_qc_kpi.sql`):**
+  - **Quality Controller (`qc`) role (`QualityControl.php`, `Auth.tsx`, `QcQueue.tsx`, `LorryQcPanel.tsx`):** added `'qc'`
+    role with strict zero-price/commercial isolation across API, Agent (`MoneyGuard`), `Documents`, and UI; lorry arrivals
+    alert `qc`, structured QC reports compute claimable excess shortage above 50 kg permissible (`150 − 50 = 100 kg`) plus
+    defects (`small_grain`, `mud`, `dust`, `damaged_bags`, `foreign_matter`, `moisture_pct`), and immediately alert the
+    owner on issues.
+  - **Problem Creating Box & Watchlist (`LorryControls.php`, `LorryIncidents.tsx`):** operators log lorry/driver incidents
+    (torn tarpaulin, rain-wet, damaged bags, late arrival, drunk driver, theft suspicion); owner chooses `Ignore` or
+    `Watchlist`, triggering high-priority arrival alerts and red yard banners whenever a watchlisted lorry returns.
+  - **Lorry Ultra Scanner, ±50 kg Gross/Tare cross-check & 4 GPS photos/video (`LorryControls.php`, `LoadEvidence.php`,
+    `Documents.php`, `LorryYardControlsPanel.tsx`):** operator sign-off for Lorry Ultra Scanner (`ok` / `issue` / owner
+    `waived`); Origin vs Theni Gross and Tare weight extraction and ±50 kg comparison requiring mandatory loading-operator
+    explanation when exceeded; 4 GPS slots (`gps_arrival_tarpaulin`, `gps_unloading` with legacy `gps_photo` alias,
+    `gps_empty_lorry`, `gps_clean_area` accepting `video/mp4`, `video/webm`, `video/quicktime` up to 25 MB).
+  - **Staff KPI ranking & ₹200 batta recommendations (`StaffKpi.php`, `Automations::operatorComplianceWatch()`, `StaffKpi.tsx`):**
+    6-point per-lorry compliance scoring tracking 1st vs 2nd/3rd+ lorry-of-day performance, persistent operator reminders,
+    owner-reviewed ₹200 batta deduction recommendations (`approved` / `waived`), and ranked Staff KPI leaderboard
+    (`GET /reports/staff-kpi`, owner/manager only).
+- **Verification:**
+  - `python3 -B scripts/db_scenarios.py .`: **254 / 254** database scenarios passed (`0` files failed), including 28 new
+    client scenarios across `Client_finance_scenarios.php` (16), `Client_milling_schedule_scenarios.php` (4), and
+    `Client_lorry_controls_qc_kpi_scenarios.php` (8).
+  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **42 / 42** Live Talk
+    browser checks passed; TypeScript and Vite production build clean.
+  - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (54 cases); secret scan clean.
+- **Not yet pushed or deployed:** awaiting explicit owner OK before pushing `develop-purchase-workflow` / `develop` or
+  deploying to staging (`dallmill-test.kynetropo.com`). Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched;
+  Android APK remains parked.
+
 

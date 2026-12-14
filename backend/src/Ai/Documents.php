@@ -16,6 +16,7 @@ use App\Domain\LoadEvidence;
 use App\Domain\Loads;
 use App\Domain\Purchase;
 use App\Domain\PurchaseAdjustments;
+use App\Domain\StaffKpi;
 
 /**
  * Lorry documents: store privately, read with the routed OCR model, redact identity numbers,
@@ -24,9 +25,12 @@ use App\Domain\PurchaseAdjustments;
 final class Documents
 {
     private const TYPES = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp', 'application/pdf' => 'pdf',
-        'audio/ogg' => 'ogg', 'audio/mpeg' => 'mp3', 'audio/mp4' => 'm4a', 'audio/wav' => 'wav', 'audio/webm' => 'webm'];
+        'audio/ogg' => 'ogg', 'audio/mpeg' => 'mp3', 'audio/mp4' => 'm4a', 'audio/wav' => 'wav', 'audio/webm' => 'webm',
+        'video/mp4' => 'mp4', 'video/webm' => 'webm', 'video/quicktime' => 'mov'];
     private const MAX_DOCUMENT_BYTES = 15 * 1024 * 1024;
+    private const MAX_VIDEO_BYTES = 25 * 1024 * 1024;
     private const MAX_AUDIO_BYTES = 100 * 1024 * 1024;
+    private const GPS_SLOT_DOC_TYPES = ['gps_arrival_tarpaulin', 'gps_unloading', 'gps_empty_lorry', 'gps_clean_area'];
     private const UPLOAD_CATEGORIES = ['general', 'bank_page', 'rc', 'purchase_register', 'store_only', 'bank_statement'];
     public const COMMERCIAL_TYPES = [
         'tax_invoice', 'bill_of_supply', 'proforma', 'lorry_receipt', 'mill_voucher',
@@ -39,24 +43,44 @@ final class Documents
         'purchase_register', 'settlement_sheet', 'voice_note',
     ];
 
-    public static function upload(array $file, ?int $loadId, ?int $poId, string $source = 'upload', ?string $category = null, bool $sendOnce = false, ?int $liveConversationId = null, bool $manualMode = false): array
+    public static function upload(array $file, ?int $loadId, ?int $poId, string $source = 'upload', ?string $category = null, bool $sendOnce = false, ?int $liveConversationId = null, bool $manualMode = false, ?string $docType = null, array $meta = []): array
     {
-        [$mime, $bytes] = self::validateUpload($file);
+        if ($docType !== null && !in_array($docType, self::DOC_TYPES, true)) {
+            throw new HttpError('Unsupported document type.', 422);
+        }
+        $isGpsSlot = $docType !== null && in_array($docType, self::GPS_SLOT_DOC_TYPES, true);
+        if ($isGpsSlot && $loadId === null) {
+            throw new HttpError('Choose a lorry before uploading GPS yard evidence.', 422);
+        }
+        $loadRow = null;
+        if ($isGpsSlot) {
+            $loadRow = DB::one('SELECT id, po_id, vehicle_no, evidence_started_at, status FROM loads WHERE id = ?', [$loadId])
+                ?? throw new HttpError('Lorry not found', 404);
+            $poId = (int)$loadRow['po_id'];
+        }
+        [$mime, $bytes] = self::validateUpload($file, $docType === 'gps_clean_area');
         if ($category === 'bank_statement') {
             self::bankAccess($category);
-            if (str_starts_with($mime, 'audio/')) throw new HttpError('Choose a PDF, JPG, PNG or WebP statement.', 422);
+            if (str_starts_with($mime, 'audio/') || str_starts_with($mime, 'video/')) {
+                throw new HttpError('Choose a PDF, JPG, PNG or WebP statement.', 422);
+            }
         }
         if (!in_array($source, ['upload', 'share', 'camera', 'email', 'agent'], true)) throw new HttpError('Upload this file again from the Documents screen.', 422);
         $audio = str_starts_with($mime, 'audio/');
+        $video = str_starts_with($mime, 'video/');
+        if ($video && $docType !== 'gps_clean_area') {
+            throw new HttpError('Videos can only be uploaded for Clean swept area GPS evidence.', 422);
+        }
         if (!Auth::seesMoney() && ($audio || in_array($category, self::COMMERCIAL_CATEGORIES, true))) {
             throw new HttpError('Ask the accounts team to upload this file.', 403);
         }
-        if ($liveConversationId !== null && ($audio || !in_array($category, ['general', 'rc', 'store_only'], true))) {
+        if ($liveConversationId !== null && ($audio || $video || !in_array($category, ['general', 'rc', 'store_only'], true))) {
             throw new HttpError('Choose a supplier or lorry photo or PDF for Live Talk.', 422);
         }
-        $category = $audio ? null : self::uploadCategory($category);
+        $category = ($audio || $video) ? null : self::uploadCategory($category);
+        $gpsFields = $isGpsSlot ? self::buildGpsFields($loadRow, $docType, $video, $meta) : null;
         $sha = hash_file('sha256', $file['tmp_name']);
-        [$id, $duplicate] = DB::tx(function () use ($file, $loadId, $poId, $source, $category, $audio, $mime, $bytes, $sha, $liveConversationId) {
+        [$id, $duplicate] = DB::tx(function () use ($file, $loadId, $poId, $source, $category, $audio, $video, $mime, $bytes, $sha, $liveConversationId, $docType, $isGpsSlot, $gpsFields) {
             DB::value('SELECT pg_advisory_xact_lock(hashtext(?))', ["document-upload:$sha"]);
             $existing = DB::value('SELECT id FROM documents WHERE sha256 = ? AND page_no IS NULL', [$sha]);
             if ($existing) {
@@ -73,21 +97,53 @@ final class Documents
                 throw new HttpError('Could not store the file. Try uploading it again.', 500);
             }
             try {
-                $id = DB::insert('documents', ['load_id' => $loadId, 'po_id' => $poId, 'file_path' => $rel,
+                $row = ['load_id' => $loadId, 'po_id' => $poId, 'file_path' => $rel,
                     'original_name' => mb_substr((string)$file['name'], 0, 200), 'mime' => $mime, 'size_bytes' => $bytes, 'sha256' => $sha,
                     'source' => $source, 'uploaded_by' => Auth::id(), 'upload_category' => $category, 'live_conversation_id' => $liveConversationId,
-                    'doc_type' => $audio ? 'voice_note' : (in_array($category, ['bank_page', 'rc', 'purchase_register', 'bank_statement'], true) ? $category : 'unknown')]);
-                Audit::log('upload', 'document', $id, null, ['name' => $file['name'], 'mime' => $mime]);
+                    'doc_type' => $isGpsSlot ? $docType : ($audio ? 'voice_note' : (in_array($category, ['bank_page', 'rc', 'purchase_register', 'bank_statement'], true) ? $category : 'unknown'))];
+                if ($isGpsSlot) {
+                    $row['status'] = 'read';
+                    $row['confidence'] = 1.0;
+                    $row['fields'] = json_encode($gpsFields, JSON_THROW_ON_ERROR);
+                    $row['match_status'] = 'matched';
+                    $row['match_reason'] = 'GPS yard slot upload';
+                }
+                $id = DB::insert('documents', $row);
+                Audit::log('upload', 'document', $id, null, ['name' => $file['name'], 'mime' => $mime, 'doc_type' => $row['doc_type']]);
                 return [$id, false];
             } catch (\Throwable $e) {
                 @unlink($abs);
                 throw $e;
             }
         });
+        if ($isGpsSlot && !$duplicate) {
+            if ($loadRow['evidence_started_at'] && in_array($loadRow['status'], Loads::CHECKABLE, true)) {
+                Loads::crossCheck($loadId, false);
+            }
+            StaffKpi::evaluateLoad($loadId);
+            return self::get($id);
+        }
         if ($duplicate) {
             $existing = self::get($id);
             if ($loadId !== null && $existing['load_id'] !== null && (int)$existing['load_id'] !== $loadId) {
                 throw new HttpError('This file is already attached to another lorry. Check the lorry and choose the correct file.', 409);
+            }
+            if ($isGpsSlot) {
+                DB::update('documents', $id, [
+                    'load_id' => $loadId,
+                    'po_id' => $poId,
+                    'doc_type' => $docType,
+                    'status' => 'read',
+                    'confidence' => 1.0,
+                    'fields' => json_encode($gpsFields, JSON_THROW_ON_ERROR),
+                    'match_status' => 'matched',
+                    'match_reason' => 'GPS yard slot upload',
+                ]);
+                if ($loadRow['evidence_started_at'] && in_array($loadRow['status'], Loads::CHECKABLE, true)) {
+                    Loads::crossCheck($loadId, false);
+                }
+                StaffKpi::evaluateLoad($loadId);
+                return ['duplicate' => true] + self::get($id);
             }
             if ($loadId !== null && $existing['load_id'] === null && $existing['match_status'] === 'unmatched') {
                 $po = (int)DB::value('SELECT po_id FROM loads WHERE id = ?', [$loadId]);
@@ -112,8 +168,29 @@ final class Documents
             }
             return ['duplicate' => true] + $existing;
         }
-        if (($category === null && !$audio) || $category === 'store_only') return self::get($id);
+        if ($video || ($category === null && !$audio) || $category === 'store_only') return self::get($id);
         return $audio ? self::transcribe($id) : self::read($id, $category, $sendOnce, $manualMode);
+    }
+
+    private static function buildGpsFields(array $load, string $docType, bool $isVideo, array $meta): array
+    {
+        $lat = isset($meta['lat']) && is_numeric($meta['lat']) ? round((float)$meta['lat'], 7) : null;
+        $lng = isset($meta['lng']) && is_numeric($meta['lng']) ? round((float)$meta['lng'], 7) : null;
+        $capturedAt = !empty($meta['captured_at']) && is_string($meta['captured_at']) ? trim($meta['captured_at']) : date('c');
+        $place = !empty($meta['place']) && is_string($meta['place']) ? trim($meta['place']) : null;
+        if ($place === null && $docType === 'gps_unloading' && (!is_numeric(Rules::get('mill_lat', '')) || !is_numeric(Rules::get('mill_lng', '')))) {
+            $place = 'Theni';
+        }
+        $plate = !empty($meta['plate']) && is_string($meta['plate']) ? (V::vehicle($meta['plate']) ?? $load['vehicle_no']) : $load['vehicle_no'];
+        return array_filter([
+            'media' => $isVideo ? 'video' : 'photo',
+            'plate' => $plate,
+            'at' => $capturedAt,
+            'captured_at' => $capturedAt,
+            'lat' => $lat,
+            'lng' => $lng,
+            'place' => $place,
+        ], fn($v) => $v !== null);
     }
 
     private static function bindLiveUpload(int $id, int $cid): void
@@ -136,19 +213,38 @@ final class Documents
         DB::update('documents', $id, ['live_conversation_id' => $cid]);
     }
 
-    public static function validateUpload(array $file): array
+    public static function validateUpload(array $file, bool $allowVideo = false): array
     {
         $error = $file['error'] ?? UPLOAD_ERR_NO_FILE;
         if (in_array($error, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)) {
-            throw new HttpError('Choose audio up to 100 MB or a photo or PDF up to 15 MB.', 413);
+            throw new HttpError('Choose audio up to 100 MB, video up to 25 MB, or a photo or PDF up to 15 MB.', 413);
         }
         if ($error !== UPLOAD_ERR_OK) throw new HttpError('The upload failed. Choose the file again.', 422);
-        $mime = self::sniff($file['tmp_name']);
-        if (!isset(self::TYPES[$mime])) throw new HttpError('Choose a JPG, PNG, WebP, PDF, OGG, OPUS, M4A, MP3, WAV or WebM file.', 422);
+        $clientMime = is_string($file['type'] ?? null) ? strtolower(trim($file['type'])) : null;
+        if ($clientMime && str_starts_with($clientMime, 'video/') && !$allowVideo) {
+            throw new HttpError('Videos can only be uploaded for Clean swept area GPS evidence.', 422);
+        }
+        $mime = self::sniff($file['tmp_name'], $clientMime, is_string($file['name'] ?? null) ? $file['name'] : null);
+        if ($allowVideo && $mime === 'audio/mp4') {
+            $h = (string)file_get_contents($file['tmp_name'], false, null, 0, 16);
+            $brand = substr($h, 8, 4);
+            $mime = ($brand === 'qt  ' || $clientMime === 'video/quicktime') ? 'video/quicktime' : 'video/mp4';
+        } elseif ($allowVideo && $mime === 'audio/webm') {
+            $mime = 'video/webm';
+        }
+        if (!isset(self::TYPES[$mime])) {
+            throw new HttpError('Choose a JPG, PNG, WebP, PDF, MP4, WebM, MOV, OGG, OPUS, M4A, MP3 or WAV file.', 422);
+        }
         $bytes = filesize($file['tmp_name']);
         $audio = str_starts_with($mime, 'audio/');
-        if (!$bytes || $bytes > ($audio ? self::MAX_AUDIO_BYTES : self::MAX_DOCUMENT_BYTES)) {
-            throw new HttpError($audio ? 'Choose an audio recording up to 100 MB.' : 'Choose a photo or PDF up to 15 MB.', 413);
+        $video = str_starts_with($mime, 'video/');
+        $max = $audio ? self::MAX_AUDIO_BYTES : ($video ? self::MAX_VIDEO_BYTES : self::MAX_DOCUMENT_BYTES);
+        if (!$bytes || $bytes > $max) {
+            throw new HttpError(
+                $audio ? 'Choose an audio recording up to 100 MB.'
+                    : ($video ? 'Choose a cleaning video up to 25 MB.' : 'Choose a photo or PDF up to 15 MB.'),
+                413
+            );
         }
         return [$mime, $bytes];
     }
@@ -197,10 +293,20 @@ TXT;
         return self::get($id);
     }
 
-    /** File type from its first bytes (never trust the name or the browser). */
-    public static function sniff(string $path): string
+    /** File type from its first bytes (never trust the name or the browser except to disambiguate video containers). */
+    public static function sniff(string $path, ?string $clientMime = null, ?string $filename = null): string
     {
         $h = (string)file_get_contents($path, false, null, 0, 16);
+        $ext = $filename ? strtolower(pathinfo($filename, PATHINFO_EXTENSION)) : '';
+        if (substr($h, 4, 4) === 'ftyp') {
+            $brand = substr($h, 8, 4);
+            if ($brand === 'qt  ' || $clientMime === 'video/quicktime' || $ext === 'mov') return 'video/quicktime';
+            if ($clientMime === 'video/mp4' || $ext === 'mp4') return 'video/mp4';
+            return 'audio/mp4';
+        }
+        if (str_starts_with($h, "\x1A\x45\xDF\xA3")) {
+            return $clientMime === 'video/webm' ? 'video/webm' : 'audio/webm';
+        }
         return match (true) {
             str_starts_with($h, "\xFF\xD8\xFF") => 'image/jpeg',
             str_starts_with($h, "\x89PNG\r\n\x1A\n") => 'image/png',
@@ -208,9 +314,7 @@ TXT;
             str_starts_with($h, '%PDF-') => 'application/pdf',
             str_starts_with($h, 'OggS') => 'audio/ogg',                                   // WhatsApp voice notes (.ogg/.opus)
             str_starts_with($h, 'ID3') || (ord($h[0] ?? "\0") === 0xFF && (ord($h[1] ?? "\0") & 0xE0) === 0xE0) => 'audio/mpeg',
-            substr($h, 4, 4) === 'ftyp' => 'audio/mp4',                                   // .m4a call recordings
             str_starts_with($h, 'RIFF') && substr($h, 8, 4) === 'WAVE' => 'audio/wav',
-            str_starts_with($h, "\x1A\x45\xDF\xA3") => 'audio/webm',                      // browser recording
             default => '',
         };
     }
@@ -757,7 +861,8 @@ TXT;
     }
 
     private const DOC_TYPES = ['bill_of_supply', 'tax_invoice', 'proforma', 'origin_weighbridge', 'theni_weighbridge', 'lorry_receipt', 'declaration_194c',
-        'rc', 'gps_photo', 'mill_voucher', 'bank_page', 'material_report', 'purchase_register', 'settlement_sheet', 'supplier_payment_voucher', 'other'];
+        'rc', 'gps_photo', 'gps_arrival_tarpaulin', 'gps_unloading', 'gps_empty_lorry', 'gps_clean_area',
+        'mill_voucher', 'bank_page', 'material_report', 'purchase_register', 'settlement_sheet', 'supplier_payment_voucher', 'other'];
 
     private const PROMPT = <<<TXT
 You read purchase documents of Shri Amman Dhall Mill (Theni) for urad (black matpe) lorries. Photos may be rotated, faint, or show

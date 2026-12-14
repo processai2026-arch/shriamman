@@ -129,7 +129,21 @@ function NeedsYouList({ items, onDone, focus }: { items: any[]; onDone: () => vo
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
               <p className="text-xs font-semibold text-muted-foreground">{issue(it.kind)}{it.ref_no ? ` · Ref ${it.ref_no}` : ''}</p>
-              <p className="text-sm">{it.text} {it.load_id && <Link to={`/purchase/lorries/${it.load_id}?tab=decisions`} className="text-xs text-primary hover:underline">Open lorry</Link>}</p>
+              <p className="text-sm">
+                {it.text}{' '}
+                {it.kind === 'lorry_incident' && (
+                  <Link to="/purchase/incidents" className="text-xs text-primary hover:underline">Open Problem Box</Link>
+                )}
+                {it.kind === 'batta_recommendation' && (
+                  <Link to="/reports/staff-kpi" className="text-xs text-primary hover:underline">Review in Staff KPI</Link>
+                )}
+                {it.kind !== 'lorry_incident' && it.kind !== 'batta_recommendation' && it.link && (
+                  <Link to={it.link} className="text-xs text-primary hover:underline">Open</Link>
+                )}
+                {it.kind !== 'lorry_incident' && it.kind !== 'batta_recommendation' && !it.link && it.load_id && (
+                  <Link to={`/purchase/lorries/${it.load_id}?tab=decisions`} className="text-xs text-primary hover:underline">Open lorry</Link>
+                )}
+              </p>
               {it.follow_up_on && <p className="text-sm">Follow up on {date(it.follow_up_on)}{it.follow_up_note && ` · ${it.follow_up_note}`}</p>}
             </div>
             <div className="flex items-center gap-2">

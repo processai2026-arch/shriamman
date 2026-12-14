@@ -222,6 +222,13 @@ final class RouteActions
                 $partyEmail = ($v && $v['party_ledger_id'])
                     ? DB::value('SELECT email FROM ledgers WHERE id = ?', [(int)$v['party_ledger_id']]) : null;
                 $snap[$key] = $v ? $v + ['party_email' => $partyEmail] : null;
+            } elseif (isset($f['resolve']['load'])) {
+                $snap[$key] = DB::one("SELECT id, status, scanner_status, origin_gross_kg, origin_tare_kg, theni_gross_kg, theni_tare_kg, tare_diff_kg, gross_diff_kg, weight_variance_explained_at
+                    FROM loads WHERE id = ?$suffix", [$id]);
+            } elseif (isset($f['resolve']['lorry_incident'])) {
+                $snap[$key] = DB::one("SELECT id, owner_action, decided_at FROM lorry_incidents WHERE id = ?$suffix", [$id]);
+            } elseif (isset($f['resolve']['batta_recommendation'])) {
+                $snap[$key] = DB::one("SELECT id, status, recommended_amount, decided_at FROM staff_batta_recommendations WHERE id = ?$suffix", [$id]);
             }
         }
         return $snap;
@@ -304,6 +311,27 @@ final class RouteActions
         if (isset($spec['claim'])) {
             return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], DB::all("SELECT id, initcap(replace(kind, '_', ' ')) || ' #' || id AS name
                 FROM exceptions WHERE status IN ('open', 'deferred') AND (? = '' OR id::text = ?) ORDER BY id DESC LIMIT 20", [$q, $q]));
+        }
+        if (isset($spec['load'])) {
+            $plate = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', $q));
+            return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], DB::all("SELECT ld.id, ld.vehicle_no || ' · Ref ' || p.ref_no || ' (L' || ld.load_no || ')' AS name
+                FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id
+                WHERE ld.status <> 'rejected' AND (? = '' OR ld.id::text = ? OR (? <> '' AND strpos(upper(ld.vehicle_no), ?) > 0) OR p.ref_no::text = ?)
+                ORDER BY ld.id DESC LIMIT 20", [$q, $q, $plate, $plate, $q]));
+        }
+        if (isset($spec['lorry_incident'])) {
+            $plate = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', $q));
+            return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], DB::all("SELECT i.id, i.vehicle_no || ' · ' || replace(i.category, '_', ' ') || ' #' || i.id AS name
+                FROM lorry_incidents i
+                WHERE i.owner_action = 'pending' AND (? = '' OR i.id::text = ? OR (? <> '' AND strpos(upper(i.vehicle_no), ?) > 0))
+                ORDER BY i.id DESC LIMIT 20", [$q, $q, $plate, $plate]));
+        }
+        if (isset($spec['batta_recommendation'])) {
+            $plate = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', $q));
+            return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], DB::all("SELECT r.id, ld.vehicle_no || ' · ' || COALESCE(u.name, 'Operator') || ' · ₹' || r.recommended_amount::int || ' #' || r.id AS name
+                FROM staff_batta_recommendations r JOIN loads ld ON ld.id = r.load_id LEFT JOIN users u ON u.id = r.operator_user_id
+                WHERE r.status = 'pending' AND (? = '' OR r.id::text = ? OR (? <> '' AND strpos(upper(ld.vehicle_no), ?) > 0) OR strpos(lower(COALESCE(u.name, '')), lower(?)) > 0)
+                ORDER BY r.id DESC LIMIT 20", [$q, $q, $plate, $plate, $q]));
         }
         throw new HttpError('This action cannot look up that kind of record.', 500);
     }

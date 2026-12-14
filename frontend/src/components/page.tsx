@@ -65,11 +65,11 @@ const BAD = 'bg-red-50 text-red-600 border-red-200'
 const GREY = 'bg-gray-100 text-gray-500 border-gray-200'
 const MILL_STYLES: Record<string, string> = {
   ...STATUS_STYLES,
-  complete: GOOD, settled: GOOD, accepted: GOOD, read: GOOD, done: GOOD, yes: GOOD, match: GOOD, matched: GOOD, ok: GOOD,
+  complete: GOOD, settled: GOOD, accepted: GOOD, read: GOOD, done: GOOD, yes: GOOD, match: GOOD, matched: GOOD, ok: GOOD, verified: GOOD, approved: GOOD,
   arriving: GREY, queued: GREY, no: GREY, missing: GREY, ignored: GREY, pending: GREY,
-  reading: INFO, suggested: INFO,
-  needs_you: WARN, warn: WARN, unmatched: WARN,
-  failed: BAD, mismatch: BAD, issue: BAD,
+  reading: INFO, suggested: INFO, waived: INFO,
+  needs_you: WARN, warn: WARN, unmatched: WARN, review: WARN,
+  failed: BAD, mismatch: BAD, issue: BAD, issues_found: BAD, watchlisted: BAD,
   alter: 'bg-violet-50 text-violet-600 border-violet-200',
 }
 export function Pill({ s, label }: { s: string; label?: string }) {

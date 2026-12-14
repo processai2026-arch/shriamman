@@ -889,6 +889,10 @@
           "label": "Document",
           "enum": [
             "gps_photo",
+            "gps_arrival_tarpaulin",
+            "gps_unloading",
+            "gps_empty_lorry",
+            "gps_clean_area",
             "mill_voucher",
             "rc"
           ],
@@ -2085,6 +2089,311 @@
           "type": "string",
           "label": "Settlement note",
           "description": "Details of receipt or bill adjustment."
+        }
+      }
+    },
+    "submit_qc_report": {
+      "screen": "/purchase/lorries/{load}",
+      "label": "QC report",
+      "title": "Save this Quality Control inspection?",
+      "approval_phrase": "confirm qc report",
+      "roles": [
+        "qc",
+        "mill",
+        "manager"
+      ],
+      "route": "POST /purchase/lorries/{load}/qc-report",
+      "description": "Submit a Quality Control (QC) inspection report for a lorry (ok or issues_found, weights, defects like small_grain, mud, dust, damaged_bags, foreign_matter, moisture_pct, notes). Alerts the owner automatically when issues are found.",
+      "body": {
+        "status": "{qc_status}",
+        "origin_weight_kg": "{origin_weight_kg}",
+        "theni_weight_kg": "{theni_weight_kg}",
+        "small_grain": "{small_grain}",
+        "mud": "{mud}",
+        "dust": "{dust}",
+        "damaged_bags": "{damaged_bags}",
+        "foreign_matter": "{foreign_matter}",
+        "moisture_pct": "{moisture_pct}",
+        "notes": "{notes}"
+      },
+      "done": "QC inspection report saved.",
+      "open": "/purchase/lorries/{load}",
+      "fields": {
+        "load": {
+          "type": "string",
+          "label": "Lorry",
+          "required": true,
+          "resolve": {
+            "load": "active"
+          },
+          "description": "Lorry registration number, purchase Ref, or lorry id."
+        },
+        "qc_status": {
+          "type": "string",
+          "label": "QC status",
+          "required": true,
+          "description": "ok or issues_found."
+        },
+        "origin_weight_kg": {
+          "type": "number",
+          "label": "Origin net weight (kg)",
+          "min": 0,
+          "description": "Origin net weight in kg if entered during QC."
+        },
+        "theni_weight_kg": {
+          "type": "number",
+          "label": "Theni net weight (kg)",
+          "min": 0,
+          "description": "Theni net weight in kg if entered during QC."
+        },
+        "small_grain": {
+          "type": "string",
+          "label": "Small grain (Podi)",
+          "description": "yes or no."
+        },
+        "mud": {
+          "type": "string",
+          "label": "Mud (Mannu)",
+          "description": "yes or no."
+        },
+        "dust": {
+          "type": "string",
+          "label": "Dust (Thoosi)",
+          "description": "yes or no."
+        },
+        "damaged_bags": {
+          "type": "string",
+          "label": "Damaged bags",
+          "description": "yes or no."
+        },
+        "foreign_matter": {
+          "type": "string",
+          "label": "Foreign matter",
+          "description": "yes or no."
+        },
+        "moisture_pct": {
+          "type": "number",
+          "label": "Moisture %",
+          "min": 0,
+          "max": 100,
+          "description": "Moisture percentage."
+        },
+        "notes": {
+          "type": "string",
+          "label": "Inspection notes",
+          "description": "Physical quality observations."
+        }
+      }
+    },
+    "report_lorry_incident": {
+      "screen": "/purchase/incidents",
+      "label": "Problem Box report",
+      "title": "Log this lorry incident in the Problem Box?",
+      "approval_phrase": "confirm problem report",
+      "roles": [
+        "manager",
+        "mill",
+        "store",
+        "qc"
+      ],
+      "route": "POST /purchase/lorry-incidents",
+      "description": "Log a lorry incident in the Problem Creating Box (torn_tarpaulin, rain_wet, damaged_bags, late_arrival, drunk_driver, theft_suspicion, or other) and alert the owner.",
+      "body": {
+        "vehicle_no": "{vehicle_no}",
+        "category": "{incident_category}",
+        "driver_name": "{driver_name}",
+        "description": "{description}"
+      },
+      "done": "Lorry incident logged and sent to the owner for review.",
+      "open": "/purchase/incidents",
+      "fields": {
+        "vehicle_no": {
+          "type": "string",
+          "label": "Lorry registration",
+          "required": true,
+          "code": true,
+          "pattern": "^[A-Z]{2}[0-9]{1,2}[A-Z]{1,3}[0-9]{1,4}$",
+          "format": "Tamil Nadu or Indian registration like TN60AB1234.",
+          "description": "Lorry registration number."
+        },
+        "incident_category": {
+          "type": "string",
+          "label": "Category",
+          "required": true,
+          "description": "torn_tarpaulin, rain_wet, damaged_bags, late_arrival, drunk_driver, theft_suspicion, or other."
+        },
+        "description": {
+          "type": "string",
+          "label": "Description",
+          "required": true,
+          "description": "What problem occurred with the lorry."
+        },
+        "driver_name": {
+          "type": "string",
+          "label": "Driver name",
+          "description": "Driver name if known."
+        }
+      }
+    },
+    "decide_lorry_incident": {
+      "screen": "/purchase/incidents",
+      "label": "Problem Box decision",
+      "title": "Save owner decision on this Problem Box incident?",
+      "approval_phrase": "confirm watchlist decision",
+      "roles": [
+        "owner"
+      ],
+      "route": "POST /purchase/lorry-incidents/{incident}/decide",
+      "description": "Owner decides whether to ignore a Problem Box incident or add the lorry to the Watchlist (ignored or watchlisted).",
+      "body": {
+        "action": "{incident_decision}",
+        "note": "{note}"
+      },
+      "done": "Problem Box decision saved.",
+      "open": "/purchase/incidents",
+      "fields": {
+        "incident": {
+          "type": "string",
+          "label": "Incident",
+          "required": true,
+          "resolve": {
+            "lorry_incident": "pending"
+          },
+          "description": "Pending lorry incident id or vehicle number."
+        },
+        "incident_decision": {
+          "type": "string",
+          "label": "Decision",
+          "required": true,
+          "description": "ignored or watchlisted."
+        },
+        "note": {
+          "type": "string",
+          "label": "Note",
+          "description": "Reason for watchlist or ignore."
+        }
+      }
+    },
+    "record_lorry_scanner": {
+      "screen": "/purchase/lorries/{load}",
+      "label": "Lorry Ultra Scanner",
+      "title": "Save Lorry Ultra Scanner sign-off?",
+      "approval_phrase": "confirm scanner check",
+      "roles": [
+        "manager",
+        "accountant",
+        "mill",
+        "store"
+      ],
+      "route": "POST /purchase/lorries/{load}/scanner-check",
+      "description": "Record Lorry Ultra Scanner inspection result for a lorry (ok, issue, or waived by owner).",
+      "body": {
+        "status": "{scanner_status}",
+        "notes": "{notes}",
+        "reason": "{reason}"
+      },
+      "done": "Lorry Ultra Scanner check saved.",
+      "open": "/purchase/lorries/{load}",
+      "fields": {
+        "load": {
+          "type": "string",
+          "label": "Lorry",
+          "required": true,
+          "resolve": {
+            "load": "active"
+          },
+          "description": "Lorry registration number, purchase Ref, or lorry id."
+        },
+        "scanner_status": {
+          "type": "string",
+          "label": "Scanner result",
+          "required": true,
+          "description": "ok, issue, or waived."
+        },
+        "notes": {
+          "type": "string",
+          "label": "Notes",
+          "description": "Scanner findings (required if status is issue)."
+        },
+        "reason": {
+          "type": "string",
+          "label": "Waiver reason",
+          "description": "Owner waiver reason when status is waived."
+        }
+      }
+    },
+    "submit_weight_explanation": {
+      "screen": "/purchase/lorries/{load}",
+      "label": "Weight variance explanation",
+      "title": "Save explanation for > 50 kg tare or gross weight difference?",
+      "approval_phrase": "confirm weight explanation",
+      "roles": [
+        "manager",
+        "accountant",
+        "mill",
+        "store"
+      ],
+      "route": "POST /purchase/lorries/{load}/weight-explanation",
+      "description": "Record the mandatory loading-operator explanation when origin vs Theni empty (tare) or loaded (gross) weight differs by more than 50 kg.",
+      "body": {
+        "explanation": "{explanation}"
+      },
+      "done": "Weight variance explanation recorded.",
+      "open": "/purchase/lorries/{load}",
+      "fields": {
+        "load": {
+          "type": "string",
+          "label": "Lorry",
+          "required": true,
+          "resolve": {
+            "load": "active"
+          },
+          "description": "Lorry registration number, purchase Ref, or lorry id."
+        },
+        "explanation": {
+          "type": "string",
+          "label": "Explanation",
+          "required": true,
+          "description": "Why the empty (tare) or loaded (gross) weight differs by more than 50 kg."
+        }
+      }
+    },
+    "decide_batta_recommendation": {
+      "screen": "/reports/staff-kpi",
+      "label": "Batta deduction decision",
+      "title": "Approve or waive this Rs 200 batta deduction?",
+      "approval_phrase": "confirm batta decision",
+      "roles": [
+        "owner"
+      ],
+      "route": "POST /staff/batta-recommendations/{recommendation}/decide",
+      "description": "Owner approves or waives a recommended Rs 200 batta cut for an operator who missed mandatory yard checks.",
+      "body": {
+        "decision": "{batta_decision}",
+        "note": "{note}"
+      },
+      "done": "Batta deduction decision saved.",
+      "open": "/reports/staff-kpi",
+      "fields": {
+        "recommendation": {
+          "type": "string",
+          "label": "Recommendation",
+          "required": true,
+          "resolve": {
+            "batta_recommendation": "pending"
+          },
+          "description": "Pending batta recommendation id, operator name, or lorry number."
+        },
+        "batta_decision": {
+          "type": "string",
+          "label": "Decision",
+          "required": true,
+          "description": "approved or waived."
+        },
+        "note": {
+          "type": "string",
+          "label": "Note",
+          "description": "Owner decision note."
         }
       }
     }

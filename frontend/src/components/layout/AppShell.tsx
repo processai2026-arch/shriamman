@@ -295,7 +295,7 @@ export function AppShell() {
 
 function ShellContents() {
   useNewVersionNotice()
-  const { me, seesMoney } = useAuth()
+  const { me, seesMoney, isQc } = useAuth()
   const fieldSales = me?.role === 'sales'
   const nav = useNavigate()
   const loc = useLocation()
@@ -337,7 +337,7 @@ function ShellContents() {
       if (e.altKey && e.key.toLowerCase() === 'v') { e.preventDefault(); talk(); return }
       const t = e.target as HTMLElement
       if (t && ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName)) return
-      if (KEYS[e.key] && (seesMoney || e.key === 'F9' || e.key === 'F4')) { e.preventDefault(); nav(KEYS[e.key]) }
+      if (KEYS[e.key] && (seesMoney || (!isQc && e.key === 'F9') || e.key === 'F4')) { e.preventDefault(); nav(KEYS[e.key]) }
     }
     const ask = (e: Event) => {
       setAgent('open')
@@ -346,7 +346,7 @@ function ShellContents() {
     }
     window.addEventListener('keydown', h); window.addEventListener('amman-ai', ask)
     return () => { window.removeEventListener('keydown', h); window.removeEventListener('amman-ai', ask) }
-  }, [nav, fieldSales, seesMoney, talking]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [nav, fieldSales, isQc, seesMoney, talking]) // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     // 5.25rem collapsed rail so each module keeps a readable label under its glyph; <main> is the only scroller.
