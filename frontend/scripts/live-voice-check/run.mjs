@@ -482,6 +482,61 @@ check(claims('Shortage illa, payment save panniten.', m3Lists).saved.length === 
   && claims('Once you confirm, it will be saved.', m3Lists).saved.length === 0,
   'M3: clause-level claim guard handles Tamil/Tanglish corrections (punctuated & unpunctuated), negation and conditionals accurately')
 
+// Mid-draft document upload (refresh_arrival_draft: true) auto-invokes draft_lorry_arrival with args: {}, updates workflowCard, and sends single arrival-refreshed [ERP update] without Evidence status spam.
+let midState
+const midStart = sockets.length
+const midToolCalls = []
+setHandler((path, body) => {
+  if (path === '/agent/live/documents') {
+    return {
+      documents: [{ id: 1, parent_id: null, type: 'lorry_receipt', status: 'read', load_id: null, match_status: 'unmatched' }],
+      arrival_load_id: null,
+      refresh_arrival_draft: true,
+    }
+  }
+  if (path === '/agent/live/tool') {
+    midToolCalls.push(body)
+    return {
+      result: { status: 'awaiting_confirmation', prepared: true },
+      card: { type: 'confirm', token: 'T-MID-DOC', title: 'Lorry TN30BS3659 arrival' },
+      voice_confirmation: 'confirm arrival',
+      sequence: 1,
+      workflow: true,
+      screen: null,
+    }
+  }
+  return handlerRef(path, body)
+})
+const sMid = new VoiceSession({ state: (v) => { midState = v }, done() {}, userTurn() {} })
+await sMid.start(null, 'manual'); await sleep(5)
+const wMid = sockets[midStart]; msg(wMid, { setupComplete: {} })
+sMid.attachEvidence([{ file: { name: 'lr.pdf' }, category: 'general' }])
+await sleep(80)
+const midUpdates = updates(wMid)
+check(midToolCalls.length === 1
+  && midToolCalls[0].name === 'draft_lorry_arrival'
+  && JSON.stringify(midToolCalls[0].args) === '{}'
+  && midState.workflowCard?.token === 'T-MID-DOC'
+  && midUpdates.length === 1
+  && midUpdates[0].includes('Lorry arrival details were read from the uploaded document')
+  && !midUpdates.some((u) => u.includes('Evidence status:')),
+  'Mid-draft document upload refreshes draft_lorry_arrival with args:{}, updates workflowCard, and emits one arrival-refreshed update without Evidence status spam')
+sMid.stop(); await sleep(20)
+setHandler(handlerRef)
+
+// Claim guard with updated glossary entries (Tamil/Tanglish record & register saves, while error reporting is ignored)
+const liveClaimLists = {
+  saved: ['saved', 'confirmed', 'save panniten', 'record pannen', 'register aayiduchu', 'பதிவு செய்தேன்', 'பதிவு செய்துவிட்டேன்', 'பதிவு பண்ணிட்டேன்'],
+  changed: ['updated', 'done', 'aagiduchu'],
+  not: ['not', 'not confirmed', 'illa', 'இல்லை', 'once', 'if you', 'will', 'error', '?'],
+}
+check(claims('பதிவு செய்துவிட்டேன்', liveClaimLists).saved.length === 1
+  && claims('Developer-ku petition record pannen.', liveClaimLists).saved.length === 1
+  && claims('Ref 3791 lorry register aayiduchu.', liveClaimLists).saved.length === 1
+  && claims('Adhu error aagiduchu.', liveClaimLists).saved.length === 0
+  && claims('Adhu error aagiduchu.', liveClaimLists).changed.length === 0,
+  'Claim guard flags Tamil/Tanglish பதிவு செய்துவிட்டேன், record pannen & register aayiduchu as saved while ignoring Adhu error aagiduchu.')
+
 for (const [ok, what] of results) console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`)
 console.log(`${results.filter(([ok]) => ok).length} of ${results.length} browser checks passed`)
 rmSync(out, { recursive: true, force: true })

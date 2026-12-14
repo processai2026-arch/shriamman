@@ -8,6 +8,7 @@ final class GeminiProvider implements Provider
 {
     /** Seconds before giving up and letting the next model in the chain answer. */
     private const TIMEOUT = 60;
+    private const CHAT_TIMEOUT = 35;
     private const AUDIO_TIMEOUT = 150;
     // Base64 expands the bytes by a third. Leave room for the rest of the 20 MB request.
     public const INLINE_AUDIO_BYTES = 14 * 1024 * 1024;
@@ -20,6 +21,15 @@ final class GeminiProvider implements Provider
     public static function isVertexKey(string $key): bool
     {
         return str_starts_with($key, 'AQ.');
+    }
+
+    public static function timeoutFor(string $task): int
+    {
+        return match ($task) {
+            'voice_transcribe' => self::AUDIO_TIMEOUT,
+            'agent_chat' => self::CHAT_TIMEOUT,
+            default => self::TIMEOUT,
+        };
     }
 
     public static function url(string $baseUrl, string $key, string $modelId, bool $preferAiStudio = false): string
@@ -162,8 +172,20 @@ final class GeminiProvider implements Provider
 
         $preferAiStudio = (($model['provider_key'] ?? null) === 'gemini') || !empty($model['is_free_tier']);
         $url = self::url($this->baseUrl, $apiKey, $model['model_id'], $preferAiStudio);
-        $isAudio = ($req['task'] ?? '') === 'voice_transcribe';
-        $res = Http::postJson($url, $body, ['x-goog-api-key: ' . $apiKey], $isAudio ? self::AUDIO_TIMEOUT : self::TIMEOUT);
+        $task = (string)($req['task'] ?? '');
+        $isAudio = $task === 'voice_transcribe';
+        $timeout = self::timeoutFor($task);
+        try {
+            $res = Http::postJson($url, $body, ['x-goog-api-key: ' . $apiKey], $timeout);
+        } catch (ProviderError $e) {
+            // An AQ. key from AI Studio configured on any Gemini provider can hit Vertex AI and get 403; retry once on AI Studio.
+            if ($e->status === 403 && !$preferAiStudio && self::isVertexKey($apiKey)) {
+                $url = self::url($this->baseUrl, $apiKey, $model['model_id'], true);
+                $res = Http::postJson($url, $body, ['x-goog-api-key: ' . $apiKey], $timeout);
+            } else {
+                throw $e;
+            }
+        }
         $usageOf = static function (array $r): array {
             $u = $r['usageMetadata'] ?? [];
             return [
@@ -186,7 +208,7 @@ final class GeminiProvider implements Provider
             $retried = true;
             $body['generationConfig']['maxOutputTokens'] = min(16384, 2 * (int)$body['generationConfig']['maxOutputTokens']);
             try {
-                $res = Http::postJson($url, $body, ['x-goog-api-key: ' . $apiKey], self::TIMEOUT);
+                $res = Http::postJson($url, $body, ['x-goog-api-key: ' . $apiKey], $timeout);
             } catch (ProviderError $retryErr) {
                 // Preserve attempt 1 token usage if the retry fails at HTTP/network level.
                 throw new ProviderError($retryErr->getMessage(), $retryErr->status, $totalUsage);

@@ -12,6 +12,7 @@ use App\Domain\Bank;
 use App\Domain\PurchaseAdjustments;
 use App\Domain\PurchaseBankPosting;
 use App\Domain\Settlement;
+use App\Domain\Stock;
 
 /**
  * ERP actions beyond purchase (receipts, expenses, sales orders, repacking, milling output, claim follow-ups) behind
@@ -77,7 +78,8 @@ final class RouteActions
             if (DB::value('SELECT id FROM ledgers WHERE lower(name) = lower(?)', [$name])) $missing[] = "a different name: the ledger $name already exists, so use it";
         }
         if ($missing) {
-            return [['action' => $action, 'missing' => $missing, 'ask' => 'Ask the user for ' . implode('; ', $missing) . '.']
+            $ask = 'Ask the user for ' . implode('; ', $missing) . '.';
+            return [['action' => $action, 'missing' => $missing, 'ask' => $ask, 'question' => $ask, 'say' => $ask]
                 + ($choices ? ['choices' => $choices] : []), null, false];
         }
         if ($action === 'record_purchase_adjustment') {
@@ -103,7 +105,10 @@ final class RouteActions
             }
             $payment = Settlement::paymentReview($po, $allocation + ['amount' => $line['debit'], 'date' => $line['line_date']]);
             $discount = $payment['cash_discount'];
-            if ($discount['ask']) return [['missing' => ['Does this payment get cash cutting?']], null, false];
+            if ($discount['ask']) {
+                $q = 'Does this payment get cash cutting?';
+                return [['missing' => [$q], 'ask' => $q, 'question' => $q, 'say' => $q], null, false];
+            }
             $values['review_token'] = $review['review_token'];
             $values['expected_cash_cutting'] = $discount['amount'];
             $lines[] = ['Paid from', $line['bank']];
@@ -141,8 +146,9 @@ final class RouteActions
         if ($action === 'email_voucher' && isset($values['voucher']) && empty($values['to'])) {
             $partyEmail = trim((string)DB::value('SELECT l.email FROM vouchers v LEFT JOIN ledgers l ON l.id = v.party_ledger_id WHERE v.id = ?', [(int)$values['voucher']]));
             if ($partyEmail === '') {
+                $ask = 'Ask the user for the email address to send this voucher to.';
                 return [['action' => $action, 'missing' => ['Email address: no email is saved on this party ledger'],
-                    'ask' => 'Ask the user for the email address to send this voucher to.'], null, false];
+                    'ask' => $ask, 'question' => $ask, 'say' => $ask], null, false];
             }
             $values['to'] = $partyEmail;
             $lines[] = ['Email to', $partyEmail];
@@ -271,11 +277,21 @@ final class RouteActions
             return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], $exact ?: $rows);
         }
         if (isset($spec['item'])) {
-            $alias = [];
-            foreach (Meta::glossary()['commodities'] as $canonical => $names) foreach ($names as $name) $alias[mb_strtolower(preg_replace('/[^\p{L}\p{N}]/u', '', $name))] = $canonical;
-            [$where, $args] = self::words('lower(name || \' \' || coalesce(commodity, \'\'))', array_map(fn($w) => $alias[$w] ?? $w, $words));
-            $rows = DB::all("SELECT id, name FROM stock_items WHERE is_active AND kind = ANY(?::text[]) $where ORDER BY name LIMIT 60",
-                [DB::arr($spec['item']), ...$args]);
+            [$alias, $groups] = self::commodityMap();
+            $mapped = array_map(fn($w) => $alias[$w] ?? $w, $words);
+            $col = "lower(name || ' ' || coalesce(commodity, '') || ' ' || coalesce(grade, ''))";
+            $args = [DB::arr($spec['item'])];
+            $where = '';
+            foreach (array_slice(array_values(array_filter($mapped)), 0, 8) as $w) {
+                $alts = $groups[$w] ?? [$w];
+                $conds = [];
+                foreach ($alts as $alt) {
+                    $conds[] = "strpos(regexp_replace($col, '[^[:alnum:]]', '', 'g'), ?) > 0";
+                    $args[] = $alt;
+                }
+                $where .= ' AND (' . implode(' OR ', $conds) . ')';
+            }
+            $rows = DB::all("SELECT id, name FROM stock_items WHERE is_active AND kind = ANY(?::text[]) $where ORDER BY name LIMIT 60", $args);
             $exact = array_values(array_filter($rows, fn($r) => strcasecmp($r['name'], $q) === 0));
             return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], $exact ?: $rows);
         }
@@ -376,5 +392,274 @@ final class RouteActions
         if (in_array($value, ['supplier_advance', 'supplier_final', 'next_bill_offset'], true)) return ucfirst(str_replace('_', ' ', $value));
         if (is_float($value)) return rtrim(rtrim(number_format($value, $f['decimals'] ?? 3, '.', ','), '0'), '.');
         return (string)$value;
+    }
+
+    /** Prepare a milling batch confirm card aligned with Stock::millingSources() (lorry lots or unassigned opening stock). */
+    public static function prepareMilling(array $a, int $cid): array
+    {
+        $rawKg = $a['input_kg'] ?? null;
+        if ($rawKg === null || $rawKg === '') {
+            return self::millingAsk('Input quantity (kg)', 'How many kg of raw stock should go into milling?');
+        }
+        $kg = V::num($a, 'input_kg', false, 0.001)
+            ?? throw new HttpError('Enter a valid quantity in kg (greater than 0) to start milling.', 422);
+        $kg = round($kg, 3);
+        $itemQuery = trim((string)($a['item'] ?? ''));
+        $godownId = V::int($a, 'godown_id', false);
+        $loadId = V::int($a, 'load_id', false);
+        $planId = V::int($a, 'plan_id', false);
+        $vehicle = V::vehicle(V::str($a, 'vehicle_no', false, 30));
+        $sourceChoice = V::oneOf($a, 'source', ['lots', 'opening']);
+        $sources = Stock::millingSources();
+        $fmtKg = static fn(float $n): string => rtrim(rtrim(number_format($n, 3), '0'), '.') . ' kg';
+
+        $itemMeta = self::itemMetadata(array_merge(
+            array_column($sources['lots'], 'item_id'),
+            array_column($sources['opening'], 'item_id')
+        ));
+        $matchesItem = static fn(array $r): bool => $itemQuery === '' || self::itemMatchesQuery($r, $itemQuery, $itemMeta);
+        $matchesGodown = static fn(array $r): bool => $godownId === null || (int)$r['godown_id'] === $godownId;
+
+        $allLots = array_values(array_filter($sources['lots'], fn($r) => $matchesGodown($r) && (float)$r['kg_left'] > 0));
+        $allOpening = array_values(array_filter($sources['opening'], fn($r) => $matchesGodown($r) && (float)$r['kg'] > 0));
+        $lots = array_values(array_filter($allLots, $matchesItem));
+        $opening = array_values(array_filter($allOpening, $matchesItem));
+        $lotSummary = static fn(array $list): array => array_map(
+            fn($l) => ['load_id' => (int)$l['load_id'], 'vehicle_no' => $l['vehicle_no'], 'item' => $l['item'], 'godown' => $l['godown'], 'kg_left' => (float)$l['kg_left']],
+            array_slice($list, 0, 12)
+        );
+        $openSummary = static fn(array $list): array => array_map(
+            fn($o) => ['item_id' => (int)$o['item_id'], 'item' => $o['item'], 'godown_id' => (int)$o['godown_id'], 'godown' => $o['godown'], 'kg' => (float)$o['kg']],
+            array_slice($list, 0, 6)
+        );
+
+        if ($loadId !== null || $vehicle !== null) {
+            $picked = self::pickLorryLots($lots, $loadId, $vehicle);
+            if (!$picked && $itemQuery !== '') {
+                // If item words like "Normal" missed Tally names ("50kgs Faq Orid"), recover the exact lorry unless commodity/grade conflicts.
+                $byLorry = self::pickLorryLots($allLots, $loadId, $vehicle);
+                if (count($byLorry) === 1) {
+                    if ($conflict = self::itemConflict($byLorry[0], $itemQuery, $itemMeta)) {
+                        return self::millingAsk($conflict, $conflict, ['available_lots' => $lotSummary($byLorry)]);
+                    }
+                    $picked = $byLorry;
+                }
+            }
+            if (count($picked) > 1) {
+                $choices = array_map(fn($l) => "{$l['vehicle_no']} ({$l['item']} · {$fmtKg((float)$l['kg_left'])})", array_slice($picked, 0, 10));
+                return self::millingAsk('Choose which lorry lot to mill', 'More than one lorry lot matches. Which lorry should go into milling?', [
+                    'choices' => $choices, 'available_lots' => $lotSummary($picked),
+                ]);
+            }
+            if (!$picked) {
+                return self::missingLorryReply($loadId, $vehicle, $allLots, $lotSummary, $fmtKg);
+            }
+            $lot = $picked[0];
+            if ((float)$lot['kg_left'] + 0.0001 < $kg) {
+                throw new HttpError("Only {$fmtKg((float)$lot['kg_left'])} remains on lorry {$lot['vehicle_no']}. Reduce input_kg or pick another lot.", 422);
+            }
+            return self::millingLotCard($lot, $kg, $planId, $cid, $fmtKg);
+        }
+
+        $eligibleLots = $sourceChoice !== 'opening'
+            ? array_values(array_filter($lots, fn($l) => (float)$l['kg_left'] + 0.0001 >= $kg))
+            : [];
+        $eligibleOpening = $sourceChoice !== 'lots'
+            ? array_values(array_filter($opening, fn($o) => (float)$o['kg'] + 0.0001 >= $kg))
+            : [];
+
+        if ($sourceChoice === null && $eligibleLots && $eligibleOpening) {
+            $choices = [
+                ...array_map(fn($l) => "Lorry {$l['vehicle_no']} ({$l['item']} · {$fmtKg((float)$l['kg_left'])})", array_slice($eligibleLots, 0, 8)),
+                ...array_map(fn($o) => "Opening stock · {$o['godown']} ({$o['item']} · {$fmtKg((float)$o['kg'])})", array_slice($eligibleOpening, 0, 4)),
+            ];
+            return self::millingAsk(
+                'Choose whether to issue from a lorry lot or opening stock',
+                "Both lorry lots and opening stock have {$fmtKg($kg)} available. Which source should go into milling?",
+                ['choices' => $choices, 'available_lots' => $lotSummary($eligibleLots), 'available_opening' => $openSummary($eligibleOpening)]
+            );
+        }
+
+        if ($sourceChoice !== 'opening' && $lots) {
+            if (count($eligibleLots) === 1 && ($sourceChoice === 'lots' || !$eligibleOpening)) {
+                return self::millingLotCard($eligibleLots[0], $kg, $planId, $cid, $fmtKg);
+            }
+            if (count($eligibleLots) > 1 || ($sourceChoice === 'lots' && !$eligibleLots)) {
+                $choices = array_map(fn($l) => "{$l['vehicle_no']} ({$l['item']} · {$fmtKg((float)$l['kg_left'])})", array_slice($lots, 0, 10));
+                $q = count($eligibleLots) > 1
+                    ? "Multiple lorry lots can supply {$fmtKg($kg)}. Which lorry should go into milling?"
+                    : "None of the matching lorry lots has {$fmtKg($kg)} remaining. Choose a lot or reduce the weight.";
+                return self::millingAsk('Choose which lorry lot to issue from', $q, [
+                    'choices' => $choices, 'available_lots' => $lotSummary($lots),
+                ]);
+            }
+        }
+
+        if (count($eligibleOpening) === 1) {
+            $o = $eligibleOpening[0];
+            $payload = ['input_item_id' => (int)$o['item_id'], 'godown_id' => (int)$o['godown_id'], 'input_kg' => $kg,
+                'expected_opening_kg' => (float)$o['kg']];
+            return PurchaseAssistant::card('start_milling', $payload, $cid, 'Start milling',
+                [['Source', "Opening stock · {$o['godown']}"], ['Input', $o['item']], ['Quantity', $fmtKg($kg)],
+                    ['Raw in stock', $fmtKg((float)$o['kg'])]], 'Start batch');
+        }
+        if (count($eligibleOpening) > 1) {
+            $choices = array_map(fn($o) => "{$o['godown']} ({$o['item']} · {$fmtKg((float)$o['kg'])})", array_slice($eligibleOpening, 0, 8));
+            return self::millingAsk('Choose which godown opening stock to issue from',
+                "Multiple opening stock balances can supply {$fmtKg($kg)}. Which godown should go into milling?",
+                ['choices' => $choices, 'available_opening' => $openSummary($eligibleOpening)]);
+        }
+
+        $q = $itemQuery !== ''
+            ? "No available raw stock lot or opening balance matched \"$itemQuery\" for {$fmtKg($kg)}."
+            : "No available raw stock lot or opening balance has {$fmtKg($kg)} remaining.";
+        return self::millingAsk('Choose an available raw stock lot or godown balance', $q, [
+            'available_lots' => $lotSummary($lots ?: $allLots),
+            'available_opening' => $openSummary($opening ?: $allOpening),
+        ]);
+    }
+
+    /** @return array{0: array<string, string>, 1: array<string, string[]>} */
+    private static function commodityMap(): array
+    {
+        $alias = [];
+        $groups = [];
+        foreach (Meta::glossary()['commodities'] ?? [] as $canonical => $names) {
+            $syns = [];
+            foreach ($names as $name) {
+                $norm = mb_strtolower(preg_replace('/[^\p{L}\p{N}]/u', '', (string)$name));
+                if ($norm === '') continue;
+                $alias[$norm] = $canonical;
+                $syns[] = $norm;
+            }
+            $groups[$canonical] = array_values(array_unique([$canonical, ...$syns]));
+        }
+        return [$alias, $groups];
+    }
+
+    /** @return array<int, array{id: int, name: string, commodity: ?string, grade: ?string}> */
+    private static function itemMetadata(array $itemIds): array
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $itemIds), fn($id) => $id > 0)));
+        if (!$ids) return [];
+        $out = [];
+        foreach (DB::all('SELECT id, name, commodity, grade FROM stock_items WHERE id = ANY(?::bigint[])', [DB::arr($ids)]) as $row) {
+            $out[(int)$row['id']] = $row;
+        }
+        return $out;
+    }
+
+    /** @return string[] normalized alphanumeric words */
+    private static function queryWords(string $query): array
+    {
+        return array_values(array_filter(array_map(
+            fn($w) => mb_strtolower(preg_replace('/[^\p{L}\p{N}]/u', '', $w)),
+            preg_split('/\s+/u', $query) ?: []
+        )));
+    }
+
+    private static function itemHaystack(array $row, array $itemMeta): string
+    {
+        $meta = $itemMeta[(int)($row['item_id'] ?? 0)] ?? [];
+        $hay = (string)($row['item'] ?? '') . ' ' . (string)($meta['commodity'] ?? '') . ' ' . (string)($meta['grade'] ?? '');
+        return mb_strtolower(preg_replace('/[^\p{L}\p{N}]/u', '', $hay));
+    }
+
+    private static function itemMatchesQuery(array $lotOrOpening, string $query, array $itemMeta): bool
+    {
+        $rowName = (string)($lotOrOpening['item'] ?? '');
+        if ($query === '' || mb_stripos($rowName, $query) !== false) return true;
+        $normHay = self::itemHaystack($lotOrOpening, $itemMeta);
+        [$alias, $groups] = self::commodityMap();
+        $words = self::queryWords($query);
+        if (!$words) return true;
+        foreach ($words as $w) {
+            $key = $alias[$w] ?? $w;
+            $alts = $groups[$key] ?? [$w];
+            $matched = false;
+            foreach ($alts as $alt) {
+                if ($alt !== '' && str_contains($normHay, $alt)) {
+                    $matched = true;
+                    break;
+                }
+            }
+            if (!$matched) return false;
+        }
+        return true;
+    }
+
+    private static function itemConflict(array $lot, string $query, array $itemMeta): ?string
+    {
+        $hay = self::itemHaystack($lot, $itemMeta);
+        [$alias, $groups] = self::commodityMap();
+        $grades = array_map('mb_strtolower', Meta::glossary()['grades'] ?? ['faq', 'sq', 'nadu']);
+        foreach (self::queryWords($query) as $w) {
+            if (isset($alias[$w])) {
+                $canon = $alias[$w];
+                $found = false;
+                foreach ($groups[$canon] ?? [$canon] as $alt) {
+                    if (str_contains($hay, $alt)) { $found = true; break; }
+                }
+                if (!$found) return "Lorry {$lot['vehicle_no']} carries {$lot['item']}, not \"$query\". Confirm if you want to mill {$lot['item']}.";
+            } elseif (in_array($w, $grades, true) && !str_contains($hay, $w)) {
+                return "Lorry {$lot['vehicle_no']} carries {$lot['item']}, not \"$query\". Confirm if you want to mill {$lot['item']}.";
+            }
+        }
+        return null;
+    }
+
+    private static function pickLorryLots(array $lots, ?int $loadId, ?string $vehicle): array
+    {
+        $matchLoad = fn(array $r): bool => $loadId !== null && (int)$r['load_id'] === $loadId;
+        $matchVeh = fn(array $r): bool => $vehicle !== null && strcasecmp((string)$r['vehicle_no'], $vehicle) === 0;
+        if ($loadId !== null && $vehicle !== null) {
+            $both = array_values(array_filter($lots, fn($r) => $matchLoad($r) && $matchVeh($r)));
+            if ($both) return $both;
+        }
+        $byLoad = $loadId !== null ? array_values(array_filter($lots, $matchLoad)) : [];
+        $byVeh = $vehicle !== null ? array_values(array_filter($lots, $matchVeh)) : [];
+        if ($byLoad && $byVeh && (int)$byLoad[0]['load_id'] !== (int)$byVeh[0]['load_id']) {
+            return array_values(array_merge($byLoad, $byVeh));
+        }
+        return $byVeh ?: $byLoad;
+    }
+
+    private static function missingLorryReply(?int $loadId, ?string $vehicle, array $allLots, callable $lotSummary, callable $fmtKg): array
+    {
+        $loadRow = DB::one(
+            "SELECT ld.id, ld.vehicle_no, ld.status, p.ref_no
+               FROM loads ld JOIN purchase_orders p ON p.id = ld.po_id
+              WHERE ld.status <> 'rejected'
+                AND ((?::bigint IS NOT NULL AND ld.id = ?) OR (?::text IS NOT NULL AND upper(ld.vehicle_no) = upper(?)))
+              ORDER BY ld.id DESC LIMIT 1",
+            [$loadId, $loadId, $vehicle, $vehicle]
+        );
+        $choices = array_map(fn($l) => "{$l['vehicle_no']} ({$l['item']} · {$fmtKg((float)$l['kg_left'])})", array_slice($allLots, 0, 10));
+        if ($loadRow && $loadRow['status'] !== 'posted') {
+            $q = "Lorry {$loadRow['vehicle_no']} (Ref {$loadRow['ref_no']}) is {$loadRow['status']} and has not been posted into raw stock yet. Post the lorry first, or choose an available posted lot.";
+        } elseif ($loadRow) {
+            $q = "Lorry {$loadRow['vehicle_no']} (Ref {$loadRow['ref_no']}) has no remaining raw stock left to mill.";
+        } else {
+            $label = $vehicle ?: "lorry #$loadId";
+            $q = "No available raw stock lot was found for $label. Choose one of the available posted lorry lots.";
+        }
+        return self::millingAsk('Choose an available lorry lot for milling', $q, [
+            'available_lots' => $lotSummary($allLots),
+        ] + ($choices ? ['choices' => $choices] : []));
+    }
+
+    private static function millingLotCard(array $lot, float $kg, ?int $planId, int $cid, callable $fmtKg): array
+    {
+        $payload = ['lots' => [['load_id' => (int)$lot['load_id'], 'kg' => $kg]], 'input_kg' => $kg,
+            'godown_id' => (int)$lot['godown_id'], 'expected_lots' => [['load_id' => (int)$lot['load_id'], 'kg_left' => (float)$lot['kg_left']]]]
+            + ($planId ? ['plan_id' => $planId] : []);
+        return PurchaseAssistant::card('start_milling', $payload, $cid, 'Start milling',
+            [['Lorry lot', "{$lot['vehicle_no']} · {$lot['party']}"], ['Input', $lot['item']], ['Godown', $lot['godown']],
+                ['Quantity', $fmtKg($kg)], ['Available on lot', $fmtKg((float)$lot['kg_left'])]], 'Start batch');
+    }
+
+    private static function millingAsk(string $missingItem, string $question, array $extra = []): array
+    {
+        return [['missing' => [$missingItem], 'question' => $question, 'ask' => $question, 'say' => $question] + $extra, null, false];
     }
 }

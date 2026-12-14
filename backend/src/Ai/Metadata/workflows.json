@@ -1018,7 +1018,7 @@
         "manager",
         "mill"
       ],
-      "description": "Prepare starting a milling batch from raw lorry lots or opening stock.",
+      "description": "Prepare starting a milling batch from raw lorry lots or opening stock. Read stock_lots first to get the exact available load_id, item name, and remaining kg_left (only posted lorries with raw stock appear in stock_lots). When selecting a lorry by vehicle_no or load_id, omit item unless disambiguating or pass the exact stock_lots item name.",
       "required": [
         "input_kg"
       ],
@@ -1027,22 +1027,22 @@
           "type": "number",
           "label": "Input",
           "min": 1,
-          "description": "Raw quantity to issue, in kg."
+          "description": "Raw quantity to issue, in kg (convert tonnes to kg, e.g. 30 ton = 30000)."
         },
         "item": {
           "type": "string",
           "label": "Raw item",
-          "description": "Raw stock item name, if the user names one."
+          "description": "Raw stock item name from stock_lots or stock, if needed. Omit when vehicle_no or load_id identifies the lorry lot."
         },
         "load_id": {
           "type": "integer",
           "label": "Lorry lot",
-          "description": "Selected lorry lot id when issuing from lorry stock."
+          "description": "Selected lorry lot load_id from stock_lots when issuing from lorry stock."
         },
         "vehicle_no": {
           "type": "string",
           "label": "Lorry registration",
-          "description": "Lorry registration of the selected lot, if the user names one."
+          "description": "Lorry registration of the selected lot, if the user names one (for example TN30BS3659)."
         },
         "godown_id": {
           "type": "integer",

@@ -51,7 +51,13 @@ final class ModelRouter
             if ($privacy && $privacy['mode'] === 'paid' && !self::isPaidModel($m)) continue;
             if ($longAudio && $m['kind'] !== 'gemini') continue;
             if ($acceptanceNeeded && $m['kind'] === 'scripted') continue;
-            if (DB::value('SELECT 1 FROM ai_cooldowns WHERE model_id = ? AND until_at > now()', [$mid])) { $errors[] = "{$m['label']}: resting after rate limit"; $failed = true; continue; }
+            $cooldownReason = DB::value('SELECT reason FROM ai_cooldowns WHERE model_id = ? AND until_at > now()', [$mid]);
+            if ($cooldownReason !== null && $cooldownReason !== false) {
+                $why = $cooldownReason === 'too slow' ? 'timeout' : ($cooldownReason ?: 'rate limit');
+                $errors[] = "{$m['label']}: resting after $why";
+                $failed = true;
+                continue;
+            }
             $paid = (float)$m['in_usd'] > 0 || (float)$m['out_usd'] > 0;
             if ($paid && !$walletOk) { $errors[] = "{$m['label']}: wallet empty"; continue; }
             $keys = self::keys($m);
@@ -67,6 +73,7 @@ final class ModelRouter
                 // A real model was tried and failed (not just unconfigured): the built-in model is standing in for it.
                 $req['models_failed'] = $failed;
             }
+            $lastError = null;
             foreach ($m['kind'] === 'scripted' ? [''] : $keys as $key) {
                 $reserved = 0.0;
                 if ($paid) {
@@ -84,7 +91,9 @@ final class ModelRouter
                         $res = self::provider($m)->chat($m, $req, $key);
                     } catch (ProviderError $busy) {
                         // Google's "high demand" (503) and other brief server errors usually clear within seconds: try once more.
-                        if (!in_array($busy->status, [500, 502, 503, 504], true)) throw $busy;
+                        // Interactive agent_chat skips retrying 504 gateway timeouts so it fails over swiftly to the next model.
+                        $retryStatuses = $task === 'agent_chat' ? [500, 502, 503] : [500, 502, 503, 504];
+                        if (!in_array($busy->status, $retryStatuses, true)) throw $busy;
                         usleep(1500000);
                         $res = self::provider($m)->chat($m, $req, $key);
                     }
@@ -114,6 +123,7 @@ final class ModelRouter
                         Wallet::charge($failCallId, $failCost, "$task (failed) - {$m['label']}");
                     }
                     $errors[] = "{$m['label']}: " . mb_substr($e->getMessage(), 0, 120);
+                    $lastError = $e;
                     $failed = true;
                     if ($e->isRateLimit()) continue; // next key, same model
                     break; // other errors: next model
@@ -121,12 +131,16 @@ final class ModelRouter
                     if ($reserved > 0.0) Wallet::release($reserved);
                 }
             }
-            $last = end($errors) ?: '';
-            $slow = str_contains($last, 'timed out') || str_contains($last, 'Timeout');
-            if (str_contains($last, 'HTTP 429') || $slow) {
-                // Rate-limited or too slow: rest this model so the next requests go straight to the next one.
-                DB::exec('INSERT INTO ai_cooldowns (model_id, until_at, reason) VALUES (?, now() + make_interval(secs => ?), ?) ON CONFLICT (model_id) DO UPDATE SET until_at = EXCLUDED.until_at, reason = EXCLUDED.reason',
-                    [$mid, $slow ? 300 : 60, $slow ? 'too slow' : 'rate limit']);
+            if ($lastError !== null) {
+                $msg = $lastError->getMessage();
+                $slow = in_array($lastError->status, [408, 504], true)
+                    || stripos($msg, 'timed out') !== false
+                    || stripos($msg, 'timeout') !== false;
+                if ($lastError->isRateLimit() || $slow) {
+                    // Rate-limited or too slow: rest this model so the next requests go straight to the next one.
+                    DB::exec('INSERT INTO ai_cooldowns (model_id, until_at, reason) VALUES (?, now() + make_interval(secs => ?), ?) ON CONFLICT (model_id) DO UPDATE SET until_at = EXCLUDED.until_at, reason = EXCLUDED.reason',
+                        [$mid, $slow ? 300 : 60, $slow ? 'too slow' : 'rate limit']);
+                }
             }
         }
         if ($acceptanceNeeded) throw new HttpError('Ask the owner to accept document sharing in Settings under AI assistant, or enter the figures by hand.', 422);
