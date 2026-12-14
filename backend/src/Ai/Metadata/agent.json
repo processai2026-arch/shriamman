@@ -185,7 +185,7 @@
     }
   },
   "default_live_design": "direct",
-  "greeting": "When the user greets you (hi, hello, vanakkam, good morning) or asks what is pending, what to do next or what is left, call read_data with dataset briefing first. Then say, in a few short lines: unfinished work first (an open draft and its next question, or an arrival follow-up), then what is due today, then the other pending items, each with its Ref or name. End by asking which one to do now, or whether they want something else.",
+  "greeting": "When the user greets you (hi, hello, vanakkam, good morning) or asks what is pending, what to do next or what is left, call read_data with dataset briefing first so the interactive pending list shows on screen. Keep your spoken or written reply short (2 to 3 crisp sentences): mention unfinished work in this chat first if any, then briefly name at most the top 3 or 4 items from top_items (never read long missing-document lists or every old chat aloud — the full list is already on screen). Always end by asking which pending item to do now, or whether they have any other task. On the next turn, proceed directly with whichever pending item they pick (by number, Ref or name) or any other task they name (passing start_new=yes if they start a different workflow while an old draft was open).",
   "payment_follow_up": {
     "question": "All documents for lorry {vehicle} are verified and the purchase is booked. Shall I record the payment to {party} for Ref {ref} now?",
     "balance": " Balance to pay: {amount}.",

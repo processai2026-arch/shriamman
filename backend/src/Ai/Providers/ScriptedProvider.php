@@ -76,6 +76,14 @@ final class ScriptedProvider implements Provider
         if (preg_match('/^\W*(hi+|hello|hey|vanakkam|good (morning|afternoon|evening)|வணக்கம்|காலை வணக்கம்)\b|what.*(pending|next|left)|enna pending|pending enna/u', $t)) {
             return $call('read_data', ['dataset' => 'briefing']);
         }
+        if (preg_match('/\b(another task|other task|something else|new task|vera (?:task|velai|edhavadhu)|வேறு\s*(?:வேலை|டாஸ்க்))\b/u', $t)) {
+            $askTask = [
+                'tanglish' => 'Sari, enna task pannanum-nu sollunga (new purchase order, lorry arrival, supplier balance, bank allocation, milling, illa vera ethavathu).',
+                'tamil' => 'சரி, என்ன வேலை செய்ய வேண்டும் என்று சொல்லுங்கள் (புதிய purchase order, lorry arrival, supplier balance, bank allocation, milling அல்லது வேறு ஏதாவது).',
+                'english' => 'Sure — tell me which task you would like to do (new purchase order, lorry arrival, supplier balance, bank allocation, milling, or anything else).',
+            ];
+            return ['text' => $askTask[\App\Ai\Meta::replyLanguage()] ?? $askTask['english'], 'tool_calls' => [], 'usage' => $usage];
+        }
         if (preg_match('/need|pending|approve|morning|today|checklist|இன்று/u', $t)) return $call('read_data', ['dataset' => 'needs_you']);
         if (preg_match('/ref\s*#?\s*(\d{4})/i', $text, $m)) return $call('read_data', ['dataset' => 'deal', 'filters' => ['ref_no' => (int)$m[1]]]);
         if (!empty($req['fallback_notes'])) {

@@ -1623,15 +1623,23 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
     6-point per-lorry compliance scoring tracking 1st vs 2nd/3rd+ lorry-of-day performance, persistent operator reminders,
     owner-reviewed ₹200 batta deduction recommendations (`approved` / `waived`), and ranked Staff KPI leaderboard
     (`GET /reports/staff-kpi`, owner/manager only).
+- **Greeting & interactive pending list (`Briefing.php`, `agent.json`, `Agent.php`, `ScriptedProvider.php`, `Cards.tsx`, `AgentPanel.tsx`):**
+  - Deduplicated Problem Box / Staff Batta entries and capped stale other-chat drafts in `Briefing::read()`, added
+    concise `top_items` (top 4) and actionable per-item `prompt` + `other_task_prompt` on the briefing card, and tightened
+    Chat/Live greeting prompts to keep replies to 2–3 crisp sentences ending with *"which pending item to do now, or any
+    other task?"* before proceeding directly with the user's choice.
+  - Added interactive `BriefingCard` in `Cards.tsx` with numbered rows, per-item **Start** buttons, and an **Another
+    task** button (working in both Chat and Live Talk), and ensured the Live Dock surfaces a fresh briefing card ahead of
+    paused drafts.
 - **Verification:**
-  - `python3 -B scripts/db_scenarios.py .`: **254 / 254** database scenarios passed (`0` files failed), including 28 new
+  - `python3 -B scripts/db_scenarios.py .`: **255 / 255** database scenarios passed (`0` files failed), including 28 new
     client scenarios across `Client_finance_scenarios.php` (16), `Client_milling_schedule_scenarios.php` (4), and
-    `Client_lorry_controls_qc_kpi_scenarios.php` (8).
+    `Client_lorry_controls_qc_kpi_scenarios.php` (8), plus greeting briefing deduplication & handoff in `Agent_scenarios.php`.
   - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **42 / 42** Live Talk
     browser checks passed; TypeScript and Vite production build clean.
   - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (54 cases); secret scan clean.
-- **Not yet pushed or deployed:** awaiting explicit owner OK before pushing `develop-purchase-workflow` / `develop` or
-  deploying to staging (`dallmill-test.kynetropo.com`). Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched;
-  Android APK remains parked.
+- **Deployed to staging (`dallmill-test.kynetropo.com`, 14 Dec 2026):** `da354c5` deployed with automatic `amman_test`
+  `pg_dump` backup and migrations `044–049`, followed by this greeting/pending-list update. Production
+  (`amman.kynetropo.com` @ `9ba9e08`) is untouched; Android APK remains parked.
 
 

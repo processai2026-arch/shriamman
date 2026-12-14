@@ -552,9 +552,11 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   // Panel closed during Live voice: a small dock with the orb, the latest words and any card waiting for a decision.
   if (!open) {
     if (!voice) return null
-    // With no step waiting, the dock shows the latest result the agent read, so it can say one line instead of reading rows.
-    const dockCard = currentWorkflow ?? voice.cards.filter(({ card }) => card.type === 'confirm').at(-1)?.card
-      ?? voice.cards.filter(({ card }) => !['purchase_question', 'open_screen', 'notice'].includes(String(card.type))).at(-1)?.card
+    // Show the latest briefing card immediately if the user just greeted; otherwise prefer active workflow/confirm cards.
+    const latestVoiceCard = voice.cards.at(-1)?.card
+    const dockCard = latestVoiceCard?.briefing ? latestVoiceCard
+      : (currentWorkflow ?? voice.cards.filter(({ card }) => card.type === 'confirm').at(-1)?.card
+        ?? voice.cards.filter(({ card }) => !['purchase_question', 'open_screen', 'notice'].includes(String(card.type))).at(-1)?.card)
     return (
       <div className="pointer-events-none fixed inset-x-0 bottom-4 z-40 flex justify-center px-3 print:hidden" aria-label="Live voice">
         <div className="vo-dock pointer-events-auto w-full max-w-xl space-y-2">

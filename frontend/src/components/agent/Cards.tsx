@@ -137,7 +137,66 @@ function NeedsYouCard({ c, act }: { c: Card; act: CardActions }) {
   )
 }
 
-function TableCard({ c }: { c: Card }) {
+function BriefingCard({ c, act }: { c: Card; act: CardActions }) {
+  const items: any[] = c.items ?? []
+  const [expanded, setExpanded] = useState(false)
+  const visible = expanded ? items : items.slice(0, 6)
+  return (
+    <div className={shell}>
+      <div className={head}>
+        <span>{c.title}{items.length > 0 ? ` · ${items.length}` : ''}</span>
+        <OpenLink to={c.link} label="Open" />
+      </div>
+      {items.length === 0 ? (
+        <div className="space-y-2.5 px-3 py-3 text-[13px]">
+          <p className="text-muted-foreground">No pending tasks right now. Pick a quick task or tell me what you need:</p>
+          <div className="flex flex-wrap gap-1.5">
+            {['New purchase order', 'Show stock now', 'Show party balances', 'What needs me today?'].map((q) => (
+              <Button key={q} size="sm" variant="outline" className="h-7 text-xs" disabled={act.busy} onClick={() => act.ask(q)}>{q}</Button>
+            ))}
+          </div>
+        </div>
+      ) : (
+        <>
+          <ol className="divide-y">
+            {visible.map((it) => (
+              <li key={it.index} className="flex items-start justify-between gap-2 px-3 py-2 text-[13px]">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded bg-muted px-1 text-[10px] font-semibold tabular-nums text-muted-foreground">{it.index}</span>
+                    <span className="text-[11px] font-medium text-muted-foreground">{it.area}</span>
+                  </div>
+                  <div className="leading-snug">
+                    {it.link ? <Link to={it.link} className="font-medium text-primary hover:underline">{it.label}</Link> : <span>{it.label}</span>}
+                  </div>
+                </div>
+                <Button size="sm" variant="outline" className="mt-0.5 h-7 shrink-0 px-2.5 text-xs" disabled={act.busy} onClick={() => act.ask(it.prompt || `Work on ${it.short || it.label}`)}>
+                  Start
+                </Button>
+              </li>
+            ))}
+          </ol>
+          {items.length > 6 && (
+            <div className="border-t px-3 py-1.5 text-center">
+              <button type="button" onClick={() => setExpanded((v) => !v)} className="text-xs font-medium text-primary hover:underline">
+                {expanded ? 'Show fewer' : `Show all ${items.length} pending items`}
+              </button>
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t bg-muted/30 px-3 py-2">
+            <span className="text-xs text-muted-foreground">Pick a pending task above, or do something else:</span>
+            <Button size="sm" variant="secondary" className="h-7 text-xs" disabled={act.busy} onClick={() => act.ask(c.other_task_prompt || 'I want to do another task')}>
+              Another task
+            </Button>
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+function TableCard({ c, act }: { c: Card; act: CardActions }) {
+  if (c.briefing) return <BriefingCard c={c} act={act} />
   const rows: any[][] = c.rows ?? []
   const cols: string[] = c.columns ?? []
   return (
@@ -340,7 +399,7 @@ export function AgentCard({ card, act }: { card: Card; act: CardActions }) {
   switch (card.type) {
     case 'lorry': return <LorryCard c={card} act={act} />
     case 'needs_you': return <NeedsYouCard c={card} act={act} />
-    case 'table': return <TableCard c={card} />
+    case 'table': return <TableCard c={card} act={act} />
     case 'stock': return <StockCard c={card} />
     case 'deal': return <DealCard c={card} />
     case 'checklist': return <ChecklistCard c={card} />

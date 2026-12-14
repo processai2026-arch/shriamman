@@ -540,6 +540,33 @@ try {
         check(App\Ai\Screens::follow('read_data', ['dataset' => 'books_summary'], [], null) === null, 'Mill was sent to a money screen.');
         check(App\Ai\Screens::follow('read_data', ['dataset' => 'stock'], [], null) === '/stock', 'Mill did not follow to stock.');
     });
+    $scenario('17. Greeting briefing deduplicates items, exposes interactive Start and Another task actions, and handles another-task handoff', function () {
+        $cid = conversation();
+        $loadId = (int)DB::value('SELECT id FROM loads ORDER BY id LIMIT 1');
+        $opId = (int)DB::value('SELECT id FROM users ORDER BY id LIMIT 1');
+        DB::insert('lorry_incidents', ['vehicle_no' => 'TN60ZZ9999', 'load_id' => $loadId, 'category' => 'torn_tarpaulin',
+            'description' => 'Fixture tarpaulin tear', 'reported_by' => $opId, 'owner_action' => 'pending']);
+        DB::insert('staff_batta_recommendations', ['load_id' => $loadId, 'operator_user_id' => $opId,
+            'missed_items' => ['gps_clean_area'], 'recommended_amount' => 200, 'reason' => 'Missed clean area photo', 'status' => 'pending']);
+        [$result, $card] = Agent::runTool('read_data', ['dataset' => 'briefing'], $cid);
+        check(($card['briefing'] ?? false) === true && !empty($card['items']) && ($card['other_task_prompt'] ?? '') !== '',
+            'Briefing card must expose interactive briefing items and other_task_prompt.');
+        check(!empty($result['top_items']) && count($result['top_items']) <= 4,
+            'Briefing must return concise top_items (<= 4) for short spoken replies.');
+        $areas = array_column($result['pending'], 'area');
+        $hasDecisionIncident = (bool)array_filter($result['pending'], fn($r) => ($r['area'] ?? '') === 'Decision waiting' && str_contains((string)$r['item'], 'Problem Box incident'));
+        $hasDecisionBatta = (bool)array_filter($result['pending'], fn($r) => ($r['area'] ?? '') === 'Decision waiting' && str_contains((string)$r['item'], 'Batta cut review'));
+        check(!($hasDecisionIncident && in_array('Problem Box', $areas, true))
+            && !($hasDecisionBatta && in_array('Staff Batta', $areas, true)),
+            'Briefing duplicated Problem Box or Staff Batta rows already shown in Decision waiting.');
+        check(($result['counts']['lorry_incidents_pending'] ?? 0) >= 1 && ($result['counts']['batta_pending'] ?? 0) >= 1,
+            'Briefing counts must track pending Problem Box and Staff Batta items.');
+        check(!empty($card['items'][0]['prompt']), 'Every briefing item must provide an actionable prompt.');
+        $other = Agent::message($cid, 'I want to do another task');
+        $otherText = mb_strtolower((string)($other['message']['content'] ?? ''), 'UTF-8');
+        check(str_contains($otherText, 'task') || str_contains($otherText, 'sollunga'),
+            'Saying another task should invite the user to name their task: ' . json_encode($other));
+    });
 } catch (Throwable $e) {
     $failures++;
     echo "FAIL scenario setup — {$e->getMessage()}\n";
