@@ -515,12 +515,20 @@ final class PurchaseConversation
             }
             // Ground proforma_no on draft_lorry_arrival: never accept an invented unheard proforma number unless heard in
             // words, already on this draft, read from a matching doc in this conversation, or on the matched PO/lorry.
-            if ($name === 'draft_lorry_arrival' && isset($provided['proforma_no'])) {
-                $pf = trim((string)$provided['proforma_no']);
+            $arrivalPreScope = [];
+            if ($name === 'draft_lorry_arrival') {
                 $scopeRef = isset($provided['ref_no']) ? (int)$provided['ref_no'] : (isset($fields['ref_no']) ? (int)$fields['ref_no'] : null);
                 $scopePoId = $draft['po_id'] ?? ($scopeRef ? (int)(DB::value('SELECT id FROM purchase_orders WHERE ref_no = ?', [$scopeRef]) ?: 0) : null);
                 $scopeVehicle = V::vehicle(V::str($provided, 'vehicle_no', false, 30) ?? V::str($fields, 'vehicle_no', false, 30));
-                if (!self::proformaGrounded($pf, $cid, $words, $fields['proforma_no'] ?? null, $scopePoId ?: null, $scopeVehicle)) {
+                $arrivalPreScope = array_filter([
+                    'po_id' => $scopePoId ?: null,
+                    'ref_no' => $scopeRef ?: null,
+                    'vehicle_no' => $scopeVehicle,
+                ], fn($v) => $v !== null);
+            }
+            if ($name === 'draft_lorry_arrival' && isset($provided['proforma_no'])) {
+                $pf = trim((string)$provided['proforma_no']);
+                if (!self::proformaGrounded($pf, $cid, $words, $fields['proforma_no'] ?? null, $arrivalPreScope['po_id'] ?? null, $arrivalPreScope['vehicle_no'] ?? null)) {
                     unset($provided['proforma_no']);
                     $notHeard[] = Meta::label($name, 'proforma_no');
                 }
@@ -531,6 +539,9 @@ final class PurchaseConversation
             if ($source === 'voice' && $checkLines) {
                 $qtyUnit = (string)($provided['qty_unit'] ?? $fields['qty_unit'] ?? 'kg');
                 $rateUnit = (string)($provided['rate_unit'] ?? $fields['rate_unit'] ?? 'kg');
+                $docTheniKg = $name === 'draft_lorry_arrival' && isset($provided['theni_net_kg'])
+                    ? (self::extractFromUploadedDocs($cid, $arrivalPreScope, false)['theni_net_kg'] ?? null)
+                    : null;
                 foreach ($checkLines as $key => $_) {
                     if (!isset($provided[$key])) continue;
                     $expUnit = match ($key) {
@@ -539,7 +550,8 @@ final class PurchaseConversation
                         'rate_input' => $rateUnit,
                         default => null,
                     };
-                    if ($words !== '' && self::heardNumber((float)$provided[$key], $words, $expUnit, $key)) unset($draft['unheard'][$key]);
+                    $matchesDocWeight = $key === 'theni_net_kg' && $docTheniKg !== null && abs((float)$provided[$key] - $docTheniKg) < 0.001;
+                    if ($matchesDocWeight || ($words !== '' && self::heardNumber((float)$provided[$key], $words, $expUnit, $key))) unset($draft['unheard'][$key]);
                     else $draft['unheard'][$key] = true;
                 }
                 foreach (['qty_input' => 'qty_kg', 'qty_kg' => 'qty_input'] as $key => $other) {
@@ -560,9 +572,13 @@ final class PurchaseConversation
                         unset($fields['delivery_place']);
                     }
                 }
-                if ((!isset($provided['vehicle_no']) && !isset($fields['vehicle_no']))
-                    || ($provided['delivery_place'] ?? null) !== self::statedArrivalDelivery($words)) {
+                $hasVehicle = isset($provided['vehicle_no']) || isset($fields['vehicle_no'])
+                    || (isset($provided['delivery_place']) && isset(self::extractFromUploadedDocs($cid, $arrivalPreScope, false)['vehicle_no']));
+                if (!$hasVehicle || ($provided['delivery_place'] ?? null) !== self::statedArrivalDelivery($words)) {
                     unset($provided['delivery_place']);
+                }
+                if (!empty($draft['doc_extracted'])) {
+                    foreach (array_keys($provided) as $k) unset($draft['doc_extracted'][$k]);
                 }
             }
             if (isset($provided['rate_input']) && (float)($fields['rate_input'] ?? -1) !== (float)$provided['rate_input']
@@ -655,11 +671,35 @@ final class PurchaseConversation
                 $card['note'] = $card['type'] === 'purchase_question' ? 'Not heard: ' . implode(', ', $notHeard) . '.'
                     : 'Not added because I did not hear it: ' . implode(', ', $notHeard) . '.';
             }
+            if ($name === 'draft_lorry_arrival' && !empty($draft['doc_extracted'])) {
+                $fromDocMap = [];
+                $fromDocSummary = [];
+                foreach (['ref_no', 'vendor', 'vehicle_no', 'proforma_no', 'theni_net_kg'] as $docKey) {
+                    if (empty($draft['doc_extracted'][$docKey]) || !isset($draft['fields'][$docKey])) continue;
+                    $val = $draft['fields'][$docKey];
+                    $fromDocMap[$docKey] = $val;
+                    $fromDocSummary[] = match ($docKey) {
+                        'ref_no' => "Ref $val",
+                        'vendor' => "Supplier $val",
+                        'vehicle_no' => "Lorry $val",
+                        'proforma_no' => "Proforma $val",
+                        'theni_net_kg' => 'Actual net weight ' . self::weight((float)$val),
+                    };
+                }
+                if ($fromDocSummary) {
+                    $proposal['result']['from_documents'] = $fromDocMap;
+                    if ($card['type'] === 'confirm') {
+                        $docNote = 'Read from uploaded document(s): ' . implode(', ', $fromDocSummary) . ' — verify before confirming.';
+                        $card['note'] = isset($card['note']) ? $card['note'] . ' ' . $docNote : $docNote;
+                    }
+                }
+            }
             if ($check && $card['type'] === 'confirm') $card['check'] = $check;
             if ($card['type'] === 'purchase_question') {
                 $card['draft_lines'] = self::draftLines($name, $draft);
                 $card['skipped'] = array_map([self::class, 'replyLabel'], $draft['skip']);
                 if ($phoneDecision === 'yes') $card['draft_feedback'] = 'Phone confirmed in this draft.';
+                elseif (!empty($fromDocSummary)) $card['draft_feedback'] = 'Read from uploaded document(s): ' . implode(', ', $fromDocSummary) . '.';
                 $prior = $previous['card'] ?? [];
                 $step = $prior['step_id'] ?? null;
                 unset($prior['step_id']);
@@ -764,7 +804,7 @@ final class PurchaseConversation
         $scopeLoad = array_filter(['po_id' => $poId, 'vehicle_no' => $vehicleNo], fn($v) => $v !== null);
         foreach (PurchaseAssistant::attachmentDetails($cid) as $doc) {
             if ($scopeLoad && PurchaseAssistant::conflictReason($doc, $scopeLoad) !== null) continue;
-            $docPf = (string)($doc['doc_fields']['proforma_no'] ?? '');
+            $docPf = (string)($doc['doc_fields']['proforma_no'] ?? ($doc['type'] === 'proforma' ? ($doc['doc_fields']['bill_no'] ?? '') : ''));
             if ($docPf !== '' && Meta::code($docPf) === $code) return true;
         }
         if ($poId === null && $vehicleNo === null) return false;
@@ -1242,9 +1282,108 @@ final class PurchaseConversation
         return array_intersect_key($po, array_flip(['status', 'party_ledger_id', 'item_id', 'qty_kg', 'rate_input', 'rate_unit', 'rate_per_kg']));
     }
 
+    /**
+     * Extract unambiguous lorry arrival fields (vehicle_no, proforma_no, theni_net_kg, and optionally open ref_no / vendor)
+     * from read, unattached lorry documents uploaded in this conversation. Only fills a field when all eligible matching
+     * documents agree on a single normalized value — never guesses across ambiguous multi-lorry uploads.
+     */
+    private static function extractFromUploadedDocs(int $cid, array $scope = [], bool $includeOrderSelectors = false): array
+    {
+        if ($cid <= 0) return [];
+        $docs = PurchaseAssistant::attachmentDetails($cid);
+        if (!$docs) return [];
+        $prevArrivalAt = DB::value("SELECT max(used_at) FROM ai_confirm_tokens
+            WHERE conversation_id = ? AND action = 'record_lorry_arrival' AND used_at IS NOT NULL", [$cid]);
+        $earlierOffered = [];
+        if ($prevArrivalAt) {
+            $offeredRows = DB::all(
+                "SELECT DISTINCT (jsonb_array_elements_text(payload->'document_ids'))::bigint AS id
+                 FROM ai_confirm_tokens WHERE conversation_id = ? AND action = 'assign_load_documents'",
+                [$cid]
+            );
+            $earlierOffered = array_flip(array_map('intval', array_column($offeredRows, 'id')));
+        }
+        $norm = static fn(?string $v): string => strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string)$v));
+        $vehicles = [];
+        $proformas = [];
+        $proformaPreferred = [];
+        $theniWeights = [];
+        $refs = [];
+        $vendors = [];
+        $seen = [];
+        foreach ($docs as $doc) {
+            if (!PurchaseAssistant::attachable($doc)) continue;
+            $docId = (int)$doc['id'];
+            if (isset($seen[$docId])) continue;
+            $seen[$docId] = true;
+            if ($scope && PurchaseAssistant::conflictReason($doc, $scope) !== null) continue;
+            $df = is_array($doc['doc_fields'] ?? null) ? $doc['doc_fields'] : [];
+            $isExactMatch = ($norm($scope['vehicle_no'] ?? null) !== '' && $norm($df['vehicle_no'] ?? $df['plate'] ?? null) === $norm($scope['vehicle_no']))
+                || (!empty($scope['ref_no']) && is_numeric($df['purchase_ref'] ?? $df['ref_no'] ?? null) && (int)($df['purchase_ref'] ?? $df['ref_no']) === (int)$scope['ref_no'])
+                || (!empty($scope['po_id']) && (int)($doc['doc_po_id'] ?? 0) === (int)$scope['po_id'])
+                || ($norm($scope['proforma_no'] ?? null) !== '' && $norm($df['proforma_no'] ?? ($doc['type'] === 'proforma' ? ($df['bill_no'] ?? null) : null)) === $norm($scope['proforma_no']));
+            if (!$isExactMatch && $prevArrivalAt && (isset($earlierOffered[$docId]) || (isset($doc['doc_created_at']) && $doc['doc_created_at'] < $prevArrivalAt))) {
+                continue;
+            }
+            $rawPlate = trim((string)($df['vehicle_no'] ?? $df['plate'] ?? ''));
+            if ($rawPlate !== '' && ($validPlate = V::vehicle($rawPlate))) {
+                $vehicles[$norm($validPlate)] = $validPlate;
+            }
+            $rawPf = trim((string)($df['proforma_no'] ?? ($doc['type'] === 'proforma' ? ($df['bill_no'] ?? $df['invoice_no'] ?? '') : '')));
+            if ($rawPf !== '' && mb_strlen($rawPf) <= 120 && ($pfCode = Meta::code($rawPf)) !== '') {
+                if (!isset($proformas[$pfCode]) || ($doc['type'] === 'proforma' && empty($proformaPreferred[$pfCode]))) {
+                    $proformas[$pfCode] = $rawPf;
+                    if ($doc['type'] === 'proforma') $proformaPreferred[$pfCode] = true;
+                }
+            }
+            $rawKg = match ($doc['type']) {
+                'theni_weighbridge' => $df['net'] ?? null,
+                'material_report' => $df['theni_kg'] ?? null,
+                default => null,
+            };
+            if ($rawKg !== null && $rawKg !== '') {
+                $cleanKg = is_string($rawKg) ? str_replace(',', '', trim($rawKg)) : $rawKg;
+                if (is_numeric($cleanKg) && (float)$cleanKg > 0 && (float)$cleanKg <= 99999999999.999) {
+                    $valKg = round((float)$cleanKg, 3);
+                    $theniWeights[number_format($valKg, 3, '.', '')] = $valKg;
+                }
+            }
+            if ($includeOrderSelectors) {
+                $rawRef = $doc['ref_no'] ?? $df['purchase_ref'] ?? $df['ref_no'] ?? null;
+                if (is_numeric($rawRef) && (int)$rawRef > 0) {
+                    $refs[(int)$rawRef] = (int)$rawRef;
+                }
+                $rawSeller = trim((string)($df['seller'] ?? $df['vendor'] ?? $df['supplier'] ?? ($doc['type'] === 'material_report' ? ($df['party'] ?? '') : '')));
+                if ($rawSeller !== '') {
+                    $matched = self::parties($rawSeller);
+                    if (count($matched) === 1) {
+                        $vendors[(int)$matched[0]['id']] = (string)$matched[0]['name'];
+                    }
+                }
+            }
+        }
+        $out = [];
+        if (count($vehicles) === 1) $out['vehicle_no'] = reset($vehicles);
+        if (count($proformas) === 1) $out['proforma_no'] = reset($proformas);
+        if (count($theniWeights) === 1) $out['theni_net_kg'] = reset($theniWeights);
+        if ($includeOrderSelectors) {
+            if (count($refs) === 1) {
+                $candRef = reset($refs);
+                if (DB::value("SELECT 1 FROM purchase_orders WHERE ref_no = ? AND status = 'open'", [$candRef])) {
+                    $out['ref_no'] = $candRef;
+                }
+            }
+            if (!isset($out['ref_no']) && count($vendors) === 1) {
+                $out['vendor'] = reset($vendors);
+            }
+        }
+        return $out;
+    }
+
     private static function arrival(array &$draft): array
     {
         $f = $draft['fields'];
+        $cid = (int)($draft['cid'] ?? 0);
         $ref = V::int($f, 'ref_no', false);
         $commodity = V::str($f, 'commodity', false, 120);
         $grade = V::str($f, 'grade', false, 120);
@@ -1255,6 +1394,33 @@ final class PurchaseConversation
         $proforma = V::str($f, 'proforma_no', false, 120);
         $kg = self::number($f, 'theni_net_kg', 0.001, 99999999999.999);
         $await = ($f['evidence'] ?? null) === 'await';
+
+        // Pass 1: Auto-fill missing arrival fields directly from unattached uploaded documents when unambiguous.
+        if ($cid > 0 && (!$vehicle || !$proforma || $kg === null || (!$ref && !$vendor && !isset($draft['po_id'])))) {
+            $preScope = array_filter([
+                'po_id' => $draft['po_id'] ?? null,
+                'ref_no' => $ref,
+                'vehicle_no' => $vehicle,
+                'proforma_no' => $proforma,
+                'party' => count($parties) === 1 ? $parties[0]['name'] : null,
+                'party_name' => count($parties) === 1 ? ($parties[0]['party_name'] ?? null) : null,
+            ], fn($v) => $v !== null && $v !== '');
+            $docVals = self::extractFromUploadedDocs($cid, $preScope, !$ref && !$vendor && !isset($draft['po_id']));
+            foreach ($docVals as $key => $val) {
+                if (isset($f[$key]) && $f[$key] !== '' && $f[$key] !== null) continue;
+                $f[$key] = $val;
+                $draft['fields'][$key] = $val;
+                $draft['doc_extracted'][$key] = true;
+            }
+            if (isset($docVals['ref_no']) && !$ref) $ref = (int)$docVals['ref_no'];
+            if (isset($docVals['vendor']) && !$vendor) {
+                $vendor = (string)$docVals['vendor'];
+                $parties = self::parties($vendor);
+            }
+            if (isset($docVals['vehicle_no']) && !$vehicle) $vehicle = V::vehicle((string)$docVals['vehicle_no']);
+            if (isset($docVals['proforma_no']) && !$proforma) $proforma = (string)$docVals['proforma_no'];
+            if (isset($docVals['theni_net_kg']) && $kg === null) $kg = (float)$docVals['theni_net_kg'];
+        }
 
         if (($commodity || $grade) && !$items) return self::question('commodity', 'Which raw stock item and grade are you receiving? I couldn’t match the item you gave.');
         if ($vendor && !$parties && ($near = Ledgers::candidates('supplier', $vendor))) {
@@ -1292,6 +1458,32 @@ final class PurchaseConversation
         $ref = (int)$order['ref_no'];
         $load = $order['load'];
         $before = $order['remaining_kg'];
+        // Pass 2: Now that the purchase order & supplier are uniquely resolved, re-scan uploaded documents scoped to this PO.
+        if ($cid > 0 && (!$vehicle || !$proforma || $kg === null)) {
+            $orderScope = array_filter([
+                'po_id' => $id,
+                'ref_no' => $ref,
+                'party' => $order['party'],
+                'party_name' => $order['party_name'] ?? null,
+                'vehicle_no' => $vehicle,
+                'proforma_no' => $proforma,
+            ], fn($v) => $v !== null && $v !== '');
+            $docVals = self::extractFromUploadedDocs($cid, $orderScope, false);
+            $changedIdentity = false;
+            foreach (['vehicle_no', 'proforma_no', 'theni_net_kg'] as $key) {
+                if (!isset($docVals[$key]) || (isset($f[$key]) && $f[$key] !== '' && $f[$key] !== null)) continue;
+                $f[$key] = $docVals[$key];
+                $draft['fields'][$key] = $docVals[$key];
+                $draft['doc_extracted'][$key] = true;
+                if ($key === 'vehicle_no') { $vehicle = V::vehicle((string)$docVals[$key]); $changedIdentity = true; }
+                elseif ($key === 'proforma_no') { $proforma = (string)$docVals[$key]; $changedIdentity = true; }
+                elseif ($key === 'theni_net_kg') { $kg = (float)$docVals[$key]; }
+            }
+            if ($changedIdentity) {
+                $load = self::arrivalLoad($id, $vehicle, $proforma);
+                $before = round((float)$order['qty_kg'] - self::assignedKg($id, $load ? (int)$load['id'] : null), 3);
+            }
+        }
         if (!$vehicle && $kg !== null && empty($draft['mapped'])) {
             return self::approval('Use this purchase order for the arrival?',
                 [['Ref', (string)$ref], ['Supplier', $order['party']], ['Commodity', $order['item']],
@@ -1300,7 +1492,7 @@ final class PurchaseConversation
                 ['po_id' => $id, 'vehicle_no' => null, 'theni_net_kg' => $kg, 'ordered_kg' => (float)$order['qty_kg'],
                     'remaining_kg' => $before, 'party_ledger_id' => (int)$order['party_ledger_id'], 'item_id' => (int)$order['item_id']]);
         }
-        if (!$vehicle) return self::question('vehicle_no', "Ref $ref · {$order['party']}. What is the lorry registration? I’ll keep the order and weight here until you have it.");
+        if (!$vehicle) return self::question('vehicle_no', "Ref $ref · {$order['party']}. What is the lorry registration, or attach the proforma, LR, or weighbridge slip so I can read it directly?");
         self::checkArrivalLoad($load, $vehicle, $proforma, $kg);
         $proforma ??= $load['proforma_no'] ?? null;
         $planId = null;
@@ -1325,8 +1517,10 @@ final class PurchaseConversation
         }
         if ($missing && !$await) {
             return self::question(!$proforma ? 'proforma_no' : 'theni_net_kg',
-                "Ref $ref · {$order['party']}. " . (!$proforma ? 'What is the proforma invoice number?' : 'What actual net weight was received at Theni?')
-                . ' You can choose “Await evidence” to save this lorry against the order and supply the missing evidence later.', ['Await evidence']);
+                "Ref $ref · {$order['party']}. " . (!$proforma
+                    ? 'What is the proforma invoice number, or attach the proforma so I can read it directly?'
+                    : 'What actual net weight was received at Theni, or attach the Theni weighbridge slip so I can read it directly?')
+                . ' You can also choose “Await evidence” to save this lorry against the order and supply the missing evidence later.', ['Await evidence']);
         }
         if ($kg !== null && $kg > $before) return self::question('theni_net_kg', "Check the actual weight against Ref $ref’s remaining quantity.");
         $recordedDelivery = $load['arrival_delivery_place'] ?? null;
@@ -1384,7 +1578,7 @@ final class PurchaseConversation
 
     private static function openOrders(?int $id, ?int $ref, array $items, array $parties): array
     {
-        return DB::all("SELECT p.id, p.ref_no, p.qty_kg, p.party_ledger_id, p.item_id, p.delivery_place, l.name AS party, i.name AS item
+        return DB::all("SELECT p.id, p.ref_no, p.qty_kg, p.party_ledger_id, p.item_id, p.delivery_place, l.name AS party, l.party_name, i.name AS item
             FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id JOIN stock_items i ON i.id = p.item_id
             WHERE p.status = 'open' AND (?::bigint IS NULL OR p.id = ?) AND (?::bigint IS NULL OR p.ref_no = ?)
             AND (cardinality(?::bigint[]) = 0 OR p.item_id = ANY(?::bigint[]))
@@ -1536,6 +1730,15 @@ final class PurchaseConversation
             unset($state[$tool]);
         }
         self::save($cid, $state);
+    }
+
+    /** When an attachment-only message lands while a lorry arrival draft awaits missing fields, re-run the draft so OCR populates them directly. */
+    public static function attachmentInput(int $cid, array $attachmentIds, string $text): ?array
+    {
+        if (!$attachmentIds || trim($text) !== '') return null;
+        $state = self::state($cid);
+        if (($state['active'] ?? null) !== 'draft_lorry_arrival' || !empty($state['draft_lorry_arrival']['token'])) return null;
+        return ['draft_lorry_arrival', []];
     }
 
     /**

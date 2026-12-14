@@ -1648,13 +1648,26 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
     (`POST /purchase/deals/{id}/cancel-draft`) and `cancel_draft_purchase_order` / `cancel_draft_sales_order` actions,
     strictly refusing any PO with lorries, vouchers, bank reviews, adjustments, disputes or claims (never hard-deleting
     posted books).
+- **Auto-extract lorry/proforma/weight from uploaded documents & Conv 75 claim guard (`PurchaseConversation.php`, `LiveVoice.php`, `liveVoice.ts`, `Agent.php`, `workflows.json`, `glossary.json`):**
+  - During `draft_lorry_arrival`, the ERP now automatically extracts unambiguous `vehicle_no`, `proforma_no`, `theni_net_kg`
+    (from `theni_weighbridge` / `material_report` only), and open `ref_no` / `vendor` directly from read, unattached lorry
+    documents uploaded in the conversation — respecting prior-arrival cutoffs, scope conflict filtering, and explicit user
+    overrides (never guessing across ambiguous multi-lorry uploads).
+  - Mid-draft uploads in both Chat (`PurchaseConversation::attachmentInput()`) and Live Talk
+    (`LiveVoice::registerEvidence()` → `refresh_arrival_draft` → `liveVoice.ts` `refreshArrivalDraft()`) immediately advance
+    the open arrival card without exposing raw OCR text to the voice provider; confirmation cards clearly list what was
+    read from uploaded documents for owner verification.
+  - Updated Chat/Live prompts and `workflows.json` to invite document uploads instead of forcing voice dictation of lorry/proforma
+    numbers, and expanded `glossary.json` `claims` (`பதிவு செய்துவிட்டேன்`, `record pannen`, `request panniten`,
+    `anuppiten`, `kandippa panniten`) plus explicit `draft_erp_action request_capability` guidance in `Agent::LIVE`.
 - **Verification:**
-  - `python3 -B scripts/db_scenarios.py .`: **257 / 257** database scenarios passed (`0` files failed).
+  - `python3 -B scripts/db_scenarios.py .`: **258 / 258** database scenarios passed (`0` files failed).
   - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **42 / 42** Live Talk
     browser checks passed; TypeScript and Vite production build clean.
   - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (56 cases); secret scan clean.
 - **Deployed to staging (`dallmill-test.kynetropo.com`, 14 Dec 2026):** `da354c5` (migrations `044–049`), `c7ef8e9`
-  (greeting/pending list), `43d7b11` (broker loop/skip reliability), and this 272k cap + `#9`/`#8` capability release
-  (migration `050`). Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched; Android APK remains parked.
+  (greeting/pending list), `43d7b11` (broker loop/skip reliability), `e4be337` (272k cap + `#9`/`#8`, migration `050`),
+  and this arrival-document auto-extraction + claim-guard release. Production (`amman.kynetropo.com` @ `9ba9e08`) is
+  untouched; Android APK remains parked.
 
 

@@ -19,6 +19,7 @@ use App\Core\HttpError;
 use App\Core\Router;
 use App\Domain\Books;
 use App\Domain\Ledgers;
+use App\Domain\Purchase;
 
 function verify(bool $ok, string $reason): void
 {
@@ -498,6 +499,99 @@ try {
         // 5. Unbacked "draft create aagiduchu" hallucination is caught by Meta::claims()
         verify(!empty(Meta::claims('Purchase order draft ippo create aagiduchu.')['saved']),
             'Expected unbacked Tanglish draft create aagiduchu claim to be caught');
+    });
+
+    $scenario('Auto-extract lorry/proforma/weight from uploaded documents & catch Conv75 developer-request claims', function () {
+        $tag = bin2hex(random_bytes(3));
+        $sup = Ledgers::create(['name' => "DocExtract Town - DocExtract Impex $tag", 'group' => 'Sundry Creditors']);
+        $itemId = (int)DB::insert('stock_items', ['name' => "DocExtract FAQ Urad $tag", 'kind' => 'raw', 'commodity' => 'Urad', 'grade' => 'FAQ',
+            'unit_id' => DB::value("SELECT id FROM units WHERE symbol = 'Bag'")]);
+        $po = Purchase::create([
+            'party_ledger_id' => (int)$sup['id'], 'item_id' => $itemId, 'order_date' => date('Y-m-d'),
+            'qty_kg' => 60000, 'rate_input' => 90, 'rate_unit' => 'kg',
+            'delivery_place' => 'theni', 'payment_terms' => 'credit', 'credit_days' => 15,
+        ]);
+        $ref = (int)$po['ref_no'];
+        $plate = 'TN30DX' . random_int(1000, 9999);
+        $pf = "PF-DOC-$tag";
+        $attachDoc = static function (int $cid, string $type, array $fields, ?int $liveCid = null): int {
+            $sha = hash('sha256', $type . json_encode($fields) . bin2hex(random_bytes(8)));
+            $docId = (int)DB::insert('documents', [
+                'file_path' => "test/$sha.pdf", 'mime' => 'application/pdf', 'sha256' => $sha,
+                'doc_type' => $type, 'status' => 'read', 'match_status' => 'unmatched',
+                'fields' => $fields, 'uploaded_by' => Auth::id(), 'live_conversation_id' => $liveCid,
+            ]);
+            if ($liveCid === null) {
+                DB::insert('ai_messages', ['conversation_id' => $cid, 'role' => 'user', 'content' => 'Attached doc',
+                    'masked_content' => 'Attached doc', 'attachments' => DB::arr([$docId]), 'source_channel' => 'chat']);
+            }
+            return $docId;
+        };
+
+        // 1. Pre-uploaded proforma + Theni weighbridge slip auto-populate vehicle_no, proforma_no, theni_net_kg without dictation
+        $cid1 = newConv();
+        $attachDoc($cid1, 'proforma', ['vehicle_no' => $plate, 'proforma_no' => $pf, 'seller' => "DocExtract Impex $tag"]);
+        $attachDoc($cid1, 'theni_weighbridge', ['vehicle_no' => $plate, 'net' => 29850]);
+        [$res1, $card1] = Agent::runTool('draft_lorry_arrival', ['ref_no' => $ref], $cid1, 'voice', "Lorry arrived for Ref $ref");
+        verify(($card1['type'] ?? null) === 'purchase_question' && ($card1['field'] ?? null) === 'delivery_place',
+            'Expected delivery_place directly after doc extraction without asking vehicle/proforma/weight: ' . json_encode([$res1, $card1]));
+        verify(($res1['from_documents']['vehicle_no'] ?? null) === $plate
+            && ($res1['from_documents']['proforma_no'] ?? null) === $pf
+            && abs((float)($res1['from_documents']['theni_net_kg'] ?? 0) - 29850.0) < 0.01,
+            'Expected from_documents metadata for extracted arrival fields: ' . json_encode($res1));
+        verify(str_contains((string)($card1['draft_feedback'] ?? ''), $plate) && str_contains((string)($card1['draft_feedback'] ?? ''), $pf),
+            'Expected draft_feedback showing document-extracted values: ' . json_encode($card1));
+
+        // 2. Confirming delivery place opens Record lorry arrival? card with read-from-document note and NO unheard weight warning
+        [$res1b, $card1b] = Agent::runTool('draft_lorry_arrival', ['delivery_place' => 'theni'], $cid1, 'voice', 'Theni delivery');
+        verify(($card1b['type'] ?? null) === 'confirm' && ($card1b['title'] ?? null) === 'Record lorry arrival?'
+            && str_contains((string)($card1b['note'] ?? ''), 'Read from uploaded document')
+            && empty($card1b['check']),
+            'Expected clean confirm card with document note and no unheard weight warning: ' . json_encode([$res1b, $card1b]));
+
+        // 3. Single-turn arrival with "Ref X, Theni delivery" when docs are already uploaded goes straight to confirm card
+        $cidSingle = newConv();
+        $attachDoc($cidSingle, 'proforma', ['vehicle_no' => $plate, 'proforma_no' => $pf]);
+        $attachDoc($cidSingle, 'theni_weighbridge', ['vehicle_no' => $plate, 'net' => 29850]);
+        [, $cardSingle] = Agent::runTool('draft_lorry_arrival', ['ref_no' => $ref, 'delivery_place' => 'theni'], $cidSingle, 'voice', "Ref $ref Theni delivery");
+        verify(($cardSingle['type'] ?? null) === 'confirm' && ($cardSingle['title'] ?? null) === 'Record lorry arrival?',
+            'Single-turn arrival with uploaded docs + spoken delivery_place should reach confirm card directly: ' . json_encode($cardSingle));
+
+        // 4. Mid-draft upload in Live Talk signals refresh_arrival_draft (without leaking OCR text) and re-running fills draft
+        [$liveSession] = startAuditVoice();
+        $liveCid = (int)$liveSession['conversation_id'];
+        $askVeh = LiveVoice::tool($liveSession + ['id' => 'arr-open', 'name' => 'draft_lorry_arrival',
+            'user_words' => "Lorry arrived for Ref $ref", 'args' => ['ref_no' => $ref]]);
+        verify(($askVeh['card']['field'] ?? null) === 'vehicle_no', 'Expected vehicle_no question before upload: ' . json_encode($askVeh));
+        $dPf = $attachDoc($liveCid, 'proforma', ['vehicle_no' => $plate, 'proforma_no' => $pf], $liveCid);
+        $dWb = $attachDoc($liveCid, 'theni_weighbridge', ['vehicle_no' => $plate, 'net' => 29850], $liveCid);
+        $evReply = LiveVoice::registerEvidence($liveSession + ['document_ids' => [$dPf, $dWb]]);
+        verify(($evReply['refresh_arrival_draft'] ?? false) === true, 'Expected refresh_arrival_draft on active arrival draft: ' . json_encode($evReply));
+        verify(!str_contains(json_encode($evReply), $plate) && !str_contains(json_encode($evReply), $pf),
+            'Evidence reply must never expose OCR plate or proforma directly to voice provider');
+        $refreshed = LiveVoice::tool($liveSession + ['id' => 'arr-refresh', 'name' => 'draft_lorry_arrival', 'user_words' => '', 'args' => []]);
+        verify(($refreshed['card']['field'] ?? null) === 'delivery_place'
+            && ($refreshed['result']['from_documents']['vehicle_no'] ?? null) === $plate,
+            'Re-running arrival draft after Live upload did not populate extracted fields: ' . json_encode($refreshed));
+
+        // 5. Explicit user override replaces document-extracted proforma_no cleanly
+        [$resOverride] = Agent::runTool('draft_lorry_arrival', ['proforma_no' => 'PF-USER-999'], $cid1, 'voice', 'Proforma PF-USER-999');
+        verify(!isset($resOverride['from_documents']['proforma_no']),
+            'Explicit user proforma_no override should clear doc_extracted flag: ' . json_encode($resOverride));
+
+        // 6. Ambiguous multi-lorry docs do NOT guess vehicle_no
+        $cidAmbig = newConv();
+        $attachDoc($cidAmbig, 'proforma', ['vehicle_no' => 'TN30AA1111', 'proforma_no' => 'PF-A1']);
+        $attachDoc($cidAmbig, 'proforma', ['vehicle_no' => 'TN30BB2222', 'proforma_no' => 'PF-B2']);
+        [, $cardAmbig] = Agent::runTool('draft_lorry_arrival', ['ref_no' => $ref], $cidAmbig, 'voice', "Ref $ref");
+        verify(($cardAmbig['type'] ?? null) === 'purchase_question' && ($cardAmbig['field'] ?? null) === 'vehicle_no',
+            'Ambiguous two-lorry upload must still ask for vehicle_no instead of guessing: ' . json_encode($cardAmbig));
+
+        // 7. Conv 75 Tamil/Tanglish hallucinated developer-request phrases are caught by Meta::claims()
+        verify(!empty(Meta::claims('உங்கள் கோரிக்கையை பதிவு செய்துவிட்டேன்.')['saved']), 'Missed Tamil பதிவு செய்துவிட்டேன்');
+        verify(!empty(Meta::claims('Developer-ku petition record pannen.')['saved']), 'Missed Tanglish record pannen');
+        verify(!empty(Meta::claims('Developer-ku request panniten, anuppiten.')['saved']), 'Missed Tanglish request panniten / anuppiten');
+        verify(!empty(Meta::claims('Kandippa panniten, update panniten.')['changed']), 'Missed Tanglish kandippa panniten / update panniten');
     });
 } catch (Throwable $e) {
     $failures++;

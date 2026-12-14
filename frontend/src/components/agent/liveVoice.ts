@@ -61,7 +61,7 @@ type ApprovalResult = {
 type AttachSuggestion = { load_id: number; document_ids: number[]; count: number }
 type EvidenceReply = {
   documents: { id: number; parent_id: number | null; type: string; status: string; load_id: number | null; match_status: string | null }[]
-  arrival_load_id: number | null; attach?: AttachSuggestion
+  arrival_load_id: number | null; attach?: AttachSuggestion; refresh_arrival_draft?: boolean
 }
 type EvidenceUpload = { attachment: Attachment; id?: number }
 export type VoiceState = {
@@ -504,8 +504,14 @@ export class VoiceSession {
           upload.id = undefined // Retry the reading via the deduplicated upload.
           return true
         })
-        if (!this.stopping) this.erpUpdate(`Evidence status: ${JSON.stringify(result)}`)
-        if (result.attach && !this.stopping) this.track(this.proposeAttach(result.attach))
+        if (result.attach && !this.stopping) {
+          this.erpUpdate(`Evidence status: ${JSON.stringify(result)}`)
+          this.track(this.proposeAttach(result.attach))
+        } else if (result.refresh_arrival_draft && !this.stopping) {
+          this.track(this.refreshArrivalDraft(result))
+        } else if (!this.stopping) {
+          this.erpUpdate(`Evidence status: ${JSON.stringify(result)}`)
+        }
       } catch (e) {
         status = e instanceof ApiError && e.status < 500 ? e.message : 'Could not attach the uploaded files. Retry to register them.'
       }
@@ -1240,6 +1246,30 @@ export class VoiceSession {
       this.showTool(nextId, reply)
       this.erpUpdate('A start milling confirmation card is now on screen. Ask the user to confirm it with yes; '
         + 'do not say milling started until the ERP confirms. ' + JSON.stringify(reply.result))
+    }
+  }
+
+  /** Re-run the open lorry arrival draft after document upload so OCR-read lorry/proforma/weight populate without voice dictation. */
+  private async refreshArrivalDraft(evidence: EvidenceReply) {
+    const id = `arrival-doc-${crypto.randomUUID()}`
+    const name = 'draft_lorry_arrival'
+    this.transcript.push({ role: 'tool', id, name })
+    try {
+      const reply = await post<ToolReply>('tool', this.body({
+        id, name, args: {}, user_words: this.recentWords(), client_seq: this.eventSeq,
+      }))
+      this.showTool(id, reply)
+      if (reply.voice_confirmation) {
+        this.erpUpdate('Lorry arrival details were read from the uploaded document and a confirmation card is now on screen. '
+          + 'Read back the review and ask the user to confirm with yes; do not say it is saved until the ERP confirms. '
+          + JSON.stringify(reply.result))
+      } else {
+        this.erpUpdate('Lorry arrival draft updated from the uploaded document. Ask the next question on screen. '
+          + JSON.stringify(reply.result))
+      }
+    } catch (e) {
+      this.erpUpdate(`Evidence status: ${JSON.stringify(evidence)}`)
+      this.update({ workflowError: e instanceof ApiError && e.status < 500 ? e.message : 'Could not update the arrival draft from the uploaded document.' })
     }
   }
 

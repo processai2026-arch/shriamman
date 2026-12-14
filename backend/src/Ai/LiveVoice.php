@@ -366,9 +366,16 @@ final class LiveVoice
                     AND (?::boolean OR d.doc_type <> 'supplier_payment_voucher')
                 ORDER BY (d.parent_id IS NOT NULL), COALESCE(d.parent_id, d.id), d.page_no LIMIT 60",
                 [DB::arr($ids), DB::arr($ids), Auth::id(), Auth::seesMoney() ? 'true' : 'false']);
-            $lorry = PurchaseConversation::state($cid)['arrival_question']['load_id'] ?? null;
+            $state = PurchaseConversation::state($cid);
+            $lorry = $state['arrival_question']['load_id'] ?? null;
             $attach = $lorry ? PurchaseConversation::waitingDocuments($cid, (int)$lorry) : null;
-            return ['documents' => $documents, 'arrival_load_id' => $lorry] + ($attach ? ['attach' => $attach] : []);
+            $hasReadUnlinked = (bool)array_filter($documents, fn($d) => ($d['status'] ?? null) === 'read' && ($d['load_id'] ?? null) === null);
+            $refreshArrivalDraft = !$lorry && $hasReadUnlinked
+                && ($state['active'] ?? null) === 'draft_lorry_arrival'
+                && empty($state['draft_lorry_arrival']['token']);
+            return ['documents' => $documents, 'arrival_load_id' => $lorry]
+                + ($attach ? ['attach' => $attach] : [])
+                + ($refreshArrivalDraft ? ['refresh_arrival_draft' => true] : []);
         });
     }
 
