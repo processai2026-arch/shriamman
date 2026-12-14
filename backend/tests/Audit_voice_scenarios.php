@@ -465,6 +465,40 @@ try {
         verify(isset($resumed['expires_at']) && $dbResumed >= $t0 + 890 && abs($dbResumed - strtotime($resumed['expires_at'])) <= 2,
             'Resume did not extend expires_at to full session TTL');
     });
+
+    $scenario('Broker loop & Tanglish skip/unknown/claim regression (conv 75 live trace)', function () {
+        $tag = bin2hex(random_bytes(3));
+        Ledgers::create(['name' => "Conv75 Town - Conv75 Impex $tag", 'group' => 'Sundry Creditors']);
+        DB::insert('stock_items', ['name' => "Conv75 FAQ Urad $tag", 'kind' => 'raw', 'commodity' => 'Urad', 'grade' => 'FAQ',
+            'unit_id' => DB::value("SELECT id FROM units WHERE symbol = 'Bag'")]);
+        [$s] = startAuditVoice();
+        // 1. Unknown ETA in real Tanglish ("Time window kidayathu, delivery date illa.") is accepted cleanly
+        $step1 = LiveVoice::tool($s + ['id' => 'c75-1', 'name' => 'draft_purchase_order',
+            'user_words' => "Conv75 Impex $tag 60 ton Conv75 FAQ Urad $tag 90 per kg Theni delivery advance 3% cash cutting Time window kidayathu, delivery date illa.",
+            'args' => ['party' => "Conv75 Impex $tag", 'commodity' => "Conv75 FAQ Urad $tag", 'qty_input' => 60, 'qty_unit' => 'ton',
+                'rate_input' => 90, 'rate_unit' => 'kg', 'delivery_place' => 'theni', 'payment_terms' => 'advance',
+                'cd_percent' => 3, 'eta' => 'unknown']]);
+        verify(($step1['card']['field'] ?? null) === 'advance_terms', 'Expected advance_terms after valid Tanglish ETA unknown: ' . json_encode($step1));
+        // 2. "Skip panniru." deterministically skips advance_terms via LiveVoice::turn()
+        $turnSkip = LiveVoice::turn($s + ['turn_id' => 'c75-t1', 'text' => 'Skip panniru.', 'question_step' => $step1['card']['step_id']]);
+        verify(($turnSkip['decided'] ?? null) === 'answer' && ($turnSkip['reply']['card']['field'] ?? null) === 'broker',
+            'Expected Skip panniru to advance to broker: ' . json_encode($turnSkip));
+        // 3. Unresolved broker name is NOT kept in erp_state.captured and explains it was not found
+        $badBroker = LiveVoice::tool($s + ['id' => 'c75-2', 'name' => 'draft_purchase_order',
+            'user_words' => 'Nonexistent Broker XYZ', 'args' => ['broker' => 'Nonexistent Broker XYZ']]);
+        verify(($badBroker['card']['field'] ?? null) === 'broker'
+            && !isset($badBroker['result']['erp_state']['captured']['Broker'])
+            && str_contains((string)($badBroker['card']['text'] ?? ''), 'could not find'),
+            'Unresolved broker must be cleared from captured state with clear explanation: ' . json_encode($badBroker));
+        // 4. Saying "இல்ல, வேற எதுவும் இல்ல." on optional broker skips remaining optional fields straight to Save purchase order? confirm card
+        $turnDone = LiveVoice::turn($s + ['turn_id' => 'c75-t2', 'text' => 'இல்ல, வேற எதுவும் இல்ல.', 'question_step' => $badBroker['card']['step_id']]);
+        verify(($turnDone['decided'] ?? null) === 'answer' && ($turnDone['reply']['card']['type'] ?? null) === 'confirm'
+            && ($turnDone['reply']['card']['title'] ?? null) === 'Save purchase order?',
+            'Expected Tamil nothing-else to skip remaining optional fields and open confirm card: ' . json_encode($turnDone));
+        // 5. Unbacked "draft create aagiduchu" hallucination is caught by Meta::claims()
+        verify(!empty(Meta::claims('Purchase order draft ippo create aagiduchu.')['saved']),
+            'Expected unbacked Tanglish draft create aagiduchu claim to be caught');
+    });
 } catch (Throwable $e) {
     $failures++;
     echo "FAIL audit setup: {$e->getMessage()}\n";

@@ -1631,15 +1631,21 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
   - Added interactive `BriefingCard` in `Cards.tsx` with numbered rows, per-item **Start** buttons, and an **Another
     task** button (working in both Chat and Live Talk), and ensured the Live Dock surfaces a fresh briefing card ahead of
     paused drafts.
+- **Live Talk broker loop, transcript race & optional-tail fast-forward (`PurchaseConversation.php`, `LiveVoice.php`, `glossary.json`, `liveVoice.ts`, `Cards.tsx`):**
+  - Unresolved broker names are cleared from `draft['fields']['broker']` (never falsely shown in `erp_state.captured`),
+    returning active broker choices or an explicit `"could not find … say skip"` message instead of looping silently.
+  - Included live in-flight `state.user` transcription + last 5 user turns in `liveVoice.ts` `recentWords()`, preserved
+    already-captured fields in `spokenPurchaseTerms`, and surfaced an explicit `say` message whenever a skip is refused.
+  - Added optional-tail fast-forward (`isFinishOptional` + `Skip rest & review` button + expanded Tamil/Tanglish `skip`,
+    `unknown`, and `draft create aagiduchu` claim phrases in `glossary.json`) so saying `"Skip panniru"`,
+    `"இல்ல, வேற எதுவும் இல்ல"`, or `"Sari okay, create pannu"` advances cleanly straight to the confirmation card.
 - **Verification:**
-  - `python3 -B scripts/db_scenarios.py .`: **255 / 255** database scenarios passed (`0` files failed), including 28 new
-    client scenarios across `Client_finance_scenarios.php` (16), `Client_milling_schedule_scenarios.php` (4), and
-    `Client_lorry_controls_qc_kpi_scenarios.php` (8), plus greeting briefing deduplication & handoff in `Agent_scenarios.php`.
+  - `python3 -B scripts/db_scenarios.py .`: **256 / 256** database scenarios passed (`0` files failed).
   - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **42 / 42** Live Talk
     browser checks passed; TypeScript and Vite production build clean.
   - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (54 cases); secret scan clean.
 - **Deployed to staging (`dallmill-test.kynetropo.com`, 14 Dec 2026):** `da354c5` deployed with automatic `amman_test`
-  `pg_dump` backup and migrations `044–049`, followed by this greeting/pending-list update. Production
-  (`amman.kynetropo.com` @ `9ba9e08`) is untouched; Android APK remains parked.
+  `pg_dump` backup and migrations `044–049`, followed by `c7ef8e9` (greeting/pending list) and this Live Talk broker/skip
+  reliability fix. Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched; Android APK remains parked.
 
 

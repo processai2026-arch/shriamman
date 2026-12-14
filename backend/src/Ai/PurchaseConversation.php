@@ -510,7 +510,7 @@ final class PurchaseConversation
             }
             if ($name === 'draft_purchase_order' && $source === 'voice') {
                 $before = $provided;
-                $provided = self::spokenPurchaseTerms($provided, $words, $draft['question'] ?? null);
+                $provided = self::spokenPurchaseTerms($provided, $words, $draft['question'] ?? null, $fields);
                 foreach (array_diff_key($before, $provided) as $key => $_) $notHeard[] = Meta::label($name, $key);
             }
             // Ground proforma_no on draft_lorry_arrival: never accept an invented unheard proforma number unless heard in
@@ -631,6 +631,8 @@ final class PurchaseConversation
             if ($notHeard) {
                 $proposal['result']['not_heard'] = $notHeard;
                 $proposal['result']['say'] = 'I did not catch ' . implode(' and ', $notHeard) . ' in what you said. Please say it again.';
+            } elseif ($requested !== '' && !$explicitSkips && ($proposal['card']['type'] ?? null) === 'purchase_question' && !empty($proposal['card']['skip'])) {
+                $proposal['result']['say'] = 'That optional field was not skipped automatically. Ask the user to say "skip" or tap Skip on screen.';
             }
             $check = array_values(array_unique(array_intersect_key($checkLines, $draft['unheard'] ?? [])));
             if ($check && ($proposal['card']['type'] ?? null) === 'confirm') {
@@ -772,7 +774,7 @@ final class PurchaseConversation
             [$poId, $poId, $vehicleNo, $vehicleNo, $code]);
     }
 
-    private static function spokenPurchaseTerms(array $provided, string $words, ?string $question): array
+    private static function spokenPurchaseTerms(array $provided, string $words, ?string $question, array $existing = []): array
     {
         $delivery = self::statedArrivalDelivery($words);
         $payment = self::statedPayment($words);
@@ -790,7 +792,10 @@ final class PurchaseConversation
 
         $spoken = mb_strtolower(trim(Meta::spoken($words)));
         foreach (['spot_location', 'advance_terms', 'broker', 'note'] as $field) {
+            if (!isset($provided[$field])) continue;
             $value = mb_strtolower(trim((string)($provided[$field] ?? ''), " \t\r\n.!?"));
+            $already = mb_strtolower(trim((string)($existing[$field] ?? ''), " \t\r\n.!?"));
+            if ($value !== '' && $already !== '' && $value === $already) continue;
             if ($value === '' || $value === 'n/a' || Meta::isSkip($value) || !Meta::heard($value, $words)) {
                 unset($provided[$field]);
             }
@@ -822,12 +827,26 @@ final class PurchaseConversation
         return count($matches) === 1 ? $matches[0] : null;
     }
 
+    /** True when the user wants to skip any remaining optional fields and move straight to the confirmation card. */
+    public static function isFinishOptional(string $words): bool
+    {
+        $clean = trim(mb_strtolower(preg_replace('/\s+/u', ' ', $words)), " \t\r\n.!?,");
+        if ($clean === '' || str_contains($words, '?')) return false;
+        return (bool)preg_match(
+            '/^(?:(?:please\s+)?(?:skip|omit)\s+(?:all\s+)?(?:the\s+)?(?:optional(?:\s+(?:fields|details))?|remaining|rest|others?)'
+            . '|(?:(?:no|illa|illai|இல்ல|இல்லை)[,\s]+)?(?:nothing else|no more|vera (?:edhuvum|ethuvum|onnum) illa(?:i)?|வேற (?:எதுவும்|ஒன்னும்) இல்ல(?:ை)?)'
+            . '|(?:(?:sari|seri|ok|okay|சரி)[,\s]+)*(?:generate pannalam|generate pannu|create pannu|create pannunga|proceed to confirm|show confirm(?:ation)?|ready to confirm))$/u',
+            $clean
+        );
+    }
+
     /** Optional fields the user explicitly skipped: by name, the question on screen, or a skip the model sent with skip words. */
     private static function explicitSkips(string $tool, string $requested, string $words, ?string $question, array $optional): array
     {
         $lower = mb_strtolower($words);
         $skip = Meta::alternation([...Meta::words('skip'), 'no', 'unknown', 'leave out']);
         if (preg_match('/(?:skip|omit)\s+(?:all\s+)?(?:the\s+)?optional/u', $lower)) return $optional;
+        if ($question !== null && in_array($question, $optional, true) && self::isFinishOptional($words)) return $optional;
         if ($question !== null && in_array($question, $optional, true) && Meta::isSkip($words)) return [$question];
         $named = self::namedSkip($tool, $words, $optional);
         if ($named !== null) return [$named];
@@ -1045,8 +1064,18 @@ final class PurchaseConversation
         $broker = V::str($f, 'broker', false, 120);
         $brokers = $broker ? self::parties($broker, true) : [];
         if ($broker && !$brokers && !isset($skip['broker']) && ($near = Ledgers::candidates('broker', $broker))) {
+            unset($draft['fields']['broker']);
             $draft['said']['broker'] = ['said' => $broker, 'candidates' => array_column($near, 'id')];
             return self::question('broker', "I couldn’t find the broker $broker exactly. Did you mean one of these? You can skip this.", self::choices($near), true);
+        }
+        if ($broker && !$brokers && !isset($skip['broker'])) {
+            unset($draft['fields']['broker']);
+            $activeBrokers = DB::all("SELECT l.id, l.name FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
+                WHERE g.name = 'Brokers' AND l.is_active ORDER BY l.name LIMIT 8");
+            $hint = $activeBrokers
+                ? ' Pick an active broker below or say "skip" to leave broker blank.'
+                : ' No active broker ledgers are set up yet — say "skip" to continue without a broker.';
+            return self::question('broker', "I could not find an active broker ledger named \"$broker\".$hint", self::choices($activeBrokers), true);
         }
         if (count($brokers) !== 1 && !isset($skip['broker'])) return self::question('broker', $broker
             ? 'Which active broker ledger should I use? You can skip this.' : Meta::ask('draft_purchase_order', 'broker'), self::choices($brokers), true);
@@ -1669,6 +1698,9 @@ final class PurchaseConversation
         $named = self::namedSkip($tool, $words, $optional);
         if ($named !== null) return [$tool, ['skip' => $named]];
         if (preg_match('/^(?:please\s+)?(?:skip|omit)\s+(?:all\s+)?(?:the\s+)?optional(?:\s+(?:fields|details))?[.!]?$/iD', trim($words))) {
+            return [$tool, ['skip' => implode(',', $optional)]];
+        }
+        if (in_array($field, $optional, true) && self::isFinishOptional($words)) {
             return [$tool, ['skip' => implode(',', $optional)]];
         }
         if (in_array($field, $optional, true) && Meta::isSkip($words)) {

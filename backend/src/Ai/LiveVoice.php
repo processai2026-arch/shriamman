@@ -905,7 +905,7 @@ final class LiveVoice
                     throw new HttpError('Review the latest draft before confirming.', 409);
                 }
 
-                $answer = self::cardAnswer($text, $card, $words);
+                $answer = self::cardAnswer($text, $card, $words, $cid);
                 if ($shownStep !== null && $cardType === 'purchase_question' && ($card['step_id'] ?? null) !== $shownStep) {
                     if ($answer !== null || in_array($words, ['yes', 'no'], true) || Meta::isSkip($text)) {
                         throw new HttpError('The workflow moved to another question. Use the current question on screen.', 409);
@@ -945,7 +945,7 @@ final class LiveVoice
     }
 
     /** The answer a whole spoken reply gives to the question card on screen, as if tapped; null when it is not one. */
-    private static function cardAnswer(string $text, ?array $card, string $approval): ?string
+    private static function cardAnswer(string $text, ?array $card, string $approval, ?int $cid = null): ?string
     {
         if (!empty($card['phone_review']) && in_array($approval, ['yes', 'no'], true)) {
             return 'Phone: ' . ($approval === 'yes' ? 'Use this number' : 'Enter a different number');
@@ -956,7 +956,11 @@ final class LiveVoice
         $label = (string)($card['reply_label'] ?? $card['field'] ?? '');
         if ($label === '' || $words === '') return null;
         $list = fn(string $key) => array_map(fn($w) => $normal((string)$w), Meta::glossary()[$key] ?? []);
-        if (!empty($card['skip']) && in_array($words, $list('skip'), true)) return "$label: skip";
+        if (!empty($card['skip'])) {
+            if (PurchaseConversation::isFinishOptional($text)) return 'skip all optional';
+            if (in_array($words, $list('skip'), true) || Meta::isSkip($text)) return "$label: skip";
+            if ($cid !== null && PurchaseConversation::skipInput($cid, $text) !== null) return trim($text);
+        }
         $unknown = array_values(array_filter($card['choices'] ?? [], fn($c) => preg_match('/^(unknown|date undecided|undecided)$/i', (string)$c)))[0] ?? null;
         if ($unknown !== null && in_array($words, $list('unknown'), true)) return "$label: $unknown";
         if (in_array($card['field'] ?? null, ['Material plan', 'Plan date'], true)

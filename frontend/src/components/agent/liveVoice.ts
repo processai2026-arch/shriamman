@@ -780,14 +780,17 @@ export class VoiceSession {
     this.resume()
   }
 
-  /** The user's last few lines: a value said one turn earlier still counts as said. */
+  /** The user's last few lines plus any live in-flight transcript so a fast toolCall never misses the current utterance. */
   private recentWords() {
-    return this.transcript.filter((entry): entry is Line => entry.role === 'user').slice(-3).map((line) => line.text.trim()).join('\n').slice(-4000)
+    const lines = this.transcript.filter((entry): entry is Line => entry.role === 'user').slice(-5).map((line) => line.text.trim()).filter(Boolean)
+    const live = (this.state.user ?? '').trim()
+    if (live && lines.at(-1) !== live) lines.push(live)
+    return lines.join('\n').slice(-4000)
   }
 
   answer(text: string, step?: string) {
     if (this.state.phase !== 'live') return
-    if (!/^[a-z_ ]+:\s/i.test(text)) {
+    if (!/^[a-z_ ]+:\s/i.test(text) && !/^skip all optional$/i.test(text.trim())) {
       const clean = text.replace(/\[\s*(?:erp\s+update|erp|system)\s*[^\]]*\]/gi, '').trim()
       if (clean) this.send({ realtimeInput: { text: clean } })
       return

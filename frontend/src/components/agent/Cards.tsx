@@ -292,6 +292,12 @@ function PurchaseQuestion({ c, act }: { c: Card; act: CardActions }) {
       <div className="flex flex-wrap gap-1.5">
         {(c.choices ?? []).map((choice: string) => <Button key={choice} size="sm" variant="outline" onClick={() => submit(choice)} disabled={act.busy}>{choice}</Button>)}
         {c.skip && <Button size="sm" variant="outline" onClick={() => submit('skip')} disabled={act.busy}>Skip {c.reply_label ?? c.field}</Button>}
+        {c.skip && c.workflow === 'Purchase order draft' && (
+          <Button size="sm" variant="secondary" disabled={act.busy}
+            onClick={() => (act.answer ? act.answer('skip all optional', c.step_id) : act.ask('skip all optional'))}>
+            Skip rest &amp; review
+          </Button>
+        )}
       </div>
       {c.field && c.field !== 'evidence' && (
         <form className="flex gap-1.5" onSubmit={(e) => { e.preventDefault(); if (answer.trim()) submit(answer.trim()) }}>
