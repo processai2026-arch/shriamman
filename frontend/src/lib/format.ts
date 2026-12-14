@@ -41,6 +41,7 @@ export const drCr = (v: number | string | null | undefined) => {
 export const ISSUE: Record<string, string> = {
   weight_shortage: 'Weight shortage', rate_difference: 'Rate difference', gps_missing: 'GPS photo', yield: 'Milling yield',
   inactive_deal: 'Quiet deal', quality: 'Quality', bag_count: 'Bag count', document_missing: 'Document missing', duplicate: 'Duplicate',
+  processing_wait_due: 'Milling wait due', milling_ready: '48h milling ready',
 }
 export const issue = (k: string) => ISSUE[k] ?? words(k)
 

@@ -92,6 +92,8 @@ final class AgentState
                     . (($top = array_slice(array_filter(array_column($c['items'] ?? [], 'text')), 0, 2)) ? ': ' . implode('; ', $top) : ''),
                 'notice' => '[ERP notice] ' . ($c['text'] ?? ''),
                 'deal' => '[ERP deal] Ref ' . ($c['po']['ref_no'] ?? ''),
+                'milling_yield_box' => '[ERP milling yield box] Batch ' . ($c['batch_no'] ?? '') . ' · ' . ($c['input_kg'] ?? 0) . ' kg input'
+                    . (!empty($c['alert_hours']) ? " ({$c['alert_hours']}h timer)" : ''),
                 default => '[ERP ' . ($c['type'] ?? 'card') . ']',
             };
         }

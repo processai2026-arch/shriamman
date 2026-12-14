@@ -19,12 +19,28 @@ use App\Domain\PurchaseInsights;
  */
 final class Automations
 {
+    /** Convenience alias for callers running all automation watches. */
+    public static function runAll(?\DateTimeImmutable $now = null): array
+    {
+        return self::runDue($now);
+    }
+
     /** Runs whatever is due now. Returns [kind => result] for the log. */
     public static function runDue(?\DateTimeImmutable $now = null): array
     {
         $now ??= new \DateTimeImmutable('now');
         $out = [];
         $out['po_watch'] = self::once('po_watch', $now->format('Y-m-d H'), fn() => self::poWatch());
+        try {
+            $out['milling_schedule_due'] = self::millingScheduleDueWatch($now);
+        } catch (\Throwable $e) {
+            $out['milling_schedule_due'] = ['error' => $e->getMessage()];
+        }
+        try {
+            $out['milling_batch_ready'] = self::millingReadyWatch($now);
+        } catch (\Throwable $e) {
+            $out['milling_batch_ready'] = ['error' => $e->getMessage()];
+        }
         if ($now->format('H:i') >= (string)Rules::get('morning_checklist_time', '07:30')) {
             $out['morning_checklist'] = self::once('morning_checklist', $now->format('Y-m-d'), fn() => self::morning($now));
         }
@@ -216,8 +232,7 @@ final class Automations
     public static function poWatch(): array
     {
         $hours = (int)Rules::num('po_inactivity_hours', 24);
-        $rows = DB::all("SELECT p.id, p.ref_no, l.name AS party, p.last_activity_at FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id
-                          WHERE p.status = 'open' AND p.last_activity_at < now() - make_interval(hours => ?)", [$hours]);
+        $rows = PurchaseChecklist::quietDeals($hours);
         $sent = 0;
         foreach ($rows as $p) {
             $seen = DB::value("SELECT 1 FROM notifications WHERE kind = 'po_watch' AND link = ? AND created_at > now() - interval '20 hours'", ["/purchase/deals/{$p['id']}"]);
@@ -226,6 +241,87 @@ final class Automations
             $sent++;
         }
         return ['quiet_deals' => count($rows), 'reminders' => $sent];
+    }
+
+    /** Remind once when a post-arrival milling wait timer expires without a milling batch started. */
+    public static function millingScheduleDueWatch(?\DateTimeImmutable $now = null): array
+    {
+        $nowStr = ($now ?? new \DateTimeImmutable('now'))->format('c');
+        return DB::tx(function () use ($nowStr) {
+            DB::value("SELECT pg_advisory_xact_lock(hashtext('milling_schedule_due_watch'))");
+            $rows = DB::all(
+                "SELECT pl.load_id, l.vehicle_no, po.ref_no, i.name AS item,
+                        COALESCE(rl.kg_left, l.theni_net_kg, 0) AS kg
+                 FROM purchase_load_plans pl
+                 JOIN loads l ON l.id = pl.load_id
+                 JOIN purchase_orders po ON po.id = l.po_id
+                 JOIN stock_items i ON i.id = po.item_id
+                 LEFT JOIN raw_lots rl ON rl.load_id = pl.load_id
+                 WHERE pl.mode = 'wait'
+                   AND pl.milling_batch_id IS NULL
+                   AND pl.completed_at IS NULL
+                   AND pl.reminded_at IS NULL
+                   AND pl.remind_at IS NOT NULL
+                   AND pl.remind_at <= ?::timestamptz
+                   AND l.status <> 'rejected'
+                 ORDER BY pl.remind_at, pl.load_id
+                 FOR UPDATE OF pl",
+                [$nowStr]
+            );
+            $sent = 0;
+            foreach ($rows as $r) {
+                DB::exec('UPDATE purchase_load_plans SET reminded_at = clock_timestamp(), updated_at = now() WHERE load_id = ?', [(int)$r['load_id']]);
+                $kgStr = rtrim(rtrim(number_format((float)$r['kg'], 3), '0'), '.') . ' kg';
+                self::notify(
+                    'milling_schedule_due',
+                    "Lorry {$r['vehicle_no']} wait timer finished",
+                    "Ref {$r['ref_no']} · {$r['item']} ({$kgStr}) is due for milling — start batch or snooze.",
+                    'warn',
+                    "/purchase/lorries/{$r['load_id']}"
+                );
+                $sent++;
+            }
+            return ['due' => count($rows), 'reminders' => $sent];
+        });
+    }
+
+    /** Notify once when a running milling batch reaches its 48-hour readiness timer (or after snooze expires). */
+    public static function millingReadyWatch(?\DateTimeImmutable $now = null): array
+    {
+        $nowStr = ($now ?? new \DateTimeImmutable('now'))->format('c');
+        return DB::tx(function () use ($nowStr) {
+            DB::value("SELECT pg_advisory_xact_lock(hashtext('milling_ready_watch'))");
+            $rows = DB::all(
+                "SELECT b.id, b.batch_no, b.input_kg, b.alert_hours, i.name AS item
+                 FROM milling_batches b
+                 JOIN stock_items i ON i.id = b.input_item_id
+                 WHERE b.status = 'running'
+                   AND (
+                       b.expected_end <= ?::timestamptz
+                       OR b.started_at + make_interval(hours => COALESCE(b.alert_hours, 48)) <= ?::timestamptz
+                   )
+                   AND b.ready_alerted_at IS NULL
+                   AND (b.ready_snoozed_until IS NULL OR b.ready_snoozed_until <= ?::timestamptz)
+                 ORDER BY b.started_at, b.id
+                 FOR UPDATE OF b",
+                [$nowStr, $nowStr, $nowStr]
+            );
+            $sent = 0;
+            foreach ($rows as $r) {
+                DB::exec('UPDATE milling_batches SET ready_alerted_at = clock_timestamp(), ready_snoozed_until = NULL WHERE id = ?', [(int)$r['id']]);
+                $hrs = (int)($r['alert_hours'] ?? 48);
+                $kgStr = rtrim(rtrim(number_format((float)$r['input_kg'], 3), '0'), '.') . ' kg';
+                self::notify(
+                    'milling_batch_ready',
+                    "Batch {$r['batch_no']} ready for finish check",
+                    "{$r['item']} ({$kgStr}) reached {$hrs}h — review dal, split, kurunai, dust, husk & loss yield breakdown.",
+                    'warn',
+                    "/milling/{$r['id']}"
+                );
+                $sent++;
+            }
+            return ['ready' => count($rows), 'reminders' => $sent];
+        });
     }
 
     /** 7:30 AM: what needs the owner today, in one message. */

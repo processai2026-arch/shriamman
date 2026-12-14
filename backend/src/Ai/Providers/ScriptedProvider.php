@@ -58,6 +58,15 @@ final class ScriptedProvider implements Provider
         if (preg_match('/\b(t[nN]?\s*\d{2}\s*[a-z]{0,3}\s*\d{3,4})\b/i', $text, $m) && preg_match('/arriv|came|reached|lorry|truck|வந்த/u', $t)) {
             return $call('find_lorry', ['vehicle_no' => $m[1]]);
         }
+        if (preg_match('/(?:batch\s+(\d+|mb-[a-z0-9-]+).*?(?:ready|finish|yield)|(?:finish\s+milling|yield\s+(?:box|breakdown|proposal))(?:\s+(?:for\s+)?batch\s+(\d+|mb-[a-z0-9-]+))?)/iu', $t, $m)) {
+            $filters = [];
+            $ref = $m[1] ?: ($m[2] ?? '');
+            if ($ref !== '') {
+                if (ctype_digit($ref)) $filters['id'] = (int)$ref;
+                else $filters['q'] = strtoupper($ref);
+            }
+            return $call('read_data', ['dataset' => 'milling_yield_proposal', 'filters' => $filters]);
+        }
         if (preg_match('/stock|இருப்பு/u', $t)) return $call('read_data', ['dataset' => 'stock']);
         if (preg_match('/owe|balance|payable|clearance|baki|பாக்கி/u', $t)) return $call('read_data', ['dataset' => 'party_balances', 'filters' => ['name' => self::party($text)]]);
         if (preg_match('/^\W*(?:please\s+)?(?:open|go to|show me|take me to)\s+(?:the\s+)?(.+?)(?:\s+(?:screen|page))?\W*$/u', $t, $m) && ($screen = \App\Ai\Screens::named($m[1]))) {

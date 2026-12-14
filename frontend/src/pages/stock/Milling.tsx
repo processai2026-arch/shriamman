@@ -12,6 +12,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { BusyLabel } from '@/components/ui/loader'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { YieldBreakdownEditor } from '@/components/stock/YieldBreakdownEditor'
 import { cn } from '@/lib/utils'
 
 type Lot = {
@@ -33,9 +34,6 @@ export default function Milling() {
   const [lotKg, setLotKg] = useState<Record<number, string>>({})
   const [openingKey, setOpeningKey] = useState('')
   const [openingKg, setOpeningKg] = useState('')
-  const [out, setOut] = useState<Record<string, string>>({})
-  const [totalLossApproved, setTotalLossApproved] = useState(false)
-  const [lossReason, setLossReason] = useState('')
   const [busy, setBusy] = useState(false)
   const lots = sources.data?.lots ?? []
   const opening = sources.data?.opening ?? []
@@ -58,42 +56,16 @@ export default function Milling() {
     catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
   }
   const openFinish = (b: any) => {
-    setOut(Object.fromEntries((std.data ?? []).map((s) => [s.output_kind, ''])))
-    setTotalLossApproved(false)
-    setLossReason('')
     setFinish(b)
   }
-  const enteredEntries = (std.data ?? [])
-    .map((s) => ({ ...s, raw: (out[s.output_kind] ?? '').trim() }))
-    .filter((s) => s.raw !== '')
-  const parsedValid = enteredEntries.every((s) => Number.isFinite(Number(s.raw)) && Number(s.raw) >= 0)
-  const lossEntered = (out.loss ?? '').trim() !== '' && Number.isFinite(Number(out.loss)) && Number(out.loss) >= 0
-  const saleable = enteredEntries.reduce((a, s) => a + (s.output_kind === 'loss' ? 0 : Number(s.raw)), 0)
-  const total = enteredEntries.reduce((a, s) => a + Number(s.raw), 0)
-  const finishInput = Number(finish?.input_kg ?? 0)
-  const unaccounted = Math.round((finishInput - total) * 1000) / 1000
-  const maxUnaccounted = Math.max(1, Math.round(finishInput * 0.005 * 1000) / 1000)
-  const needsTotalLossOverride = saleable <= 0
-  const needsVarianceOverride = saleable > 0 && unaccounted > maxUnaccounted
-  const needsOwnerOverride = needsTotalLossOverride || needsVarianceOverride
-  const canCloseBatch = !!finish && parsedValid && lossEntered
-    && total <= finishInput * 1.001
-    && (needsOwnerOverride
-      ? (isOwner && totalLossApproved && lossReason.trim().length > 0)
-      : true)
-  const doFinish = async () => {
-    if (!canCloseBatch) return
+  const doSnooze = async (b: any) => {
     setBusy(true)
     try {
-      const outputs = Object.fromEntries(enteredEntries.map((s) => [s.output_kind, Number(s.raw)]))
-      const body: Record<string, any> = { outputs }
-      if (needsOwnerOverride) {
-        body.total_loss_approved = true
-        body.loss_reason = lossReason.trim()
-      }
-      const r = await api<any>(`/stock/milling/${finish.id}/finish`, { body })
-      toast.success(`Batch closed · dal ${r.dal_pct ?? ''}%`); setFinish(null); q.reload(); sources.reload()
-    } catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
+      const r = await api<any>(`/stock/milling/${b.id}/snooze`, { body: { hours: 6 } })
+      toast.success(r.noted_message ?? 'Snoozed for 6 hours')
+      q.reload()
+    } catch (e: any) { toast.error(e.message) }
+    finally { setBusy(false) }
   }
 
   return (
@@ -114,16 +86,34 @@ export default function Milling() {
             {q.data!.map((b) => {
               const outs: any[] = typeof b.outputs === 'string' ? JSON.parse(b.outputs) : b.outputs ?? []
               const dal = outs.find((o) => o.output_kind === 'dal')
+              const dueEpoch = b.expected_end ? new Date(b.expected_end).getTime() : 0
+              const snoozeEpoch = b.ready_snoozed_until ? new Date(b.ready_snoozed_until).getTime() : 0
+              const nowMs = Date.now()
+              const isReady = b.status === 'running' && dueEpoch > 0 && dueEpoch <= nowMs
+              const snoozedFuture = snoozeEpoch > nowMs
+              const hoursLeft = b.status === 'running' && dueEpoch > nowMs ? Math.ceil((dueEpoch - nowMs) / 3600000) : 0
               return (
                 <tr key={b.id} className="cursor-pointer hover:bg-muted/40" onClick={() => nav(`/milling/${b.id}`)}>
                   <td className={cn(td, 'font-medium')}>{b.batch_no}</td>
                   <td className={td}>{b.item}</td>
                   <td className={tdNum}>{num(b.input_kg)}</td>
                   <td className={cn(td, 'whitespace-nowrap')}>{dateTime(b.started_at)}</td>
-                  <td className={cn(td, 'whitespace-nowrap')}>{dateTime(b.ended_at)}</td>
+                  <td className={cn(td, 'whitespace-nowrap')}>{b.ended_at ? dateTime(b.ended_at) : (b.expected_end ? `Due ${dateTime(b.expected_end)}` : '-')}</td>
                   <td className={td}>{dal ? <>Dal {num(dal.kg)} kg <span className="text-xs text-muted-foreground">({num((Number(dal.kg) / Number(b.input_kg)) * 100, 1)}%)</span></> : '-'}</td>
-                  <td className={td}><Pill s={b.status} /></td>
-                  <td className={td}>{canMill && b.status === 'running' && <Button size="sm" variant="outline" className="h-8" onClick={(e) => { e.stopPropagation(); openFinish(b) }}>Finish</Button>}</td>
+                  <td className={td}>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Pill s={b.status} />
+                      {isReady && !snoozedFuture && <span className="rounded-full bg-success/15 px-2 py-0.5 text-[11px] font-medium text-success">{b.alert_hours ?? 48}h Ready</span>}
+                      {b.status === 'running' && snoozedFuture && <span className="text-[11px] text-muted-foreground">Snoozed</span>}
+                      {b.status === 'running' && !isReady && hoursLeft > 0 && <span className="text-[11px] text-muted-foreground">{hoursLeft}h left</span>}
+                    </div>
+                  </td>
+                  <td className={td}>
+                    <div className="flex items-center gap-1.5">
+                      {canMill && b.status === 'running' && <Button size="sm" variant="outline" className="h-8" onClick={(e) => { e.stopPropagation(); openFinish(b) }}>Finish</Button>}
+                      {canMill && isReady && !snoozedFuture && <Button size="sm" variant="ghost" className="h-8 text-xs" disabled={busy} onClick={(e) => { e.stopPropagation(); void doSnooze(b) }}>Snooze 6h</Button>}
+                    </div>
+                  </td>
                 </tr>
               )
             })}
@@ -164,46 +154,18 @@ export default function Milling() {
       </Dialog>
 
       <Dialog open={!!finish} onOpenChange={(o) => !o && setFinish(null)}>
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-h-[90vh] max-w-xl overflow-y-auto">
           <DialogHeader><DialogTitle>Finish {finish?.batch_no}</DialogTitle></DialogHeader>
-          <p className="text-sm text-muted-foreground">Enter the weighed output for each category and process loss. Expected yields are shown only as hints.</p>
-          <div className="space-y-3">
-            {(std.data ?? []).map((s) => {
-              const pct = s.output_kind === 'dal' ? finish?.expected_dal_pct ?? s.pct : s.pct
-              const expectedKg = Math.round(finishInput * Number(pct) / 100)
-              return (
-                <div key={s.output_kind} className="flex items-center gap-3">
-                  <Label className="w-40">{s.label}</Label>
-                  <Input inputMode="decimal" placeholder={`Expected ~${num(expectedKg)} kg`}
-                    value={out[s.output_kind] ?? ''} onChange={(e) => setOut({ ...out, [s.output_kind]: e.target.value })} />
-                </div>
-              )
-            })}
-            <p className="text-xs text-muted-foreground">Saleable {num(saleable, 3)} kg · Total weighed {num(total, 3)} of {num(finish?.input_kg, 3)} kg · Unaccounted {num(unaccounted, 3)} kg</p>
-            {lossEntered && saleable <= 0 && (isOwner ? (
-              <div className="space-y-2 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-xs">
-                <label className="flex items-center gap-2 font-medium text-amber-900">
-                  <input type="checkbox" checked={totalLossApproved} onChange={(e) => setTotalLossApproved(e.target.checked)} />
-                  Owner approval: close batch with zero saleable output (total loss)
-                </label>
-                {totalLossApproved && <Input value={lossReason} onChange={(e) => setLossReason(e.target.value)} placeholder="Reason for total loss…" maxLength={500} />}
-              </div>
-            ) : (
-              <p className="text-xs text-destructive">Measured saleable output must exceed 0 kg, or ask the owner to approve a total-loss exception.</p>
-            ))}
-            {lossEntered && saleable > 0 && unaccounted > maxUnaccounted && (isOwner ? (
-              <div className="space-y-2 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-xs">
-                <label className="flex items-center gap-2 font-medium text-amber-900">
-                  <input type="checkbox" checked={totalLossApproved} onChange={(e) => setTotalLossApproved(e.target.checked)} />
-                  Owner approval: close batch with {num(unaccounted, 3)} kg unaccounted variance
-                </label>
-                {totalLossApproved && <Input value={lossReason} onChange={(e) => setLossReason(e.target.value)} placeholder="Reason for unaccounted variance…" maxLength={500} />}
-              </div>
-            ) : (
-              <p className="text-xs text-destructive">Outputs and process loss leave {num(unaccounted, 3)} kg unaccounted. Enter all weighed outputs and process loss, or ask the owner to approve the variance.</p>
-            ))}
-          </div>
-          <DialogFooter><Button variant="outline" onClick={() => setFinish(null)}>Cancel</Button><Button disabled={busy || !canCloseBatch} onClick={doFinish}><BusyLabel busy={busy}>Close batch</BusyLabel></Button></DialogFooter>
+          <p className="text-sm text-muted-foreground">Pre-filled from standard &amp; batch yield expectations. Edit weighed weights if actuals differ, then confirm to post finished goods into stock.</p>
+          {finish && (
+            <YieldBreakdownEditor
+              key={finish.id}
+              batchId={finish.id}
+              onFinished={() => { setFinish(null); q.reload(); sources.reload() }}
+              onSnoozed={() => { setFinish(null); q.reload() }}
+              onCancel={() => setFinish(null)}
+            />
+          )}
         </DialogContent>
       </Dialog>
     </Page>

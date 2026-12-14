@@ -40,6 +40,8 @@ const GROUPS: { title: string; sub: string; icon: any; fields: Field[] }[] = [
   ] },
   { title: 'Alerts and daily reports', sub: 'When the agent reminds you, and when the daily summaries arrive.', icon: BellRing, fields: [
     { key: 'po_inactivity_hours', label: 'Alert when a deal has been quiet for', help: 'No lorry, payment or message on an open deal.', kind: 'number', unit: 'hours' },
+    { key: 'po_silent_remaining_tracking', label: 'Track partially received PO balances silently', help: 'Keep ordered, received, and remaining kg visible without daily nagging once at least one lorry is received.', kind: 'switch' },
+    { key: 'milling_alert_hours', label: 'Milling readiness timer', help: 'Hours after milling starts to prompt the pre-filled yield breakdown box.', kind: 'number', unit: 'hours' },
     { key: 'morning_checklist_time', label: 'Morning checklist at', help: 'What needs doing today.', kind: 'time' },
     { key: 'evening_report_time', label: 'Evening report at', help: 'What happened today.', kind: 'time' },
     { key: 'customer_credit_days', label: 'Default customer credit days', help: 'Used when the bill has no due date and the customer ledger has no credit days.', kind: 'number', unit: 'days' },

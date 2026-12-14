@@ -16,6 +16,8 @@ final class Notify
         'bank_allocation_needed' => 'Supplier payment to allocate',
         'bank_supplier_tallied' => 'Supplier payment reconciled',
         'supplier_receivable_followup' => 'Supplier receivable follow-up',
+        'milling_schedule_due' => 'Scheduled processing due',
+        'milling_batch_ready' => 'Milling batch ready for finish check',
         'wallet_low' => 'AI wallet is low',
     ];
 

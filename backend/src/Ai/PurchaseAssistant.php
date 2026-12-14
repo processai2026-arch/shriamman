@@ -87,9 +87,18 @@ TXT;
         }
         if ($action === 'save_purchase_plan') {
             $fields = PurchasePlanning::fields($a) + ['load_id' => (int)$load['id'], 'expected_load_status' => $load['status']];
-            $disposition = $fields['disposition'] === 'production' ? 'Move into production' : 'Hold in inventory';
+            $planLabel = match ($fields['mode']) {
+                'immediate' => 'Process immediately (milling)',
+                'wait' => "Wait {$fields['wait_days']} " . ($fields['wait_days'] === 1 ? 'day' : 'days') . ' before milling',
+                default => $fields['disposition'] === 'production' ? 'Move into production' : 'Hold in inventory',
+            };
+            $dateLabel = match ($fields['mode']) {
+                'immediate' => 'Today (' . ($fields['planned_on'] ?? date('Y-m-d')) . ')',
+                'wait' => 'Remind on ' . ($fields['planned_on'] ?? ''),
+                default => $fields['planned_on'] ?? 'To be decided',
+            };
             return self::card($action, $fields, $cid, 'Save material plan',
-                [...$context, ['Plan', $disposition], ['Planned or review date', $fields['planned_on'] ?? 'To be decided'], ['Notes', $fields['notes'] ?? 'None']]);
+                [...$context, ['Plan', $planLabel], ['Schedule', $dateLabel], ['Notes', $fields['notes'] ?? 'None']]);
         }
         $outcome = V::oneOf($a, 'outcome', ['no_dispute','claim']);
         if (!$outcome) return [['missing' => ['Whether there is a quality dispute']], null, false];
@@ -335,11 +344,45 @@ TXT;
         return ['fields' => $out, 'revision' => $revision];
     }
 
-    public static function card(string $action, array $fields, int $cid, string $title, array $lines, string $button = 'Yes'): array
+    /** Prepare a concise lorry posting confirmation card including PO progress context. */
+    public static function postLorryProposal(array $load, int $cid): array
+    {
+        if (!$load['can_post']) {
+            return [['missing' => $load['posting_blocks'] ?: ['Complete the lorry checks']], ['type' => 'lorry', 'load' => Agent::lorryCard($load)], false];
+        }
+        $poRow = DB::one('SELECT rate_per_kg, status FROM purchase_orders WHERE id = ?', [(int)$load['po_id']]);
+        $excRows = DB::all("SELECT id, kind, status, amount FROM exceptions WHERE load_id = ? AND status <> 'cleared' ORDER BY id", [(int)$load['id']]);
+        $progress = Agent::poProgressForLoad($load);
+        $fmtKg = static fn(float $kg): string => rtrim(rtrim(number_format($kg, 3), '0'), '.') . ' kg';
+        $lines = [
+            ['Bill', $load['bill_no']],
+            ['Amount', Fmt::inr((float)$load['bill_amount'], 2)],
+            ['Received at Theni', $fmtKg((float)$load['theni_net_kg'])],
+        ];
+        if ($progress) {
+            $lines[] = ['Order progress', "Ordered {$fmtKg($progress['ordered_kg'])} · This lorry {$fmtKg($progress['this_lorry_kg'])} · Remaining after posting {$fmtKg($progress['remaining_kg'])}"];
+        }
+        $note = $progress ? "{$progress['summary']} — Confirm to post to books?" : 'Confirm to post to books?';
+        $extra = $progress ? ['po_progress' => $progress, 'say' => "{$progress['summary']}. Confirm to post to books."] : [];
+        return self::card('post_lorry', [
+            'load_id' => (int)$load['id'],
+            'expected_load_status' => $load['status'],
+            'expected_theni_net_kg' => $load['theni_net_kg'] === null ? null : (float)$load['theni_net_kg'],
+            'expected_origin_net_kg' => $load['origin_net_kg'] === null ? null : (float)$load['origin_net_kg'],
+            'expected_bill_amount' => $load['bill_amount'] === null ? null : (float)$load['bill_amount'],
+            'expected_exceptions_hash' => hash('sha256', json_encode($excRows, JSON_UNESCAPED_UNICODE)),
+            'expected_rate_per_kg' => $poRow ? (float)$poRow['rate_per_kg'] : null,
+            'expected_po_status' => $poRow['status'] ?? null,
+        ], $cid, "Post lorry {$load['vehicle_no']} · Ref {$load['ref_no']}", $lines, 'Post to books', $note, $extra);
+    }
+
+    public static function card(string $action, array $fields, int $cid, string $title, array $lines, string $button = 'Yes', ?string $note = null, array $extraResult = []): array
     {
         $token = Agent::mint($action, $fields, $cid);
-        return [['prepared' => true, 'details' => $lines], ['type' => 'confirm', 'token' => $token,
-            'title' => $title, 'lines' => $lines, 'button' => $button, 'decline' => true], true];
+        $card = ['type' => 'confirm', 'token' => $token,
+            'title' => $title, 'lines' => $lines, 'button' => $button, 'decline' => true];
+        if ($note !== null && $note !== '') $card['note'] = $note;
+        return [['prepared' => true, 'details' => $lines] + $extraResult, $card, true];
     }
 
     public static function execute(string $action, array $payload): array
@@ -381,8 +424,10 @@ TXT;
                     $l = DB::one('SELECT status FROM loads WHERE id = ? FOR UPDATE', [(int)$payload['load_id']]);
                     if (!$l || $l['status'] === 'rejected' || $l['status'] !== $payload['expected_load_status']) throw new HttpError($changed, 409);
                 }
-                PurchasePlanning::save((int)$payload['load_id'], $payload, 'agent');
-                return ['text' => 'Material plan saved. It will appear in the purchase checklist.'];
+                $plan = PurchasePlanning::save((int)$payload['load_id'], $payload, 'agent');
+                $out = ['text' => $plan['noted_message'] ?? 'Material plan saved. It will appear in the purchase checklist.', 'plan' => $plan];
+                if (!empty($plan['suggested_milling'])) $out['suggested_milling'] = $plan['suggested_milling'];
+                return $out;
             case 'review_arrival_quality':
                 if (isset($payload['expected_load_status'])) {
                     $l = DB::one('SELECT status FROM loads WHERE id = ? FOR UPDATE', [(int)$payload['load_id']]);

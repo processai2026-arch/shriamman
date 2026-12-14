@@ -640,16 +640,41 @@
         "mill",
         "store"
       ],
-      "description": "Propose the material plan for a received lorry: production or storage, and when to move it or review it. A plan never moves stock.",
+      "description": "Propose the material plan for a received lorry: immediate milling, wait 1/2/N days, or hold in storage with a review date. A plan never moves stock.",
       "required": [
-        "load_id",
-        "disposition"
+        "load_id"
       ],
       "fields": {
         "load_id": {
           "type": "integer",
           "label": "Lorry",
           "description": "Lorry id from the ERP state or a tool result."
+        },
+        "action": {
+          "type": "string",
+          "label": "Schedule choice",
+          "enum": [
+            "immediate",
+            "wait",
+            "production",
+            "storage"
+          ],
+          "description": "Use immediate to mill now, wait with wait_days to remind after N days, production, or storage."
+        },
+        "mode": {
+          "type": "string",
+          "label": "Processing mode",
+          "enum": [
+            "immediate",
+            "wait",
+            "storage"
+          ],
+          "description": "Processing mode: immediate, wait, or storage."
+        },
+        "wait_days": {
+          "type": "integer",
+          "label": "Wait days",
+          "description": "Number of days to wait before milling reminder (1 to 90)."
         },
         "disposition": {
           "type": "string",
@@ -1506,7 +1531,7 @@
         "mill"
       ],
       "route": "POST /stock/milling/{batch}/finish",
-      "description": "Record the measured outputs of a running milling batch and close it. Give every output weighed, in kg.",
+      "description": "Record the measured outputs of a running milling batch and close it. When closing a ready batch, read_data dataset=milling_yield_proposal first to show the pre-filled 48h breakdown box. Give every output weighed, in kg.",
       "body": {
         "outputs": {
           "dal": "{dal_kg}",
