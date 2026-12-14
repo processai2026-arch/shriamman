@@ -262,6 +262,7 @@ $router->post('/purchase/deals', fn() => Response::json(Purchase::create(Request
 $router->get('/purchase/deals/{id}', fn($p) => Response::json(Purchase::get((int)$p['id'])), PURCHASE_ROLES);
 $router->put('/purchase/deals/{id}', fn($p) => Response::json(Purchase::update((int)$p['id'], Request::body(), Request::body()['reason'] ?? null)), MONEY);
 $router->post('/purchase/deals/{id}/short-close', fn($p) => Response::json(Purchase::shortClose((int)$p['id'], (string)(Request::body()['reason'] ?? ''))), OWNER);
+$router->post('/purchase/deals/{id}/cancel-draft', fn($p) => Response::json(Purchase::cancelDraft((int)$p['id'], (string)(Request::body()['reason'] ?? ''), (string)(Request::body()['via'] ?? 'screen'))), OWNER);
 $router->get('/purchase/deals/{id}/clearance', fn($p) => Response::json(Purchase::clearance((int)$p['id'])), MONEY);
 $router->get('/purchase/deals/{id}/verification', fn($p) => Response::json(PurchaseVerification::read((int)$p['id'])), MONEY);
 $router->put('/purchase/deals/{id}/checklist/{key}', fn($p) => Response::json(Purchase::setChecklist((int)$p['id'], $p['key'],
@@ -823,7 +824,7 @@ $router->post('/ai/models', function () {
     $prov = DB::value('SELECT id FROM ai_providers WHERE key = ?', [V::str($in, 'provider')]) ?? throw new HttpError('Unknown provider', 422);
     $id = DB::insert('ai_models', ['provider_id' => $prov, 'model_id' => V::str($in, 'model_id', true, 120), 'label' => V::str($in, 'label', true, 80),
         'vision' => !empty($in['vision']), 'audio' => !empty($in['audio']), 'tools' => !isset($in['tools']) || $in['tools'], 'cache' => !empty($in['cache']),
-        'context_tokens' => V::int($in, 'context_tokens', false) ?? 128000, 'in_usd' => V::num($in, 'in_usd', false, 0) ?? 0, 'out_usd' => V::num($in, 'out_usd', false, 0) ?? 0,
+        'context_tokens' => min(V::int($in, 'context_tokens', false) ?? 128000, Agent::MAX_CONTEXT_TOKENS), 'in_usd' => V::num($in, 'in_usd', false, 0) ?? 0, 'out_usd' => V::num($in, 'out_usd', false, 0) ?? 0,
         'cache_write_usd' => V::num($in, 'cache_write_usd', false, 0) ?? 0, 'cache_read_usd' => V::num($in, 'cache_read_usd', false, 0) ?? 0]);
     Response::json(DB::one('SELECT * FROM ai_models WHERE id = ?', [$id]), 201);
 }, OWNER);

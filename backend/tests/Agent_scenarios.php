@@ -567,6 +567,40 @@ try {
         check(str_contains($otherText, 'task') || str_contains($otherText, 'sollunga'),
             'Saying another task should invite the user to name their task: ' . json_encode($other));
     });
+    $scenario('18. Context capped at 272k, Create Broker (#9) and safe Cancel Draft Orders (#8)', function () {
+        $maxCtx = (int)DB::value('SELECT MAX(context_tokens) FROM ai_models');
+        check($maxCtx > 0 && $maxCtx <= 272000, "Expected ai_models.context_tokens <= 272000, got $maxCtx");
+        $cid = conversation();
+        $bName = 'Broker Cap9 ' . bin2hex(random_bytes(3));
+        [, $bCard] = Agent::runTool(Meta::ACTION_TOOL, ['action' => 'create_broker', 'name' => $bName], $cid, 'agent', "Create broker $bName");
+        check(($bCard['type'] ?? null) === 'confirm' && ($bCard['title'] ?? '') === 'Create this broker ledger?',
+            'create_broker did not return confirm card: ' . json_encode($bCard));
+        $bExec = Agent::execute($bCard['token']);
+        check((bool)DB::value('SELECT 1 FROM ledgers WHERE name = ? AND is_broker AND is_active', [$bName]),
+            'Broker ledger was not created with is_broker=true: ' . json_encode($bExec));
+        [$dupRes] = Agent::runTool(Meta::ACTION_TOOL, ['action' => 'create_broker', 'name' => $bName], $cid, 'agent', "Create broker $bName");
+        check(str_contains(json_encode($dupRes), 'already exists'), 'Duplicate broker name was not refused.');
+
+        // Safe draft PO cancel (#8): allowed when untouched, refused when a lorry exists, refused for non-owner
+        $party = DB::value("SELECT l.id FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id WHERE g.name = 'Sundry Creditors' AND NOT l.is_broker LIMIT 1");
+        $item = DB::value("SELECT id FROM stock_items WHERE kind = 'raw' LIMIT 1");
+        $untouched = \App\Domain\Purchase::create(['party_ledger_id' => (int)$party, 'item_id' => (int)$item, 'qty_kg' => 5000,
+            'rate_input' => 90, 'order_date' => date('Y-m-d'), 'delivery_place' => 'theni', 'payment_terms' => 'advance']);
+        [, $cCard] = Agent::runTool(Meta::ACTION_TOOL, ['action' => 'cancel_draft_purchase_order', 'po_id' => 'Ref ' . $untouched['ref_no'],
+            'reason' => 'Entered by mistake'], $cid, 'agent', 'Cancel Ref ' . $untouched['ref_no']);
+        check(($cCard['type'] ?? null) === 'confirm', 'cancel_draft_purchase_order did not return confirm card.');
+        Agent::execute($cCard['token']);
+        check(DB::value('SELECT status FROM purchase_orders WHERE id = ?', [$untouched['id']]) === 'cancelled',
+            'Untouched draft PO was not cancelled.');
+
+        $poWithLoad = (int)DB::value("SELECT po_id FROM loads WHERE status <> 'rejected' LIMIT 1");
+        try {
+            \App\Domain\Purchase::cancelDraft($poWithLoad, 'Try unsafe delete');
+            check(false, 'PO with lorry should never be cancellable via cancelDraft.');
+        } catch (HttpError $e) {
+            check($e->status === 409, "Expected 409 for PO with lorry, got {$e->status}");
+        }
+    });
 } catch (Throwable $e) {
     $failures++;
     echo "FAIL scenario setup — {$e->getMessage()}\n";

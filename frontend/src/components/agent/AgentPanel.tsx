@@ -202,7 +202,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   const [pending, setPending] = useState<Activity[] | null>(null)
   const [phase, setPhase] = useState(0)
   const [approval, setApproval] = useState<'manual' | 'auto'>('manual')
-  const [ctx, setCtx] = useState({ tokens: 0, window: 1_000_000 })
+  const [ctx, setCtx] = useState({ tokens: 0, window: 272_000 })
   const [compacting, setCompacting] = useState(false)
   const [wallet, setWallet] = useState<number | null>(null)
   const [pickMany, setPickMany] = useState(false)
@@ -289,7 +289,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
     convGen.current++
     openingConv.current = false
     setLoadingConv(false)
-    localStorage.removeItem('amman_ai_conv'); setCid(null); setMsgs([]); setChatWorkflow(null); setChatReceipt(null); setVoiceError(''); setView('chat'); setCtx({ tokens: 0, window: 1_000_000 }); setTimeout(() => inputRef.current?.focus(), 50)
+    localStorage.removeItem('amman_ai_conv'); setCid(null); setMsgs([]); setChatWorkflow(null); setChatReceipt(null); setVoiceError(''); setView('chat'); setCtx({ tokens: 0, window: 272_000 }); setTimeout(() => inputRef.current?.focus(), 50)
   }
 
   const send = useCallback(async (raw?: string, recorded?: File, questionStep?: string) => {

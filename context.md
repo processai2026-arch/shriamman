@@ -1639,13 +1639,22 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
   - Added optional-tail fast-forward (`isFinishOptional` + `Skip rest & review` button + expanded Tamil/Tanglish `skip`,
     `unknown`, and `draft create aagiduchu` claim phrases in `glossary.json`) so saying `"Skip panniru"`,
     `"இல்ல, வேற எதுவும் இல்ல"`, or `"Sari okay, create pannu"` advances cleanly straight to the confirmation card.
+- **272k context cap & Agent capability requests `#9` / `#8` (migration `050_context_cap_272k.sql`, `Agent.php`, `Purchase.php`, `PurchaseConversation.php`, `routes.php`, `workflows.json`, `AgentPanel.tsx`):**
+  - Capped `ai_models.context_tokens` at **272,000** (`Agent::MAX_CONTEXT_TOKENS = 272000`, keeping KV/prefix caching active).
+  - **Capability `#9` (`Create Broker`):** fixed active-broker lookup (`is_broker = true`) in `PurchaseConversation.php` and
+    added `create_broker` under `draft_erp_action` (Sundry Creditors with `is_broker = true`, duplicate-name refusal,
+    `"confirm broker"` approval card).
+  - **Capability `#8` (`Delete drafts and records`, accounting-safe):** added owner-only `Purchase::cancelDraft()`
+    (`POST /purchase/deals/{id}/cancel-draft`) and `cancel_draft_purchase_order` / `cancel_draft_sales_order` actions,
+    strictly refusing any PO with lorries, vouchers, bank reviews, adjustments, disputes or claims (never hard-deleting
+    posted books).
 - **Verification:**
-  - `python3 -B scripts/db_scenarios.py .`: **256 / 256** database scenarios passed (`0` files failed).
+  - `python3 -B scripts/db_scenarios.py .`: **257 / 257** database scenarios passed (`0` files failed).
   - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **42 / 42** Live Talk
     browser checks passed; TypeScript and Vite production build clean.
-  - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (54 cases); secret scan clean.
-- **Deployed to staging (`dallmill-test.kynetropo.com`, 14 Dec 2026):** `da354c5` deployed with automatic `amman_test`
-  `pg_dump` backup and migrations `044–049`, followed by `c7ef8e9` (greeting/pending list) and this Live Talk broker/skip
-  reliability fix. Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched; Android APK remains parked.
+  - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (56 cases); secret scan clean.
+- **Deployed to staging (`dallmill-test.kynetropo.com`, 14 Dec 2026):** `da354c5` (migrations `044–049`), `c7ef8e9`
+  (greeting/pending list), `43d7b11` (broker loop/skip reliability), and this 272k cap + `#9`/`#8` capability release
+  (migration `050`). Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched; Android APK remains parked.
 
 

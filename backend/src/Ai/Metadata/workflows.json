@@ -2396,6 +2396,140 @@
           "description": "Owner decision note."
         }
       }
+    },
+    "create_broker": {
+      "screen": "/purchase/suppliers",
+      "label": "New broker",
+      "title": "Create this broker ledger?",
+      "approval_phrase": "confirm broker",
+      "roles": [
+        "manager",
+        "accountant"
+      ],
+      "route": "POST /masters/ledgers",
+      "description": "Add a new purchase broker ledger (Sundry Creditors with is_broker=true) so they can be selected on purchase orders.",
+      "body": {
+        "name": "{name}",
+        "group": "Sundry Creditors",
+        "is_broker": true,
+        "phone": "{phone}",
+        "email": "{email}",
+        "gstin": "{gstin}",
+        "pan": "{pan}",
+        "address": "{address}",
+        "state_name": "{state_name}"
+      },
+      "unique_ledger": "{name}",
+      "done": "Broker saved.",
+      "open": "/purchase/suppliers",
+      "fields": {
+        "name": {
+          "type": "string",
+          "label": "Broker name",
+          "required": true,
+          "description": "Broker name (optionally 'Town - Name', for example 'Sri Mahalakshmi Impex' or 'Chennai - Sri Mahalakshmi Impex')."
+        },
+        "phone": {
+          "type": "string",
+          "label": "Phone",
+          "private": true,
+          "description": "Broker phone number if the user gave it."
+        },
+        "email": {
+          "type": "string",
+          "label": "Email",
+          "private": true,
+          "pattern": "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$",
+          "format": "Email address, for example broker@example.com.",
+          "description": "Broker email address if given."
+        },
+        "gstin": {
+          "type": "string",
+          "label": "GSTIN",
+          "code": true,
+          "pattern": "^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$",
+          "format": "15 characters, for example 33ABCDE1234F1Z5.",
+          "description": "Broker GSTIN if registered."
+        },
+        "pan": {
+          "type": "string",
+          "label": "PAN",
+          "code": true,
+          "pattern": "^[A-Z]{5}[0-9]{4}[A-Z]$",
+          "format": "10 characters, for example ABCDE1234F.",
+          "description": "Broker PAN if given."
+        },
+        "address": {
+          "type": "string",
+          "label": "Address",
+          "private": true,
+          "description": "Broker postal address if given."
+        },
+        "state_name": {
+          "type": "string",
+          "label": "State",
+          "description": "Indian state if given."
+        }
+      }
+    },
+    "cancel_draft_purchase_order": {
+      "screen": "/purchase/deals/{po_id}",
+      "label": "Cancel draft purchase order",
+      "title": "Cancel this untouched purchase order?",
+      "approval_phrase": "confirm cancel purchase order",
+      "roles": [
+        "owner"
+      ],
+      "route": "POST /purchase/deals/{po_id}/cancel-draft",
+      "description": "Owner-only safe cancellation of a draft or open purchase order that has NO lorries, NO vouchers, NO bank reviews and NO claims/disputes. Posted orders and accounting records are never hard-deleted.",
+      "body": {
+        "reason": "{reason}",
+        "via": "agent"
+      },
+      "done": "Draft purchase order cancelled.",
+      "open": "/purchase/deals/{po_id}",
+      "fields": {
+        "po_id": {
+          "type": "string",
+          "label": "Purchase order",
+          "required": true,
+          "resolve": {
+            "purchase_order": "open"
+          },
+          "description": "Purchase Ref number, e.g. 3789, or supplier name."
+        },
+        "reason": {
+          "type": "string",
+          "label": "Reason",
+          "required": true,
+          "description": "Why this untouched draft or open purchase order is being cancelled."
+        }
+      }
+    },
+    "cancel_draft_sales_order": {
+      "screen": "/sales/orders/{order}",
+      "label": "Cancel draft sales order",
+      "title": "Cancel this draft sales order?",
+      "approval_phrase": "confirm cancel sales order",
+      "roles": [
+        "manager"
+      ],
+      "route": "POST /sales/orders/{order}/cancel",
+      "description": "Cancel an unconfirmed draft sales order safely (never deletes dispatched orders or posted invoices).",
+      "body": {},
+      "done": "Draft sales order cancelled.",
+      "open": "/sales/orders/{order}",
+      "fields": {
+        "order": {
+          "type": "string",
+          "label": "Sales order",
+          "required": true,
+          "resolve": {
+            "sales_order": "draft"
+          },
+          "description": "Draft sales order number or customer name."
+        }
+      }
     }
   }
 }

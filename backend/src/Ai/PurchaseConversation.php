@@ -1070,11 +1070,11 @@ final class PurchaseConversation
         }
         if ($broker && !$brokers && !isset($skip['broker'])) {
             unset($draft['fields']['broker']);
-            $activeBrokers = DB::all("SELECT l.id, l.name FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
-                WHERE g.name = 'Brokers' AND l.is_active ORDER BY l.name LIMIT 8");
+            $activeBrokers = DB::all("SELECT l.id, l.name FROM ledgers l
+                WHERE l.is_broker AND l.is_active ORDER BY l.name LIMIT 8");
             $hint = $activeBrokers
-                ? ' Pick an active broker below or say "skip" to leave broker blank.'
-                : ' No active broker ledgers are set up yet — say "skip" to continue without a broker.';
+                ? " Pick an active broker below, say \"create broker $broker\" to add them, or say \"skip\" to leave broker blank."
+                : " No active broker ledgers are set up yet — say \"create broker $broker\" to add them, or say \"skip\" to continue without a broker.";
             return self::question('broker', "I could not find an active broker ledger named \"$broker\".$hint", self::choices($activeBrokers), true);
         }
         if (count($brokers) !== 1 && !isset($skip['broker'])) return self::question('broker', $broker

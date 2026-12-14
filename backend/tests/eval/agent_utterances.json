@@ -820,6 +820,30 @@
           "dataset": "business_rules"
         }
       }
+    },
+    {
+      "id": "create-broker-en",
+      "lang": "en",
+      "state": "none",
+      "say": "Create a new broker named Sri Mahalakshmi Impex",
+      "expect": {
+        "tool": "draft_erp_action",
+        "args": {
+          "action": "create_broker"
+        }
+      }
+    },
+    {
+      "id": "cancel-draft-po-en",
+      "lang": "en",
+      "state": "none",
+      "say": "Cancel draft purchase order Ref 3789 because duplicate entry",
+      "expect": {
+        "tool": "draft_erp_action",
+        "args": {
+          "action": "cancel_draft_purchase_order"
+        }
+      }
     }
   ]
 }

@@ -179,6 +179,39 @@ final class Purchase
         });
     }
 
+    /** Safely cancel an untouched draft/open purchase order (owner-only; never deletes posted books or lorries). */
+    public static function cancelDraft(int $id, string $reason, string $via = 'screen'): array
+    {
+        if (!Auth::is('owner')) throw new HttpError('Only the owner can cancel a draft purchase order.', 403);
+        $reason = V::str(['reason' => $reason], 'reason', true, 500);
+        return DB::tx(function () use ($id, $reason, $via) {
+            $before = DB::one('SELECT * FROM purchase_orders WHERE id = ? FOR UPDATE', [$id]) ?? throw new HttpError('Deal not found', 404);
+            if (!in_array($before['status'], ['draft', 'open'], true)) {
+                throw new HttpError('Only draft or open purchase orders with no activity can be cancelled.', 409);
+            }
+            if (DB::value("SELECT 1 FROM loads WHERE po_id = ? AND status <> 'rejected' LIMIT 1", [$id])) {
+                throw new HttpError('This purchase order already has lorries recorded and cannot be deleted. Short-close it instead.', 409);
+            }
+            if (DB::value("SELECT 1 FROM vouchers WHERE po_id = ? AND status = 'active' LIMIT 1", [$id])) {
+                throw new HttpError('This purchase order already has posted vouchers and cannot be deleted. Cancel the vouchers first.', 409);
+            }
+            if (DB::value('SELECT 1 FROM bank_lines WHERE review_po_id = ? LIMIT 1', [$id])) {
+                throw new HttpError('This purchase order is linked to a bank statement review and cannot be deleted.', 409);
+            }
+            if (DB::value("SELECT 1 FROM po_rate_adjustments WHERE po_id = ? AND status <> 'cancelled' LIMIT 1", [$id])
+                || DB::value("SELECT 1 FROM supplier_disputes WHERE po_id = ? AND status <> 'cancelled' LIMIT 1", [$id])
+                || DB::value("SELECT 1 FROM exceptions WHERE po_id = ? AND status NOT IN ('no','cleared') LIMIT 1", [$id])) {
+                throw new HttpError('This purchase order has active adjustments, disputes or claims and cannot be cancelled.', 409);
+            }
+            $note = trim(($before['note'] ? $before['note'] . "\n" : '') . "Cancelled: $reason");
+            DB::update('purchase_orders', $id, ['status' => 'cancelled', 'note' => $note, 'last_activity_at' => date('c')]);
+            DB::insert('po_revisions', ['po_id' => $id, 'field' => 'status', 'old_value' => $before['status'],
+                'new_value' => 'cancelled', 'reason' => $reason, 'by_user' => Auth::id()]);
+            Audit::log('cancel_draft', 'purchase_order', $id, ['status' => $before['status']], ['status' => 'cancelled', 'reason' => $reason], $via, $reason);
+            return self::get($id);
+        });
+    }
+
     /** Recompute open / complete / settled lifecycle state from quantities, arrivals, disputes, and financial balance. */
     public static function recomputeStatus(int $id, bool $deliveryRecompute = true): string
     {

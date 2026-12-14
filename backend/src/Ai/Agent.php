@@ -24,7 +24,8 @@ final class Agent
     private const MAX_HOPS = 6;
     private const HISTORY_TURNS = 16;
     private const COMPACT_AT = 0.7;          // of the routed model's window
-    private const SOFT_BUDGET_TOKENS = 24000; // keep calls cheap even on 1M-token models
+    private const SOFT_BUDGET_TOKENS = 24000; // keep calls cheap even on large-context models
+    public const MAX_CONTEXT_TOKENS = 272000; // hard upper bound on effective model context window
 
     /** Stable prefix: identical bytes on every call so providers can cache it. Never put dates or ids here. */
     private const SYSTEM = <<<TXT
@@ -488,7 +489,7 @@ TXT;
             DB::exec('UPDATE ai_conversations SET updated_at = now(), tokens_in_context = ? WHERE id = ?', [$tokens, $cid]);
         }
         return ['conversation_id' => $cid, 'message' => ['id' => $mid, 'role' => 'assistant', 'content' => $shown, 'cards' => $cards, 'steps' => $steps],
-                'model' => $model, 'charge_inr' => round($charge, 4), 'context' => ['tokens' => $tokens, 'window' => $model['context_tokens'] ?? 0],
+                'model' => $model, 'charge_inr' => round($charge, 4), 'context' => ['tokens' => $tokens, 'window' => min((int)($model['context_tokens'] ?? 0), self::MAX_CONTEXT_TOKENS)],
                 'wallet' => Auth::is('owner') ? Wallet::state() : null, 'workflow_card' => PurchaseConversation::currentCard($cid), 'executed' => $executed];
     }
 
@@ -994,7 +995,7 @@ TXT;
         $cid = (int)$conv['id'];
         $rows = DB::all('SELECT id, role, masked_content, cards FROM ai_messages WHERE conversation_id = ? AND id > ? ORDER BY id', [$cid, (int)($conv['compacted_upto'] ?? 0)]);
         $tokens = (int)(array_sum(array_map(fn($r) => strlen((string)$r['masked_content']) + strlen((string)($r['cards'] ?? '')), $rows)) / 4);
-        $window = (int)DB::value('SELECT m.context_tokens FROM ai_routes r JOIN ai_models m ON m.id = r.model_ids[1] WHERE r.task = \'agent_chat\'') ?: 32000;
+        $window = min((int)DB::value('SELECT m.context_tokens FROM ai_routes r JOIN ai_models m ON m.id = r.model_ids[1] WHERE r.task = \'agent_chat\'') ?: 32000, self::MAX_CONTEXT_TOKENS);
         $limit = min((int)($window * self::COMPACT_AT), self::SOFT_BUDGET_TOKENS);
         $chat = array_values(array_filter($rows, fn($r) => in_array($r['role'], ['user', 'assistant'], true)));
         // Align trigger with HISTORY_TURNS so messages never silently drop out of the live window before compaction.
