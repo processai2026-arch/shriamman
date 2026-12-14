@@ -1679,14 +1679,26 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
        `approval.yes` and `register aayiduchu` / `பதிவு ஆயிடுச்சு` to `claims.saved`.
     5. Clarified `record_supplier_dispute` in `workflows.json` (supplier/PO level, no lorry arrival required) and told
        `Agent::LIVE` never to read the literal `[ERP update]` prefix aloud.
+- **Hydrogen XHigh (`agy2` + `agy3`) second-pass Live Voice & reliability hardening (`QualityControl.php`, `PurchaseConversation.php`, `DataSets.php`, `GeminiProvider.php`, `ModelRouter.php`, `RouteActions.php`, `Agent.php`, `workflows.json`, `entities.json`, `glossary.json`, `run.mjs`):**
+  - **Track 1 (`agy2`, `d9bb8c5`):** exposed structured `shortage_kg`, `mesh6_g`, `mesh4_g`, `severity`, and `suggested_deduction_per_kg`
+    in `submit_qc_report` (preserving strict zero-price isolation for `qc` role); stripped bare redundant `"advance"` from
+    `advance_terms` prior to `not_heard` comparison; added error/failure negators to `glossary.json` `claims.not` (stopping
+    false positives on `"Adhu error aagiduchu."`); added `party_ledger_id`/`supplier_id`/`ledger_id`/`po_id` filter aliases in
+    `DataSets::read()`; added Tamil/Tanglish `"இல்ல, கம்ப்ளீட் பண்ணிக்கோ"` completion & single-choice `"ஆமாம்"` fuzzy party
+    confirmation in `PurchaseConversation`.
+  - **Track 2 (`agy3`, `fe4c3f2`):** added 35s interactive `CHAT_TIMEOUT` and automatic Vertex `403` → AI Studio fallback in
+    `GeminiProvider` plus full-error timeout/cooldown failover in `ModelRouter`; added `staff_kpi` chart view (`bar`/`compare`/`kpis`/`table`)
+    in `entities.json`; added synonym/grade/lorry-first `RouteActions::prepareMilling()` with clear missing-field prompts;
+    added Live Voice browser tests for mid-draft document refresh & updated claim guards (`44 / 44`).
 - **Verification:**
-  - `python3 -B scripts/db_scenarios.py .`: **258 / 258** database scenarios passed (`0` files failed).
-  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **42 / 42** Live Talk
+  - `python3 -B scripts/db_scenarios.py .`: **262 / 262** database scenarios passed (`0` files failed).
+  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **44 / 44** Live Talk
     browser checks passed; TypeScript and Vite production build clean.
   - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (56 cases); secret scan clean.
-- **Deployed to staging (`dallmill-test.kynetropo.com`, 14 Dec 2026):** `da354c5` (migrations `044–049`), `c7ef8e9`
+- **Deployed to staging (`dallmill-test.kynetropo.com`, 15 Dec 2026):** `da354c5` (migrations `044–049`), `c7ef8e9`
   (greeting/pending list), `43d7b11` (broker loop/skip reliability), `e4be337` (272k cap + `#9`/`#8`, migration `050`),
-  `8f9607b` (arrival-document auto-extraction + claim guard), `e6a551c` (free-tier Gemini routing), and this Live Voice
-  E2E hardening release. Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched; Android APK remains parked.
+  `8f9607b` (arrival-document auto-extraction + claim guard), `e6a551c` (free-tier Gemini routing), `016b6ac` (first Live
+  Voice E2E hardening), and this `agy2`/`agy3` Hydrogen XHigh hardening release. Production (`amman.kynetropo.com` @ `9ba9e08`)
+  is untouched; Android APK remains parked.
 
 
