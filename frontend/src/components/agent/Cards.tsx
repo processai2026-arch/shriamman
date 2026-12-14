@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { BusyLabel } from '@/components/ui/loader'
 import { cn } from '@/lib/utils'
 import { ViewCard } from './ViewCard'
+import { YieldBreakdownEditor } from '@/components/stock/YieldBreakdownEditor'
 import { inr, issue, kg, num, words } from '@/lib/format'
 
 export type Card = { type: string; [k: string]: any }
@@ -89,6 +90,9 @@ function LorryCard({ c, act }: { c: Card; act: CardActions }) {
       </div>
       <div className="space-y-2 px-3 py-2">
         <div className="text-xs text-muted-foreground">{l.party} · {docs.length} documents read · {ok} of {checks.length} checks passed</div>
+        {l.po_progress?.summary && (
+          <div className="rounded-md bg-muted/40 px-2.5 py-1.5 text-xs font-medium">{l.po_progress.summary}</div>
+        )}
         <div className="flex flex-wrap gap-1">
           {docs.map((d) => <span key={d.id} className="inline-flex items-center gap-1 rounded-md border bg-muted/40 px-1.5 py-0.5 text-[11px]"><FileText className="h-3 w-3" />{words(d.type)}</span>)}
         </div>
@@ -124,7 +128,7 @@ function NeedsYouCard({ c, act }: { c: Card; act: CardActions }) {
         {items.slice(0, 8).map((it, i) => (
           <li key={it.exception_id ?? `x${i}`} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[13px]">
             <span className="min-w-0 flex-1">{it.text}{it.ref_no ? <span className="text-muted-foreground"> · Ref {it.ref_no}</span> : null}</span>
-            {it.exception_id ? <DecideButtons id={it.exception_id} amount={it.amount} act={act} /> : null}
+            {it.exception_id ? <DecideButtons id={it.exception_id} amount={it.amount} act={act} /> : <OpenLink to={it.link} />}
           </li>
         ))}
       </ul>
@@ -318,6 +322,20 @@ function NoticeCard({ c }: { c: Card }) {
   )
 }
 
+function MillingYieldBoxCard({ c }: { c: Card }) {
+  return (
+    <div className={shell}>
+      <div className={head}>
+        <span>Yield breakdown · {c.batch_no ?? `Batch #${c.batch_id}`}</span>
+        <OpenLink to={c.batch_id ? `/milling/${c.batch_id}` : '/milling'} label="Open batch" />
+      </div>
+      <div className="p-3">
+        <YieldBreakdownEditor batchId={Number(c.batch_id)} initialProposal={c as any} compact />
+      </div>
+    </div>
+  )
+}
+
 export function AgentCard({ card, act }: { card: Card; act: CardActions }) {
   switch (card.type) {
     case 'lorry': return <LorryCard c={card} act={act} />
@@ -326,6 +344,7 @@ export function AgentCard({ card, act }: { card: Card; act: CardActions }) {
     case 'stock': return <StockCard c={card} />
     case 'deal': return <DealCard c={card} />
     case 'checklist': return <ChecklistCard c={card} />
+    case 'milling_yield_box': return <MillingYieldBoxCard c={card} />
     case 'po_form': return <NoticeCard c={{ type: 'notice', text: 'Ask to review this purchase again before saving it.' }} />
     case 'purchase_question': return <PurchaseQuestion c={card} act={act} />
     case 'confirm': return <ConfirmCard c={card} act={act} />

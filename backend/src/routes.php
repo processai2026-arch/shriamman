@@ -311,6 +311,10 @@ $router->post('/purchase/lorries/{id}/quality-review', fn($p) => Response::json(
 $router->get('/purchase/lorries/{id}/plan', fn($p) => Response::json(PurchaseChecklist::plan((int)$p['id'])), PURCHASE_ROLES);
 $router->post('/purchase/lorries/{id}/evidence', fn($p) => Response::json(LoadEvidence::change((int)$p['id'], Request::body())), PURCHASE_ROLES);
 $router->put('/purchase/lorries/{id}/plan', fn($p) => Response::json(PurchasePlanning::save((int)$p['id'], Request::body())), PURCHASE_ROLES);
+$router->post('/purchase/lorries/{id}/plan/snooze', function ($p) {
+    $days = V::int(Request::body(), 'days', false, 1, 30) ?? 1;
+    Response::json(PurchasePlanning::snooze((int)$p['id'], $days));
+}, PURCHASE_ROLES);
 $router->post('/purchase/lorries/{id}/plan/complete', fn($p) => Response::json(PurchasePlanning::complete((int)$p['id'])), PURCHASE_ROLES);
 $router->get('/agent/purchase-rules', fn() => Response::json(PurchaseRules::all()), OWNER);
 $router->post('/agent/purchase-rules', fn() => Response::json(PurchaseRules::save(Request::body()), 201), OWNER);
@@ -455,6 +459,11 @@ $router->get('/stock/milling/{id}', function ($p) use ($millingForRole) {
     Response::json($millingForRole($b));
 });
 $router->post('/stock/milling', fn() => Response::json($millingForRole(Stock::startMilling(Request::body())), 201), ['manager', 'mill']);
+$router->get('/stock/milling/{id}/yield-proposal', fn($p) => Response::json(Stock::yieldProposal((int)$p['id'])), ['manager', 'mill', 'accountant', 'store']);
+$router->post('/stock/milling/{id}/snooze', function ($p) {
+    $hours = V::int(Request::body(), 'hours', false, 1, 72) ?? 6;
+    Response::json(Stock::snoozeMillingReady((int)$p['id'], $hours, Auth::user()));
+}, ['manager', 'mill']);
 $router->post('/stock/milling/{id}/finish', function ($p) use ($millingForRole) {
     $body = Request::body();
     $options = array_intersect_key($body, array_flip(['total_loss_approved', 'loss_reason']));
@@ -938,6 +947,8 @@ foreach (['opening-bills' => 'importOpeningBills', 'opening-stock' => 'importOpe
 $router->get('/jobs', function () {
     $defs = [
         ['kind' => 'po_watch', 'title' => 'Deal watch', 'when' => 'Every hour', 'what' => 'Flags any open deal with no lorry, document or payment for ' . (int)\App\Core\Rules::num('po_inactivity_hours', 24) . ' hours'],
+        ['kind' => 'milling_schedule_due', 'title' => 'Milling wait schedule', 'when' => 'Every cycle', 'what' => 'Reminds when a wait-for-milling lorry reaches its scheduled day'],
+        ['kind' => 'milling_batch_ready', 'title' => '48-hour milling timer', 'when' => 'Every cycle', 'what' => 'Alerts when a running batch reaches ' . (int)\App\Core\Rules::num('milling_alert_hours', 48) . ' hours so you can confirm its yield breakdown'],
         ['kind' => 'morning_checklist', 'title' => 'Morning checklist', 'when' => 'Daily ' . date('g:i A', strtotime((string)\App\Core\Rules::get('morning_checklist_time', '07:30'))), 'what' => 'What needs you today: open issues, lorries due, payments due'],
         ['kind' => 'evening_report', 'title' => 'Evening report', 'when' => 'Daily ' . date('g:i A', strtotime((string)\App\Core\Rules::get('evening_report_time', '20:00'))), 'what' => 'Lorries received, stock, milling output and cash for the day'],
         ['kind' => 'month_end_ledger_check', 'title' => 'Month-end ledger check', 'when' => 'First day of each month', 'what' => 'Balances to review for the previous month'],

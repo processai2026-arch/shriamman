@@ -540,10 +540,28 @@ final class LiveVoice
                 $response['card'] = $saved['arrival_card'] ?? null;
                 $response['attach_call'] = ['id' => $attachId] + $calls[$attachId]['response'];
             }
+            if (!isset($response['attach_call']) && !$response['declined'] && ($saved['next_action'] ?? null) === 'start_milling'
+                && isset($saved['card']['token']) && Agent::tokenAction($saved['card']['token']) === 'start_milling') {
+                $nextId = 'next-' . substr(hash('sha256', $id . ':' . $saved['card']['token']), 0, 24);
+                $sug = $saved['suggested_milling'] ?? [];
+                if (!isset($calls[$nextId])) {
+                    $phrase = Meta::phrase('start_milling');
+                    $result = ['prepared' => true, 'load_id' => $sug['load_id'] ?? null, 'input_kg' => $sug['input_kg'] ?? null,
+                        'confirmation_required' => true, 'voice_confirmation' => $phrase, 'record_saved' => false, 'erp_state' => AgentState::snapshot($cid)];
+                    $calls[$nextId] = ['name' => 'start_milling',
+                        'args' => array_filter(['load_id' => $sug['load_id'] ?? null, 'input_kg' => $sug['input_kg'] ?? null, 'godown_id' => $sug['godown_id'] ?? null]),
+                        'response' => ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $saved['card'], 'voice_confirmation' => $phrase,
+                            'sequence' => count(array_filter($calls, fn($c) => empty($c['pending']))) + 1, 'workflow' => true, 'screen' => '/milling'],
+                        'tool' => 'start_milling'];
+                    $changed = true;
+                }
+                $response['card'] = null;
+                $response['next_call'] = ['id' => $nextId] + $calls[$nextId]['response'];
+            }
             if ($changed) DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
             // One follow-up for Chat and Live Talk, kept in the conversation (quality, then production or storage and its date).
-            // While the attach card is open it is the one card to answer; the follow-up comes after it.
-            if (!isset($response['attach_call']) && ($next = PurchaseConversation::followUp($cid))) {
+            // While the attach or next card is open it is the one card to answer; the follow-up comes after it.
+            if (!isset($response['attach_call']) && !isset($response['next_call']) && ($next = PurchaseConversation::followUp($cid))) {
                 $response['follow_up'] = ['load_id' => $next['load_id'], 'stage' => $next['stage'], 'card' => $next['card']];
             }
             $response['erp_state'] = (new Masker($cid))->maskDeep(AgentState::snapshot($cid), true);
@@ -941,6 +959,10 @@ final class LiveVoice
         if (!empty($card['skip']) && in_array($words, $list('skip'), true)) return "$label: skip";
         $unknown = array_values(array_filter($card['choices'] ?? [], fn($c) => preg_match('/^(unknown|date undecided|undecided)$/i', (string)$c)))[0] ?? null;
         if ($unknown !== null && in_array($words, $list('unknown'), true)) return "$label: $unknown";
+        if (in_array($card['field'] ?? null, ['Material plan', 'Plan date'], true)
+            && PurchaseConversation::parseScheduleIntent($words) !== null) {
+            return "$label: $words";
+        }
         if (($card['field'] ?? null) === 'Plan date' && ($info = Meta::spokenDateInfo($text)) !== null) {
             if (!empty($info['ambiguous'])) return "$label: $text";
             if (!empty($info['date'])) return "$label: {$info['date']}";

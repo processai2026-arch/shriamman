@@ -21,7 +21,7 @@ final class DataSets
 {
     /** Datasets computed here. Every other catalogued dataset reads its screen's API route (EntityReader). */
     public const BUILTIN = ['needs_you', 'open_deals', 'deal', 'stock', 'party_balances', 'lorries_recent', 'unit_cost', 'buyer_dues',
-        'sales_recent', 'bank_open', 'books_summary', 'monthly_review', 'purchase_checklist', 'purchase_insights', 'briefing', 'notes', 'checklist_template'];
+        'sales_recent', 'bank_open', 'books_summary', 'monthly_review', 'purchase_checklist', 'purchase_insights', 'briefing', 'notes', 'checklist_template', 'milling_yield_proposal'];
 
     public static function read(string $set, array $f): array
     {
@@ -45,6 +45,9 @@ final class DataSets
             'purchase_insights' => $money ? self::purchaseInsights((string)($f['month'] ?? '')) : throw new HttpError('Ask the owner or accounts staff for purchase insights.', 403),
             'notes' => self::notes($f, $money),
             'checklist_template' => self::checklistTemplate(),
+            'milling_yield_proposal' => Auth::is('manager', 'mill', 'accountant', 'store')
+                ? self::millingYieldProposal($f)
+                : throw new HttpError('Milling yield breakdown is visible to mill and manager staff only.', 403),
             default => throw new HttpError("Unknown dataset $set", 422),
         };
     }
@@ -176,9 +179,60 @@ final class DataSets
                         'ref_no' => $e['ref_no'], 'load_id' => $e['load_id'] ? (int)$e['load_id'] : null];
         }
         $hours = (int)Rules::num('po_inactivity_hours', 24);
-        foreach (DB::all("SELECT p.id, p.ref_no, l.name AS party, p.last_activity_at FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id
-                           WHERE p.status = 'open' AND p.last_activity_at < now() - make_interval(hours => ?)", [$hours]) as $p) {
+        foreach (PurchaseChecklist::quietDeals($hours) as $p) {
             $items[] = ['kind' => 'inactive_deal', 'text' => "No activity on Ref {$p['ref_no']} ({$p['party']}) for over {$hours} h", 'ref_no' => $p['ref_no']];
+        }
+        if (Auth::is('manager', 'accountant', 'mill', 'store')) {
+            foreach (DB::all("SELECT pl.load_id, l.vehicle_no, po.ref_no, i.name AS item,
+                    COALESCE(rl.kg_left, l.theni_net_kg, 0) AS kg, pl.wait_days, pl.planned_on
+                FROM purchase_load_plans pl
+                JOIN loads l ON l.id = pl.load_id
+                JOIN purchase_orders po ON po.id = l.po_id
+                JOIN stock_items i ON i.id = po.item_id
+                LEFT JOIN raw_lots rl ON rl.load_id = pl.load_id
+                WHERE pl.mode = 'wait'
+                  AND pl.milling_batch_id IS NULL
+                  AND pl.completed_at IS NULL
+                  AND pl.remind_at IS NOT NULL
+                  AND pl.remind_at <= clock_timestamp()
+                  AND l.status <> 'rejected'
+                ORDER BY pl.remind_at, pl.load_id") as $w) {
+                $kgStr = rtrim(rtrim(number_format((float)$w['kg'], 3), '0'), '.') . ' kg';
+                $items[] = [
+                    'kind' => 'processing_wait_due',
+                    'load_id' => (int)$w['load_id'],
+                    'ref_no' => (int)$w['ref_no'],
+                    'vehicle_no' => $w['vehicle_no'],
+                    'kg' => round((float)$w['kg'], 3),
+                    'text' => "Milling wait due for lorry {$w['vehicle_no']} · Ref {$w['ref_no']} ({$w['item']} · {$kgStr})",
+                    'link' => "/purchase/lorries/{$w['load_id']}",
+                ];
+            }
+        }
+        if (Auth::is('manager', 'mill')) {
+            foreach (DB::all("SELECT b.id, b.batch_no, b.input_kg, b.alert_hours, i.name AS item,
+                    EXTRACT(EPOCH FROM (clock_timestamp() - b.started_at)) / 3600.0 AS elapsed_hours
+                FROM milling_batches b JOIN stock_items i ON i.id = b.input_item_id
+                WHERE b.status = 'running'
+                  AND (
+                      b.expected_end <= clock_timestamp()
+                      OR b.started_at + make_interval(hours => COALESCE(b.alert_hours, 48)) <= clock_timestamp()
+                  )
+                  AND (b.ready_snoozed_until IS NULL OR b.ready_snoozed_until <= clock_timestamp())
+                ORDER BY b.started_at, b.id") as $mb) {
+                $hrs = (int)($mb['alert_hours'] ?? 48);
+                $kgStr = rtrim(rtrim(number_format((float)$mb['input_kg'], 3), '0'), '.') . ' kg';
+                $items[] = [
+                    'kind' => 'milling_ready',
+                    'batch_id' => (int)$mb['id'],
+                    'batch_no' => $mb['batch_no'],
+                    'input_kg' => round((float)$mb['input_kg'], 3),
+                    'alert_hours' => $hrs,
+                    'elapsed_hours' => round((float)$mb['elapsed_hours'], 1),
+                    'text' => "Batch {$mb['batch_no']} ({$mb['item']} · {$kgStr}) reached {$hrs}h — confirm yield breakdown to finish",
+                    'link' => "/milling/{$mb['id']}",
+                ];
+            }
         }
         $accepted = (int)DB::value("SELECT COUNT(*) FROM loads WHERE accepted_by = 'auto' AND created_at > now() - interval '7 days'");
         $result = ['count' => count($items), 'items' => $items, 'accepted_silently_7d' => $accepted];
@@ -192,7 +246,11 @@ final class DataSets
         $rows = DB::all("SELECT p.id, p.ref_no, p.order_date, l.name AS party, i.name AS item, p.qty_kg, p.rate_per_kg, pg.loads, pg.billed_kg, pg.received_kg, pg.short_kg, p.status
                            FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id JOIN stock_items i ON i.id = p.item_id JOIN po_progress pg ON pg.po_id = p.id
                           WHERE p.status IN ('open','draft') ORDER BY p.ref_no DESC LIMIT 30");
-        if (!$money) foreach ($rows as &$r) unset($r['rate_per_kg']);
+        foreach ($rows as &$r) {
+            if (!$money) unset($r['rate_per_kg']);
+            $r['remaining_kg'] = max(0.0, round((float)$r['qty_kg'] - (float)$r['received_kg'], 3));
+        }
+        unset($r);
         return ['result' => ['deals' => $rows, 'total_rows' => $totalRows, 'partial_coverage' => $totalRows > count($rows)],
             'card' => ['type' => 'table', 'title' => 'Open deals', 'link' => '/purchase/deals',
                 'columns' => ['Ref', 'Party', 'Qty', 'Received', 'Loads'],
@@ -204,8 +262,9 @@ final class DataSets
         $id = DB::value('SELECT id FROM purchase_orders WHERE ref_no = ?', [$ref]) ?? throw new HttpError("No deal with Ref $ref", 404);
         $po = Purchase::get((int)$id);
         $clear = $money ? Purchase::clearance((int)$id) : null;
+        $remainingKg = max(0.0, round((float)$po['qty_kg'] - (float)$po['received_kg'], 3));
         $result = ['ref_no' => $po['ref_no'], 'party' => $po['party'], 'qty_kg' => (float)$po['qty_kg'], 'billed_kg' => (float)$po['billed_kg'],
-                   'received_kg' => (float)$po['received_kg'], 'short_kg' => (float)$po['short_kg'], 'status' => $po['status'],
+                   'received_kg' => (float)$po['received_kg'], 'remaining_kg' => $remainingKg, 'short_kg' => (float)$po['short_kg'], 'status' => $po['status'],
                    'balance_payable' => $clear['balance_payable'] ?? null, 'loads' => (int)$po['loads'], 'pending_loads' => (int)$po['pending_loads']];
         if ($money) {
             $verify = PurchaseVerification::read((int)$id);
@@ -214,6 +273,25 @@ final class DataSets
                 'verification_link' => "/purchase/deals/$id?tab=verification"];
         }
         return ['result' => $result, 'card' => ['type' => 'deal', 'po' => $po, 'clearance' => $clear]];
+    }
+
+    private static function millingYieldProposal(array $f): array
+    {
+        $batchId = (int)($f['id'] ?? 0);
+        if ($batchId <= 0) {
+            $q = trim((string)($f['q'] ?? ''));
+            if ($q !== '') {
+                $batchId = (int)(DB::value("SELECT id FROM milling_batches WHERE status = 'running' AND batch_no ILIKE '%' || ? || '%' ORDER BY id DESC LIMIT 1", [$q]) ?? 0);
+            }
+            if ($batchId <= 0) {
+                $batchId = (int)(DB::value("SELECT id FROM milling_batches WHERE status = 'running' ORDER BY expected_end NULLS LAST, id DESC LIMIT 1") ?? 0);
+            }
+        }
+        if ($batchId <= 0) {
+            throw new HttpError('No running milling batch found. Open a milling batch first.', 404);
+        }
+        $prop = Stock::yieldProposal($batchId);
+        return ['result' => $prop, 'card' => ['type' => 'milling_yield_box'] + $prop];
     }
 
     private static function stock(bool $money): array

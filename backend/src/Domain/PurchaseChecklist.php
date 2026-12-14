@@ -6,12 +6,46 @@ namespace App\Domain;
 use App\Core\Auth;
 use App\Core\DB;
 use App\Core\Fmt;
+use App\Core\Rules;
 
 final class PurchaseChecklist
 {
+    public static function silentPoTracking(): bool
+    {
+        $v = Rules::get('po_silent_remaining_tracking', true);
+        return is_bool($v) ? $v : filter_var((string)$v, FILTER_VALIDATE_BOOLEAN);
+    }
+
+    /** Open deals with no recent activity that should trigger a po_watch / inactive_deal alert. */
+    public static function quietDeals(int $hours): array
+    {
+        $silentPo = self::silentPoTracking();
+        return DB::all(
+            "SELECT p.id, p.ref_no, l.name AS party, p.last_activity_at
+             FROM purchase_orders p
+             JOIN ledgers l ON l.id = p.party_ledger_id
+             JOIN po_progress pg ON pg.po_id = p.id
+             WHERE p.status = 'open'
+               AND p.last_activity_at < now() - make_interval(hours => ?)
+               AND (
+                   NOT ?::boolean
+                   OR COALESCE(pg.received_kg, 0) <= 0
+                   OR (p.delivery_to IS NOT NULL AND p.delivery_to < CURRENT_DATE)
+                   OR EXISTS (
+                       SELECT 1 FROM purchase_delivery_schedule s
+                       WHERE s.po_id = p.id AND s.status = 'planned'
+                         AND COALESCE(s.expected_to, s.expected_from) < CURRENT_DATE
+                   )
+               )
+             ORDER BY p.id",
+            [$hours, $silentPo ? 'true' : 'false']
+        );
+    }
+
     public static function read(string $day = '', ?int $onlyDeal = null): array
     {
         $day = $day ?: date('Y-m-d');
+        $silentPo = self::silentPoTracking();
         $deals = DB::all("SELECT p.*, s.name AS party, i.name AS item, pg.received_kg, pg.billed_kg, pg.pending_loads,
             (SELECT count(*) FROM po_checklist c WHERE c.po_id = p.id AND c.status IN ('pending','issue')) AS terms_pending,
             EXISTS (SELECT 1 FROM purchase_delivery_schedule planned WHERE planned.po_id = p.id) AS has_delivery_schedule,
@@ -27,7 +61,8 @@ final class PurchaseChecklist
             WHERE (p.status IN ('draft', 'open', 'complete') OR p.id = ?) AND (?::bigint IS NULL OR p.id = ?)
             ORDER BY p.delivery_to NULLS LAST, p.order_date, p.id", [$day, $day, $onlyDeal, $onlyDeal, $onlyDeal]);
         $loads = DB::all("SELECT l.id, l.po_id, l.vehicle_no, l.status, l.theni_net_kg, l.theni_at,
-            pl.disposition, pl.planned_on, pl.notes AS plan_note, pl.completed_at,
+            pl.disposition, pl.mode, pl.wait_days, pl.planned_on, pl.remind_at, pl.reminded_at, pl.milling_batch_id,
+            pl.notes AS plan_note, pl.completed_at,
             l.quality_checked_at, qc.id AS quality_check_id,
             COUNT(le.kind) FILTER (WHERE le.status IN ('missing','review','mismatch')) AS evidence_remaining
             FROM loads l JOIN purchase_orders po ON po.id = l.po_id LEFT JOIN purchase_load_plans pl ON pl.load_id = l.id
@@ -63,9 +98,11 @@ final class PurchaseChecklist
                 && ($deal['delivery_from'] || $deal['delivery_to'])) {
                 $from = $deal['delivery_from'] ?? $deal['delivery_to'];
                 $to = $deal['delivery_to'] ?? $deal['delivery_from'];
-                $text = $to < $day ? 'Delivery window passed' : ($from <= $day ? 'Delivery due' : 'Delivery expected');
-                $remainingKg = number_format($remaining, 3);
-                $tasks[] = self::task($ref, 'arrival', "$text. $remainingKg kg remaining. $from to $to.", $href, $from <= $day);
+                if (!$silentPo || $receipt <= 0 || $to < $day) {
+                    $text = $to < $day ? 'Delivery window passed' : ($from <= $day ? 'Delivery due' : 'Delivery expected');
+                    $remainingKg = number_format($remaining, 3);
+                    $tasks[] = self::task($ref, 'arrival', "$text. $remainingKg kg remaining. $from to $to.", $href, $from <= $day);
+                }
             }
             $balance = $values['balance_payable'];
             if ($balance > 0) $tasks[] = self::task($ref, 'payment', 'Balance to pay ' . Fmt::inr($balance, 2) . '.', $href);
@@ -94,6 +131,16 @@ final class PurchaseChecklist
                 }
                 if (!$load['disposition']) {
                     $tasks[] = self::task($ref, 'planning', "Plan storage or production for {$load['vehicle_no']}.", $loadHref);
+                } elseif ($load['mode'] === 'immediate' && !$load['milling_batch_id'] && !$load['completed_at']) {
+                    $tasks[] = self::task($ref, 'planning', "Start immediate milling batch for {$load['vehicle_no']}.", '/milling', true);
+                } elseif ($load['mode'] === 'wait' && !$load['milling_batch_id'] && !$load['completed_at']) {
+                    $isDue = !empty($load['remind_at'])
+                        ? strtotime((string)$load['remind_at']) <= time()
+                        : (!empty($load['planned_on']) && $load['planned_on'] <= $day);
+                    $when = $load['planned_on'] ?: 'scheduled date';
+                    $tasks[] = self::task($ref, 'planning',
+                        $isDue ? "Milling wait timer finished for {$load['vehicle_no']} — ready to process." : "Waiting to process {$load['vehicle_no']} (reminder on {$when}).",
+                        $loadHref, $isDue);
                 } elseif (!$load['completed_at'] && !$load['planned_on']) {
                     $tasks[] = self::task($ref, 'planning', "Set the production or storage review date for {$load['vehicle_no']} when it is known.", $loadHref);
                 } elseif (!$load['completed_at'] && $load['planned_on']) {
@@ -112,7 +159,8 @@ final class PurchaseChecklist
             $shortClosed = !empty($deal['short_closed_at']);
             $uncovered = $shortClosed ? 0.0 : round((float)$deal['qty_kg'] - (float)$deal['billed_kg'], 3);
             if ($uncovered > 0 && $deal['status'] !== 'draft' && (int)$deal['pending_loads'] === 0
-                && !array_filter($tasks, fn($task) => $task['ref_no'] === $ref && $task['kind'] === 'arrival')) {
+                && !array_filter($tasks, fn($task) => $task['ref_no'] === $ref && $task['kind'] === 'arrival')
+                && (!$silentPo || $receipt <= 0)) {
                 $tasks[] = self::task($ref, 'arrival', number_format($uncovered, 3) . ' kg still awaiting verification. Record the delivery or confirm a revised order quantity.', $href);
             }
             $verified = $deal['status'] !== 'draft' && ($shortClosed || $uncovered <= 0) && (int)$deal['pending_loads'] === 0
@@ -120,6 +168,7 @@ final class PurchaseChecklist
             $rows[] = ['id' => $id, 'ref_no' => $ref, 'party' => $deal['party'], 'item' => $deal['item'],
                 'status' => $deal['status'], 'verification' => $verified ? 'verified' : 'unverified',
                 'ordered_kg' => (float)$deal['qty_kg'], 'received_kg' => $receipt,
+                'remaining_kg' => round($remaining, 3), 'uncovered_kg' => max(0.0, $uncovered),
                 'pending_loads' => (int)$deal['pending_loads'], 'arrivals_today' => (int)$deal['arrivals_today'],
                 'paid_today' => (float)$deal['paid_today'], 'last_activity_at' => $deal['last_activity_at']] + $values;
         }
@@ -128,11 +177,22 @@ final class PurchaseChecklist
 
     public static function plan(int $loadId): ?array
     {
-        $row = DB::one('SELECT load_id, disposition, planned_on, notes, completed_at FROM purchase_load_plans WHERE load_id = ?', [$loadId]);
-        if ($row && !Auth::seesMoney() && $row['notes'] !== null
+        $row = DB::one('SELECT p.load_id, p.disposition, p.mode, p.wait_days, p.planned_on, p.remind_at, p.reminded_at,
+                p.milling_batch_id, p.notes, p.completed_at, mb.batch_no AS milling_batch_no,
+                rl.kg_left AS lot_kg_left, ld.status AS load_status
+            FROM purchase_load_plans p
+            JOIN loads ld ON ld.id = p.load_id
+            LEFT JOIN milling_batches mb ON mb.id = p.milling_batch_id
+            LEFT JOIN raw_lots rl ON rl.load_id = p.load_id
+            WHERE p.load_id = ?', [$loadId]);
+        if (!$row) return null;
+        if (!Auth::seesMoney() && $row['notes'] !== null
             && preg_match('/₹|\b(?:rs|inr|rupees?|rubai|rooba)\b|\/\s*(?:kg|qtl|mt|ton)|\b(?:rate|price)\s*(?:of|is|=|:|@|\d)|\b(?:debit\s*note|credit\s*note|deduct(?:ion)?|rebate|discount|reduction|cutting|cd|tds|gst|freight\s*(?:charge|amount|rs|₹|\d)|settlement|payment|balance|advance\s+amount|per\s+(?:kg|qtl|quintal|ton))\b|விலை|குறைப்பு|தள்ளுபடி|கழிவு|வாடகை|பணம்/iu', (string)$row['notes'])) {
             $row['notes'] = null;
         }
+        $row['batch_ready'] = $row['load_status'] === 'posted' && (float)($row['lot_kg_left'] ?? 0) > 0 && empty($row['milling_batch_id']);
+        $row['lot_kg_left'] = $row['lot_kg_left'] === null ? null : round((float)$row['lot_kg_left'], 3);
+        unset($row['load_status']);
         return $row;
     }
 

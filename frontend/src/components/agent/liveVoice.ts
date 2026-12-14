@@ -54,6 +54,8 @@ type ApprovalResult = {
   erp_state?: Record<string, unknown>
   /** The attach card for documents uploaded before the arrival: a call of its own, confirmed like any card. */
   attach_call?: ToolReply & { id: string }
+  /** A chained confirmation card queued immediately after saving (e.g. Start milling after immediate plan). */
+  next_call?: ToolReply & { id: string }
 }
 /** Uploaded documents waiting for one lorry: Live Talk asks for the attach card itself instead of waiting on the model. */
 type AttachSuggestion = { load_id: number; document_ids: number[]; count: number }
@@ -1227,6 +1229,14 @@ export class VoiceSession {
       this.showTool(attachId, reply)
       this.erpUpdate('An attach card for the documents uploaded earlier is on screen. Ask the user to confirm it with yes; '
         + 'do not say they are attached until the ERP confirms. ' + JSON.stringify(reply.result))
+    }
+    if (result.next_call && !result.declined && !this.stopping) {
+      const { id: nextId, ...reply } = result.next_call
+      this.transcript.push({ role: 'tool', id: nextId, name: 'start_milling' })
+      this.calls.add(nextId)
+      this.showTool(nextId, reply)
+      this.erpUpdate('A start milling confirmation card is now on screen. Ask the user to confirm it with yes; '
+        + 'do not say milling started until the ERP confirms. ' + JSON.stringify(reply.result))
     }
   }
 

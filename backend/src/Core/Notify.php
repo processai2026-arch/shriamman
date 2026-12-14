@@ -13,6 +13,8 @@ final class Notify
         'morning_checklist' => 'Morning checklist',
         'evening_report' => 'Evening report (today at the mill)',
         'po_watch' => 'A deal has gone quiet',
+        'milling_schedule_due' => 'Scheduled processing due',
+        'milling_batch_ready' => 'Milling batch ready for finish check',
         'wallet_low' => 'AI wallet is low',
     ];
 

@@ -161,9 +161,17 @@ final class PurchaseConversation
                 . ($breakdown['open'] ? ' Not settled yet: ' . implode('; ', array_map(fn($l) => "{$l[0]} {$l[1]}", $breakdown['open'])) . '.' : '');
             $next = ['payment', 'Payment', $text, $pay['choices'], 'Supplier payment'];
         } elseif ($load && !\App\Domain\PurchaseChecklist::plan($id)) {
-            $next = isset($follow['disposition'])
-                ? ['planning', 'Plan date', Meta::ask('draft_purchase_plan', 'planned_on', [], $follow['disposition'] === 'storage' ? 'storage' : null), ['Date undecided'], 'Material plan']
-                : ['planning', 'Material plan', Meta::ask('draft_purchase_plan', 'disposition'), ['Production', 'Storage'], 'Material plan'];
+            if (isset($follow['disposition'])) {
+                $planChoices = $follow['disposition'] === 'production'
+                    ? ['Process immediately', 'Wait 1 day', 'Wait 2 days', 'Date undecided']
+                    : ['Date undecided'];
+                $next = ['planning', 'Plan date', Meta::ask('draft_purchase_plan', 'planned_on', [], $follow['disposition'] === 'storage' ? 'storage' : null), $planChoices, 'Material plan'];
+            } elseif ($posted) {
+                $next = ['planning', 'Material plan', 'When will you process this material?',
+                    ['Process immediately', 'Wait 1 day', 'Wait 2 days', 'Storage (choose date)'], 'Material plan'];
+            } else {
+                $next = ['planning', 'Material plan', Meta::ask('draft_purchase_plan', 'disposition'), ['Production', 'Storage'], 'Material plan'];
+            }
         }
         if ($next === null) {
             if ($persist && $follow !== null) {
@@ -418,7 +426,12 @@ final class PurchaseConversation
             $card = ['text' => 'Review the arrival quality first. ' . $next['card']['text']] + $next['card'];
             return ['card' => $card, 'result' => ['question' => $card['text'], 'choices' => $card['choices'], 'load_id' => $next['load_id']]];
         }
-        if (!empty($fields['planned_on']) && empty($fields['ambiguous_date'])) return null;
+        $mode = V::oneOf($fields, 'mode', ['immediate', 'wait', 'storage']);
+        $actionField = V::oneOf($fields, 'action', ['production', 'storage', 'immediate', 'wait']);
+        if ($mode === 'immediate' || $mode === 'wait' || $actionField === 'immediate' || $actionField === 'wait'
+            || (!empty($fields['planned_on']) && empty($fields['ambiguous_date']))) {
+            return null;
+        }
         $disposition = V::oneOf($fields, 'disposition', ['production', 'storage']);
         if ($disposition) {
             self::setFollowUp($cid, ['disposition' => $disposition]);
@@ -1528,10 +1541,18 @@ final class PurchaseConversation
                 if ($next['step'] === 'quality' && (Meta::approval($answer) === 'no' || preg_match('/^no (?:quality )?dispute[.!]?$/u', $answer))) {
                     return ['draft_arrival_quality', ['load_id' => $load, 'outcome' => 'no_dispute']];
                 }
-                if ($next['card']['field'] === 'Material plan' && in_array($answer, ['production', 'storage'], true)) {
-                    return ['draft_purchase_plan', ['load_id' => $load, 'disposition' => $answer]];
+                if ($next['card']['field'] === 'Material plan') {
+                    if ($intent = self::parseScheduleIntent($answer)) {
+                        return ['draft_purchase_plan', ['load_id' => $load] + $intent];
+                    }
+                    if (in_array($answer, ['production', 'storage'], true)) {
+                        return ['draft_purchase_plan', ['load_id' => $load, 'disposition' => $answer]];
+                    }
                 }
                 $disposition = self::state($cid)['arrival_question']['disposition'] ?? null;
+                if ($next['card']['field'] === 'Plan date' && $disposition === 'production' && ($intent = self::parseScheduleIntent($answer))) {
+                    return ['draft_purchase_plan', ['load_id' => $load] + $intent];
+                }
                 $dateInfo = $next['card']['field'] === 'Plan date' ? Meta::spokenDateInfo($answer) : null;
                 if ($next['card']['field'] === 'Plan date' && $disposition && ($answer === 'date undecided' || $dateInfo !== null)) {
                     if ($dateInfo && !empty($dateInfo['ambiguous'])) {
@@ -1550,6 +1571,43 @@ final class PurchaseConversation
         if (!$field) return null;
         $answer = self::answer($field, $words, (bool)$explicit, $tool);
         return $answer ? [$tool, $answer] : null;
+    }
+
+    /** Parse English/Tanglish/Tamil immediate processing or wait-N-days schedule replies. */
+    public static function parseScheduleIntent(string $answer): ?array
+    {
+        $t = mb_strtolower(trim(preg_replace('/\s+/u', ' ', $answer)), 'UTF-8');
+        if ($t === '') return null;
+        if (preg_match('/^(?:process\s+immediately|immediate|immediately|start\s+milling(?:\s+now)?|mill\s+now|process\s+now|ippo\s+process|udane(?:\s+process)?|உடனே)$/u', $t)) {
+            return ['action' => 'immediate', 'disposition' => 'production', 'mode' => 'immediate'];
+        }
+        $wordNums = [
+            'oru' => 1, 'one' => 1, 'a' => 1, 'ஒரு' => 1, 'ஒன்று' => 1,
+            'rendu' => 2, 'two' => 2, 'இரண்டு' => 2, 'ரெண்டு' => 2,
+            'moonu' => 3, 'three' => 3, 'மூன்று' => 3, 'மூணு' => 3,
+            'naalu' => 4, 'nanku' => 4, 'four' => 4, 'நான்கு' => 4, 'நாலு' => 4,
+            'anju' => 5, 'five' => 5, 'ஐந்து' => 5, 'அஞ்சு' => 5,
+            'aaru' => 6, 'six' => 6, 'ஆறு' => 6,
+            'ezhu' => 7, 'seven' => 7, 'ஏழு' => 7,
+            'ettu' => 8, 'eight' => 8, 'எட்டு' => 8,
+            'onbadhu' => 9, 'nine' => 9, 'ஒன்பது' => 9,
+            'paththu' => 10, 'pathu' => 10, 'ten' => 10, 'பத்து' => 10,
+        ];
+        if (preg_match('/^(?:wait(?:\s+for)?\s+|after\s+|in\s+)?(\d{1,2})\s*(?:days?|naal|நாள்|நாட்கள்)(?:\s+wait)?$/u', $t, $m)) {
+            $days = max(1, min(90, (int)$m[1]));
+            return ['action' => 'wait', 'disposition' => 'production', 'mode' => 'wait', 'wait_days' => $days];
+        }
+        $wordPat = implode('|', array_map(fn($w) => preg_quote($w, '/'), array_keys($wordNums)));
+        if (preg_match('/^(?:wait(?:\s+for)?\s+|after\s+|in\s+)?(' . $wordPat . ')\s*(?:days?|naal|நாள்|நாட்கள்)(?:\s+wait)?$/u', $t, $m)) {
+            $days = $wordNums[$m[1]] ?? null;
+            if ($days) {
+                return ['action' => 'wait', 'disposition' => 'production', 'mode' => 'wait', 'wait_days' => $days];
+            }
+        }
+        if (preg_match('/^storage(?:\s*\(\s*choose\s+date\s*\))?$/u', $t)) {
+            return ['action' => 'storage', 'disposition' => 'storage'];
+        }
+        return null;
     }
 
     /** A typed reply to the supplier phone question on screen: a number, or Yes/No to the number awaiting confirmation. */

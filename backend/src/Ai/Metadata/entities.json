@@ -664,6 +664,17 @@
       "link": "/milling/{id}",
       "description": "One milling batch: lots, outturn against standard, cost."
     },
+    "milling_yield_proposal": {
+      "builtin": true,
+      "label": "Milling yield proposal",
+      "route": "/stock/milling/{id}/yield-proposal",
+      "params": [
+        "id",
+        "q"
+      ],
+      "link": "/milling/{id}",
+      "description": "Pre-filled 48-hour milling yield breakdown (dal, split, kurunai, dust, husk, loss) ready to confirm or edit."
+    },
     "yield_standards": {
       "label": "Yield standards",
       "route": "/yield-standards",

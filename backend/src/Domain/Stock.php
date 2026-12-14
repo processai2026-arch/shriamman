@@ -7,6 +7,7 @@ use App\Core\Audit;
 use App\Core\Auth;
 use App\Core\DB;
 use App\Core\HttpError;
+use App\Core\Rules;
 use App\Core\V;
 
 /** Stock summary, milling (Processing voucher) with 4-output yield, repacking (Stock Journal). */
@@ -141,16 +142,31 @@ final class Stock
                 $moves[] = [$s['item'], $s['godown'], 'wip', 1, $s['bags'], $s['kg'], $s['rate'], $s['value']];
             }
             $now = time();
+            $alertHours = (int)max(1, round(Rules::num('milling_alert_hours', 48)));
+            $planId = V::int($in, 'plan_id', false);
+            $primaryLoadId = V::int($in, 'load_id', false) ?? ($sources[0]['load'] ?? null);
+            $startedAt = (string)DB::value('SELECT clock_timestamp()');
+            $startedEpoch = strtotime($startedAt) ?: $now;
             $vid = Books::post(['type' => 'Processing', 'date' => date('Y-m-d', $now), 'narration' => 'Milling issue', 'created_by' => Auth::id()], [], $moves, $via);
             $id = DB::insert('milling_batches', ['batch_no' => 'MB-' . date('ymd', $now) . '-' . strtoupper(bin2hex(random_bytes(4))),
                 'input_item_id' => $sources[0]['item'], 'input_godown_id' => $sources[0]['godown'], 'input_kg' => round($input, 3),
-                'load_ids' => DB::arr(array_keys($loads)), 'started_at' => DB::value('SELECT clock_timestamp()'), 'expected_end' => date('c', $now + 60 * 3600),
+                'load_id' => $primaryLoadId,
+                'load_ids' => DB::arr(array_keys($loads)), 'started_at' => $startedAt,
+                'alert_hours' => $alertHours, 'expected_end' => date('c', $startedEpoch + $alertHours * 3600),
                 'expected_dal_pct' => round($weighted / $input, 2), 'expected_basis' => implode('; ', $basis),
                 'issue_voucher_id' => $vid, 'created_by' => Auth::id()]);
             foreach ($sources as $s) {
                 if ($s['load'] === null) continue;
                 DB::insert('milling_batch_lots', ['batch_id' => $id, 'load_id' => $s['load'], 'kg' => $s['kg'],
                     'outturn_min' => $s['min'], 'outturn_max' => $s['max'], 'expected_pct' => $s['pct']], false);
+            }
+            $linkLoadIds = array_values(array_unique(array_filter([$planId, $primaryLoadId, ...array_keys($loads)])));
+            if ($linkLoadIds) {
+                DB::exec(
+                    'UPDATE purchase_load_plans SET milling_batch_id = ?, completed_at = COALESCE(completed_at, clock_timestamp()), updated_at = now(), updated_by = ?
+                     WHERE load_id = ANY(?::bigint[]) AND (milling_batch_id IS NULL OR milling_batch_id = ?)',
+                    [$id, Auth::id(), DB::arr($linkLoadIds), $id]
+                );
             }
             $batch = DB::one('SELECT * FROM milling_batches WHERE id = ?', [$id]);
             Audit::log('start', 'milling_batch', $id, null, $batch, $via);
@@ -202,6 +218,169 @@ final class Stock
             foreach ($opening as &$row) unset($row['value']);
         }
         return ['lots' => $lots, 'opening' => $opening];
+    }
+
+    private const YIELD_ORDER = ['dal', 'split', 'kurunai', 'dust', 'husk', 'loss'];
+    private const YIELD_TAMIL = [
+        'dal' => 'பருப்பு',
+        'split' => 'உடைசல் / அரைப் பருப்பு',
+        'kurunai' => 'குருணை',
+        'dust' => 'பொடி / தவிடு',
+        'husk' => 'உமி',
+        'loss' => 'சேதாரம்',
+    ];
+
+    /** Pre-filled interactive milling yield breakdown based on batch input_kg, lot expectation, and yield_standards. */
+    public static function yieldProposal(int $batchId): array
+    {
+        $b = DB::one('SELECT b.*, i.name AS item, g.name AS godown,
+            EXTRACT(EPOCH FROM (clock_timestamp() - b.started_at)) / 3600.0 AS elapsed_hours
+            FROM milling_batches b JOIN stock_items i ON i.id = b.input_item_id JOIN godowns g ON g.id = b.input_godown_id
+            WHERE b.id = ?', [$batchId]) ?? throw new HttpError('Batch not found.', 404);
+        $fgGodownId = (int)(DB::value("SELECT id FROM godowns WHERE name = 'FG store'") ?? $b['input_godown_id']);
+        $stds = DB::all('SELECT y.*, i.name AS item_name, i.pack_kg FROM yield_standards y LEFT JOIN stock_items i ON i.id = y.item_id');
+        $byKind = array_column($stds, null, 'output_kind');
+
+        // Resolve fallback stock_items if yield_standards.item_id is not linked yet in a dev DB.
+        $fallbackItems = [];
+        foreach (DB::all("SELECT id, name, kind, commodity, pack_kg FROM stock_items WHERE is_active AND kind IN ('finished','byproduct') ORDER BY id") as $si) {
+            $fallbackItems[] = $si;
+        }
+        $resolveItem = static function (string $kind, array $stdRow) use ($fallbackItems): ?array {
+            if (!empty($stdRow['item_id'])) {
+                return ['id' => (int)$stdRow['item_id'], 'name' => $stdRow['item_name'], 'pack_kg' => $stdRow['pack_kg']];
+            }
+            if ($kind === 'loss') return null;
+            $needles = match ($kind) {
+                'dal' => ['orid', 'urad', 'dal', 'ghota'],
+                'split' => ['split'],
+                'kurunai' => ['kurunai'],
+                'dust' => ['dust'],
+                'husk' => ['husk'],
+                default => [$kind],
+            };
+            foreach ($fallbackItems as $si) {
+                $nameLower = mb_strtolower($si['name']);
+                foreach ($needles as $needle) {
+                    if (str_contains($nameLower, $needle)) {
+                        return ['id' => (int)$si['id'], 'name' => $si['name'], 'pack_kg' => $si['pack_kg']];
+                    }
+                }
+            }
+            return null;
+        };
+
+        $input = round((float)$b['input_kg'], 3);
+        $stdDalPct = (float)($byKind['dal']['pct'] ?? 76);
+        $dalPct = $b['expected_dal_pct'] !== null ? (float)$b['expected_dal_pct'] : $stdDalPct;
+        $otherKinds = array_values(array_filter(self::YIELD_ORDER, fn($k) => $k !== 'dal' && isset($byKind[$k])));
+        $stdOtherSum = array_sum(array_map(fn($k) => (float)$byKind[$k]['pct'], $otherKinds));
+        $targetOtherPct = max(0.0, 100.0 - $dalPct);
+
+        $pcts = [];
+        foreach (self::YIELD_ORDER as $k) {
+            if (!isset($byKind[$k])) continue;
+            if ($k === 'dal') {
+                $pcts[$k] = round($dalPct, 2);
+            } elseif ($stdOtherSum > 0) {
+                $pcts[$k] = round(((float)$byKind[$k]['pct'] / $stdOtherSum) * $targetOtherPct, 2);
+            } else {
+                $pcts[$k] = 0.0;
+            }
+        }
+
+        $defaults = [];
+        $runningSum = 0.0;
+        $kindsPresent = array_keys($pcts);
+        $lastKind = end($kindsPresent) ?: 'loss';
+        foreach ($kindsPresent as $k) {
+            if ($k === $lastKind) {
+                $defaults[$k] = max(0.0, round($input - $runningSum, 3));
+            } else {
+                $kg = round($input * ($pcts[$k] / 100), 3);
+                $defaults[$k] = $kg;
+                $runningSum = round($runningSum + $kg, 3);
+            }
+        }
+
+        $rows = [];
+        foreach ($kindsPresent as $k) {
+            $stdRow = $byKind[$k];
+            $item = $resolveItem($k, $stdRow);
+            $packKg = $item && $item['pack_kg'] !== null ? (float)$item['pack_kg'] : 0.0;
+            $kg = $defaults[$k];
+            $rows[] = [
+                'output_kind' => $k,
+                'label' => $stdRow['label'],
+                'tamil_hint' => self::YIELD_TAMIL[$k] ?? null,
+                'stock_item_id' => $item ? $item['id'] : null,
+                'stock_item_name' => $item ? $item['name'] : null,
+                'bag_kg' => $packKg > 0 ? round($packKg, 3) : null,
+                'standard_pct' => $pcts[$k],
+                'suggested_kg' => $kg,
+                'suggested_bags' => $packKg > 0 ? (int)floor($kg / $packKg) : null,
+                'loose_kg' => $packKg > 0 ? round($kg - floor($kg / $packKg) * $packKg, 3) : null,
+                'tolerance_pct' => round((float)$stdRow['tolerance_pct'], 2),
+                'tolerance_kg' => round($input * (float)$stdRow['tolerance_pct'] / 100, 3),
+                'editable' => true,
+            ];
+        }
+
+        $alertHours = (int)($b['alert_hours'] ?? Rules::num('milling_alert_hours', 48));
+        $elapsedHours = round(max(0.0, (float)$b['elapsed_hours']), 1);
+        $dueEpoch = $b['expected_end'] ? strtotime((string)$b['expected_end']) : (strtotime((string)$b['started_at']) + $alertHours * 3600);
+        $isReady = $b['status'] === 'running' && ($elapsedHours >= $alertHours || ($dueEpoch !== false && $dueEpoch <= time()));
+        return [
+            'batch' => $b,
+            'batch_id' => (int)$b['id'],
+            'batch_no' => $b['batch_no'],
+            'status' => $b['status'],
+            'input_item' => $b['item'],
+            'godown' => $b['godown'],
+            'fg_godown_id' => $fgGodownId,
+            'fg_godown_name' => 'FG store',
+            'input_kg' => $input,
+            'expected_dal_pct' => round($dalPct, 2),
+            'expected_basis' => $b['expected_basis'],
+            'alert_hours' => $alertHours,
+            'elapsed_hours' => $elapsedHours,
+            'is_ready' => $isReady,
+            'started_at' => $b['started_at'],
+            'expected_end' => $b['expected_end'],
+            'ready_alerted_at' => $b['ready_alerted_at'] ?? null,
+            'ready_snoozed_until' => $b['ready_snoozed_until'] ?? null,
+            'rows' => $rows,
+            'defaults' => $defaults,
+            'total_suggested_kg' => round(array_sum($defaults), 3),
+            'unaccounted_kg' => round($input - array_sum($defaults), 3),
+        ];
+    }
+
+    /** Snooze a ready-to-finish milling batch alert for N hours (1..72). */
+    public static function snoozeMillingReady(int $batchId, int $hours = 6, array $user = [], string $via = 'screen'): array
+    {
+        if (!Auth::is('manager', 'mill')) {
+            throw new HttpError('Only mill supervisors or managers can snooze milling alerts.', 403);
+        }
+        $hours = max(1, min(72, $hours));
+        return DB::tx(function () use ($batchId, $hours, $via) {
+            self::lockMilling();
+            $before = DB::one('SELECT * FROM milling_batches WHERE id = ? FOR UPDATE', [$batchId]) ?? throw new HttpError('Batch not found.', 404);
+            if ($before['status'] !== 'running') {
+                throw new HttpError('Only running batches can be snoozed.', 409);
+            }
+            $after = DB::one(
+                'UPDATE milling_batches SET ready_alerted_at = NULL, ready_snoozed_until = clock_timestamp() + make_interval(hours => ?::int) WHERE id = ? RETURNING *',
+                [$hours, $batchId]
+            );
+            Audit::log('snooze', 'milling_batch', $batchId, $before, $after, $via);
+            return [
+                'batch' => $after,
+                'ready_snoozed_until' => $after['ready_snoozed_until'],
+                'hours' => $hours,
+                'noted_message' => "Snoozed batch {$after['batch_no']} reminder for {$hours} " . ($hours === 1 ? 'hour' : 'hours') . '.',
+            ];
+        });
     }
 
     /** Close a batch and carry the raw and production costs into the outputs by weight. */
@@ -379,6 +558,7 @@ final class Stock
             DB::exec('DELETE FROM milling_expense_allocations WHERE batch_id = ?', [$batchId]);
             DB::exec('DELETE FROM milling_batch_lots WHERE batch_id = ?', [$batchId]);
             DB::exec('DELETE FROM milling_outputs WHERE batch_id = ?', [$batchId]);
+            DB::exec('UPDATE purchase_load_plans SET milling_batch_id = NULL, completed_at = NULL, updated_at = now() WHERE milling_batch_id = ?', [$batchId]);
 
             foreach (DB::all("SELECT * FROM exceptions WHERE kind = 'yield' AND detail->>'batch_id' = ? AND status <> 'cleared' FOR UPDATE", [(string)$batchId]) as $ex) {
                 DB::update('exceptions', (int)$ex['id'], [

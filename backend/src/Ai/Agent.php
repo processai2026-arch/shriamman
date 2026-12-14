@@ -9,6 +9,7 @@ use App\Core\DB;
 use App\Core\Fmt;
 use App\Core\HttpError;
 use App\Core\Mailer;
+use App\Core\Rules;
 use App\Core\V;
 use App\Domain\Loads;
 use App\Domain\Stock;
@@ -39,7 +40,7 @@ How the mill works:
 - Billing is on origin net weight; shortage = origin net - Theni net, valued at the bill rate.
 - Owner decisions on a shortage, rate difference or quality cut: Yes = recover it from the supplier (a Debit Note against
   that bill is booked once the lorry is posted), No = let it go, Alter = recover a different amount (e.g. half).
-- Milling: raw urad -> dal (about 76 %), split, husk, kurunai, dust, loss.
+- Milling: raw urad -> dal (about 76 %), split, husk, kurunai, dust, loss. For ready milling batches, use read_data with dataset=milling_yield_proposal and id=batch_id to show the pre-filled yield breakdown box.
 - Words: use Tally terms (Ledger, Voucher, Stock Item, Godown, Debit Note).
 
 Rules:
@@ -589,6 +590,7 @@ TXT;
         $itemQuery = trim((string)($a['item'] ?? ''));
         $godownId = V::int($a, 'godown_id', false);
         $loadId = V::int($a, 'load_id', false);
+        $planId = V::int($a, 'plan_id', false);
         $vehicle = V::vehicle(V::str($a, 'vehicle_no', false, 30));
         $sourceChoice = V::oneOf($a, 'source', ['lots', 'opening']);
         $sources = Stock::millingSources();
@@ -612,7 +614,8 @@ TXT;
                 throw new HttpError("Only {$fmtKg((float)$lot['kg_left'])} remains on lorry {$lot['vehicle_no']}. Reduce input_kg or pick another lot.", 422);
             }
             $payload = ['lots' => [['load_id' => (int)$lot['load_id'], 'kg' => $kg]], 'input_kg' => $kg,
-                'godown_id' => (int)$lot['godown_id'], 'expected_lots' => [['load_id' => (int)$lot['load_id'], 'kg_left' => (float)$lot['kg_left']]]];
+                'godown_id' => (int)$lot['godown_id'], 'expected_lots' => [['load_id' => (int)$lot['load_id'], 'kg_left' => (float)$lot['kg_left']]]]
+                + ($planId ? ['plan_id' => $planId] : []);
             return PurchaseAssistant::card('start_milling', $payload, $cid, 'Start milling',
                 [['Lorry lot', "{$lot['vehicle_no']} · {$lot['party']}"], ['Input', $lot['item']], ['Godown', $lot['godown']],
                     ['Quantity', $fmtKg($kg)], ['Available on lot', $fmtKg((float)$lot['kg_left'])]], 'Start batch');
@@ -641,7 +644,8 @@ TXT;
             if (count($eligibleLots) === 1 && ($sourceChoice === 'lots' || !$eligibleOpening)) {
                 $lot = $eligibleLots[0];
                 $payload = ['lots' => [['load_id' => (int)$lot['load_id'], 'kg' => $kg]], 'input_kg' => $kg,
-                    'godown_id' => (int)$lot['godown_id'], 'expected_lots' => [['load_id' => (int)$lot['load_id'], 'kg_left' => (float)$lot['kg_left']]]];
+                    'godown_id' => (int)$lot['godown_id'], 'expected_lots' => [['load_id' => (int)$lot['load_id'], 'kg_left' => (float)$lot['kg_left']]]]
+                    + ($planId ? ['plan_id' => $planId] : []);
                 return PurchaseAssistant::card('start_milling', $payload, $cid, 'Start milling',
                     [['Lorry lot', "{$lot['vehicle_no']} · {$lot['party']}"], ['Input', $lot['item']], ['Godown', $lot['godown']],
                         ['Quantity', $fmtKg($kg)], ['Available on lot', $fmtKg((float)$lot['kg_left'])]], 'Start batch');
@@ -679,21 +683,7 @@ TXT;
     {
         if ($name === 'post_lorry') {
             $load = Loads::get(V::int($a, 'load_id'));
-            if (!$load['can_post']) return [['missing' => $load['posting_blocks'] ?: ['Complete the lorry checks']], ['type' => 'lorry', 'load' => self::lorryCard($load)], false];
-            $poRow = DB::one('SELECT rate_per_kg, status FROM purchase_orders WHERE id = ?', [(int)$load['po_id']]);
-            $excRows = DB::all("SELECT id, kind, status, amount FROM exceptions WHERE load_id = ? AND status <> 'cleared' ORDER BY id", [(int)$load['id']]);
-            return PurchaseAssistant::card($name, [
-                'load_id' => (int)$load['id'],
-                'expected_load_status' => $load['status'],
-                'expected_theni_net_kg' => $load['theni_net_kg'] === null ? null : (float)$load['theni_net_kg'],
-                'expected_origin_net_kg' => $load['origin_net_kg'] === null ? null : (float)$load['origin_net_kg'],
-                'expected_bill_amount' => $load['bill_amount'] === null ? null : (float)$load['bill_amount'],
-                'expected_exceptions_hash' => hash('sha256', json_encode($excRows, JSON_UNESCAPED_UNICODE)),
-                'expected_rate_per_kg' => $poRow ? (float)$poRow['rate_per_kg'] : null,
-                'expected_po_status' => $poRow['status'] ?? null,
-            ], $cid, "Post lorry {$load['vehicle_no']} · Ref {$load['ref_no']}",
-                [['Bill', $load['bill_no']], ['Amount', Fmt::inr((float)$load['bill_amount'], 2)],
-                    ['Received at Theni', number_format((float)$load['theni_net_kg']) . ' kg']], 'Post to books');
+            return PurchaseAssistant::postLorryProposal($load, $cid);
         }
         if ($name !== 'decide_exception') return PurchaseAssistant::propose($name, $a, $cid);
         $ex = DB::one("SELECT id, kind, amount, status, detail FROM exceptions WHERE id = ? AND status IN ('open','deferred')",
@@ -715,13 +705,46 @@ TXT;
         ], $cid, "$label claim", $lines);
     }
 
+    /** Compute ordered, previously received, this lorry, and remaining kg on the PO for a lorry card or approval. */
+    public static function poProgressForLoad(array $load): ?array
+    {
+        $poId = (int)($load['po_id'] ?? 0);
+        if ($poId <= 0) return null;
+        $po = DB::one('SELECT p.id, p.ref_no, p.qty_kg, i.name AS item, COALESCE(pg.received_kg, 0) AS received_kg
+            FROM purchase_orders p JOIN stock_items i ON i.id = p.item_id LEFT JOIN po_progress pg ON pg.po_id = p.id
+            WHERE p.id = ?', [$poId]);
+        if (!$po) return null;
+        $orderedKg = round((float)$po['qty_kg'], 3);
+        $receivedKg = round((float)$po['received_kg'], 3);
+        $thisLorryKg = round((float)($load['theni_net_kg'] ?? $load['origin_net_kg'] ?? 0), 3);
+        $alreadyPosted = ($load['status'] ?? '') === 'posted';
+        $reachedKg = $alreadyPosted ? $receivedKg : round($receivedKg + $thisLorryKg, 3);
+        $remainingKg = round(max(0.0, $orderedKg - $reachedKg), 3);
+        $fmtKg = static fn(float $kg): string => rtrim(rtrim(number_format($kg, 3), '0'), '.') . ' kg';
+        $refNo = $load['ref_no'] ?? $po['ref_no'];
+        $remainingLabel = $alreadyPosted ? 'Remaining' : 'Remaining after posting';
+        $summary = "Order: Ref {$refNo} — Ordered {$fmtKg($orderedKg)} · This lorry {$fmtKg($thisLorryKg)} · {$remainingLabel} {$fmtKg($remainingKg)}";
+        return [
+            'po_id' => (int)$po['id'],
+            'ref_no' => (int)$refNo,
+            'item' => $po['item'],
+            'ordered_kg' => $orderedKg,
+            'received_kg' => $receivedKg,
+            'this_lorry_kg' => $thisLorryKg,
+            'reached_kg' => $reachedKg,
+            'remaining_kg' => $remainingKg,
+            'summary' => $summary,
+        ];
+    }
+
     public static function lorryCard(array $l): array
     {
         return ['id' => $l['id'], 'ref_no' => $l['ref_no'], 'load_no' => $l['load_no'], 'vehicle_no' => $l['vehicle_no'], 'party' => $l['party'], 'status' => $l['status'],
             'documents' => array_map(fn($d) => ['id' => $d['id'], 'type' => $d['doc_type'], 'status' => $d['status']], $l['documents']),
             'checks' => $l['checks'], 'exceptions' => array_values(array_filter($l['exceptions'], fn($e) => $e['status'] === 'open')),
             'origin_kg' => $l['origin_net_kg'], 'theni_kg' => $l['theni_net_kg'], 'short_kg' => $l['shortage_kg'],
-            'can_post' => $l['can_post'] ?? false]
+            'can_post' => $l['can_post'] ?? false,
+            'po_progress' => self::poProgressForLoad($l)]
             + array_intersect_key($l, ['bill_amount' => true]);
     }
 
@@ -859,8 +882,9 @@ TXT;
                         }
                     }
                     $b = Stock::startMilling($payload, 'agent');
-                    $result = ['text' => "Batch {$b['batch_no']} started - " . rtrim(rtrim(number_format((float)$b['input_kg'], 3), '0'), '.') . ' kg issued. Expected output in 2-3 days.',
-                        'batch_id' => (int)$b['id'], 'destination' => '/milling'];
+                    $hrs = (int)($b['alert_hours'] ?? Rules::num('milling_alert_hours', 48));
+                    $result = ['text' => "Batch {$b['batch_no']} started — " . rtrim(rtrim(number_format((float)$b['input_kg'], 3), '0'), '.') . " kg issued. {$hrs}-hour timer started; ready for finish check after {$hrs} hours.",
+                        'batch_id' => (int)$b['id'], 'alert_hours' => $hrs, 'destination' => '/milling'];
                 } elseif (Meta::isRouteAction($t['action'])) {
                     $result = RouteActions::execute($t['action'], $payload);
                 } elseif (Meta::isAssistantAction($t['action'])) {
@@ -875,10 +899,30 @@ TXT;
                     $result['card'] = $next;
                     $result['resume_purchase'] = true;
                 }
+                if (!$decline && $t['action'] === 'save_purchase_plan' && !empty($result['suggested_milling']['batch_ready']) && empty($result['card'])) {
+                    try {
+                        $m = $result['suggested_milling'];
+                        $proposal = self::prepareMilling([
+                            'load_id' => $m['load_id'],
+                            'input_kg' => $m['input_kg'],
+                            'godown_id' => $m['godown_id'] ?? null,
+                            'plan_id' => (int)($payload['load_id'] ?? $m['load_id']),
+                        ], $cid);
+                        if (!empty($proposal[1]['token'])) {
+                            PurchaseConversation::activate($cid, 'start_milling', $proposal[1]['token'], $proposal[1]);
+                            $result['card'] = $proposal[1];
+                            $result['next_action'] = 'start_milling';
+                        }
+                    } catch (\Throwable $e) {
+                        error_log('[agent] start_milling proposal after immediate plan failed: ' . $e->getMessage());
+                    }
+                }
                 if (!$decline) {
                     $destination = self::purchaseDestination($t['action'], $payload, $result);
                     if ($destination !== null) $result['destination'] = $destination;
-                    $result = PurchaseConversation::advanceArrivalQuestions($cid, $t['action'], $payload, $result);
+                    if (($result['next_action'] ?? null) !== 'start_milling') {
+                        $result = PurchaseConversation::advanceArrivalQuestions($cid, $t['action'], $payload, $result);
+                    }
                 }
                 $result['workflow_card'] = PurchaseConversation::currentCard($cid);
                 DB::exec('UPDATE ai_confirm_tokens SET used_at = clock_timestamp(), cancelled_at = CASE WHEN ? THEN clock_timestamp() ELSE NULL END, result = ? WHERE token = ?',

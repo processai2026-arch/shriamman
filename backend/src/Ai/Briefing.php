@@ -49,10 +49,21 @@ final class Briefing
             $counts['unverified_purchase_orders'] = count(array_filter($list['deals'], fn($d) => $d['verification'] === 'unverified'));
         }
         $needs = DataSets::needsYouFor();
-        foreach (array_slice($needs['items'], 0, 5) as $item) {
-            $add('Decision waiting', $item['text'], 'Needs you', isset($item['exception_id']) ? '/needs-you?claim=' . $item['exception_id'] : '/needs-you');
+        $otherNeeds = array_values(array_filter($needs['items'], fn($i) => !in_array($i['kind'] ?? '', ['processing_wait_due', 'milling_ready'], true)));
+        $waitDue = array_values(array_filter($needs['items'], fn($i) => ($i['kind'] ?? '') === 'processing_wait_due'));
+        $millingReady = array_values(array_filter($needs['items'], fn($i) => ($i['kind'] ?? '') === 'milling_ready'));
+        foreach (array_slice($otherNeeds, 0, 5) as $item) {
+            $add('Decision waiting', $item['text'], 'Needs you', $item['link'] ?? (isset($item['exception_id']) ? '/needs-you?claim=' . $item['exception_id'] : '/needs-you'));
+        }
+        foreach (array_slice($waitDue, 0, 5) as $item) {
+            $add('Milling wait due', $item['text'], 'Due', $item['link'] ?? '/purchase/checklist');
+        }
+        foreach (array_slice($millingReady, 0, 5) as $item) {
+            $add('Milling batch ready', $item['text'], '48h Ready', $item['link'] ?? '/milling');
         }
         $counts['decisions_waiting'] = $needs['count'];
+        $counts['processing_wait_due'] = count($waitDue);
+        $counts['milling_batches_ready'] = count($millingReady);
         if (Auth::is('manager')) {
             $toConfirm = (int)DB::value("SELECT count(*) FROM sales_orders WHERE status = 'draft'");
             $counts['sales_orders_to_confirm'] = $toConfirm;
