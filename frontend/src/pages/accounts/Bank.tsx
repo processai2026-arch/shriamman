@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { Upload, X, RefreshCw } from 'lucide-react'
 import { api, ApiError, fileUrl } from '@/lib/api'
@@ -11,7 +11,7 @@ import { Input } from '@/components/ui/input'
 import { BusyLabel } from '@/components/ui/loader'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
-import { BankLineReview, bankCategoryLabel, bankSuggestion, type Line } from './BankLineReview'
+import { BankLineReview, bankCategoryLabel, bankSuggestion, showTally, type Tally, type Line } from './BankLineReview'
 
 const scanColumns = [
   ['date', 'Date'], ['description', 'Description'], ['ref', 'Reference or cheque'],
@@ -20,7 +20,8 @@ const scanColumns = [
 type ScanRow = { page: number } & Record<(typeof scanColumns)[number][0], string>
 type Scan = { id: number | null; status: string; fields: { rows: ScanRow[] } | null; error: string | null }
 type RowCheck = { issues: Record<number, string[]>; transactions: number; categories?: Record<number, string> }
-type ImportResult = { lines: number; matched: number; suggested: number; skipped_duplicates: number }
+type MatchResult = { matched: number; suggested: number; tallies?: Tally[] }
+type ImportResult = MatchResult & { lines: number; skipped_duplicates: number }
 
 /** Bank statement (Excel / CSV) to rows. Banks put a title block above the table: start at the row that has a date column. */
 async function readStatement(f: File): Promise<Record<string, unknown>[]> {
@@ -111,7 +112,8 @@ function ScanPreview({ scan, bank, sourceName, onImport, onClose }: {
 
 export default function Bank() {
   const banks = useApi<any[]>('/masters/ledgers?group=Bank%20Accounts')
-  const [bank, setBank] = useState<string>('')
+  const [params, setParams] = useSearchParams()
+  const [bank, setBank] = useState(params.get('bank') ?? '')
   const bankId = bank || (banks.data?.[0] ? String(banks.data[0].id) : '')
   const lines = useApi<Line[]>(bankId ? `/bank/lines?bank_ledger_id=${bankId}` : null)
   const [filter, setFilter] = useState<'open' | 'all' | 'matched'>('open')
@@ -120,12 +122,22 @@ export default function Bank() {
   const [scan, setScan] = useState<{ document: Scan; bank: number; sourceName: string } | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
 
+  useEffect(() => {
+    const lineId = Number(params.get('line'))
+    if (!lineId || !lines.data || lines.loading) return
+    const line = lines.data.find((row) => row.id === lineId)
+    if (line && ['unmatched', 'suggested'].includes(line.status)) setReview(line)
+    else toast.info('This payment is no longer awaiting allocation.')
+    setParams({}, { replace: true })
+  }, [params, setParams, lines.data, lines.loading])
+
   const all = lines.data ?? []
   const shown = useMemo(() => all.filter((l) => filter === 'all' || (filter === 'matched' ? l.status === 'matched' : ['unmatched', 'suggested'].includes(l.status))), [all, filter])
   const count = (st: string[]) => all.filter((l) => st.includes(l.status)).length
 
   const imported = (r: ImportResult) => {
-    toast.success(`${r.lines} lines imported · ${r.suggested} with suggestions${r.skipped_duplicates ? ` · ${r.skipped_duplicates} already imported` : ''}`)
+    toast.success(`${r.lines} lines imported · ${r.matched} matched · ${r.suggested} with suggestions${r.skipped_duplicates ? ` · ${r.skipped_duplicates} already imported` : ''}`)
+    r.tallies?.forEach(showTally)
     lines.reload()
   }
 
@@ -150,8 +162,9 @@ export default function Bank() {
   const rematch = async () => {
     setBusy(true)
     try {
-      const r = await api<{ matched: number; suggested: number }>('/bank/rematch', { body: { bank_ledger_id: Number(bankId), review_only: true } })
-      toast.success(r.suggested ? `${r.suggested} lines have suggestions to review` : 'No voucher or counterparty suggestions found.')
+      const r = await api<MatchResult>('/bank/rematch', { body: { bank_ledger_id: Number(bankId), review_only: true } })
+      r.tallies?.forEach(showTally)
+      toast.success(r.matched ? `${r.matched} matched · ${r.suggested} suggestions to review` : r.suggested ? `${r.suggested} lines have suggestions to review` : 'No voucher or counterparty suggestions found.')
       lines.reload()
     } catch (e: any) { toast.error(e.message) } finally { setBusy(false) }
   }
@@ -160,7 +173,7 @@ export default function Bank() {
   }
   return (
     <Page>
-      <PageHeader title="Bank reconciliation" sub="Review Excel, CSV, PDF or photo statements before import. Confirm voucher matches and payments after reviewing the evidence."
+      <PageHeader title="Bank reconciliation" sub="Review Excel, CSV, PDF or photo statements before import. Exact supplier transfers can match posted vouchers automatically. Review other lines before posting."
         ask="Which bank lines are still not matched?"
         actions={<>
           <Choice className="w-56" value={bankId} onChange={(next) => { if (!busy) setBank(next) }} placeholder="Choose bank…" options={(banks.data ?? []).map((b) => ({ value: b.id, label: b.name }))} />
@@ -194,9 +207,14 @@ export default function Bank() {
                 <td className={cn(td, 'text-xs')}>
                   {l.status === 'matched' && l.voucher_id ? <>
                     <Link className="text-primary hover:underline" to={`/vouchers/${l.voucher_id}/print`}>{l.voucher_type} {l.voucher_no}{l.voucher_party ? ` · ${l.voucher_party}` : ''}</Link>
+                    {l.tranche_kg && <div>{Number(l.tranche_kg).toLocaleString('en-IN')} kg tranche</div>}
+                    {l.allocation_note && <div className="text-muted-foreground">{l.allocation_note}</div>}
                     {l.voucher_status === 'cancelled' && <div className="text-destructive">Voucher cancelled · check with accounts</div>}
                   </> : s.voucher ? <span>{s.voucher.voucher_type} {s.voucher.voucher_no}{s.voucher.party ? ` · ${s.voucher.party}` : ''}</span>
                     : s.name ? <span>{s.kind === 'receipt' ? 'Receipt from' : 'Payment to'} {s.name}{s.ref_no ? ` · Ref ${s.ref_no}` : ''}
+                      {!s.ref_no && !!s.candidate_pos?.length && <span className="block text-muted-foreground">
+                        {s.candidate_pos.map((po) => `Ref ${po.ref_no} · ${Number(po.qty_kg) / 1000} t`).join(' / ')}
+                      </span>}
                       {suggestedPayment && <span className="block text-muted-foreground">{s.payment_kind === 'final' ? 'Final payment' : 'Advance'}</span>}
                     </span> : <span className="text-muted-foreground">{l.status === 'ignored' ? 'Ignored' : 'Awaiting allocation'}</span>}
                   {(l.category || s.category) && <div className="text-muted-foreground">{bankCategoryLabel(l.category) || `Suggested category · ${bankCategoryLabel(s.category)}`}</div>}

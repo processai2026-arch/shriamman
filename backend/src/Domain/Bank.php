@@ -6,6 +6,8 @@ namespace App\Domain;
 use App\Core\Audit;
 use App\Core\Auth;
 use App\Core\DB;
+use App\Core\Fmt;
+use App\Core\Notify;
 use App\Core\HttpError;
 use App\Core\V;
 
@@ -175,6 +177,7 @@ final class Bank
 
     public static function import(int $bankLedgerId, array $rows, ?int $documentId = null, bool $reviewOnly = false, ?string $sourceName = null): array
     {
+        if (!Auth::seesMoney()) throw new HttpError('Ask accounts to import bank statements.', 403);
         if (!DB::value("SELECT 1 FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id WHERE l.id = ? AND l.is_active AND g.name IN ('Bank Accounts','Bank OD A/c')", [$bankLedgerId])) {
             throw new HttpError('Choose a bank ledger', 422);
         }
@@ -221,9 +224,66 @@ final class Bank
                 $added++;
             }
             $m = self::autoMatch($sid, $reviewOnly);
+            foreach (self::pendingAllocations($sid) as $line) {
+                if (DB::exec('UPDATE bank_lines SET prompted_at = now() WHERE id = ? AND prompted_at IS NULL', [$line['bank_line_id']])) {
+                    Notify::send('bank_allocation_needed', 'Allocate supplier payment', $line['prompt'], 'warn', $line['link']);
+                }
+            }
             Audit::log('import', 'bank_statement', $sid, null, ['lines' => $added, 'document_id' => $documentId, 'review_required' => $reviewOnly]);
             return ['statement_id' => $sid, 'lines' => $added, 'skipped_duplicates' => count($lines) - $added] + $m;
         });
+    }
+
+    /** Suggestions are choices, never authority to create a voucher. */
+    public static function pendingAllocations(?int $statementId = null): array
+    {
+        if (!Auth::seesMoney()) throw new HttpError('Ask accounts to review supplier payments.', 403);
+        $rows = DB::all("SELECT b.id AS bank_line_id, s.bank_ledger_id, b.line_date, b.debit AS amount,
+                b.suggestion, b.prompted_at FROM bank_lines b JOIN bank_statements s ON s.id = b.statement_id
+            WHERE b.status IN ('suggested','unmatched') AND b.debit > 0 AND b.voucher_id IS NULL
+              AND b.suggestion->>'ledger_id' IS NOT NULL AND b.suggestion->'voucher' IS NULL
+              AND (?::bigint IS NULL OR b.statement_id = ?) ORDER BY b.line_date, b.id", [$statementId, $statementId]);
+        foreach ($rows as &$row) {
+            $suggestion = json_decode($row['suggestion'], true);
+            unset($row['suggestion']);
+            $row['supplier'] = $suggestion['name'];
+            $row['party_ledger_id'] = $suggestion['ledger_id'];
+            $row['candidate_pos'] = $suggestion['candidate_pos'] ?? [];
+            $row['link'] = "/bank?bank={$row['bank_ledger_id']}&line={$row['bank_line_id']}";
+            $row['prompt'] = $row['supplier'] . ' received ' . Fmt::rupees((float)$row['amount'])
+                . " on {$row['line_date']} (bank line #{$row['bank_line_id']}). Which PO / tranche is this payment for?";
+        }
+        return $rows;
+    }
+
+    /** Distinguish reconciling one transfer from actually clearing an order or supplier balance. */
+    private static function tally(int $voucherId, bool $exactMatch = false): array
+    {
+        $party = DB::one("SELECT l.id, l.name, p.id AS po_id, p.ref_no FROM vouchers v
+            JOIN voucher_entries e ON e.voucher_id = v.id JOIN ledgers l ON l.id = e.ledger_id
+            JOIN ledger_groups g ON g.id = l.group_id AND g.name = 'Sundry Creditors'
+            LEFT JOIN purchase_orders p ON p.id = v.po_id AND p.party_ledger_id = l.id
+            WHERE v.id = ? AND v.status = 'active' GROUP BY l.id, p.id
+            HAVING sum(e.amount) <> 0", [$voucherId]);
+        if (!$party) return [];
+        $po = $party['po_id'];
+        $position = Settlement::supplierPosition((int)$party['id']);
+        $orderClear = $po && abs((float)DB::value("SELECT sum(e.amount) FROM voucher_entries e
+            JOIN vouchers v ON v.id = e.voucher_id WHERE v.po_id = ? AND e.ledger_id = ? AND v.status = 'active'",
+            [$po, $party['id']])) < 1;
+        $name = $party['name'];
+        if ($orderClear || $position['tallied']) {
+            $scope = $orderClear ? 'order' : 'supplier';
+            if ($orderClear) $name .= " Ref {$party['ref_no']}";
+            $message = "$name is now tallied (₹0 balance).";
+        } elseif ($exactMatch) {
+            $scope = 'bank_line';
+            $message = "$name payment tallied with the posted voucher (₹0 difference). " . $position['summary'];
+        } else {
+            return [];
+        }
+        Notify::send('bank_supplier_tallied', 'Supplier payment tallied', $message, 'info', "/vouchers/$voucherId");
+        return ['tallied' => true, 'tallied_message' => $message, 'tallied_scope' => $scope];
     }
 
     public static function autoMatch(int $statementId, bool $reviewOnly = false): array
@@ -235,6 +295,8 @@ final class Bank
             self::lockBank($bank);
             $reviewOnly = $reviewOnly || (bool)DB::value('SELECT review_required FROM bank_statements WHERE id = ?', [$statementId]);
             if ($reviewOnly && !$statement['review_required']) DB::update('bank_statements', $statementId, ['review_required' => true]);
+            if (!Auth::seesMoney()) throw new HttpError('Ask accounts to reconcile bank statements.', 403);
+            $tallies = [];
             $matched = 0;
             $suggested = 0;
             $parties = self::parties();
@@ -245,11 +307,28 @@ final class Bank
                 $matches = BankPurchaseReview::vouchers($line, $bank, $scores, !$reviewOnly);
                 $suggestion = self::suggestion($line, $parties, $scores, $matches, $deals, $reviewOnly);
                 $pick = $matches['recommended'];
-                if (!$reviewOnly && $pick) {
+                $exact = BankPurchaseReview::exactSupplierPayment($line, $matches, $scores);
+                // Legacy imports may also match non-supplier entries. Never guess between supplier vouchers.
+                $legacy = !$reviewOnly && !$scores && count($matches['vouchers']) === 1 && !$matches['blocked'];
+                if ($pick && ($exact || $legacy)) {
                     BankPurchaseReview::lockVoucher($pick);
-                    $current = BankPurchaseReview::vouchers($line, $bank, $scores, true)['recommended'];
-                    if ($current && $current['fingerprint'] === $pick['fingerprint']) {
-                        DB::update('bank_lines', (int)$line['id'], ['status' => 'matched', 'voucher_id' => $pick['id'], 'suggestion' => null]);
+                    $current = BankPurchaseReview::vouchers($line, $bank, $scores, !$reviewOnly);
+                    $safe = ($current['recommended']['fingerprint'] ?? null) === $pick['fingerprint']
+                        && count($current['vouchers']) === 1 && !$current['blocked']
+                        && BankPurchaseReview::source($line + $statement, true)['available'];
+                    try {
+                        BankPurchaseReview::assertDates($bank, $line['line_date'], $pick['voucher_date']);
+                    } catch (HttpError) {
+                        $safe = false; // Retain the imported line for investigation in a locked period.
+                    }
+                    if ($safe) {
+                        $after = ['status' => 'matched', 'voucher_id' => $pick['id'], 'suggestion' => null,
+                            'review_ledger_id' => $pick['ledger_id'], 'review_po_id' => $pick['po_id'],
+                            'category' => count($pick['categories']) === 1 ? $pick['categories'][0] : null];
+                        DB::update('bank_lines', (int)$line['id'], $after);
+                        Audit::log('match', 'bank_line', (int)$line['id'], $line, $after, 'auto');
+                        $tally = self::tally($pick['id'], $exact);
+                        if ($tally) $tallies[] = $tally;
                         $matched++;
                         continue;
                     }
@@ -258,7 +337,7 @@ final class Bank
                 DB::update('bank_lines', (int)$line['id'], ['status' => $hasSuggestion ? 'suggested' : 'unmatched', 'suggestion' => $suggestion]);
                 if ($hasSuggestion) $suggested++;
             }
-            return ['matched' => $matched, 'suggested' => $suggested];
+            return ['matched' => $matched, 'suggested' => $suggested, 'tallies' => $tallies] + ($tallies[0] ?? []);
         });
     }
 
@@ -297,6 +376,16 @@ final class Bank
         $categories = self::categories($line['description']);
         if (count($categories) === 1) {
             $suggestion += ['category' => $categories[0], 'evidence' => ['Category from statement narration']];
+        }
+        if ($isPayment) {
+            foreach (array_keys($scores) as $partyId) {
+                $deals[$partyId] ??= Settlement::openFor($partyId);
+                foreach ($deals[$partyId] as $deal) {
+                    $suggestion['candidate_pos'][] = ['party_ledger_id' => $partyId, 'po_id' => $deal['id'],
+                        'ref_no' => $deal['ref_no'], 'qty_kg' => $deal['qty_kg'], 'balance' => $deal['balance'],
+                        'settlement_approved' => $deal['settlement_approved']];
+                }
+            }
         }
         if ($matches['recommended']) {
             $voucher = $matches['recommended'];
@@ -495,7 +584,7 @@ final class Bank
                 'review_record' => self::reviewRecord($action, $state, $note, $voucher)];
             DB::update('bank_lines', $lineId, $after);
             Audit::log($action === 'match' ? 'match' : 'investigate', 'bank_line', $lineId, $line, $after);
-            return ['status' => $after['status'], 'voucher_id' => $voucherId];
+            return ['status' => $after['status'], 'voucher_id' => $voucherId] + ($voucherId ? self::tally($voucherId) : []);
         });
     }
 
@@ -510,10 +599,11 @@ final class Bank
     public static function post(int $lineId, array $in, bool $requireReview = false): array
     {
         if (!Auth::seesMoney()) throw new HttpError('Ask the owner or accounts staff to record this bank line.', 403);
+        $in = PurchaseBankPosting::allocation($in);
         $guided = ($in['confirm_purchase_post'] ?? false) === true;
         $ledger = V::int($in, 'ledger_id', !$guided);
         $ref = V::str($in, 'agst_ref', false, 40);
-        $vid = DB::tx(function () use ($lineId, $in, $ledger, $ref, $requireReview, $guided) {
+        return DB::tx(function () use ($lineId, $in, $ledger, $ref, $requireReview, $guided) {
             $line = self::openLine($lineId, true);
             $bank = (int)$line['bank_ledger_id'];
             $isReceipt = (float)$line['credit'] > 0;
@@ -531,13 +621,17 @@ final class Bank
             $state = self::reviewState($line, true);
             $review = $requireReview || $line['review_required'] || isset($in['review_token']);
             if ($review) self::assertReview($state, $in);
+            $allocation = PurchaseBankPosting::tranche($in, $poId, $isReceipt);
+            if ($allocation && ($guided || (!empty($state['suggestion']['ledger_id']) && $state['suggestion']['ledger_id'] !== $ledger))) {
+                throw new HttpError('Choose the supplier identified on the statement for this allocation.', 422);
+            }
             if ($guided) {
                 if (!$review) self::assertReview($state, $in);
                 $posted = PurchaseBankPosting::post($line, $state, $in, $transferRef);
                 $after = $posted + ['status' => 'matched', 'review_record' => self::reviewRecord('post', $state, $in['note'])];
                 DB::update('bank_lines', $lineId, $after);
                 Audit::log('bank purchase posting', 'bank_line', $lineId, ['status' => $line['status']], $after);
-                return $posted['voucher_id'];
+                return ['voucher_id' => $posted['voucher_id']] + self::tally($posted['voucher_id']);
             }
             if (!$state['can_post']) throw new HttpError($state['posting_message'], 409);
             if (!empty($in['confirm_suggestion'])) {
@@ -577,19 +671,24 @@ final class Bank
                 throw new HttpError('The proposed purchase allocation differs from the selected deal. Ask the owner to enter the allocation reason.', 422);
             }
             $narr = $references ? "Payment reference $transferRef" : trim($transferRef . ' ' . $line['description']);
+            if (!empty($allocation['tranche_kg'])) {
+                $kg = rtrim(rtrim(number_format($allocation['tranche_kg'], 3), '0'), '.');
+                $narr = "$kg kg tranche · $narr";
+            }
+            if (!empty($allocation['allocation_note'])) $narr .= ' · ' . $allocation['allocation_note'];
             $kind = $ref ? 'agst' : (($in['payment_kind'] ?? '') === 'advance' && !$isReceipt ? 'advance' : 'on_account');
             $vid = Settlement::postTransfer(
                 ['type' => $isReceipt ? 'Receipt' : 'Payment', 'date' => $line['line_date'], 'party_ledger_id' => $ledger,
-                    'narration' => mb_substr($narr, 0, 300), 'created_by' => Auth::id()],
+                    'narration' => mb_substr($narr, 0, 300), 'created_by' => Auth::id(),
+                    'via' => ($in['via'] ?? '') === 'agent' ? 'agent' : 'screen', 'tranche_kg' => $allocation['tranche_kg'] ?? null],
                 $isReceipt ? [[$bank, $amount], [$ledger, -$amount, $kind, $ref]]
                            : [[$ledger, $amount, $kind, $ref], [$bank, -$amount]], $in);
-            $after = ['status' => 'matched', 'voucher_id' => $vid, 'category' => $category,
+            $after = $allocation + ['status' => 'matched', 'voucher_id' => $vid, 'category' => $category,
                 'review_ledger_id' => $ledger, 'review_po_id' => $poId, 'review_record' => self::reviewRecord('post', $state, $override)];
             DB::update('bank_lines', $lineId, $after);
-            Audit::log('post', 'bank_line', $lineId, $line, $after);
-            return $vid;
+            Audit::log('post', 'bank_line', $lineId, $line, $after, ($in['via'] ?? '') === 'agent' ? 'agent' : 'screen');
+            return ['voucher_id' => $vid] + self::tally($vid);
         });
-        return ['voucher_id' => $vid];
     }
 
     public static function lines(?int $bankLedgerId): array

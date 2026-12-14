@@ -8,6 +8,9 @@ use App\Core\DB;
 use App\Core\Fmt;
 use App\Core\HttpError;
 use App\Core\Rules;
+use App\Domain\Bank;
+use App\Domain\Settlement;
+use App\Domain\SupplierDisputes;
 use App\Domain\Purchase;
 use App\Domain\PurchaseChecklist;
 use App\Domain\PurchaseInsights;
@@ -99,7 +102,7 @@ final class DataSets
         $rows = array_map(fn($r) => ['source' => $r['source'], 'date' => $r['date'], 'ref_no' => $r['ref_no'], 'party' => $r['party'],
             'text' => mb_substr((string)$r['text'], 0, 600), 'link' => $r['link']], $rows);
         return ['result' => ['matches' => $rows, 'count' => count($rows)] + ($rows ? [] : ['note' => 'Nothing written down matches.']),
-            'card' => ['type' => 'table', 'title' => 'Notes · ' . ($q !== '' ? "“$q”" : ($ref ? "Ref $ref" : $name)), 'columns' => ['Date', 'Ref', 'Note'],
+            'card' => ['type' => 'table', 'title' => 'Notes · ' . ($q !== '' ? "“{$q}”" : ($ref ? "Ref $ref" : $name)), 'columns' => ['Date', 'Ref', 'Note'],
                 'rows' => array_map(fn($r) => [$r['date'], $r['ref_no'] ?? '', $r['source'] . ': ' . mb_substr($r['text'], 0, 140)], $rows)]];
     }
 
@@ -182,7 +185,26 @@ final class DataSets
         }
         $accepted = (int)DB::value("SELECT COUNT(*) FROM loads WHERE accepted_by = 'auto' AND created_at > now() - interval '7 days'");
         $result = ['count' => count($items), 'items' => $items, 'accepted_silently_7d' => $accepted];
-        $card = ['type' => 'needs_you', 'items' => $items, 'accepted_silently' => $accepted];
+        $cardItems = $items;
+        if (Auth::seesMoney()) {
+            $bank = Bank::pendingAllocations();
+            $disputes = SupplierDisputes::list(null, 'pending');
+            $positions = array_column(Settlement::listSupplierPositions(array_unique(array_column($disputes, 'party_ledger_id'))),
+                null, 'party_ledger_id');
+            foreach ($bank as $line) $cardItems[] = ['kind' => 'bank_allocation', 'text' => $line['prompt']];
+            foreach ($disputes as &$dispute) {
+                $position = $positions[$dispute['party_ledger_id']];
+                $dispute += array_intersect_key($position, array_flip(['ledger_balance','agreed_disputes_pending',
+                    'net_receivable','net_payable','summary']));
+                $cardItems[] = ['kind' => 'supplier_dispute', 'text' => $dispute['supplier'] . ' · Dispute #' . $dispute['id']
+                    . ' · ' . Fmt::rupees((float)$dispute['pending_inr']) . ' pending. ' . $position['summary']];
+            }
+            unset($dispute);
+            $result['bank_allocations_pending'] = $bank;
+            $result['supplier_disputes'] = $disputes;
+            $result['count'] = count($cardItems);
+        }
+        $card = ['type' => 'needs_you', 'items' => $cardItems, 'accepted_silently' => $accepted];
         return ['result' => $result, 'card' => $card];
     }
 
@@ -209,6 +231,7 @@ final class DataSets
                    'balance_payable' => $clear['balance_payable'] ?? null, 'loads' => (int)$po['loads'], 'pending_loads' => (int)$po['pending_loads']];
         if ($money) {
             $verify = PurchaseVerification::read((int)$id);
+            if (isset($verify['adjustments'])) $result['adjustments'] = $verify['adjustments'];
             $result += ['verification' => $verify['verification'], 'clearance' => $verify['clearance'],
                 'pending_tasks' => array_slice($verify['tasks'], 0, 10), 'petty_expense_total' => $verify['petty_expense_total'],
                 'verification_link' => "/purchase/deals/$id?tab=verification"];
@@ -226,16 +249,29 @@ final class DataSets
 
     private static function balances(string $name): array
     {
-        $totalRows = (int)DB::value("SELECT count(*) FROM ledger_balances b JOIN ledgers l ON l.id = b.ledger_id JOIN ledger_groups g ON g.id = l.group_id
-                          WHERE g.name IN ('Sundry Creditors','Sundry Debtors') AND (? = '' OR b.name ILIKE '%' || ? || '%' OR similarity(b.name, ?) > 0.25)
-                            AND b.balance <> 0", [$name, $name, $name]);
-        $rows = DB::all("SELECT b.name, b.balance FROM ledger_balances b JOIN ledgers l ON l.id = b.ledger_id JOIN ledger_groups g ON g.id = l.group_id
-                          WHERE g.name IN ('Sundry Creditors','Sundry Debtors') AND (? = '' OR b.name ILIKE '%' || ? || '%' OR similarity(b.name, ?) > 0.25)
-                            AND b.balance <> 0 ORDER BY abs(b.balance) DESC LIMIT 15", [$name, $name, $name]);
-        $rows = array_map(fn($r) => ['party' => $r['name'], 'balance' => (float)$r['balance'], 'side' => (float)$r['balance'] < 0 ? 'Cr (we owe)' : 'Dr (they owe)'], $rows);
+        $rows = DB::all("SELECT b.ledger_id, b.name, b.balance, count(*) OVER () AS total_rows
+            FROM ledger_balances b JOIN ledger_groups g ON g.id = b.group_id
+            WHERE g.name IN ('Sundry Creditors','Sundry Debtors')
+              AND (? = '' OR b.name ILIKE '%' || ? || '%' OR similarity(b.name, ?) > 0.25)
+              AND (b.balance <> 0 OR (g.name = 'Sundry Creditors' AND (? <> '' OR EXISTS (
+                  SELECT 1 FROM supplier_disputes d WHERE d.party_ledger_id = b.ledger_id
+                    AND d.status IN ('agreed_pending_receipt','partially_settled')))))
+            ORDER BY lower(b.name) = lower(?) DESC, abs(b.balance) DESC, b.ledger_id LIMIT 15", array_fill(0, 5, $name));
+        $totalRows = (int)($rows[0]['total_rows'] ?? 0);
+        $positions = array_column(Settlement::listSupplierPositions(array_column($rows, 'ledger_id')), null, 'party_ledger_id');
+        $rows = array_map(function ($r) use ($positions) {
+            $balance = (float)$r['balance'];
+            $row = ['party' => $r['name'], 'ledger_id' => $r['ledger_id'], 'balance' => $balance,
+                'side' => $balance < 0 ? 'Cr (we owe)' : ($balance > 0 ? 'Dr (they owe)' : 'Settled')];
+            $p = $positions[$r['ledger_id']] ?? null;
+            if ($p) $row += ['invoiced' => $p['total_invoiced'], 'paid' => $p['total_paid'],
+                'agreed_disputes' => $p['agreed_disputes_pending'], 'open_load_claims' => $p['open_load_claims'],
+                'net_receivable' => $p['net_receivable'], 'net_payable' => $p['net_payable'], 'position_summary' => $p['summary']];
+            return $row;
+        }, $rows);
         return ['result' => ['rows' => $rows, 'total_rows' => $totalRows, 'partial_coverage' => $totalRows > count($rows)],
-            'card' => ['type' => 'table', 'title' => 'Party balances', 'columns' => ['Party', 'Balance', ''],
-                'rows' => array_map(fn($r) => [$r['party'], Fmt::inr(abs($r['balance']), 2), $r['side']], $rows)]];
+            'card' => ['type' => 'table', 'title' => 'Party balances', 'columns' => ['Party', 'Ledger balance', 'Position'],
+                'rows' => array_map(fn($r) => [$r['party'], Fmt::inr(abs($r['balance']), 2), $r['position_summary'] ?? $r['side']], $rows)]];
     }
 
     private static function lorries(): array
@@ -294,7 +330,9 @@ final class DataSets
     {
         $rows = array_values(array_filter(\App\Domain\Bank::lines(null), fn($r) => in_array($r['status'], ['unmatched', 'suggested'], true)));
         $sug = fn($r) => json_decode((string)$r['suggestion'], true)['name'] ?? null;
-        return ['result' => ['open_lines' => count($rows), 'lines' => array_map(fn($r) => ['date' => $r['line_date'], 'narration' => $r['description'],
+        return ['result' => ['open_lines' => count($rows), 'lines' => array_map(fn($r) => [
+                    'bank_line_id' => $r['id'], 'candidate_pos' => json_decode((string)$r['suggestion'], true)['candidate_pos'] ?? [],
+                    'date' => $r['line_date'], 'narration' => $r['description'],
                     'withdrawal' => (float)$r['debit'], 'deposit' => (float)$r['credit'], 'suggested_party' => $sug($r)], $rows)],
                 'card' => ['type' => 'table', 'title' => count($rows) . ' bank lines to post', 'link' => '/bank', 'columns' => ['Date', 'Narration', 'Amount', 'Suggested'],
                     'rows' => array_map(fn($r) => [date('d M', strtotime($r['line_date'])), mb_substr($r['description'], 0, 40),

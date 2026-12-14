@@ -123,6 +123,14 @@ final class Purchase
             }
             if (array_key_exists('order_date', $row) && $row['order_date'] === null) throw new HttpError('Enter the deal date.', 422);
             $terms = $row + $po;
+            if ((int)$terms['party_ledger_id'] !== (int)$po['party_ledger_id']
+                && DB::value("SELECT 1 FROM supplier_disputes WHERE po_id = ? AND status <> 'cancelled' LIMIT 1", [$id])) {
+                throw new HttpError('Review the supplier disputes linked to this order before changing its supplier.', 409);
+            }
+            if (((int)$terms['party_ledger_id'] !== (int)$po['party_ledger_id'] || (float)$terms['rate_per_kg'] !== (float)$po['rate_per_kg'])
+                && DB::value("SELECT 1 FROM po_rate_adjustments WHERE po_id = ? AND status IN ('active','partially_applied') LIMIT 1", [$id])) {
+                throw new HttpError('Cancel the unused credit adjustment before changing the supplier or agreed rate.', 409);
+            }
             if ($terms['delivery_from'] && $terms['delivery_to'] && $terms['delivery_to'] < $terms['delivery_from']) {
                 throw new HttpError('Choose a delivery end date on or after the start date.', 422);
             }
@@ -198,7 +206,9 @@ final class Purchase
         if (in_array($status, ['complete', 'settled'], true)) {
             $values = Settlement::bookValues($po);
             $openClaim = (bool)DB::value("SELECT 1 FROM exceptions e LEFT JOIN loads l ON l.id = e.load_id
-                WHERE COALESCE(e.po_id, l.po_id) = ? AND e.status IN ('open','deferred') LIMIT 1", [$id]);
+                WHERE COALESCE(e.po_id, l.po_id) = ? AND e.status IN ('open','deferred')
+                UNION ALL SELECT 1 FROM supplier_disputes WHERE po_id = ? AND status IN ('agreed_pending_receipt','partially_settled')
+                LIMIT 1", [$id, $id]);
             $cdExpected = (float)($values['cash_discount_expected'] ?? 0);
             $cdClear = $cdExpected <= 0 || $values['cash_discount_status'] !== 'pending'
                 || (bool)DB::value("SELECT 1 FROM deduction_charts WHERE po_id = ? AND status = 'approved' LIMIT 1", [$id]);
@@ -327,6 +337,7 @@ final class Purchase
         $po['loads_list'] = DB::all('SELECT id, load_no, vehicle_no, bill_no, bill_date, bags, origin_net_kg, theni_net_kg, shortage_kg, bill_rate_per_kg, bill_amount, freight_amount, status
                                        FROM loads WHERE po_id = ? ORDER BY load_no', [$id]);
         $po['revisions'] = DB::all('SELECT field, old_value, new_value, reason, at FROM po_revisions WHERE po_id = ? ORDER BY at DESC LIMIT 20', [$id]);
+        if (Auth::is('manager')) $po['adjustments'] = PurchaseAdjustments::listForPo($id);
         if (Auth::seesMoney()) return $po;
         unset($po['note']);
         $po['revisions'] = array_values(array_filter($po['revisions'], fn($r) => $r['field'] !== 'note' && !self::isMoneyField($r['field'])));

@@ -5,6 +5,8 @@ namespace App\Jobs;
 
 use App\Core\DB;
 use App\Core\Fmt;
+use App\Core\Notify;
+use App\Domain\Settlement;
 use App\Core\Rules;
 use App\Domain\OwnerReports;
 use App\Domain\PurchaseChecklist;
@@ -34,6 +36,8 @@ final class Automations
         } catch (\Throwable $e) {
             $out['claim_follow_ups'] = ['error' => $e->getMessage()];
         }
+        $out['supplier_receivable_followup'] = self::once('supplier_receivable_followup', $now->format('Y-m-d H'),
+            fn() => self::supplierReceivableFollowUps($now));
         $out['customer_follow_ups'] = self::customerFollowUps($now);
         if ($now->format('j') === '1') {
             $out['month_end_ledger_check'] = self::monthEndLedgerCheck($now);
@@ -83,6 +87,47 @@ final class Automations
                 'warn', '/purchase/checklist?month=' . $through->modify('first day of next month')->format('Y-m'));
             return ['through' => $through->format('Y-m-d'), 'ledgers' => count($rows), 'stock_exceptions' => count($stock),
                 'overpaid_deals' => count($overpaid)];
+        });
+    }
+
+    /** One reminder per supplier, including debit balances with no linked dispute. */
+    public static function supplierReceivableFollowUps(?\DateTimeImmutable $now = null): array
+    {
+        $at = ($now ?? new \DateTimeImmutable())->format(DATE_ATOM);
+        $hours = max(1, (int)Rules::num('dispute_followup_interval_hours', 24));
+        return DB::tx(function () use ($at, $hours) {
+            DB::value("SELECT pg_advisory_xact_lock(hashtext('supplier_receivable_followup'))");
+            $due = DB::all("SELECT b.ledger_id FROM ledger_balances b JOIN ledger_groups g ON g.id = b.group_id
+                LEFT JOIN supplier_receivable_reminders r ON r.party_ledger_id = b.ledger_id
+                LEFT JOIN supplier_disputes d ON d.party_ledger_id = b.ledger_id
+                    AND d.status IN ('agreed_pending_receipt','partially_settled')
+                WHERE g.name = 'Sundry Creditors' AND (b.balance > 0 OR d.id IS NOT NULL)
+                GROUP BY b.ledger_id, r.last_reminded_at
+                HAVING CASE WHEN count(d.id) > 0 THEN bool_or(d.last_reminded_at IS NULL)
+                    OR min(d.last_reminded_at) <= ?::timestamptz - make_interval(hours => ?)
+                ELSE r.last_reminded_at IS NULL OR r.last_reminded_at <= ?::timestamptz - make_interval(hours => ?) END",
+                [$at, $hours, $at, $hours]);
+            $ids = array_column($due, 'ledger_id');
+            if ($ids) DB::all("SELECT id FROM supplier_disputes WHERE party_ledger_id = ANY(?::bigint[])
+                AND status IN ('agreed_pending_receipt','partially_settled') ORDER BY id FOR UPDATE", [DB::arr($ids)]);
+            $sent = [];
+            foreach (Settlement::listSupplierPositions($ids) as $position) {
+                if ($position['net_receivable'] <= 0) continue;
+                $id = $position['party_ledger_id'];
+                $ledger = $position['ledger_balance'];
+                $dispute = Fmt::rupees($position['agreed_disputes_pending']) . ' dispute';
+                $parts = $ledger > 0 ? $dispute . ' less ' . Fmt::rupees($ledger) . ' payable'
+                    : Fmt::rupees(-$ledger) . ' balance + ' . $dispute;
+                $message = Fmt::rupees($position['net_receivable']) . " receivable from {$position['supplier']} ($parts). Have you received or adjusted it?";
+                Notify::send('supplier_receivable_followup', 'Supplier receivable', $message, 'warn',
+                    $position['agreed_disputes_pending'] ? '/needs-you' : "/ledgers/$id");
+                DB::exec("UPDATE supplier_disputes SET last_reminded_at = ? WHERE party_ledger_id = ?
+                    AND status IN ('agreed_pending_receipt','partially_settled')", [$at, $id]);
+                DB::exec('INSERT INTO supplier_receivable_reminders (party_ledger_id,last_reminded_at) VALUES (?,?)
+                    ON CONFLICT (party_ledger_id) DO UPDATE SET last_reminded_at = excluded.last_reminded_at', [$id, $at]);
+                $sent[] = $id;
+            }
+            return ['suppliers' => $sent, 'reminders' => count($sent)];
         });
     }
 

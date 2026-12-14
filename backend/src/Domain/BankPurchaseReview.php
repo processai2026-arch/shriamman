@@ -191,7 +191,7 @@ final class BankPurchaseReview
             if ($documentConflict) $basis[] = 'The supplier payment document records a different amount';
             $reviewable[] = [
                 'id' => (int)$row['id'], 'voucher_no' => $row['voucher_no'], 'voucher_type' => $row['voucher_type'],
-                'voucher_date' => $row['voucher_date'], 'amount' => abs((float)$amount), 'party' => $row['party'] ?? ($counterparties[$ledgerId]['name'] ?? null),
+                'days' => $row['days'], 'voucher_date' => $row['voucher_date'], 'amount' => abs((float)$amount), 'party' => $row['party'] ?? ($counterparties[$ledgerId]['name'] ?? null),
                 'counterparties' => array_values($counterparties), 'ledger_id' => $ledgerId,
                 'po_id' => $row['po_id'] ? (int)$row['po_id'] : null, 'ref_no' => $row['ref_no'] ? (int)$row['ref_no'] : null,
                 'categories' => $voucherCategories, 'evidence' => $basis, 'document' => $doc,
@@ -210,6 +210,19 @@ final class BankPurchaseReview
             && (!$blocked || $first['reference']) && ($legacy || !$partyScores || $first['score'] > 0)
             && (!isset($reviewable[1]) || $first['score'] > $reviewable[1]['score']) ? $first : null;
         return ['vouchers' => $reviewable, 'recommended' => $pick, 'blocked' => $blocked];
+    }
+
+    /** Only a unique, unlinked supplier payment with independent identity evidence can skip manual review. */
+    public static function exactSupplierPayment(array $line, array $matches, array $scores): bool
+    {
+        $pick = $matches['recommended'];
+        if (!$pick || $matches['blocked'] || count($matches['vouchers']) !== 1 || $line['debit'] <= 0
+            || $line['review_record'] || $line['last_voucher_id'] || $pick['document'] || count($pick['counterparties']) !== 1
+            || count(self::dealRefs($line)) > 1 || count(self::references($line)) > 1
+            || ($scores && (count($scores) !== 1 || !isset($scores[$pick['ledger_id']])))
+            || (!$scores && !$pick['reference']) || abs((int)$pick['days']) > 3) return false;
+        return (bool)DB::value("SELECT 1 FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
+            WHERE l.id = ? AND g.name = 'Sundry Creditors' AND l.is_active", [$pick['ledger_id']]);
     }
 
     public static function accountingEvidence(array $line): array

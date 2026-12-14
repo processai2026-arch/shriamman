@@ -49,7 +49,7 @@ final class PurchaseVerification
                 'freight_pending', 'debit_notes', 'cash_discount', 'balance_payable'])),
             'petty_expenses' => $petty, 'petty_expense_total' => round(array_sum(array_column($petty, 'amount')), 2),
             'settlement' => Settlement::get($id),
-        ];
+        ] + (isset($po['adjustments']) ? ['adjustments' => $po['adjustments']] : []);
     }
 
     private static function documentWeight(?array $fields): ?float

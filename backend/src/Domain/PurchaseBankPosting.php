@@ -11,6 +11,34 @@ use App\Core\V;
 
 final class PurchaseBankPosting
 {
+    /** Normalize the confirmed PO allocation for the same settlement controls as a manual Payment. */
+    public static function allocation(array $in): array
+    {
+        $category = $in['category'] ?? '';
+        if (!in_array($category, ['supplier_advance','supplier_final'], true)) return $in;
+        $po = V::int($in, 'po_id');
+        $party = DB::value('SELECT party_ledger_id FROM purchase_orders WHERE id = ?', [$po])
+            ?? throw new HttpError('Choose an existing purchase order.', 422);
+        $kind = $category === 'supplier_advance' ? 'advance' : 'final';
+        if ((int)($in['ledger_id'] ?? $party) !== $party || ($in['payment_kind'] ?? $kind) !== $kind) {
+            throw new HttpError('Check the payment type and supplier on the purchase order.', 422);
+        }
+        return ['ledger_id' => $party, 'payment_kind' => $kind, 'category' => $kind === 'advance' ? 'Advance' : 'Other',
+            'supplier_allocation' => true] + $in;
+    }
+
+    public static function tranche(array $in, ?int $po, bool $receipt): array
+    {
+        $kg = V::num($in, 'tranche_kg', false, 0.001);
+        $note = V::str($in, 'allocation_note', false, 500);
+        if ($kg === null && !$note && empty($in['supplier_allocation'])) return [];
+        if (!$po || $receipt) throw new HttpError('Choose a supplier payment and purchase order for this allocation.', 422);
+        if ($kg !== null && (round($kg, 3) !== $kg || $kg > (float)DB::value('SELECT qty_kg FROM purchase_orders WHERE id = ?', [$po]))) {
+            throw new HttpError('Enter a tranche within the order quantity, in kg to three decimal places.', 422);
+        }
+        return ['tranche_kg' => $kg, 'allocation_note' => $note];
+    }
+
     public static function options(array $line, array $categories, array $refs): ?array
     {
         if (!Auth::is() || count($categories) !== 1) return null;

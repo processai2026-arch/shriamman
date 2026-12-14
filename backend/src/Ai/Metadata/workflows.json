@@ -1824,6 +1824,244 @@
           "description": "Purchase Ref number, e.g. 3787, or the supplier's name."
         }
       }
+    },
+    "record_purchase_adjustment": {
+      "label": "Purchase credit adjustment",
+      "title": "Approve this rate or resale credit?",
+      "approval_phrase": "confirm purchase credit",
+      "roles": [
+        "owner",
+        "manager"
+      ],
+      "route": "POST /purchase/deals/{po_id}/adjustments",
+      "description": "Remember a supplier credit on later bills for this purchase. Give resold_kg and resale_rate or profit_credit_inr. Include target_kg and adjusted_rate_per_kg if stated.",
+      "body": {
+        "resold_kg": "{resold_kg}",
+        "resale_rate": "{resale_rate}",
+        "profit_credit_inr": "{profit_credit_inr}",
+        "target_kg": "{target_kg}",
+        "adjusted_rate_per_kg": "{adjusted_rate_per_kg}",
+        "reason": "{reason}"
+      },
+      "done": "Purchase credit approved for matching bills.",
+      "open": "/purchase/deals/{po_id}",
+      "fields": {
+        "po_id": {
+          "type": "string",
+          "label": "Purchase order",
+          "description": "Purchase Ref number from the user or the unique matching order in candidate_pos. Never send a database id.",
+          "required": true,
+          "resolve": {
+            "purchase_order": "payable"
+          }
+        },
+        "resold_kg": {
+          "type": "number",
+          "label": "Resold quantity (kg)",
+          "description": "Quantity in kg. Convert each metric ton to 1000 kg.",
+          "min": 0.001
+        },
+        "resale_rate": {
+          "type": "number",
+          "label": "Resale rate (₹/kg)",
+          "description": "Rupees per kg, up to four decimal places.",
+          "min": 0.0001,
+          "decimals": 4
+        },
+        "profit_credit_inr": {
+          "type": "number",
+          "label": "Agreed credit",
+          "description": "Total credit in rupees.",
+          "min": 0.01,
+          "money": true
+        },
+        "target_kg": {
+          "type": "number",
+          "label": "Target quantity (kg)",
+          "description": "Quantity in kg. Convert each metric ton to 1000 kg.",
+          "min": 0.001
+        },
+        "adjusted_rate_per_kg": {
+          "type": "number",
+          "label": "Adjusted rate (₹/kg)",
+          "description": "Rupees per kg, up to four decimal places.",
+          "min": 0.0001,
+          "decimals": 4
+        },
+        "reason": {
+          "type": "string",
+          "label": "Reason",
+          "description": "What the supplier agreed and why, in the user’s own words."
+        }
+      },
+      "any_of": [
+        [
+          "profit_credit_inr",
+          "resold_kg"
+        ]
+      ]
+    },
+    "allocate_bank_payment": {
+      "label": "Supplier bank payment",
+      "title": "Post this statement payment to the purchase?",
+      "approval_phrase": "confirm bank allocation",
+      "roles": [
+        "owner",
+        "manager",
+        "accountant"
+      ],
+      "route": "POST /bank/lines/{bank_line_id}/post",
+      "description": "Allocate a payment already on a bank statement. Read needs_you for bank_line_id and candidate_pos. Resolve a unique PO from supplier and ordered quantity or ask for its Ref. Ask whether advance or final if unclear.",
+      "body": {
+        "po_id": "{po_id}",
+        "category": "{category}",
+        "tranche_kg": "{tranche_kg}",
+        "allocation_note": "{allocation_note}",
+        "cash_discount_decision": "{cash_discount_decision}"
+      },
+      "done": "Supplier bank payment posted.",
+      "open": "/vouchers/{voucher_id}",
+      "fields": {
+        "bank_line_id": {
+          "type": "integer",
+          "label": "Bank line",
+          "description": "Open debit line number from needs_you or bank_open.",
+          "required": true,
+          "min": 1
+        },
+        "po_id": {
+          "type": "string",
+          "label": "Purchase order",
+          "description": "Purchase Ref number from the user or the unique matching order in candidate_pos. Never send a database id.",
+          "required": true,
+          "resolve": {
+            "purchase_order": "payable"
+          }
+        },
+        "category": {
+          "type": "string",
+          "label": "Payment type",
+          "description": "supplier_advance or supplier_final.",
+          "required": true,
+          "pattern": "^(supplier_advance|supplier_final)$",
+          "format": "supplier_advance or supplier_final"
+        },
+        "tranche_kg": {
+          "type": "number",
+          "label": "Tranche qty (kg)",
+          "description": "Quantity in kg. Convert each metric ton to 1000 kg.",
+          "min": 0.001
+        },
+        "allocation_note": {
+          "type": "string",
+          "label": "Allocation note",
+          "description": "Delivery or allocation details."
+        },
+        "cash_discount_decision": {
+          "type": "string",
+          "label": "Cash cutting",
+          "description": "Only if explicitly stated. Use apply, skip or stop.",
+          "pattern": "^(apply|skip|stop)$",
+          "format": "apply, skip or stop"
+        }
+      }
+    },
+    "record_supplier_dispute": {
+      "label": "Agreed supplier dispute",
+      "title": "Track this agreed amount until received?",
+      "approval_phrase": "confirm supplier dispute",
+      "roles": [
+        "owner"
+      ],
+      "route": "POST /purchase/disputes",
+      "description": "Track an agreed supplier recovery or dispute. Only include a purchase Ref if the user links one. No voucher is posted.",
+      "body": {
+        "party_ledger_id": "{party_ledger_id}",
+        "po_id": "{po_id}",
+        "amount_inr": "{amount_inr}",
+        "reason": "{reason}"
+      },
+      "done": "Agreed supplier dispute recorded.",
+      "open": "/needs-you",
+      "fields": {
+        "party_ledger_id": {
+          "type": "string",
+          "label": "Supplier",
+          "description": "Supplier name as stated.",
+          "required": true,
+          "resolve": {
+            "ledger": [
+              "Sundry Creditors"
+            ]
+          }
+        },
+        "po_id": {
+          "type": "string",
+          "label": "Purchase order",
+          "description": "Purchase Ref number from the user or the unique matching order in candidate_pos. Never send a database id.",
+          "resolve": {
+            "purchase_order": "payable"
+          }
+        },
+        "amount_inr": {
+          "type": "number",
+          "label": "Amount",
+          "description": "Rupees agreed or received for this dispute.",
+          "required": true,
+          "min": 0.01,
+          "money": true
+        },
+        "reason": {
+          "type": "string",
+          "label": "Reason",
+          "description": "What the supplier agreed and why, in the user’s own words."
+        }
+      }
+    },
+    "settle_supplier_dispute": {
+      "label": "Supplier dispute settlement",
+      "title": "Mark this dispute amount as received or adjusted?",
+      "approval_phrase": "confirm dispute settlement",
+      "roles": [
+        "owner"
+      ],
+      "route": "POST /purchase/disputes/{dispute_id}/settle",
+      "description": "Use supplier_disputes with status pending to identify the dispute. Record an actual receipt or next bill offset. Include amount_inr for partial settlement. Omit only for full settlement.",
+      "body": {
+        "amount_inr": "{amount_inr}",
+        "method": "{method}",
+        "settlement_note": "{settlement_note}"
+      },
+      "done": "Supplier dispute settlement recorded.",
+      "open": "/needs-you",
+      "fields": {
+        "dispute_id": {
+          "type": "integer",
+          "label": "Dispute number",
+          "description": "Pending supplier dispute id.",
+          "required": true,
+          "min": 1
+        },
+        "amount_inr": {
+          "type": "number",
+          "label": "Amount",
+          "description": "Rupees settled now.",
+          "min": 0.01,
+          "money": true
+        },
+        "method": {
+          "type": "string",
+          "label": "Settlement method",
+          "description": "receipt or next_bill_offset.",
+          "pattern": "^(receipt|next_bill_offset)$",
+          "format": "receipt or next_bill_offset"
+        },
+        "settlement_note": {
+          "type": "string",
+          "label": "Settlement note",
+          "description": "Details of receipt or bill adjustment."
+        }
+      }
     }
   }
 }

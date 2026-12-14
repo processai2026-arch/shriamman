@@ -201,7 +201,7 @@ try {
         $before = DB::one('SELECT (SELECT count(*) FROM vouchers) v, (SELECT count(*) FROM purchase_orders) p, (SELECT count(*) FROM audit_log) a');
         $ids = ['purchase_order' => 'purchase_orders', 'purchase_clearance' => 'purchase_orders', 'purchase_verification' => 'purchase_orders',
             'purchase_settlement' => 'purchase_orders', 'purchase_delivery_schedule' => 'purchase_orders', 'lorry' => 'loads',
-            'lorry_material_report' => 'loads', 'lorry_plan' => 'loads', 'claim_history' => 'exceptions', 'ledger_statement' => 'ledgers',
+            'lorry_material_report' => 'loads', 'lorry_plan' => 'loads', 'claim_history' => 'exceptions', 'ledger_statement' => 'ledgers', 'supplier_position' => 'ledgers',
             'stock_item' => 'stock_items', 'stock_item_ledger' => 'stock_items', 'milling_batch' => 'milling_batches', 'voucher' => 'vouchers',
             'sales_order' => 'sales_orders', 'document' => 'documents'];
         foreach (Meta::datasets() as $key => $d) {

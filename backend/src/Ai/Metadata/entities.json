@@ -52,6 +52,10 @@
     "name": {
       "type": "string",
       "description": "Party name."
+    },
+    "party_ledger_id": {
+      "type": "integer",
+      "description": "Supplier ledger id from supplier lookup."
     }
   },
   "datasets": {
@@ -64,7 +68,7 @@
       "builtin": true,
       "link": "/needs-you",
       "label": "Needs you",
-      "description": "Decisions waiting for the owner: claims, lorries on hold, approvals."
+      "description": "Decisions waiting for the owner: claims, lorries on hold, approvals. Includes bank_allocations_pending with candidate purchase orders and supplier_disputes for accounts staff."
     },
     "open_deals": {
       "builtin": true,
@@ -149,7 +153,7 @@
       "builtin": true,
       "link": "/reports/receivables",
       "label": "Party balances",
-      "description": "Ledger balances, optionally for one party name.",
+      "description": "Party balances by name. For suppliers read position_summary, including payments, invoices, agreed disputes and the net balance.",
       "params": [
         "name"
       ],
@@ -945,6 +949,35 @@
       ],
       "link": "/purchase/lorries",
       "description": "One uploaded document or bundle by its id: type, reading status, the fields read and, for a bundle, its pages. Find the id first with find_records."
+    },
+    "supplier_position": {
+      "label": "Supplier position",
+      "route": "/purchase/suppliers/{id}/position",
+      "params": [
+        "id"
+      ],
+      "roles": [
+        "owner",
+        "manager",
+        "accountant"
+      ],
+      "link": "/ledgers/{id}",
+      "description": "Use the supplier ledger id for a balance query. Give the summary including paid, invoiced, ledger side, agreed disputes and net position. Open claims are separate."
+    },
+    "supplier_disputes": {
+      "label": "Supplier disputes",
+      "route": "/purchase/disputes",
+      "params": [
+        "party_ledger_id",
+        "status"
+      ],
+      "roles": [
+        "owner",
+        "manager",
+        "accountant"
+      ],
+      "link": "/needs-you",
+      "description": "Agreed supplier disputes with amounts still outstanding. Use status pending for open and partially settled disputes."
     }
   }
 }

@@ -15,6 +15,7 @@ use App\Domain\Bank;
 use App\Domain\LoadEvidence;
 use App\Domain\Loads;
 use App\Domain\Purchase;
+use App\Domain\PurchaseAdjustments;
 
 /**
  * Lorry documents: store privately, read with the routed OCR model, redact identity numbers,
@@ -597,7 +598,9 @@ TXT;
             ORDER BY p.order_date, p.id FOR UPDATE OF p", [$parties[0]['id'], $dealHint, $dealHint]);
         $candidates = [];
         foreach ($deals as $po) {
-            if (round(abs((float)$po['rate_per_kg'] - $rate), 4) > $tolerance) continue;
+            if (round(abs((float)$po['rate_per_kg'] - $rate), 4) > $tolerance
+                && !($rate < (float)$po['rate_per_kg'] && $kg > 0
+                    && PurchaseAdjustments::matchingAdjustment((int)$po['id'], $rate, $kg))) continue;
             if ($broker !== '' && !in_array($broker, [strtolower((string)$po['broker']), strtolower((string)$po['broker_party'])], true)) continue;
             $nameWords = self::itemWords($po['name']);
             $grade = self::itemWords((string)$po['grade']);

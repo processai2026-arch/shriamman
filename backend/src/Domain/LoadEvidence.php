@@ -470,8 +470,15 @@ final class LoadEvidence
                 $issues[$kind][] = 'Gross less tare does not match net weight.';
             }
         }
+        $agreedRate = (float)$po['rate_per_kg'];
+        $adjustment = $bill && $bill['rate_per_kg'] < $agreedRate
+            ? PurchaseAdjustments::matchingAdjustment((int)$po['id'], (float)$bill['rate_per_kg'], (float)$bill['kg'], $id) : null;
         if ($pf) {
-            if (self::differs(self::proformaRate($pf), (float)$po['rate_per_kg'], $rateTol, 4)) {
+            $pfRate = self::proformaRate($pf);
+            $originalRate = !self::differs($pfRate, $agreedRate, $rateTol, 4);
+            $pfCredit = !$originalRate && $pfRate < $agreedRate
+                ? PurchaseAdjustments::matchingAdjustment((int)$po['id'], $pfRate, Loads::proformaKg($pf), $id) : null;
+            if (!$originalRate && !$pfCredit) {
                 $commercial['proforma_rate'] = [self::proformaRate($pf), (float)$po['rate_per_kg']];
                 $issues['proforma'][] = 'Proforma rate differs from the agreed rate.';
             }
@@ -482,11 +489,10 @@ final class LoadEvidence
             }
         }
         if ($bill) {
-            $agreedRate = (float)$po['rate_per_kg'];
             $billedRate = (float)$bill['rate_per_kg'];
             $billedKg = (float)$bill['kg'];
             $rateDelta = round($billedRate - $agreedRate, 4);
-            if (abs($rateDelta) > $rateTol) {
+            if (!$adjustment && abs($rateDelta) > $rateTol) {
                 $issues['tax_invoice'][] = 'Billed rate differs from the agreed rate.';
                 $conditions['rate_difference'] = ['amount' => round($rateDelta * $billedKg, 2),
                     'detail' => ['diff_per_kg' => $rateDelta, 'billed' => $billedRate, 'agreed' => $agreedRate, 'kg' => $billedKg]];
@@ -503,7 +509,9 @@ final class LoadEvidence
                     $commercial['invoice_quantity'] = [$bill['bags'], $pf['bags'], $bill['kg'], Loads::proformaKg($pf)];
                     $issues['tax_invoice'][] = 'Invoice bags or billed weight differ from the proforma.';
                 }
-                if (self::differs($bill['rate_per_kg'], self::proformaRate($pf), $rateTol, 4) || self::moneyDiffers($basis, $pfAmount)) {
+                // A proforma at the original rate may precede the credit. Still reconcile each document's own total.
+                if (!($adjustment && $originalRate)
+                    && (self::differs($billedRate, $pfRate, $rateTol, 4) || self::moneyDiffers($basis, $pfAmount))) {
                     $commercial['invoice_proforma_value'] = [$bill['rate_per_kg'], self::proformaRate($pf), $basis, $pfAmount];
                     $issues['tax_invoice'][] = 'Invoice rate or pre-tax value differs from the proforma.';
                 }
@@ -609,6 +617,7 @@ final class LoadEvidence
         }
 
         $checks = [];
+        if ($adjustment) $checks['rate'] = ['match', $adjustment['note'], ['adjustment_id' => $adjustment['id']]];
         $hard = false;
         foreach (self::LABELS as $kind => $label) {
             $doc = $sources[$kind] ?? null;

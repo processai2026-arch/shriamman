@@ -5,6 +5,12 @@ namespace App\Core;
 
 final class Fmt
 {
+    /** Keep paise in balance summaries without adding trailing zeroes to whole rupees. */
+    public static function rupees(float $value): string
+    {
+        return self::inr($value, round($value, 2) === round($value) ? 0 : 2);
+    }
+
     public static function inr(float $v, int $dec = 0): string
     {
         $neg = $v < 0; $v = abs($v);

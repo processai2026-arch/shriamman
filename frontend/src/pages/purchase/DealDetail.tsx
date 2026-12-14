@@ -123,9 +123,106 @@ function SettlementTab({ id, canBuild, onChange }: { id: number; canBuild: boole
   )
 }
 
+type Credit = {
+  id: number; reason: string; status: string; target_kg: string | null; adjusted_rate_per_kg: string | null
+  profit_credit_inr: string; remaining_credit_inr: string; applied_load_id: number | null
+}
+
+function RateCredits({ id, rate, credits, canAdd, reload }: {
+  id: number; rate: number; credits: Credit[]; canAdd: boolean; reload: () => Promise<void>
+}) {
+  const [edit, setEdit] = useState<'add' | number | null>(null)
+  const [kind, setKind] = useState('resale_profit_credit')
+  const [resold, setResold] = useState('')
+  const [resale, setResale] = useState('')
+  const [amount, setAmount] = useState('')
+  const [target, setTarget] = useState('')
+  const [reason, setReason] = useState('')
+  const [busy, setBusy] = useState(false)
+  const resaleCredit = kind === 'resale_profit_credit'
+  const credit = resaleCredit ? Number(resold) * (Number(resale) - rate) : Number(amount)
+  const adjusted = Number(target) > 0 ? rate - credit / Number(target) : null
+  const start = (next: typeof edit) => {
+    setEdit(next)
+    setReason('')
+    setResold('')
+    setResale('')
+    setAmount('')
+    setTarget('')
+  }
+  const submit = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      if (edit === 'add') {
+        await api(`/purchase/deals/${id}/adjustments`, { body: {
+          kind, reason, target_kg: target || null,
+          ...(resaleCredit ? { resold_kg: resold, resale_rate: resale } : { profit_credit_inr: amount }),
+        } })
+      } else {
+        await api(`/purchase/adjustments/${edit}/cancel`, { body: { reason } })
+      }
+      await reload()
+      toast.success(edit === 'add' ? 'Credit adjustment approved' : 'Unused credit cancelled')
+      start(null)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not save this credit adjustment.')
+    } finally { setBusy(false) }
+  }
+  return <Section title="Rate & Resale Credit Adjustments" actions={canAdd && edit === null &&
+    <Button size="sm" variant="outline" onClick={() => start('add')}>Add Credit Adjustment</Button>}>
+    <p className="text-sm text-muted-foreground">A matching lower bill rate uses this credit when the lorry posts. The agreed order rate stays unchanged.</p>
+    {credits.length > 0 && <ul className="mt-2 divide-y text-sm">
+      {credits.map((c) => <li key={c.id} className="flex flex-wrap items-center justify-between gap-2 py-3">
+        <div className="space-y-1">
+          <p className="font-medium">#{c.id} · {inr(c.profit_credit_inr, 2)} · {c.reason}</p>
+          <p className="text-xs text-muted-foreground">
+            {c.adjusted_rate_per_kg && <>{inr(c.adjusted_rate_per_kg, 4)}/kg · </>}
+            {c.target_kg && <>{kg(c.target_kg)} target · </>}
+            {c.status !== 'cancelled' && <>{inr(c.remaining_credit_inr, 2)} remaining </>}
+            {c.applied_load_id && <Link className="text-primary hover:underline" to={`/purchase/lorries/${c.applied_load_id}`}>View lorry</Link>}
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Pill s={c.status} label={words(c.status)} />
+          {edit === null && ['active', 'partially_applied'].includes(c.status) &&
+            <Button size="sm" variant="outline" onClick={() => start(c.id)}>Cancel unused credit</Button>}
+        </div>
+      </li>)}
+    </ul>}
+    {edit !== null && <form className="mt-4 space-y-3 rounded-lg border bg-muted/20 p-3 text-sm"
+      onSubmit={(e) => { e.preventDefault(); void submit() }}>
+      {edit === 'add' ? <>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="space-y-1"><span>Credit type</span>
+            <Choice value={kind} onChange={setKind} options={[
+              { value: 'resale_profit_credit', label: 'Resale profit' }, { value: 'rate_credit', label: 'Rate credit' },
+              { value: 'quality_offset', label: 'Quality offset' }, { value: 'other', label: 'Other' },
+            ]} />
+          </div>
+          {resaleCredit ? <>
+            <label>Resold quantity (kg)<Input required type="number" min="0.001" step="0.001" value={resold} onChange={(e) => setResold(e.target.value)} /></label>
+            <label>Resale rate (₹/kg)<Input required type="number" min="0.0001" step="0.0001" value={resale} onChange={(e) => setResale(e.target.value)} /></label>
+          </> : <label>Agreed credit (₹)<Input required type="number" min="0.01" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} /></label>}
+          <label>Target quantity (kg, optional)<Input type="number" min="0.001" step="0.001" value={target} onChange={(e) => setTarget(e.target.value)} /></label>
+        </div>
+        {credit > 0 && <p className="font-medium" role="status">Credit {inr(credit, 2)}
+          {adjusted !== null && <> · Adjusted rate {inr(adjusted, 4)}/kg</>}</p>}
+      </> : <p className="font-medium">Cancel the remaining credit on adjustment #{edit}</p>}
+      <label className="block">Reason<Input required maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} /></label>
+      <div className="flex justify-end gap-2">
+        <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => start(null)}>Back</Button>
+        <Button type="submit" size="sm" disabled={busy || !reason.trim() || (edit === 'add' && (credit <= 0 || (adjusted !== null && adjusted <= 0)))}>
+          <BusyLabel busy={busy}>{edit === 'add' ? 'Approve credit' : 'Confirm cancellation'}</BusyLabel>
+        </Button>
+      </div>
+    </form>}
+  </Section>
+}
+
 export default function DealDetail() {
   const { id } = useParams()
-  const { seesMoney } = useAuth()
+  const { seesMoney, isOwner, me } = useAuth()
   const q = useApi<any>(`/purchase/deals/${id}`)
   const cl = useApi<any>(seesMoney ? `/purchase/deals/${id}/clearance` : null)
   const docsQ = useApi<any[]>('/documents')
@@ -202,6 +299,9 @@ export default function DealDetail() {
                   ))}
                 </Table>
               </Section>)}
+              {(isOwner || me?.role === 'manager') && po.adjustments &&
+                <RateCredits key={po.id} id={po.id} rate={Number(po.rate_per_kg)} credits={po.adjustments}
+                  canAdd={['open', 'complete'].includes(po.status)} reload={q.reload} />}
               {po.note && <Section title="Note"><p className="whitespace-pre-wrap text-sm">{po.note}</p><p className="mt-1 text-xs text-muted-foreground">Source: {words(po.source)}</p></Section>}
             </>}
             {tab === 'clearance' && <>

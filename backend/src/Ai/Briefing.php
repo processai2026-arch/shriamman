@@ -49,6 +49,16 @@ final class Briefing
             $counts['unverified_purchase_orders'] = count(array_filter($list['deals'], fn($d) => $d['verification'] === 'unverified'));
         }
         $needs = DataSets::needsYouFor();
+        if (Auth::seesMoney()) {
+            $counts['bank_allocations_pending'] = count($needs['bank_allocations_pending']);
+            $counts['supplier_disputes'] = count($needs['supplier_disputes']);
+            foreach (array_slice($needs['bank_allocations_pending'], 0, 5) as $line) {
+                $add('Supplier bank payment', $line['prompt'], 'Allocate', $line['link']);
+            }
+            foreach (array_slice($needs['supplier_disputes'], 0, 5) as $d) {
+                $add('Supplier dispute', "{$d['supplier']} · Dispute #{$d['id']} · {$d['summary']}", 'Received or adjusted?', '/needs-you');
+            }
+        }
         foreach (array_slice($needs['items'], 0, 5) as $item) {
             $add('Decision waiting', $item['text'], 'Needs you', isset($item['exception_id']) ? '/needs-you?claim=' . $item['exception_id'] : '/needs-you');
         }

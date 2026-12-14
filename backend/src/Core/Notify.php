@@ -13,6 +13,9 @@ final class Notify
         'morning_checklist' => 'Morning checklist',
         'evening_report' => 'Evening report (today at the mill)',
         'po_watch' => 'A deal has gone quiet',
+        'bank_allocation_needed' => 'Supplier payment to allocate',
+        'bank_supplier_tallied' => 'Supplier payment reconciled',
+        'supplier_receivable_followup' => 'Supplier receivable follow-up',
         'wallet_low' => 'AI wallet is low',
     ];
 

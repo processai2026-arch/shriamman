@@ -12,6 +12,14 @@ import { BusyLabel } from '@/components/ui/loader'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { DealPaymentFields, dealPaymentBody, emptyDealPayment } from '@/components/DealPaymentFields'
 
+export type Tally = { tallied?: boolean; tallied_message?: string; tallied_scope?: 'order' | 'supplier' | 'bank_line' }
+export function showTally(result: Tally) {
+  if (!result.tallied) return
+  toast.success(result.tallied_scope === 'bank_line' ? 'Payment reconciled' : 'Tallied — ₹0 balance', {
+    description: result.tallied_message, duration: 8000, className: 'text-emerald-700 dark:text-emerald-300',
+  })
+}
+
 const categories = ['Freight', 'TDS', 'Cash discount', 'Advance', 'Petty expense', 'Other']
 export function bankCategoryLabel(category?: string | null) {
   return category === 'Cash discount' ? 'Cash cutting' : category
@@ -28,6 +36,7 @@ type Candidate = Voucher & {
 }
 export type Suggestion = {
   ledger_id?: number; name?: string; kind?: 'payment' | 'receipt'; po_id?: number; ref_no?: number
+  candidate_pos?: { po_id: number; ref_no: number; qty_kg: string; party_ledger_id: number }[]
   payment_kind?: 'advance' | 'final'; category?: string; review?: string; evidence?: string[]; voucher?: Voucher
 }
 export type Line = {
@@ -36,6 +45,7 @@ export type Line = {
   voucher_id: number | null; voucher_no: string | null; voucher_type: string | null; voucher_party: string | null
   voucher_status: string | null; category: string | null; review_po_id: number | null; review_ref_no: number | null
   review_ledger_id: number | null; review_ledger: string | null; source_name: string | null; document_id: number | null
+  tranche_kg: string | null; allocation_note: string | null
   review_record: { action: string; note: string | null } | string | null
 }
 export const bankSuggestion = (line: Line): Suggestion =>
@@ -73,6 +83,8 @@ function ReviewForm({ line, review, onSaved, onClose, onRefresh }: {
   const [po, setPo] = useState(stringId(recommended?.po_id ?? line.review_po_id ?? s.po_id))
   const [category, setCategory] = useState(recommended?.categories.length === 1 ? recommended.categories[0] : line.category ?? s.category ?? '')
   const [note, setNote] = useState<string>(investigation?.note ?? '')
+  const [tranche, setTranche] = useState('')
+  const [allocationNote, setAllocationNote] = useState('')
   const [ref, setRef] = useState('')
   const [dealPayment, setDealPayment] = useState(emptyDealPayment)
   const [sourceIds, setSourceIds] = useState<number[]>([])
@@ -97,7 +109,8 @@ function ReviewForm({ line, review, onSaved, onClose, onRefresh }: {
     : !!po && (isReceipt || !!ledger))
   const supplierKey = party?.group_name === 'Sundry Creditors' ? `${ledger}:${type}` : ''
   const postDeal = dealPaymentBody(dealPayment, supplierKey)
-  const postingRef = postDeal.po_id === s.po_id ? s.ref_no : undefined
+  const allocate = !!supplierKey && !isReceipt && !!postDeal.po_id
+  const postingRef = postDeal.po_id === s.po_id ? s.ref_no : s.candidate_pos?.find((p) => p.po_id === postDeal.po_id)?.ref_no
   const conflictingRef = (!!review.deal_refs.length && (review.deal_refs.length !== 1 || review.deal_refs[0] !== postingRef))
     || (!!s.po_id && postDeal.po_id !== s.po_id)
   const dues = useApi<Bills>(action === 'post' && party?.group_name === 'Sundry Creditors' ? '/reports/outstandings/payables'
@@ -131,7 +144,8 @@ function ReviewForm({ line, review, onSaved, onClose, onRefresh }: {
   }
   const noteRequired = action === 'investigate' || action === 'purchase' || (action === 'match' && !!voucher &&
     (voucher.id !== review.recommended_voucher_id || po !== stringId(voucher.po_id)))
-  const canSave = review.source.available && !busy && (!noteRequired || !!note.trim()) &&
+  const validTranche = !allocate || !tranche || (Number(tranche) > 0 && Number.isFinite(Number(tranche)))
+  const canSave = validTranche && review.source.available && !busy && (!noteRequired || !!note.trim()) &&
     (action === 'investigate' || (action === 'match' ? !!voucher && !voucher.evidence_missing && !voucher.reference_conflict && !voucher.document_conflict
       : action === 'purchase' ? canPostPurchase : review.can_post && !!category && !!party && (!supplierKey || !!postDeal.payment_kind)))
 
@@ -139,25 +153,28 @@ function ReviewForm({ line, review, onSaved, onClose, onRefresh }: {
     setBusy(true)
     setError('')
     try {
+      let result: Tally
       if (action === 'purchase') {
-        await api(`/bank/lines/${line.id}/post`, { body: {
+        result = await api<Tally>(`/bank/lines/${line.id}/post`, { body: {
           review_token: review.review_token, confirm_purchase_post: true, category: guide?.category,
           po_id: guide?.sources.length ? null : Number(po), ledger_id: ledger ? Number(ledger) : null,
           source_voucher_ids: sourceIds, note: note.trim(),
         } })
       } else if (action === 'post') {
-        await api(`/bank/lines/${line.id}/post`, { body: {
+        result = await api<Tally>(`/bank/lines/${line.id}/post`, { body: {
           review_token: review.review_token, category, ledger_id: Number(ledger), agst_ref: ref || null,
+          ...(allocate ? { tranche_kg: tranche || null, allocation_note: allocationNote.trim() || null } : {}),
           ...postDeal, override_reason: (conflictingRef ? note.trim() : '') || postDeal.override_reason,
           confirm_suggestion: !!s.po_id && postDeal.po_id === s.po_id && postDeal.payment_kind === s.payment_kind && Number(ledger) === s.ledger_id,
         } })
       } else {
-        await api(`/bank/lines/${line.id}/review`, { body: {
+        result = await api<Tally>(`/bank/lines/${line.id}/review`, { body: {
           action, review_token: review.review_token, voucher_id: voucher?.id, category: category || null,
           po_id: po ? Number(po) : null, counterparty_ledger_id: ledger ? Number(ledger) : null, note: note.trim() || null,
         } })
       }
       toast.success(action === 'match' ? 'Voucher matched' : action === 'post' || action === 'purchase' ? `${type} posted` : 'Investigation saved')
+      showTally(result)
       onSaved()
       onClose()
     } catch (e) {
@@ -256,6 +273,8 @@ function ReviewForm({ line, review, onSaved, onClose, onRefresh }: {
             setLedger(optionalSelection(value))
             setRef('')
             setDealPayment(emptyDealPayment)
+            setTranche('')
+            setAllocationNote('')
           }} options={[...(action === 'post' ? [] : [noSelection]), ...ledgerOptions.map((l) => ({
             value: l.id, label: l.name, meta: 'group_name' in l ? String(l.group_name) : undefined,
           }))]} />
@@ -268,7 +287,22 @@ function ReviewForm({ line, review, onSaved, onClose, onRefresh }: {
       </div>}
       {action === 'post' && <>
         {supplierKey && party && <DealPaymentFields key={supplierKey} ledger={party.id} type={type} amount={amount}
-          value={dealPayment} onChange={setDealPayment} />}
+          value={dealPayment} onChange={(next) => {
+            setDealPayment(next)
+            if (next.deal !== dealPayment.deal) {
+              setTranche('')
+              setAllocationNote('')
+            }
+            if (!isReceipt && next.kind && !review.categories.length) setCategory(next.kind === 'advance' ? 'Advance' : 'Other')
+          }} />}
+        {allocate && <div className="grid gap-3 sm:grid-cols-2">
+          <label className="space-y-1 text-sm">Tranche qty (kg)
+            <Input type="number" min="0.001" step="0.001" placeholder="Optional" value={tranche} onChange={(e) => setTranche(e.target.value)} />
+          </label>
+          <label className="space-y-1 text-sm">Allocation note
+            <Input maxLength={500} placeholder="Optional delivery details" value={allocationNote} onChange={(e) => setAllocationNote(e.target.value)} />
+          </label>
+        </div>}
         <div className="space-y-1.5"><Label htmlFor="bank-bill">Against bill (optional)</Label>
           <Input id="bank-bill" list="bank-bills" value={ref} onChange={(e) => setRef(e.target.value)} placeholder="Bill number" />
           <datalist id="bank-bills">{bills.map((b) => <option key={b.bill} value={b.bill}>{inr(b.pending)} pending</option>)}</datalist>

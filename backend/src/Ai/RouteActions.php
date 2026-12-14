@@ -8,6 +8,10 @@ use App\Core\Fmt;
 use App\Core\HttpError;
 use App\Core\Router;
 use App\Core\V;
+use App\Domain\Bank;
+use App\Domain\PurchaseAdjustments;
+use App\Domain\PurchaseBankPosting;
+use App\Domain\Settlement;
 
 /**
  * ERP actions beyond purchase (receipts, expenses, sales orders, repacking, milling output, claim follow-ups) behind
@@ -76,6 +80,52 @@ final class RouteActions
             return [['action' => $action, 'missing' => $missing, 'ask' => 'Ask the user for ' . implode('; ', $missing) . '.']
                 + ($choices ? ['choices' => $choices] : []), null, false];
         }
+        if ($action === 'record_purchase_adjustment') {
+            $po = DB::one('SELECT * FROM purchase_orders WHERE id = ?', [$values['po_id']]);
+            $values['reason'] ??= isset($values['resold_kg']) ? 'Resale profit credit' : 'Agreed supplier rate credit';
+            $terms = PurchaseAdjustments::terms($values, $po);
+            $lines[] = ['Agreed rate per kg', Fmt::inr((float)$po['rate_per_kg'], 4)];
+            if (!isset($values['profit_credit_inr'])) $lines[] = ['Resale credit', Fmt::rupees($terms['profit_credit_inr'])];
+            if (!isset($values['adjusted_rate_per_kg']) && $terms['adjusted_rate_per_kg']) {
+                $lines[] = ['Adjusted rate per kg', Fmt::inr($terms['adjusted_rate_per_kg'], 4)];
+            }
+        }
+        if ($action === 'allocate_bank_payment') {
+            $id = $values['bank_line_id'];
+            $review = Bank::review($id);
+            $line = DB::one('SELECT b.*, l.name AS bank FROM bank_lines b JOIN bank_statements s ON s.id = b.statement_id
+                JOIN ledgers l ON l.id = s.bank_ledger_id WHERE b.id = ?', [$id]);
+            $po = $values['po_id'];
+            $allocation = PurchaseBankPosting::allocation($values);
+            PurchaseBankPosting::tranche($allocation, $po, (float)$line['credit'] > 0);
+            if (!$review['can_post'] || ($review['suggestion']['ledger_id'] ?? $allocation['ledger_id']) !== $allocation['ledger_id']) {
+                throw new HttpError($review['posting_message'] ?? 'Check the supplier on this statement line.', 409);
+            }
+            $payment = Settlement::paymentReview($po, $allocation + ['amount' => $line['debit'], 'date' => $line['line_date']]);
+            $discount = $payment['cash_discount'];
+            if ($discount['ask']) return [['missing' => ['Does this payment get cash cutting?']], null, false];
+            $values['review_token'] = $review['review_token'];
+            $values['expected_cash_cutting'] = $discount['amount'];
+            $lines[] = ['Paid from', $line['bank']];
+            $lines[] = ['Statement debit', Fmt::rupees((float)$line['debit']) . ' · ' . $line['line_date']];
+            $lines[] = ['Narration', $line['description']];
+            $lines[] = ['Balance before payment', Fmt::rupees($payment['balance'])];
+            if ($discount['amount']) $lines[] = ['Cash cutting', Fmt::rupees($discount['amount'])];
+        }
+        if ($action === 'settle_supplier_dispute') {
+            $dispute = DB::one("SELECT d.*, l.name AS supplier, d.amount_inr - d.settled_amount_inr AS pending
+                FROM supplier_disputes d JOIN ledgers l ON l.id = d.party_ledger_id WHERE d.id = ?
+                AND d.status IN ('agreed_pending_receipt','partially_settled')", [$values['dispute_id']])
+                ?? throw new HttpError('Choose an outstanding supplier dispute.', 409);
+            $values['expected_pending_inr'] = (float)$dispute['pending'];
+            if (($values['amount_inr'] ?? 0) > $values['expected_pending_inr']) throw new HttpError('Settlement exceeds the pending amount.', 422);
+            $lines[] = ['Supplier', $dispute['supplier']];
+            $lines[] = ['Dispute', $dispute['reason']];
+            $lines[] = ['Pending', Fmt::rupees($values['expected_pending_inr'])];
+            if (!isset($values['amount_inr'])) $lines[] = ['Settle in full', Fmt::rupees($values['expected_pending_inr'])];
+            if (!isset($values['method'])) $lines[] = ['Settlement method', 'Receipt'];
+            $lines[] = ['Books', 'Record the voucher separately.'];
+        }
         if ($action === 'confirm_deal_terms' && isset($values['order_ref'])) {
             $po = DB::one('SELECT p.qty_kg, p.rate_input, p.rate_unit, p.rate_per_kg, p.delivery_place, p.payment_terms, p.cd_percent, i.name AS item
                 FROM purchase_orders p JOIN stock_items i ON i.id = p.item_id WHERE p.id = ?', [(int)$values['order_ref']]);
@@ -117,11 +167,13 @@ final class RouteActions
         $path = preg_replace_callback('/\{(\w+)\}/', fn($m) => rawurlencode((string)($values[$m[1]]
             ?? throw new HttpError('This card is missing a value. Ask again.', 409))), $route);
         $body = self::fill($def['body'], $values);
+        // Server-generated checks are stored on the card and never accepted as model arguments.
+        $body += array_intersect_key($values, array_flip(['review_token', 'expected_cash_cutting', 'expected_pending_inr']));
         if (is_array($body)) $body['via'] ??= 'agent';
         $data = Router::call($method, $path, [], $body)['data'];
         $vars = $values + (is_array($data) ? array_filter($data, 'is_scalar') : []);
         $open = isset($def['open']) ? preg_replace_callback('/\{(\w+)\}/', fn($m) => (string)($vars[$m[1]] ?? $m[0]), $def['open']) : null;
-        return ['text' => $def['done'], 'action' => $action, 'record' => is_array($data) ? array_filter($data, 'is_scalar') : []]
+        return ['text' => $def['done'] . (isset($data['tallied_message']) ? ' ' . $data['tallied_message'] : ''), 'action' => $action, 'record' => is_array($data) ? array_filter($data, 'is_scalar') : []]
             + ($open !== null && !str_contains($open, '{') ? ['destination' => $open] : []);
     }
 
@@ -136,15 +188,25 @@ final class RouteActions
     {
         $suffix = $lock ? ' FOR UPDATE' : '';
         $snap = [];
+        if (isset($values['dispute_id'])) {
+            $snap['dispute'] = DB::one("SELECT party_ledger_id, status, reason, amount_inr, settled_amount_inr
+                FROM supplier_disputes WHERE id = ?$suffix", [$values['dispute_id']]);
+        }
+        if (isset($values['party_ledger_id'])) {
+            $snap['supplier'] = DB::one("SELECT name, group_id, is_active FROM ledgers WHERE id = ?$suffix", [$values['party_ledger_id']]);
+        }
         foreach ($def['fields'] ?? [] as $key => $f) {
             if (!isset($f['resolve'], $values[$key])) continue;
             $id = (int)$values[$key];
             if (isset($f['resolve']['purchase_order'])) {
-                $po = DB::one("SELECT id, status, qty_kg, rate_input, rate_unit, rate_per_kg, delivery_place, payment_terms, cd_percent
+                $po = DB::one("SELECT id, ref_no, party_ledger_id, status, qty_kg, rate_input, rate_unit, rate_per_kg, delivery_place, payment_terms, cd_percent
                     FROM purchase_orders WHERE id = ?$suffix", [$id]);
                 $terms = DB::all("SELECT key, value, status FROM po_checklist WHERE po_id = ? ORDER BY key", [$id]);
                 $loads = DB::all("SELECT id, status, origin_net_kg, theni_net_kg FROM loads WHERE po_id = ? ORDER BY id", [$id]);
                 $claims = DB::all("SELECT id, kind, status, amount FROM exceptions WHERE po_id = ? ORDER BY id", [$id]);
+                if (isset($values['bank_line_id'])) {
+                    $snap['payment'] = DB::all("SELECT id, status FROM vouchers WHERE po_id = ? ORDER BY id", [$id]);
+                }
                 $snap[$key] = ['po' => $po, 'terms' => $terms, 'loads' => $loads, 'claims' => $claims];
             } elseif (isset($f['resolve']['sales_order'])) {
                 $so = DB::one("SELECT id, status, order_date, delivery_date, delivery_place, note FROM sales_orders WHERE id = ?$suffix", [$id]);
@@ -228,6 +290,12 @@ final class RouteActions
                 ORDER BY v.id DESC LIMIT 20", [$number, $number, $number, $number, $number]));
         }
         if (isset($spec['purchase_order'])) {
+            if ($spec['purchase_order'] === 'payable') {
+                if (!preg_match('/^(?:(?:ref|po)\s*)?#?\s*(\d+)$/i', $q, $m)) return [];
+                return DB::all("SELECT p.id, 'Ref ' || p.ref_no || ' · ' || l.name AS name
+                    FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id
+                    WHERE p.status IN ('open','complete') AND p.ref_no::text = ?", [$m[1]]);
+            }
             $ref = preg_replace('/\D+/', '', $q);
             return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], DB::all("SELECT p.id, 'Ref ' || p.ref_no || ' · ' || l.name AS name
                 FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id WHERE p.status IN ('open', 'draft')
@@ -255,7 +323,8 @@ final class RouteActions
             case 'number':
             case 'integer':
                 if (!is_numeric($raw)) return [null, 'give a number'];
-                $n = $f['type'] === 'integer' ? (int)$raw : round((float)$raw, 3);
+                if ($f['type'] === 'integer' && (float)$raw != (int)$raw) return [null, 'give a whole number'];
+                $n = $f['type'] === 'integer' ? (int)$raw : round((float)$raw, $f['decimals'] ?? 3);
                 if ((isset($f['min']) && $n < $f['min']) || (isset($f['max']) && $n > $f['max'])) return [null, 'that number is out of range'];
                 return [$n, null];
             case 'date':
@@ -272,7 +341,8 @@ final class RouteActions
     private static function show(array $f, mixed $value): string
     {
         if (!empty($f['money'])) return Fmt::inr((float)$value, 2);
-        if (is_float($value)) return rtrim(rtrim(number_format($value, 3, '.', ','), '0'), '.');
+        if (in_array($value, ['supplier_advance', 'supplier_final', 'next_bill_offset'], true)) return ucfirst(str_replace('_', ' ', $value));
+        if (is_float($value)) return rtrim(rtrim(number_format($value, $f['decimals'] ?? 3, '.', ','), '0'), '.');
         return (string)$value;
     }
 }

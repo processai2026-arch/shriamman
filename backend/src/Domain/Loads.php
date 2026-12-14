@@ -380,7 +380,9 @@ final class Loads
         if (!empty($load['bill_rate_per_kg'])) {
             $diff = round((float)$load['bill_rate_per_kg'] - (float)$load['po_rate'], 4);
             $res = abs($diff) <= Rules::num('rate_tolerance_per_kg', 0) ? 'match' : 'mismatch';
-            $checks['rate'] = [$res, '₹' . $load['bill_rate_per_kg'] . '/kg billed vs ₹' . (float)$load['po_rate'] . ' agreed', ['diff_per_kg' => $diff]];
+            $adjustment = self::rateAdjustment($load);
+            $checks['rate'] = $adjustment ? ['match', $adjustment['note'], ['adjustment_id' => $adjustment['id']]]
+                : [$res, '₹' . $load['bill_rate_per_kg'] . '/kg billed vs ₹' . (float)$load['po_rate'] . ' agreed', ['diff_per_kg' => $diff]];
         } else $checks['rate'] = ['missing', 'Bill rate was not read'];
 
         $low = [];
@@ -565,6 +567,15 @@ final class Loads
         return $reasons;
     }
 
+    private static function rateAdjustment(array $load): ?array
+    {
+        $rate = (float)$load['bill_rate_per_kg'];
+        if ($rate <= 0 || $rate >= (float)$load['po_rate']) return null;
+        $fields = $load['evidence_started_at'] ? LoadEvidence::verifiedBillFields((int)$load['id']) : null;
+        return PurchaseAdjustments::matchingAdjustment((int)$load['po_id'], $rate,
+            (float)($fields['kg'] ?? $load['origin_net_kg']), (int)$load['id']);
+    }
+
     private static function postingProblems(array $load): array
     {
         $problems = LoadEvidence::postingProblems($load);
@@ -572,7 +583,8 @@ final class Loads
             if ((float)$load[$key] <= 0) $problems[] = "$label was not read. Enter it before posting.";
         }
         if ($load['status'] === 'accepted' && (float)$load['bill_rate_per_kg'] > 0
-            && round(abs((float)$load['bill_rate_per_kg'] - (float)$load['po_rate']), 4) > Rules::num('rate_tolerance_per_kg', 0)) {
+            && round(abs((float)$load['bill_rate_per_kg'] - (float)$load['po_rate']), 4) > Rules::num('rate_tolerance_per_kg', 0)
+            && !self::rateAdjustment($load)) {
             $problems[] = 'The bill rate differs from the current deal rate. Check the lorry again.';
         }
         $terms = Purchase::checklistBlocks((int)$load['po_id']);
@@ -624,6 +636,8 @@ final class Loads
             if ($l['posting_error'] && !in_array($l['posting_error'], $problems, true)) $problems[] = $l['posting_error'];
         }
         if ($problems) throw new HttpError(implode(' ', $problems), 409);
+        $adjustment = self::rateAdjustment($l);
+        if ($adjustment && !Auth::seesMoney()) throw new HttpError('Ask accounts to post this purchase credit.', 403);
         if ($approval !== null) {
             $approvalRow = ['approved_by' => Auth::id(), 'approved_at' => date('c'), 'approval_note' => $approval, 'accepted_by' => 'owner'];
             DB::update('loads', $loadId, $approvalRow);
@@ -672,6 +686,9 @@ final class Loads
         $changed = DB::exec("UPDATE loads SET status = 'posted', godown_id = ?, purchase_voucher_id = ?, bill_tax_amount = COALESCE(bill_tax_amount, ?), posting_error = NULL
             WHERE id = ? AND status = ? AND purchase_voucher_id IS NULL", [$godown, $vid, $taxAmount > 0 ? $taxAmount : null, $loadId, $l['status']]);
         if ($changed !== 1) throw new HttpError('The lorry status changed. Refresh it before posting.', 409);
+        if ($adjustment) {
+            PurchaseAdjustments::markApplied((int)$adjustment['id'], $loadId, $adjustment['credit_used_inr']);
+        }
         foreach (DB::all("SELECT id FROM exceptions WHERE load_id = ? AND status IN ('yes','alter') AND voucher_id IS NULL", [$loadId]) as $e) {
             self::bookRecovery((int)$e['id'], $via);
         }
@@ -716,6 +733,7 @@ final class Loads
                 ORDER BY v.id", [$l['purchase_voucher_id'], $l['purchase_voucher_id'], $loadId, $loadId, $loadId, $loadId,
                     $loadId, $loadId, $l['purchase_voucher_id']]);
             foreach ($ids as $v) Books::cancel((int)$v['id'], $reason);
+            PurchaseAdjustments::restoreForLoad($loadId, $reason);
             PurchaseTax::onCancelPurchase((int)$l['purchase_voucher_id'], $reason);
             DB::exec('UPDATE exceptions SET voucher_id = NULL WHERE load_id = ? AND voucher_id IS NOT NULL', [$loadId]);
             DB::update('loads', $loadId, ['status' => 'needs_you', 'purchase_voucher_id' => null, 'godown_id' => null,

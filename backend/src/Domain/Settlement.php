@@ -9,6 +9,7 @@ use App\Core\DB;
 use App\Core\Fmt;
 use App\Core\HttpError;
 use App\Core\V;
+use App\Core\Rules;
 
 /** A deal's settlement proposal and its connection to the posted books. */
 final class Settlement
@@ -127,6 +128,90 @@ final class Settlement
             Purchase::recomputeStatus($poId, false);
             Audit::log('settlement_cancelled', 'purchase_order', $poId, $chart, ['status' => 'cancelled'], 'screen', $reason);
         });
+    }
+
+    public static function supplierPosition(int $ledgerId): array
+    {
+        return self::listSupplierPositions([$ledgerId])[0] ?? throw new HttpError('Supplier ledger not found.', 404);
+    }
+
+    /** Tally debits are positive. Reverse the sign once here so positive means payable.
+     * Include opening balances and on-account entries. An unagreed claim is information only.
+     */
+    public static function listSupplierPositions(?array $ledgerIds = null): array
+    {
+        if (!Auth::seesMoney()) throw new HttpError('Ask accounts to review supplier balances.', 403);
+        if ($ledgerIds === []) return [];
+        $filter = $ledgerIds === null ? '' : 'AND l.id = ANY(?::bigint[])';
+        $rows = DB::all("WITH suppliers AS (
+                SELECT l.id, l.name, l.opening_balance FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
+                WHERE g.name = 'Sundry Creditors' $filter
+            ), movements AS (
+                SELECT e.ledger_id, v.po_id, -sum(e.amount) AS balance,
+                    -sum(e.amount) FILTER (WHERE t.base_type = 'Purchase') AS invoiced,
+                    sum(e.amount) FILTER (WHERE t.base_type IN ('Payment','Receipt')) AS paid,
+                    sum(e.amount) FILTER (WHERE t.base_type IN ('Debit Note','Credit Note')) AS debit_notes,
+                    sum(e.amount) FILTER (WHERE t.base_type = 'Journal' AND EXISTS (
+                        SELECT 1 FROM voucher_entries x JOIN ledgers c ON c.id = x.ledger_id
+                        WHERE x.voucher_id = v.id AND c.name IN ('Cash Discount Received','Cash Cutting Received')
+                    )) AS discount
+                FROM suppliers s JOIN voucher_entries e ON e.ledger_id = s.id
+                JOIN vouchers v ON v.id = e.voucher_id AND v.status = 'active'
+                JOIN voucher_types t ON t.id = v.voucher_type_id GROUP BY e.ledger_id, v.po_id
+            ), totals AS (
+                SELECT ledger_id, sum(balance) AS balance, sum(invoiced) AS invoiced, sum(paid) AS paid,
+                    sum(debit_notes) AS debit_notes, sum(discount) AS discount FROM movements GROUP BY ledger_id
+            ), orders AS (
+                SELECT p.party_ledger_id, jsonb_agg(jsonb_build_object('po_id', p.id, 'ref_no', p.ref_no,
+                    'status', p.status, 'qty_kg', p.qty_kg, 'invoiced', coalesce(m.invoiced,0),
+                    'paid', coalesce(m.paid,0), 'balance_payable', coalesce(m.balance,0)) ORDER BY p.id) AS details
+                FROM suppliers s JOIN purchase_orders p ON p.party_ledger_id = s.id
+                LEFT JOIN movements m ON m.po_id = p.id AND m.ledger_id = s.id
+                WHERE p.status IN ('open','complete') GROUP BY p.party_ledger_id
+            ), claims AS (
+                SELECT p.party_ledger_id, count(*) AS n, sum(greatest(0, e.amount)) AS amount
+                FROM exceptions e LEFT JOIN loads x ON x.id = e.load_id
+                JOIN purchase_orders p ON p.id = coalesce(e.po_id,x.po_id)
+                WHERE e.status IN ('open','deferred') AND NOT EXISTS (
+                    SELECT 1 FROM supplier_disputes d WHERE d.exception_id = e.id AND d.status <> 'cancelled')
+                GROUP BY p.party_ledger_id
+            ), disputes AS (
+                SELECT party_ledger_id, sum(amount_inr - settled_amount_inr) AS pending FROM supplier_disputes
+                WHERE status IN ('agreed_pending_receipt','partially_settled') GROUP BY party_ledger_id
+            ), tax AS (
+                SELECT t.party_ledger_id, sum(t.tds_amount) AS tds FROM tds_entries t
+                JOIN vouchers v ON v.id = t.voucher_id AND v.status = 'active' GROUP BY t.party_ledger_id
+            )
+            SELECT s.id AS party_ledger_id, s.name AS supplier, m.invoiced AS total_invoiced, tax.tds AS total_tds,
+                m.debit_notes AS total_debit_notes, m.discount AS total_cash_discount, m.paid AS total_paid,
+                coalesce(m.balance,0) - s.opening_balance AS ledger_balance, d.pending AS agreed_disputes_pending,
+                c.amount AS open_load_claims, coalesce(c.n,0) AS open_claim_count, o.details AS po_breakdown
+            FROM suppliers s LEFT JOIN totals m ON m.ledger_id = s.id LEFT JOIN tax ON tax.party_ledger_id = s.id
+            LEFT JOIN orders o ON o.party_ledger_id = s.id LEFT JOIN claims c ON c.party_ledger_id = s.id
+            LEFT JOIN disputes d ON d.party_ledger_id = s.id ORDER BY s.name, s.id",
+            $ledgerIds === null ? [] : [DB::arr($ledgerIds)]);
+        foreach ($rows as &$r) {
+            foreach (['total_invoiced','total_tds','total_debit_notes','total_cash_discount','total_paid',
+                'ledger_balance','agreed_disputes_pending','open_load_claims'] as $key) $r[$key] = (float)$r[$key];
+            $r['po_breakdown'] = json_decode($r['po_breakdown'] ?? '[]', true);
+            $balance = $r['ledger_balance'];
+            $agreed = $r['agreed_disputes_pending'];
+            $net = round($balance - $agreed, 2);
+            $r['balance_side'] = $balance > 0 ? 'payable' : ($balance < 0 ? 'receivable' : 'settled');
+            $r['net_payable'] = max(0.0, $net);
+            $r['net_receivable'] = max(0.0, -$net);
+            $r['tallied'] = abs($balance) < 1 && !$agreed && !$r['open_claim_count'];
+            $summary = 'Paid ' . Fmt::rupees($r['total_paid']) . ' vs invoiced ' . Fmt::rupees($r['total_invoiced'])
+                . '. Ledger ' . Fmt::rupees(abs($balance)) . ' ' . $r['balance_side'];
+            if ($agreed) {
+                $summary .= ($balance > 0 ? ' less ' : ' + ') . Fmt::rupees($agreed) . ' agreed dispute = ' . Fmt::rupees(abs($net))
+                    . ($net < 0 ? ' total receivable from ' : ($net > 0 ? ' total payable to ' : ' net with ')) . $r['supplier'];
+            }
+            if ($r['open_claim_count']) $summary .= '. Open claims excluded from the total (' . $r['open_claim_count']
+                . ' claims, ' . Fmt::rupees($r['open_load_claims']) . ' priced)';
+            $r['summary'] = $summary . '.';
+        }
+        return $rows;
     }
 
     public static function openFor(int $ledgerId): array
@@ -312,7 +397,8 @@ final class Settlement
      */
     public static function breakdown(int $poId): array
     {
-        $v = self::bookValues(Purchase::get($poId));
+        $po = Purchase::get($poId);
+        $v = self::bookValues($po);
         $lines = [['Bills booked', Fmt::inr((float)$v['billed'], 2)]];
         foreach (['tds' => 'Less TDS', 'freight_recovered' => 'Less freight recovered', 'debit_notes' => 'Less claims recovered (Debit Notes)',
             'cash_discount' => 'Less cash cutting', 'paid' => 'Less paid so far'] as $key => $label) {
@@ -326,6 +412,11 @@ final class Settlement
         if ((int)$claims['n'] > 0) $open[] = ['Claims still open', $claims['n'] . ' · ' . Fmt::inr((float)$claims['total'], 2)];
         if ((float)$v['cash_discount_expected'] > 0 && !in_array($v['cash_discount_status'], ['booked', 'waived'], true)) {
             $open[] = ['Cash cutting expected', Fmt::inr((float)$v['cash_discount_expected'], 2)];
+        }
+        $holdback = min(100, max(0, Rules::num('advance_safety_holdback_pct', 0)));
+        if ($holdback > 0) {
+            $basis = $v['balance_payable'] > 0 ? $v['balance_payable'] : self::advanceAvailable($po, $v);
+            $lines[] = ["Suggested advance holdback ($holdback%, optional)", Fmt::rupees(round($basis * $holdback / 100, 2))];
         }
         return ['lines' => $lines, 'open' => $open, 'balance' => (float)$v['balance_payable']];
     }
@@ -543,7 +634,11 @@ final class Settlement
                 e.detail->>'reason_label' AS reason_label
             FROM exceptions e LEFT JOIN loads l ON l.id = e.load_id
             WHERE COALESCE(e.po_id, l.po_id) = ? AND e.status IN ('open', 'deferred')
-            ORDER BY e.id", [$poId]);
+              AND NOT EXISTS (SELECT 1 FROM supplier_disputes d WHERE d.exception_id = e.id
+                  AND d.status IN ('agreed_pending_receipt','partially_settled'))
+            UNION ALL SELECT id, 'supplier_dispute', status, amount_inr - settled_amount_inr, 0, NULL, reason
+            FROM supplier_disputes WHERE po_id = ? AND status IN ('agreed_pending_receipt','partially_settled')
+            ORDER BY 1, 2", [$poId, $poId]);
     }
 
     private static function disputeBasis(int $poId): array

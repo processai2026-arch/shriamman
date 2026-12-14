@@ -33,6 +33,8 @@ use App\Domain\Loads;
 use App\Domain\Ledgers;
 use App\Domain\OwnerReports;
 use App\Domain\Purchase;
+use App\Domain\PurchaseAdjustments;
+use App\Domain\SupplierDisputes;
 use App\Domain\PurchaseChecklist;
 use App\Domain\PurchaseDeliverySchedule;
 use App\Domain\PurchaseInsights;
@@ -225,6 +227,21 @@ $router->get('/masters/godowns', fn() => Response::json(DB::all('SELECT * FROM g
 $router->get('/masters/voucher-types', fn() => Response::json(DB::all('SELECT * FROM voucher_types WHERE is_active ORDER BY name')));
 
 // ── Purchase deals and lorries ───────────────────────────────────────────────
+$router->get('/purchase/deals/{id}/adjustments', fn($p) => Response::json(PurchaseAdjustments::listForPo((int)$p['id'])), ['manager']);
+$router->post('/purchase/deals/{id}/adjustments', fn($p) => Response::json(
+    PurchaseAdjustments::create(['po_id' => (int)$p['id']] + Request::body(), Auth::user()), 201), ['manager']);
+$router->post('/purchase/adjustments/{id}/cancel', fn($p) => Response::json(
+    PurchaseAdjustments::cancel((int)$p['id'], Auth::user(), V::str(Request::body(), 'reason'))), ['manager']);
+$router->get('/purchase/suppliers/positions', fn() => Response::json(Settlement::listSupplierPositions()), MONEY);
+$router->get('/purchase/suppliers/{id}/position', fn($p) => Response::json(Settlement::supplierPosition((int)$p['id'])), MONEY);
+$router->get('/purchase/disputes', fn() => Response::json(SupplierDisputes::list(
+    Request::query('party_ledger_id') ? (int)Request::query('party_ledger_id') : null, Request::query('status'))), MONEY);
+$router->post('/purchase/disputes', fn() => Response::json(SupplierDisputes::create(Request::body(), Auth::user()), 201), ['manager']);
+$router->post('/purchase/disputes/{id}/settle', fn($p) => Response::json(
+    SupplierDisputes::settle((int)$p['id'], Request::body(), Auth::user())), ['manager']);
+$router->post('/purchase/disputes/{id}/cancel', fn($p) => Response::json(
+    SupplierDisputes::cancel((int)$p['id'], Auth::user(), V::str(Request::body(), 'reason'))), ['manager']);
+
 $router->get('/purchase/deals', function () {
     $status = Request::query('status');
     $rows = DB::all("SELECT p.id, p.ref_no, p.order_date, p.status, p.source, l.name AS party, b.name AS broker, i.name AS item, p.qty_kg, p.rate_per_kg, p.rate_input, p.rate_unit,
@@ -849,12 +866,13 @@ $router->post('/bank/check-rows', function () {
 }, MONEY);
 $router->post('/bank/rematch', function () {
     $bank = V::int(Request::body(), 'bank_ledger_id');
-    $t = ['matched' => 0, 'suggested' => 0];
+    $t = ['matched' => 0, 'suggested' => 0, 'tallies' => []];
     DB::tx(function () use ($bank, &$t) {
         DB::value("SELECT pg_advisory_xact_lock(hashtext('bank_import'), hashtext(?))", [(string)$bank]);
         foreach (DB::all('SELECT id FROM bank_statements WHERE bank_ledger_id = ?', [$bank]) as $st) {
             $m = Bank::autoMatch((int)$st['id'], true);
             $t['matched'] += $m['matched']; $t['suggested'] += $m['suggested'];
+            array_push($t['tallies'], ...$m['tallies']);
         }
     });
     Response::json($t);

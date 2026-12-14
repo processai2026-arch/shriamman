@@ -27,6 +27,10 @@ final class Meta
     /** Financial, external, and supplier-creation actions that require explicit confirmation (not bare ok/seri/correct). */
     public const HIGH_RISK_ACTIONS = [
         'record_purchase_payment',
+        'record_purchase_adjustment',
+        'allocate_bank_payment',
+        'record_supplier_dispute',
+        'settle_supplier_dispute',
         'record_customer_receipt',
         'record_expense_payment',
         'post_lorry',
@@ -382,7 +386,7 @@ final class Meta
             $props[$key] = ['type' => $p['type'], 'description' => $p['description'] . ' For ' . implode(', ', $p['used_by']) . '.'];
         }
         return ['name' => self::ACTION_TOOL,
-            'description' => 'Prepare an ERP entry outside purchase for the user to approve on a card. Send the action and the values the user stated; names are matched by the ERP. Actions: ' . implode(' ', $catalogue),
+            'description' => 'Prepare an ERP entry for the user to approve on a card. Send the action and the values the user stated; names are matched by the ERP. Actions: ' . implode(' ', $catalogue),
             'schema' => ['type' => 'object', 'properties' => ['action' => ['type' => 'string', 'enum' => array_keys($actions)]] + $props,
                 'required' => ['action']]];
     }

@@ -53,6 +53,7 @@ final class Books
             'party_ledger_id' => $v['party_ledger_id'] ?? null,
             'po_id' => $v['po_id'] ?? null,
             'payment_kind' => $v['payment_kind'] ?? null,
+            'tranche_kg' => $v['tranche_kg'] ?? null,
             'load_id' => $v['load_id'] ?? null,
             'supplier_inv_no' => $v['supplier_inv_no'] ?? null,
             'supplier_inv_date' => $v['supplier_inv_date'] ?? null,
@@ -232,13 +233,15 @@ final class Books
         $moves = DB::all('SELECT * FROM stock_moves WHERE voucher_id = ?', [$voucherId]);
         DB::exec('DELETE FROM stock_moves WHERE voucher_id = ?', [$voucherId]);
         DB::exec("UPDATE vouchers SET status = 'cancelled' WHERE id = ?", [$voucherId]);
+        SupplierDisputes::onVoucherCancelled($voucherId, $reason);
         DB::exec("UPDATE freight_bookings SET status = 'cancelled' WHERE voucher_id = ?", [$voucherId]);
         // H22: Atomically unwind matched bank lines and active payment evidence links while keeping audit history.
         foreach (DB::all('SELECT id, status, suggestion FROM bank_lines WHERE voucher_id = ? FOR UPDATE', [$voucherId]) as $bl) {
             $nextStatus = $bl['suggestion'] ? 'suggested' : 'unmatched';
             $unwindNote = "Voucher {$v['voucher_no']} cancelled: $reason";
             DB::exec("UPDATE bank_lines SET status = ?, voucher_id = NULL, category = NULL,
-                review_ledger_id = NULL, review_po_id = NULL, last_voucher_id = ?, unwind_note = ?,
+                review_ledger_id = NULL, review_po_id = NULL, tranche_kg = NULL, allocation_note = NULL,
+                last_voucher_id = ?, unwind_note = ?,
                 review_record = jsonb_set(COALESCE(review_record, '{}'::jsonb), '{unwound}', ?::jsonb, true)
                 WHERE id = ?",
                 [$nextStatus, $voucherId, $unwindNote,
