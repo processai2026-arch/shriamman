@@ -596,6 +596,49 @@ check(gatedBeforeSetup && sentWhileConnecting === 0 && revState.phase === 'live'
 sRev.stop(); await sleep(20)
 setHandler(handlerRef)
 
+// Initial briefing card identity & mobile Live Talk photo evidence upload
+let camState, camDoneErr
+const camSocketsStart = sockets.length
+setHandler((path, body) => {
+  if (path === '/agent/live/session') {
+    return {
+      ...handlerRef(path, body),
+      briefing_card: { type: 'table', briefing: true, title: "What's pending", columns: ['Item', ''], rows: [['Ref 3791', 'Due today']] },
+    }
+  }
+  if (path === '/agent/live/documents') {
+    return {
+      documents: [{ id: 1, parent_id: null, type: 'general', status: 'read', load_id: null, match_status: 'unmatched' }],
+      arrival_load_id: null,
+    }
+  }
+  return handlerRef(path, body)
+})
+nodes = {}
+const sCam = new VoiceSession({ state: (v) => { camState = v }, done(_cid, err) { camDoneErr = err }, userTurn() {} })
+await sCam.start(null, 'manual'); await sleep(10)
+const wCam = sockets[camSocketsStart]; msg(wCam, { setupComplete: {} }); await sleep(10)
+const seededBriefing = camState.phase === 'live' && camState.cards.length === 1
+  && camState.cards[0]?.id === 'initial-briefing' && camState.cards[0]?.card?.briefing === true
+let attachThrew = false
+try {
+  sCam.attachEvidence([{ file: { name: 'lorry-photo.jpg' }, category: 'general' }])
+} catch {
+  attachThrew = true
+}
+await sleep(80)
+const camDocCall = calls.some((c) => c.path === '/agent/live/documents' && c.body?.session_id === sCam['id'] && Array.isArray(c.body?.document_ids) && c.body.document_ids[0] === 1)
+const camUpdates = updates(wCam)
+check(seededBriefing
+  && !attachThrew && !camDoneErr && !camState.error && !camState.workflowError
+  && camDocCall
+  && camState.evidence?.uploading === false && camState.evidence?.retry === false
+  && camState.evidence?.message?.includes('1 attached to Talk')
+  && camUpdates.some((u) => u.includes('Evidence status:') && u.includes('"id":1')),
+  'Initial briefing_card seeds id="initial-briefing" with briefing=true and Live Talk attachEvidence uploads lorry photo without error')
+sCam.stop(); await sleep(20)
+setHandler(handlerRef)
+
 for (const [ok, what] of results) console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`)
 console.log(`${results.filter(([ok]) => ok).length} of ${results.length} browser checks passed`)
 rmSync(out, { recursive: true, force: true })
