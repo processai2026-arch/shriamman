@@ -2,10 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, typ
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { refreshAfterAgentSave } from '@/lib/useApi'
 import {
-  Plus, Maximize2, Minimize2, X, Mic, ArrowUp, ChevronRight, ChevronDown, ThumbsUp, ThumbsDown, Copy, Volume2,
+  Plus, Maximize2, Minimize2, X, Mic, ArrowUp, ChevronLeft, ChevronRight, ChevronDown, ThumbsUp, ThumbsDown, Copy, Volume2,
   FileText, CalendarClock, ShieldCheck, ShieldOff, Wrench, Database, Shuffle, Archive, Check, Layers, Square, Menu, Search,
   SquarePen, FolderOpen, Zap, MoreHorizontal, Bot, Wallet, ShoppingCart, Truck, BookOpen, Factory, Boxes, Landmark, BellRing, Users, Calculator,
-  PanelRightOpen, AudioLines, ScreenShare, Camera, LayoutDashboard, LogOut,
+  PanelRightOpen, AudioLines, ScreenShare, Camera, LogOut,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, fileUrl } from '@/lib/api'
@@ -50,15 +50,6 @@ const ROLE_LABEL: Record<string, string> = {
   mill: 'Mill Operator',
   store: 'Store',
 }
-
-const MOBILE_CHIPS = [
-  { label: 'What needs me today?', hint: 'Approvals & mismatches', text: 'What needs me today?', icon: BellRing, action: 'send' as const },
-  { label: 'Draft a purchase', hint: 'From call or WhatsApp', text: 'Draft a purchase: ', icon: SquarePen, action: 'prefill' as const },
-  { label: 'Lorry arrived', hint: 'Weighment & slips', text: 'A lorry arrived at the mill', icon: Truck, action: 'send' as const },
-  { label: 'Upload bill / slip', hint: 'Camera, PDF or audio', text: '', icon: Camera, action: 'upload' as const },
-  { label: 'Supplier balances', hint: 'Payables & party dues', text: 'Show supplier balances', icon: Users, action: 'send' as const },
-  { label: 'Stock & milling', hint: 'Godowns, bags & batches', text: 'Show stock now and active milling batches', icon: Factory, action: 'send' as const },
-]
 
 /** Bold, bullet and numbered lists, line breaks. Text only: nothing from the model is rendered as HTML. */
 function Md({ text }: { text: string }) {
@@ -154,7 +145,7 @@ function ApprovalsTab({ act }: { act: CardActions }) {
 }
 
 // ── Panel ────────────────────────────────────────────────────────────────────
-export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRequest = 0, onTalking, onOpen, onExitFull, standalone = false, onSwitchToErp }: {
+export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRequest = 0, onTalking, onOpen, onExitFull, standalone = false }: {
   open: boolean; onClose: () => void; full: boolean; onToggleFull: () => void; question: { text: string } | null
   /** Each new number starts Live voice, with the panel open or closed. */
   talkRequest?: number
@@ -163,8 +154,6 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   onExitFull?: () => void
   /** Dedicated mobile-first full-viewport layout (/agent). */
   standalone?: boolean
-  /** Leave standalone mobile agent mode and open the full ERP shell. */
-  onSwitchToErp?: () => void
 }) {
   const { me, isOwner, logout } = useAuth()
   const correction = useCorrectionFlow()
@@ -645,11 +634,6 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   const modeLabel = voice
     ? (voiceReady ? 'Live Talk' : voice.phase === 'retry' ? 'Talk ended' : 'Connecting…')
     : (approval === 'auto' ? 'Auto OK' : 'Manual OK')
-  const switchToErp = () => {
-    setMenu(false)
-    if (onSwitchToErp) onSwitchToErp()
-    else { setFullErpMode(true); navigate('/') }
-  }
   const handleStandaloneLogout = () => {
     setMenu(false)
     voiceRef.current?.stop()
@@ -668,7 +652,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   const go = (v: View) => { if (!voiceRef.current) setView(v); setMenu(false) }
   const nav = (
     <AgentNav view={view} convs={convs} cid={cid} approvals={approvalCount} wallet={wallet} ctx={ctx} compacting={compacting}
-      standalone={standalone} onSwitchToErp={switchToErp} onLogout={handleStandaloneLogout}
+      standalone={standalone} onLogout={handleStandaloneLogout}
       onView={go} onNew={() => { newChat(); setMenu(false) }} onOpen={(id) => { if (!voiceRef.current) void openConv(id); setMenu(false) }}
       onCompact={() => { if (!voiceRef.current) void compact() }}
       onArchive={async () => { if (!cid || voiceRef.current) return; await api(`/agent/conversations/${cid}`, { method: 'PUT', body: { archived: true } }).catch(() => {}); newChat(); void loadConvs(); toast('Chat archived') }} />
@@ -693,21 +677,26 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
         {/* header */}
         {standalone ? (
           <div className="flex h-14 shrink-0 items-center gap-1.5 border-b px-2">
-            <button type="button" className="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground" title="Menu" aria-label="Open agent menu" onClick={() => setMenu(true)}><Menu className="h-5 w-5" /></button>
+            {view !== 'chat' ? (
+              <button type="button" className="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground" title="Back to chat" aria-label="Back to chat" onClick={() => setView('chat')}><ChevronLeft className="h-5 w-5" /></button>
+            ) : (
+              <button type="button" className="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground" title="Menu" aria-label="Open agent menu" onClick={() => setMenu(true)}><Menu className="h-5 w-5" /></button>
+            )}
             <AgentMark size={32} />
             <div className="min-w-0 flex-1 leading-tight">
               <div className="truncate text-sm font-semibold">{view === 'chat' ? (current?.title ?? 'Kynetropo Agent') : VIEW_TITLE[view]}</div>
               <div className="truncate text-[11px] text-muted-foreground">{roleLabel} · {modeLabel}</div>
             </div>
+            {view === 'chat' && !voice && msgs.length > 0 && (
+              <span className="grid h-10 w-10 shrink-0 place-items-center">
+                <VoiceOrb size={32} mood="idle" onClick={talk} label="Start Live Talk" />
+              </span>
+            )}
             <button type="button" className="grid h-10 w-10 shrink-0 place-items-center rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50" title="New chat" aria-label="New chat" onClick={newChat} disabled={!!voice}><SquarePen className="h-4 w-4" /></button>
             {isOwner && correction && (
               <button type="button" className="grid h-10 w-10 shrink-0 place-items-center rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground"
                 title="Corrections" aria-label="Open corrections" onClick={correction.inbox}><Wrench className="h-4 w-4" /></button>
             )}
-            <Button type="button" size="sm" variant="outline" className="h-9 shrink-0 rounded-full px-2.5 text-xs font-medium" onClick={switchToErp}>
-              <LayoutDashboard className="h-3.5 w-3.5" />
-              Full ERP
-            </Button>
           </div>
         ) : (
           <div className="flex h-14 shrink-0 items-center gap-1.5 border-b px-2.5">
@@ -726,7 +715,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
         )}
 
         <div ref={scrollRef} className="ai-scroll min-h-0 flex-1 overflow-y-auto">
-          <div className={cn(standalone ? 'mx-auto w-full max-w-2xl' : full && 'mx-auto w-full max-w-3xl')}>
+          <div className={cn(standalone ? 'mx-auto flex min-h-full w-full max-w-2xl flex-col' : full && 'mx-auto w-full max-w-3xl')}>
             {view === 'files' ? <FilesTab onAsk={(t) => { setView('chat'); void send(t) }} />
               : view === 'skills' ? <SkillsTab onTry={(t) => { setView('chat'); if (t.endsWith(': ')) { setText(t); inputRef.current?.focus() } else void send(t) }} />
               : view === 'jobs' ? <JobsTab />
@@ -755,7 +744,9 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                       <div ref={captionsRef} aria-label="Live captions" aria-live="polite"
                         className={cn('vo-captions space-y-3 overflow-y-auto rounded-[14px] bg-card p-3.5', standalone ? 'max-h-[28vh]' : 'max-h-[38vh] p-4')}>
                         {!voice.user && !voice.assistant && <p className="flex items-center justify-center gap-2 text-center text-sm text-muted-foreground">
-                          <AudioLines className="h-4 w-4 shrink-0" />Ready — speak in Tamil, Tanglish or English. Ask to open a screen, check a lorry or draft a purchase.</p>}
+                          <AudioLines className="h-4 w-4 shrink-0" />{standalone
+                            ? "Ready — speak in Tamil, Tanglish or English. Ask what's pending, check a lorry or draft a purchase."
+                            : 'Ready — speak in Tamil, Tanglish or English. Ask to open a screen, check a lorry or draft a purchase.'}</p>}
                         {voice.user && <div className="ai-fade-in">
                           <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">You</p>
                           <p className="break-words text-[15px]">{voice.user}</p>
@@ -786,61 +777,15 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
               )
               : msgs.length === 0 ? (
                 standalone ? (
-                  <div className="flex min-h-full flex-col justify-between gap-4 px-3.5 py-4">
-                    <div className="text-center">
-                      <div className="text-xl font-semibold tracking-tight">Vanakkam{first ? `, ${first}` : ''}.</div>
-                      <p className="mt-0.5 text-xs text-muted-foreground">Nothing is posted to the books without your OK.</p>
+                  <div className="flex flex-1 flex-col items-center justify-center gap-5 px-6 py-8 text-center">
+                    <div>
+                      <div className="text-2xl font-semibold tracking-tight">Vanakkam{first ? `, ${first}` : ''}.</div>
+                      <p className="mt-1 text-xs text-muted-foreground">Nothing is posted to the books without your OK.</p>
                     </div>
-                    <div className="flex flex-col items-center gap-2 py-1">
-                      <VoiceOrb size={136} mood="idle" onClick={talk} label="Tap to talk to Kynetropo Agent" />
-                      <div className="text-center">
-                        <p className="text-base font-semibold tracking-tight">Tap to talk</p>
-                        <p className="text-xs text-muted-foreground">Speak in Tamil, Tanglish or English</p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void send('What needs me today?')}
-                        disabled={!!pending || loadingConv}
-                        className={cn(
-                          'mt-1 inline-flex min-h-[40px] items-center gap-2 rounded-full border px-4 py-1.5 text-xs font-medium shadow-sm transition-colors disabled:opacity-50',
-                          approvalCount && approvalCount > 0
-                            ? 'border-warning/50 bg-warning/10 text-foreground hover:bg-warning/15'
-                            : 'bg-card text-muted-foreground hover:bg-muted hover:text-foreground',
-                        )}
-                      >
-                        <BellRing className={cn('h-3.5 w-3.5 shrink-0', approvalCount && approvalCount > 0 ? 'text-warning' : 'text-primary')} />
-                        <span>{approvalCount && approvalCount > 0 ? 'Pending · Needs you' : 'Check what needs you today'}</span>
-                        {approvalCount !== null && approvalCount > 0 && (
-                          <span className="grid h-5 min-w-5 place-items-center rounded-full bg-destructive px-1.5 text-[11px] font-semibold tabular-nums text-white">
-                            {approvalCount}
-                          </span>
-                        )}
-                      </button>
-                    </div>
-                    <div className="space-y-2">
-                      <div className="px-0.5 text-xs font-semibold text-foreground">Quick actions</div>
-                      <div className="grid grid-cols-2 gap-2.5">
-                        {MOBILE_CHIPS.map((c) => (
-                          <button
-                            key={c.label}
-                            type="button"
-                            onClick={() => {
-                              if (c.action === 'upload') setChooseFiles(true)
-                              else if (c.action === 'prefill') { setText(c.text); inputRef.current?.focus() }
-                              else void send(c.text)
-                            }}
-                            className="flex min-h-[64px] items-center gap-2.5 rounded-2xl border bg-card px-3 py-2.5 text-left shadow-sm transition-colors hover:border-primary/40 hover:bg-secondary/60 active:scale-[0.99]"
-                          >
-                            <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary">
-                              <c.icon className="h-4 w-4" />
-                            </span>
-                            <span className="min-w-0 flex-1">
-                              <span className="block text-[13px] font-semibold leading-snug">{c.label}</span>
-                              <span className="block truncate text-[11px] text-muted-foreground">{c.hint}</span>
-                            </span>
-                          </button>
-                        ))}
-                      </div>
+                    <VoiceOrb size={168} mood="idle" onClick={talk} label="Tap to talk to Kynetropo Agent" />
+                    <div>
+                      <p className="text-base font-semibold tracking-tight">Tap to talk</p>
+                      <p className="mt-0.5 text-xs text-muted-foreground">Speak in Tamil, Tanglish or English</p>
                     </div>
                   </div>
                 ) : (
@@ -888,6 +833,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
         </div>
 
         {/* composer */}
+        {(!standalone || view === 'chat' || !!voice) && (
         <div className={cn('shrink-0 p-3 pt-2', standalone ? 'mx-auto w-full max-w-2xl px-3 pb-2.5 pt-1.5' : full && 'mx-auto w-full max-w-3xl')}>
           {view === 'chat' && !voiceConnecting && (currentWorkflow || receipt || voice?.workflowError) && <div className="mb-2 space-y-2">
             {receipt && <div role="status" className="flex items-start gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-sm">
@@ -1014,17 +960,18 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
               >
                 <Mic className={standalone ? 'h-5 w-5' : 'h-4 w-4'} />
               </button>
-              <Button
-                type="button"
-                size="sm"
-                variant={standalone ? 'secondary' : 'outline'}
-                className={cn('rounded-full', standalone ? 'h-11 border border-primary/30 bg-primary/10 px-4 text-sm font-semibold text-primary hover:bg-primary/15' : 'h-8')}
-                onClick={talk}
-                disabled={!!pending || listening || micStarting || loadingConv}
-              >
-                {standalone && <AudioLines className="h-4 w-4" />}
-                Talk
-              </Button>
+              {!standalone && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-8 rounded-full"
+                  onClick={talk}
+                  disabled={!!pending || listening || micStarting || loadingConv}
+                >
+                  Talk
+                </Button>
+              )}
               <button
                 type="button"
                 onClick={() => void send()}
@@ -1037,9 +984,10 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
               </button>
             </div>
           </div>
-          <p className="mt-2 text-center text-[11px] text-muted-foreground">AI can make mistakes. Double-check replies.</p>
+          <p className={cn('text-center text-muted-foreground', standalone ? 'mt-1.5 text-[10.5px]' : 'mt-2 text-[11px]')}>AI can make mistakes. Double-check replies.</p>
           </>}
         </div>
+        )}
       </div>
       {chooseFiles && <DocumentUploadDialog title="Attach files" accept={`${DOCUMENT_FILES},${AUDIO_FILES}`} multiple submitLabel="Attach files"
         onClose={() => setChooseFiles(false)} onSubmit={(attachments) => { setFiles((current) => [...current, ...attachments]) }} />}
@@ -1051,9 +999,9 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
 // ── Navigation (menu drawer, or the left column in full screen) ─────────────
 const VIEW_TITLE: Record<View, string> = { chat: 'Chat', files: 'Files', skills: 'Skills', jobs: 'Jobs', approvals: 'Approvals' }
 
-function AgentNav({ view, convs, cid, approvals, wallet, ctx, compacting, standalone, onSwitchToErp, onLogout, onView, onNew, onOpen, onCompact, onArchive }: {
+function AgentNav({ view, convs, cid, approvals, wallet, ctx, compacting, standalone, onLogout, onView, onNew, onOpen, onCompact, onArchive }: {
   view: View; convs: Conv[]; cid: number | null; approvals: number | null; wallet: number | null; ctx: { tokens: number; window: number }; compacting: boolean
-  standalone?: boolean; onSwitchToErp?: () => void; onLogout?: () => void
+  standalone?: boolean; onLogout?: () => void
   onView: (v: View) => void; onNew: () => void; onOpen: (id: number) => void; onCompact: () => void; onArchive: () => void
 }) {
   const { me } = useAuth()
@@ -1109,25 +1057,17 @@ function AgentNav({ view, convs, cid, approvals, wallet, ctx, compacting, standa
           )))}
       </div>
       {standalone && (
-        <div className="shrink-0 space-y-2.5 border-t bg-muted/20 p-3">
-          <div className="min-w-0 px-1">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t bg-muted/20 p-3">
+          <div className="min-w-0 flex-1 px-1">
             <div className="truncate text-sm font-semibold">{me?.name || 'Signed in'}</div>
             {me?.role && <div className="truncate text-xs text-muted-foreground">{ROLE_LABEL[me.role] ?? me.role.replace(/_/g, ' ')}</div>}
           </div>
-          <div className="grid grid-cols-2 gap-2">
-            {onSwitchToErp && (
-              <Button type="button" variant="outline" size="sm" className="h-10 justify-center gap-1.5 text-xs" onClick={onSwitchToErp}>
-                <LayoutDashboard className="h-3.5 w-3.5" />
-                Open Full ERP
-              </Button>
-            )}
-            {onLogout && (
-              <Button type="button" variant="outline" size="sm" className="h-10 justify-center gap-1.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={onLogout}>
-                <LogOut className="h-3.5 w-3.5" />
-                Sign out
-              </Button>
-            )}
-          </div>
+          {onLogout && (
+            <Button type="button" variant="outline" size="sm" className="h-10 shrink-0 justify-center gap-1.5 px-3 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={onLogout}>
+              <LogOut className="h-3.5 w-3.5" />
+              Sign out
+            </Button>
+          )}
         </div>
       )}
     </div>

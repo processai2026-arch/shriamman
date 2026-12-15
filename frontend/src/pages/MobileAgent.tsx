@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { Navigate, useNavigate, useSearchParams } from 'react-router-dom'
+import { Navigate, useSearchParams } from 'react-router-dom'
 import { useAuth } from '@/contexts/Auth'
-import { setFullErpMode } from '@/lib/mobile'
 import { AgentPanel } from '@/components/agent/AgentPanel'
 import { CorrectionFlowProvider } from '@/components/agent/CorrectionFlow'
 import '@/styles/agent.css'
@@ -9,7 +8,6 @@ import '@/styles/agent.css'
 /** Dedicated full-viewport Mobile AI Agent screen (/agent) for phone and APK testing. */
 export default function MobileAgent() {
   const { me } = useAuth()
-  const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const [talkRequest, setTalkRequest] = useState(0)
   const triggered = useRef(false)
@@ -37,10 +35,6 @@ export default function MobileAgent() {
         talkRequest={talkRequest}
         onClose={() => {}}
         onToggleFull={() => {}}
-        onSwitchToErp={() => {
-          setFullErpMode(true)
-          navigate('/')
-        }}
       />
     </CorrectionFlowProvider>
   )

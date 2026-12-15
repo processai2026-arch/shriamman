@@ -1706,12 +1706,13 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
   - **Faster free-tier chat:** `PUT /ai/preset` sets `agent_chat.effort = 'low'` for the `free` preset (and `'medium'` for
     `quality`) to cut hidden thinking-token latency on `Gemini 3.5 Flash-Lite`.
 - **Mobile-first AI Agent UI (`/agent`) & Android Staging Web APK (`MobileAgent.tsx`, `mobile.ts`, `AgentPanel.tsx`, `App.tsx`, `Login.tsx`, `AppShell.tsx`, `index.css`, `manifest.webmanifest`, `AndroidManifest.xml`, `MainActivity.java`, `build.gradle`, `capacitor.config.ts`, `scripts/build-staging-apk.sh`):**
-  - **Track 1 (`agy2`, `480d52a`):** built a dedicated, full-viewport (`100dvh`), voice-first `/agent` screen tailored for phone
-    and APK testing — centered `VoiceOrb` ("Tap to talk"), live pending/approvals pill, 2-column mill quick-action grid
-    (including one-tap camera/bill upload), safe-area insets (`env(safe-area-inset-top/bottom)`), `16px` mobile inputs,
-    ergonomic Live Talk bottom controls, mobile drawer with **Open Full ERP** & **Sign out** (for easy owner/QC/mill role
-    switching), auto-routing `/` → `/agent` inside the native APK (with `?erp=1` / session toggle back to Full ERP and one-tap
-    **AI App** return in mobile `TopNavbar`), and updated PWA shortcuts (`/agent` and `/agent?talk=1`).
+  - **Track 1 (`agy2`, `480d52a` + mobile polish):** built a dedicated, full-viewport (`100dvh`), voice-first `/agent` screen
+    tailored for phone and APK testing — vertically centered **Tap to talk** `VoiceOrb` only (quick actions removed), clean
+    header without **Full ERP** buttons (plus Back button for Files/Approvals/Skills/Jobs tabs and compact header orb when
+    returning to Live Talk from an active text chat), uncrowded bottom composer without redundant **Talk** button (`Camera`,
+    `Manual/Auto`, `Voice Note Mic`, `Send`), safe-area insets (`env(safe-area-inset-top/bottom)`), `16px` mobile inputs,
+    ergonomic Live Talk bottom controls, mobile drawer with **Sign out** (for easy owner/QC/mill role switching), auto-routing
+    `/` → `/agent` inside the native APK, and updated PWA shortcuts (`/agent` and `/agent?talk=1`).
   - **Track 2 (`agy3`, `39208b7`):** hardened `frontend/android` for Live Talk + Camera + GPS photos (`ACCESS_FINE_LOCATION`,
     `ACCESS_COARSE_LOCATION`, `usesCleartextTraffic="false"`, non-required hardware features, `FLAG_KEEP_SCREEN_ON`,
     `setMediaPlaybackRequiresUserGesture(false)`, `setGeolocationEnabled(true)`, `OnBackPressedCallback`), added optional
