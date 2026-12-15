@@ -622,11 +622,12 @@ final class PurchaseConversation
                 unset($draft['said']['broker']);
             }
             $fields = array_replace($fields, $provided);
+            $draft['fields'] = $fields;
             $draft['_turn'] = ['previous_question' => $previous['question'] ?? null];
             $skip = array_fill_keys($draft['skip'] ?? [], true);
             $optional = self::optionalFields($name);
             $requested = is_array($a['skip'] ?? null) ? implode(',', array_filter($a['skip'], 'is_string')) : (string)($a['skip'] ?? '');
-            $explicitSkips = $phoneDecision === null ? self::explicitSkips($name, $requested, $words, $previous['question'] ?? null, $optional) : [];
+            $explicitSkips = $phoneDecision === null ? self::explicitSkips($name, $requested, $words, $previous['question'] ?? null, $optional, $draft) : [];
             foreach ($explicitSkips as $key) {
                 if (in_array($key, $optional, true) && !isset($provided[$key])) {
                     unset($fields[$key]);
@@ -708,6 +709,9 @@ final class PurchaseConversation
             if ($card['type'] === 'purchase_question') {
                 $card['draft_lines'] = self::draftLines($name, $draft);
                 $card['skipped'] = array_map([self::class, 'replyLabel'], $draft['skip']);
+                $currentField = (string)($card['field'] ?? '');
+                $card['workflow_steps'] = self::workflowSteps($name, $draft, $currentField);
+                $card['remaining_optional_count'] = count(self::remainingOptionalFields($name, $draft, $currentField));
                 if ($phoneDecision === 'yes') $card['draft_feedback'] = 'Phone confirmed in this draft.';
                 elseif (!empty($fromDocSummary)) $card['draft_feedback'] = 'Read from uploaded document(s): ' . implode(', ', $fromDocSummary) . '.';
                 $prior = $previous['card'] ?? [];
@@ -826,8 +830,12 @@ final class PurchaseConversation
 
     private static function spokenPurchaseTerms(array $provided, string $words, ?string $question, array $existing = []): array
     {
-        $delivery = self::statedArrivalDelivery($words);
-        $payment = self::statedPayment($words);
+        $latest = $words === '' ? '' : trim((string)array_slice(explode("\n", trim($words)), -1)[0]);
+        $delivery = ($latest !== '' ? self::statedArrivalDelivery($latest) : null) ?? self::statedArrivalDelivery($words);
+        if ($delivery === null && $question === 'delivery_place' && $latest !== '') {
+            $delivery = self::answer('delivery_place', $latest, false, 'draft_purchase_order')['delivery_place'] ?? null;
+        }
+        $payment = ($latest !== '' ? self::statedPayment($latest) : null) ?? self::statedPayment($words);
         if ($delivery !== ($provided['delivery_place'] ?? null)) unset($provided['delivery_place']);
         if ($payment !== ($provided['payment_terms'] ?? null)) unset($provided['payment_terms']);
         if ($delivery !== null && ($question === 'delivery_place' || (!isset($provided['delivery_place']) && !isset($existing['delivery_place'])))) {
@@ -837,9 +845,10 @@ final class PurchaseConversation
             $provided['payment_terms'] = $payment;
         }
         if (isset($provided['rate_unit'])) {
-            $rateUnit = self::purchaseText($words, 'rate')['rate_unit'] ?? null;
-            if ($rateUnit === null && $question === 'rate_unit') {
-                $rateUnit = self::answer('rate_unit', $words, false, 'draft_purchase_order')['rate_unit'] ?? null;
+            $rateUnit = ($latest !== '' ? (self::purchaseText($latest, 'rate')['rate_unit'] ?? null) : null)
+                ?? (self::purchaseText($words, 'rate')['rate_unit'] ?? null);
+            if ($rateUnit === null && in_array($question, ['rate', 'rate_unit'], true)) {
+                $rateUnit = self::answer($question, $latest !== '' ? $latest : $words, false, 'draft_purchase_order')['rate_unit'] ?? null;
             }
             if ($rateUnit !== $provided['rate_unit']) unset($provided['rate_unit']);
         }
@@ -894,13 +903,321 @@ final class PurchaseConversation
         );
     }
 
+    /** Count how many consecutive optional steps to skip (e.g. "skip 2 steps", "skip skip", "next next", "rendu step skip pannu"). */
+    public static function skipCount(string $words): int
+    {
+        $clean = mb_strtolower(trim((string)preg_replace('/\s+/u', ' ', $words)), 'UTF-8');
+        $clean = trim($clean, " \t\r\n.!?,;:");
+        if ($clean === '' || str_contains($words, '?') || Meta::isInterrogative($words) || self::isFinishOptional($words)) {
+            return 0;
+        }
+        $wordNums = [
+            'one' => 1, 'oru' => 1, 'onnu' => 1, 'ஒரு' => 1, 'ஒன்று' => 1, 'ஒண்ணு' => 1,
+            'two' => 2, 'rendu' => 2, 'irandu' => 2, 'ரெண்டு' => 2, 'இரண்டு' => 2,
+            'three' => 3, 'moonu' => 3, 'moondru' => 3, 'மூணு' => 3, 'மூன்று' => 3,
+            'four' => 4, 'naalu' => 4, 'naangu' => 4, 'nanku' => 4, 'நாலு' => 4, 'நான்கு' => 4,
+            'five' => 5, 'anju' => 5, 'aindhu' => 5, 'ainthu' => 5, 'அஞ்சு' => 5, 'ஐந்து' => 5,
+            'six' => 6, 'aaru' => 6, 'ஆறு' => 6,
+            'seven' => 7, 'ezhu' => 7, 'yezhu' => 7, 'ஏழு' => 7,
+            'eight' => 8, 'ettu' => 8, 'எட்டு' => 8,
+            'nine' => 9, 'onbadhu' => 9, 'ombodhu' => 9, 'ஒன்பது' => 9,
+            'ten' => 10, 'paththu' => 10, 'pathu' => 10, 'பத்து' => 10,
+        ];
+        $numPat = '\d{1,2}|' . Meta::alternation(array_keys($wordNums));
+        $parseNum = static function (string $tok) use ($wordNums): int {
+            if (ctype_digit($tok)) return (int)$tok > 0 ? min(10, (int)$tok) : 0;
+            return $wordNums[$tok] ?? 0;
+        };
+        $skipVerbs = Meta::alternation([
+            'skip pannidunga', 'skip pannunga', 'skip panniru', 'skip pannu', 'skip panu',
+            'ஸ்கிப் பண்ணுங்க', 'ஸ்கிப் பண்ணிரு', 'ஸ்கிப் பண்ணு',
+            'skip', 'next', 'pass', 'leave', 'omit', 'ஸ்கிப்', 'தவிர்', 'அடுத்து',
+        ]);
+        $nouns = 'steps?|questions?|fields?|items?|கேள்விகள்|கேள்வி|ஸ்டெப்';
+        $tailPannu = 'pannidunga|pannunga|panniru|pannu|panu|பண்ணுங்க|பண்ணிரு|பண்ணு';
+
+        if (preg_match('/^(?:please\s+)?(?:' . $skipVerbs . ')(?:\s+(?:the\s+)?next)?\s+(' . $numPat . ')(?:\s+(?:' . $nouns . '))?(?:\s+(?:' . $tailPannu . '|please|sir))?$/u', $clean, $m)
+            || preg_match('/^(?:please\s+)?(' . $numPat . ')(?:\s+(?:' . $nouns . '))?\s+(?:' . $skipVerbs . ')(?:\s+(?:please|sir))?$/u', $clean, $m)) {
+            return $parseNum($m[1]);
+        }
+
+        // Repeated skip/next units ("skip skip", "skip, skip, skip", "skip pannu skip pannu", "next next next", "vendam vendam").
+        $unit = Meta::alternation([
+            'skip pannunga', 'skip panniru', 'skip pannu', 'skip panu',
+            'ஸ்கிப் பண்ணுங்க', 'ஸ்கிப் பண்ணிரு', 'ஸ்கிப் பண்ணு',
+            'skip', 'next', 'pass', 'leave', 'vendam', 'venda', 'vendaa',
+            'தவிர்', 'வேண்டாம்', 'அடுத்து', 'ஸ்கிப்',
+        ]);
+        $seq = trim((string)preg_replace('/^(?:please\s+)+|(?:\s+(?:please|sir))+$/u', '', $clean));
+        if ($seq !== '' && preg_match('/^(?:' . $unit . ')(?:(?:\s*[,;]+\s*|\s+)(?:' . $unit . '))*$/u', $seq)) {
+            preg_match_all('/(?<![\pL\pN])(?:' . $unit . ')(?![\pL\pN])/u', $seq, $um);
+            if (!empty($um[0])) return min(10, count($um[0]));
+        }
+
+        return Meta::isSkip($words) ? 1 : 0;
+    }
+
+    /** Ordered list of currently applicable unfilled/unskipped optional fields from $startField (inclusive); [] if $startField is required. */
+    public static function remainingOptionalFields(string $tool, array $draft, ?string $startField = null): array
+    {
+        $f = $draft['fields'] ?? [];
+        $applicable = self::applicableOptionalFields($tool, $f);
+        if (!$applicable) return [];
+        if ($startField !== null) {
+            $idx = array_search($startField, $applicable, true);
+            if ($idx === false) return [];
+            $applicable = array_slice($applicable, $idx);
+        }
+        $skip = array_flip($draft['skip'] ?? []);
+        return array_values(array_filter($applicable, fn(string $key) => !isset($skip[$key]) && self::stepValue($tool, $key, $draft) === null));
+    }
+
+    private static function applicableOptionalFields(string $tool, array $f): array
+    {
+        if ($tool === 'draft_purchase_order') {
+            $out = [];
+            if (($f['delivery_place'] ?? null) === 'spot') $out[] = 'spot_location';
+            if (($f['payment_terms'] ?? null) === 'credit') $out[] = 'credit_days';
+            $out[] = 'advance_terms';
+            if (($f['payment_terms'] ?? null) !== 'credit') $out[] = 'cd_percent';
+            $out[] = 'broker';
+            $out[] = 'note';
+            return $out;
+        }
+        if ($tool === 'draft_vendor') {
+            return ['pan', 'phone', 'email', 'address', 'state_name', 'opening_balance'];
+        }
+        return [];
+    }
+
+    /** Ordered workflow progress checklist attached to every purchase_question card. */
+    private static function workflowSteps(string $tool, array $draft, string $currentField): array
+    {
+        $f = $draft['fields'] ?? [];
+        $skip = array_flip($draft['skip'] ?? []);
+        $defs = match ($tool) {
+            'draft_purchase_order' => array_values(array_filter([
+                ['party', 'Supplier', true, ['party']],
+                ['commodity', 'Commodity', true, ['commodity']],
+                ['quantity', 'Quantity', true, ['quantity']],
+                ['rate', 'Rate', true, ['rate', 'rate_unit']],
+                ['delivery_place', 'Delivery', true, ['delivery_place']],
+                ($f['delivery_place'] ?? null) === 'spot' ? ['spot_location', 'Spot place', false, ['spot_location']] : null,
+                ['eta', 'ETA', true, ['eta']],
+                ['payment_terms', 'Payment', true, ['payment_terms']],
+                ($f['payment_terms'] ?? null) === 'credit' ? ['credit_days', 'Credit days', false, ['credit_days']] : null,
+                ['advance_terms', 'Advance', false, ['advance_terms']],
+                ($f['payment_terms'] ?? null) !== 'credit' ? ['cd_percent', 'Cash cutting', false, ['cd_percent']] : null,
+                ['broker', 'Broker', false, ['broker']],
+                ['note', 'Note', false, ['note']],
+            ])),
+            'draft_vendor' => array_values(array_filter([
+                ['name', 'Business name', true, ['name']],
+                ['place', 'Town', true, ['place']],
+                ['gst_status', 'GST status', true, ['gst_status']],
+                ($f['gst_status'] ?? null) === 'registered' ? ['gstin', 'GSTIN', true, ['gstin']] : null,
+                ['pan', 'PAN', false, ['pan']],
+                ['phone', 'Phone', false, ['phone']],
+                ['email', 'Email', false, ['email']],
+                ['address', 'Address', false, ['address']],
+                ['state_name', 'State', false, ['state_name']],
+                ['opening_balance', 'Opening balance', false, ['opening_balance', 'opening_side']],
+            ])),
+            'draft_lorry_arrival' => [
+                ['commodity', 'Purchase / Item', true, ['commodity', 'vendor', 'ref_no']],
+                ['vehicle_no', 'Lorry no', true, ['vehicle_no']],
+                ['proforma_no', 'Proforma', true, ['proforma_no']],
+                ['theni_net_kg', 'Actual net wt', true, ['theni_net_kg']],
+                ['delivery_place', 'Delivery terms', true, ['delivery_place']],
+            ],
+            'draft_purchase_revision' => [
+                ['ref_no', 'Purchase Ref', true, ['ref_no']],
+                ['change', 'New qty / rate', true, ['change', 'quantity', 'rate', 'rate_unit']],
+                ['reason', 'Reason', true, ['reason']],
+            ],
+            default => [],
+        };
+
+        $steps = [];
+        foreach ($defs as [$key, $label, $required, $currentKeys]) {
+            if (in_array($currentField, $currentKeys, true)) {
+                $status = 'current';
+                $value = null;
+            } elseif (!$required && isset($skip[$key])) {
+                $status = 'skipped';
+                $value = null;
+            } elseif (($val = self::stepValue($tool, $key, $draft)) !== null) {
+                $status = 'done';
+                $value = $val;
+            } else {
+                $status = 'pending';
+                $value = null;
+            }
+            $steps[] = [
+                'key' => $key,
+                'label' => $label,
+                'required' => $required,
+                'status' => $status,
+                'value' => $value,
+            ];
+        }
+        return $steps;
+    }
+
+    private static function stepValue(string $tool, string $key, array $draft): ?string
+    {
+        $f = $draft['fields'] ?? [];
+        if ($tool === 'draft_purchase_order') {
+            return match ($key) {
+                'party' => (($p = V::str($f, 'party', false, 120)) !== null && (isset($draft['supplier']) || count(self::parties($p)) === 1))
+                    ? (string)($draft['supplier']['name'] ?? $p) : null,
+                'commodity' => ((V::str($f, 'commodity', false, 120) !== null || V::str($f, 'grade', false, 120) !== null)
+                    && count($items = self::items(V::str($f, 'commodity', false, 120), V::str($f, 'grade', false, 120))) === 1)
+                    ? (string)$items[0]['name'] : null,
+                'quantity' => self::stepQtyValue($f),
+                'rate' => self::stepRateValue($f),
+                'delivery_place' => match (V::oneOf($f, 'delivery_place', ['theni', 'spot'])) {
+                    'spot' => 'Spot', 'theni' => 'Theni', default => null,
+                },
+                'spot_location' => V::str($f, 'spot_location', false, 120),
+                'eta' => self::stepEtaValue($f),
+                'payment_terms' => ($p = V::oneOf($f, 'payment_terms', array_keys(self::PAY))) !== null ? self::PAY[$p] : null,
+                'credit_days' => (($d = V::num($f, 'credit_days', false, 0)) !== null && $d == floor($d) && $d <= 36500) ? ((int)$d . ' days') : null,
+                'advance_terms' => V::str($f, 'advance_terms', false, 200),
+                'cd_percent' => ($cd = self::safeNumber($f, 'cd_percent', 0, 10, 2)) !== null ? self::decimal($cd, 2) . '%' : null,
+                'broker' => (($b = V::str($f, 'broker', false, 120)) !== null && count(self::parties($b, true)) === 1) ? $b : null,
+                'note' => ($n = V::str($f, 'note', false)) !== null ? (mb_strlen($n) > 40 ? mb_substr($n, 0, 39) . '…' : $n) : null,
+                default => null,
+            };
+        }
+        if ($tool === 'draft_vendor') {
+            $postal = null;
+            if (in_array($key, ['address', 'state_name'], true)) {
+                try {
+                    $postal = Ledgers::postalFields($f);
+                } catch (HttpError) {
+                    $postal = ['address' => null, 'state_name' => null];
+                }
+            }
+            return match ($key) {
+                'name' => (($v = V::str($f, 'name', false, 120)) !== null && Meta::problem($tool, 'name', $v) === null) ? $v : null,
+                'place' => (($v = V::str($f, 'place', false, 120)) !== null && Meta::problem($tool, 'place', $v) === null && !str_contains($v, ' - ')) ? $v : null,
+                'gst_status' => ($v = V::oneOf($f, 'gst_status', ['registered', 'unregistered'])) !== null ? ucfirst($v) : null,
+                'gstin' => (($v = V::str($f, 'gstin', false, 120)) !== null && Meta::problem($tool, 'gstin', Meta::code($v)) === null) ? 'Entered' : null,
+                'pan' => (($v = V::str($f, 'pan', false, 120)) !== null && Meta::problem($tool, 'pan', Meta::code($v)) === null) ? 'Entered' : null,
+                'phone' => (empty($draft['phone_review']) && ($v = V::str($f, 'phone', false, 120)) !== null
+                    && Meta::problem($tool, 'phone', $v) === null && strlen(preg_replace('/\D/', '', $v)) >= 7)
+                    ? 'Entered · ending in ' . substr(preg_replace('/\D/', '', $v), -4) : null,
+                'email' => (($v = V::str($f, 'email', false, 254)) !== null && Meta::problem($tool, 'email', $v) === null && filter_var($v, FILTER_VALIDATE_EMAIL))
+                    ? 'Entered' : null,
+                'address' => ($postal['address'] ?? null) !== null ? 'Entered' : null,
+                'state_name' => ($postal['state_name'] ?? null) !== null ? 'Entered' : null,
+                'opening_balance' => self::stepOpeningValue($f),
+                default => null,
+            };
+        }
+        if ($tool === 'draft_lorry_arrival') {
+            return match ($key) {
+                'commodity' => !empty($f['ref_no'])
+                    ? 'Ref ' . (int)$f['ref_no']
+                    : (!empty($draft['po_id'])
+                        ? (($ref = DB::value('SELECT ref_no FROM purchase_orders WHERE id = ?', [(int)$draft['po_id']])) ? "Ref $ref" : 'Matched PO')
+                        : ((V::str($f, 'commodity', false, 120) !== null && V::str($f, 'vendor', false, 120) !== null)
+                            ? trim((string)$f['commodity']) . ' · ' . trim((string)$f['vendor']) : null)),
+                'vehicle_no' => (($raw = V::str($f, 'vehicle_no', false, 30)) !== null
+                    && preg_match('/^[A-Z]{2}\d{1,2}[A-Z]{0,3}\d{1,4}$/', $veh = strtoupper((string)preg_replace('/[^A-Za-z0-9]/', '', $raw))))
+                    ? $veh : null,
+                'proforma_no' => V::str($f, 'proforma_no', false, 120) ?? (($f['evidence'] ?? null) === 'await' ? 'Awaiting' : null),
+                'theni_net_kg' => ($kg = self::safeNumber($f, 'theni_net_kg', 0.001, 99999999999.999)) !== null
+                    ? self::weight($kg) : (($f['evidence'] ?? null) === 'await' ? 'Awaiting' : null),
+                'delivery_place' => match (V::oneOf($f, 'delivery_place', ['theni', 'spot'])) {
+                    'spot' => 'Spot', 'theni' => 'Theni', default => null,
+                },
+                default => null,
+            };
+        }
+        if ($tool === 'draft_purchase_revision') {
+            return match ($key) {
+                'ref_no' => ($ref = V::int($f, 'ref_no', false)) ? "Ref $ref" : null,
+                'change' => ($parts = array_filter([self::stepQtyValue($f), self::stepRateValue($f)])) ? implode(' · ', $parts) : null,
+                'reason' => ($r = V::str($f, 'reason', false)) !== null ? (mb_strlen($r) > 40 ? mb_substr($r, 0, 39) . '…' : $r) : null,
+                default => null,
+            };
+        }
+        return null;
+    }
+
+    private static function stepQtyValue(array $f): ?string
+    {
+        if (isset($f['qty_kg']) && is_numeric($f['qty_kg']) && (float)$f['qty_kg'] >= 1) {
+            return self::decimal((float)$f['qty_kg']) . ' kg';
+        }
+        if (isset($f['qty_input'], $f['qty_unit']) && is_numeric($f['qty_input']) && (float)$f['qty_input'] > 0
+            && in_array($f['qty_unit'], ['kg', 'ton', 'qtl', 'bag'], true)) {
+            return self::decimal((float)$f['qty_input']) . ' ' . $f['qty_unit'];
+        }
+        return null;
+    }
+
+    private static function stepRateValue(array $f): ?string
+    {
+        $rate = self::safeNumber($f, 'rate_input', 0.01, 9999999999.9999, 4);
+        $unit = V::oneOf($f, 'rate_unit', ['kg', 'qtl', 'mt']);
+        if ($rate === null || $unit === null) return null;
+        $price = abs($rate - round($rate, 2)) >= 0.00005 ? Fmt::inr($rate, 4) : Fmt::rupees($rate);
+        return "$price / $unit";
+    }
+
+    private static function stepEtaValue(array $f): ?string
+    {
+        try {
+            $plans = PurchaseDeliverySchedule::validatePlans($f['delivery_plans'] ?? [], null);
+        } catch (HttpError) {
+            $plans = [];
+        }
+        if ($plans) return count($plans) . ' planned lorr' . (count($plans) === 1 ? 'y' : 'ies');
+        $eta = V::oneOf($f, 'eta', ['window', 'unknown', 'multiple_lorries']);
+        $from = V::date($f, 'delivery_from', false);
+        $to = V::date($f, 'delivery_to', false);
+        if ($from && $to && $from > $to) return null;
+        if ($eta === 'multiple_lorries') {
+            $dates = implode(' to ', array_unique(array_filter([$from, $to])));
+            return 'Multiple lorries' . ($dates ? ", $dates" : '');
+        }
+        if ($eta === 'unknown') return 'Unknown';
+        if ($from || $to) return implode(' to ', array_unique(array_filter([$from, $to])));
+        return null;
+    }
+
+    private static function stepOpeningValue(array $f): ?string
+    {
+        $ob = self::safeNumber($f, 'opening_balance', 0, 99999999999999.99, 2);
+        if ($ob === null) return null;
+        if ($ob == 0.0) return '₹0';
+        $side = V::oneOf($f, 'opening_side', ['dr', 'cr']);
+        return Fmt::rupees($ob) . ($side ? ' ' . strtoupper($side) : '');
+    }
+
+    private static function safeNumber(array $f, string $key, float $min, float $max, int $precision = 3): ?float
+    {
+        try {
+            return self::number($f, $key, $min, $max, $precision);
+        } catch (HttpError) {
+            return null;
+        }
+    }
+
     /** Optional fields the user explicitly skipped: by name, the question on screen, or a skip the model sent with skip words. */
-    private static function explicitSkips(string $tool, string $requested, string $words, ?string $question, array $optional): array
+    private static function explicitSkips(string $tool, string $requested, string $words, ?string $question, array $optional, array $draft = []): array
     {
         $lower = mb_strtolower($words);
         $skip = Meta::alternation([...Meta::words('skip'), 'no', 'unknown', 'leave out']);
         if (preg_match('/(?:skip|omit)\s+(?:all\s+)?(?:the\s+)?optional/u', $lower)) return $optional;
         if ($question !== null && in_array($question, $optional, true) && self::isFinishOptional($words)) return $optional;
+        $latest = trim((string)array_slice(explode("\n", trim($words)), -1)[0]);
+        if ($question !== null && in_array($question, $optional, true) && ($n = self::skipCount($latest)) >= 1) {
+            return array_slice(self::remainingOptionalFields($tool, $draft, $question), 0, $n);
+        }
         if ($question !== null && in_array($question, $optional, true) && Meta::isSkip($words)) return [$question];
         $named = self::namedSkip($tool, $words, $optional);
         if ($named !== null) return [$named];
@@ -1891,7 +2208,7 @@ final class PurchaseConversation
         $e = '(?![\p{L}\p{N}])';
         if (Meta::negated(['delivery', 'டெலிவரி'], $words)) return null;
         // A case ending is allowed on the place ("thenila delivery", "theni-ku delivery", "தேனியில் டெலிவரி").
-        $said = fn(array $place) => preg_match('/' . Meta::termPattern($place) . "\s+(?:delivery|டெலிவரி){$e}|{$b}delivery\s+(?:is\s+|at\s+)?(?:"
+        $said = fn(array $place) => preg_match('/' . Meta::termPattern($place) . "\s+(?:delivery(?:-?(?:la|ku|kku|ukku))?|டெலிவரி|pickup){$e}|{$b}delivery(?:\s+(?:place|terms))?(?:\s*(?:is|at|:|-))?\s*(?:"
             . Meta::termPattern($place) . ')/u', $words);
         // "spot illa, theni delivery" cancels spot only.
         $theni = $said($theniWords) && !Meta::negated($theniWords, $words);
@@ -2133,6 +2450,24 @@ final class PurchaseConversation
             && count($choices) === 1 && Meta::approval($words) === 'yes') {
             return [$tool, [$field => $choices[0]]];
         }
+        if ($tool === 'draft_purchase_order' && !$explicit) {
+            if ($field === 'commodity' && count(self::items($words, null)) === 1) {
+                return [$tool, ['commodity' => $words]];
+            }
+            $structured = ['party', 'commodity', 'quantity', 'rate', 'rate_unit', 'delivery_place', 'eta', 'payment_terms', 'credit_days', 'cd_percent'];
+            if (in_array($field, $structured, true)) {
+                $multi = self::purchaseText($words);
+                $primary = self::answer($field, $words, false, $tool);
+                if ($field === 'commodity' && isset($multi['commodity']) && self::items($multi['commodity'], null)) {
+                    $primary = ['commodity' => $multi['commodity']];
+                }
+                if ($primary) {
+                    $merged = $multi + $primary;
+                    if ($field === 'rate') unset($merged['qty_input'], $merged['qty_unit']);
+                    return [$tool, $merged];
+                }
+            }
+        }
         $answer = self::answer($field, $words, (bool)$explicit, $tool);
         return $answer ? [$tool, $answer] : null;
     }
@@ -2238,8 +2573,10 @@ final class PurchaseConversation
         if (in_array($field, $optional, true) && self::isFinishOptional($words)) {
             return [$tool, ['skip' => implode(',', $optional)]];
         }
-        if (in_array($field, $optional, true) && Meta::isSkip($words)) {
-            return [$tool, ['skip' => $field]];
+        $card = $state[$tool]['card'] ?? self::currentCard($cid);
+        if (in_array($field, $optional, true) && ($card['skip'] ?? true) && ($n = self::skipCount($words)) >= 1) {
+            $toSkip = array_slice(self::remainingOptionalFields($tool, $state[$tool] ?? [], $field), 0, $n);
+            if ($toSkip) return [$tool, ['skip' => $toSkip]];
         }
         return null;
     }
@@ -2301,6 +2638,7 @@ final class PurchaseConversation
     {
         $fields = [];
         $original = $text;
+        $rateUnits = Meta::alternation(array_merge(...array_values(Meta::glossary()['units']['rate'])));
         // Figures said in words ("muppathu ton", "இருபத்து ஐந்து டன்", "25 point anju ton") are read as digits first,
         // then explicitly negated clauses ("25 ton illa 20 ton") are stripped so corrections take precedence.
         $text = self::stripNegatedNumbers(Meta::spoken($text));
@@ -2310,28 +2648,54 @@ final class PurchaseConversation
         }
         if (($field === 'rate' || $field === 'price') && preg_match('/^\s*(?:₹|rs\.?\s*)?([\d,]+(?:\.\d+)?)/iu', $text, $r)) {
             $fields['rate_input'] = (float)str_replace(',', '', $r[1]);
-        } elseif (!$field && preg_match_all('/(?:₹|\brs\.?\s*|\b(?:rate|price|vilai)\s+)([\d,]+(?:\.\d+)?)|([\d,]+(?:\.\d+)?)\s*(?:rupees?|rubai|ரூபாய்)/iu', $text, $rm, PREG_SET_ORDER)) {
+        } elseif (!$field && preg_match_all('/(?:₹|\brs\.?\s*|\b(?:rate|price|vilai)(?:\s+is|\s*:)?\s+)([\d,]+(?:\.\d+)?)|([\d,]+(?:\.\d+)?)\s*(?:rupees?|rubai|ரூபாய்)/iu', $text, $rm, PREG_SET_ORDER)) {
             $r = end($rm);
             $fields['rate_input'] = (float)str_replace(',', '', $r[1] !== '' ? $r[1] : $r[2]);
         }
         if (!$field && !isset($fields['rate_input'])
-            && preg_match_all('/\bat\s+([\d,]+(?:\.\d+)?)\s*(?:per\s+|\/\s*)(?:kg|qtl|quintals?|mt|tonnes?)\b/iu', $text, $rm, PREG_SET_ORDER)) {
+            && preg_match_all('/(?<![\d.,])([\d,]+(?:\.\d+)?)\s*(?:rupees?|rs\.?|rubai|ரூபாய்)?\s*(?:per\s+|\/\s*)(?:' . $rateUnits . ')(?![\p{L}\p{M}\p{N}])/iu', $text, $rm, PREG_SET_ORDER)) {
             $r = end($rm);
             $fields['rate_input'] = (float)str_replace(',', '', $r[1]);
         }
-        $rateUnits = Meta::alternation(array_merge(...array_values(Meta::glossary()['units']['rate'])));
         if ($field !== 'quantity' && $field !== 'qty') {
             if (preg_match_all('/(?:per\s+|\/\s*)(' . $rateUnits . ')(?![\p{L}\p{M}\p{N}])/iu', $text, $um) && $um[1]) {
                 $fields['rate_unit'] = Drafts::unit(end($um[1]), true);
             } elseif (preg_match_all('/(?<![\p{L}\p{M}\p{N}])(' . $rateUnits . ')-?(?:ku|kku|ukku|க்கு)(?![\p{L}\p{M}\p{N}])/iu', $text, $um) && $um[1]) {
                 $fields['rate_unit'] = Drafts::unit(end($um[1]), true);
+            } elseif (in_array($field, ['rate', 'price'], true)
+                && preg_match('/^\s*(?:₹|rs\.?\s*)?[\d,]+(?:\.\d+)?\s*(?:rupees?|rs\.?|rubai|ரூபாய்)?\s*(' . $rateUnits . ')(?![\p{L}\p{M}\p{N}])/iu', $text, $um)) {
+                $fields['rate_unit'] = Drafts::unit($um[1], true);
             }
         }
         if ($field) return $fields;
         $text = $original;
-        if (preg_match('/\b(?:FAQ|SQ|Nadu)\s+(?:urad|orid|ulundu)\b|\b(?:urad|orid|ulundu|toor|moong)\b/iu', $text, $m)) $fields['commodity'] = $m[0];
+        if (preg_match('/\b(?:FAQ|SQ|Nadu)(?:\s+Normal)?\s+(?:urad|orid|oraid|ulundu|ulundhu)\b|\b(?:urad|orid|oraid|ulundu|ulundhu|toor|moong)\b/iu', $text, $m)) {
+            $fields['commodity'] = $m[0];
+        }
         // The supplier is the words after "from", up to "at" (the price, in figures or words), "with", "for" or a comma.
-        if (preg_match('/\bfrom\s+([^,;]+?)(?=\s+(?:at|with|for)\s+|[,;]|$)/iu', $text, $m)) $fields['party'] = trim($m[1], " .");
+        if (preg_match('/\bfrom\s+([^,;]+?)(?=\s+(?:at|with|for)\s+|[,;]|$)/iu', $text, $m)
+            && !preg_match('/^\d{4}-\d{2}-\d{2}\b/', trim($m[1]))) {
+            $fields['party'] = trim($m[1], " .");
+        }
+        if (($delivery = self::statedArrivalDelivery($text)) !== null) $fields['delivery_place'] = $delivery;
+        if (($payment = self::statedPayment($text)) !== null) $fields['payment_terms'] = $payment;
+        if (($fields['payment_terms'] ?? null) === 'credit'
+            && preg_match('/(?<![\d.,])(\d{1,4})\s*(?:days?|naal|நாள்|நாட்கள்)(?![\p{L}\p{N}])/iu', $text, $cm)) {
+            $fields['credit_days'] = (int)$cm[1];
+        }
+        if (preg_match('/(?<![\d.,])(\d+(?:\.\d+)?)\s*(?:%|percent|சதவீதம்)\s*(?:cash\s+(?:cutting|discount)|cd\b)|\b(?:cash\s+(?:cutting|discount)|cd)\s*(?:is\s+|of\s+|:\s*)?(\d+(?:\.\d+)?)\s*(?:%|percent|சதவீதம்)?/iu', $text, $cdm)) {
+            $cdVal = (float)($cdm[1] !== '' ? $cdm[1] : ($cdm[2] ?? ''));
+            if ($cdVal >= 0 && $cdVal <= 10) $fields['cd_percent'] = $cdVal;
+        }
+        if (!Meta::isInterrogative($text)) {
+            if (preg_match('/(?:^|[,;])\s*unknown\s*(?:$|[,;])|\b(?:eta\s+(?:is\s+)?unknown|unknown\s+eta|delivery\s+date\s+(?:illa|unknown|not\s+fixed)|time\s+window\s+kidayathu)\b/iu', $text)) {
+                $fields['eta'] = 'unknown';
+            } elseif (preg_match('/\bmultiple\s+lorries\b/iu', $text)) {
+                $fields['eta'] = 'multiple_lorries';
+            } elseif (preg_match('/\b(\d{4}-\d{2}-\d{2})(?:\s+(?:to|through)\s+(\d{4}-\d{2}-\d{2}))?\b/i', $text, $dm)) {
+                $fields += ['eta' => 'window', 'delivery_from' => $dm[1], 'delivery_to' => $dm[2] ?? $dm[1]];
+            }
+        }
         return $fields;
     }
 
@@ -2349,6 +2713,12 @@ final class PurchaseConversation
         }
         if (in_array($tool, ['draft_lorry_arrival', 'draft_purchase_order'], true) && $field === 'delivery_place') {
             $delivery = self::statedArrivalDelivery($words);
+            if ($delivery === null && $tool === 'draft_purchase_order' && !Meta::isInterrogative($words)) {
+                $theniPat = Meta::alternation(Meta::words('delivery', 'theni'));
+                $spotPat = Meta::alternation(Meta::words('delivery', 'spot'));
+                if (preg_match('/^(?:' . $theniPat . ')(?:\s+delivery)?(?:\s*[,;]|$)/iu', $lower)) $delivery = 'theni';
+                elseif (preg_match('/^(?:' . $spotPat . ')(?:\s+delivery)?(?:\s*[,;]|$)/iu', $lower)) $delivery = 'spot';
+            }
             return $delivery ? [$field => $delivery] : [];
         }
         if (in_array($field, ['quantity', 'theni_net_kg', 'change'], true)) {
@@ -2363,11 +2733,16 @@ final class PurchaseConversation
         if ($field === 'rate') return self::purchaseText($words, 'rate');
         if ($field === 'rate_unit') {
             $unit = Drafts::unit(preg_replace('/^per\s+/i', '', $lower), true);
+            if ($unit === null && !Meta::isInterrogative($words)) {
+                $unit = self::purchaseText($words, 'rate')['rate_unit'] ?? null;
+            }
             return $unit ? [$field => $unit] : [];
         }
-        if ($field === 'eta') {
-            if ($lower === 'unknown' || $lower === 'multiple lorries') return ['eta' => str_replace(' ', '_', $lower)];
-            if (preg_match('/^(\d{4}-\d{2}-\d{2})(?:\s+(?:to|through)\s+(\d{4}-\d{2}-\d{2}))?$/i', $lower, $m)) {
+        if ($field === 'eta' && !Meta::isInterrogative($words)) {
+            if (preg_match('/^(unknown|multiple lorries)(?:\s*[,;]|$)/u', $lower, $em)) {
+                return ['eta' => str_replace(' ', '_', $em[1])];
+            }
+            if (preg_match('/^(\d{4}-\d{2}-\d{2})(?:\s+(?:to|through)\s+(\d{4}-\d{2}-\d{2}))?(?:\s*[,;]|$)/i', $lower, $m)) {
                 return ['eta' => 'window', 'delivery_from' => $m[1], 'delivery_to' => $m[2] ?? $m[1]];
             }
         }

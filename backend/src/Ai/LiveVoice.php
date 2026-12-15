@@ -193,7 +193,6 @@ final class LiveVoice
         if ($briefing && isset($briefing['result'])) {
             $compactBrief = [
                 'total_pending' => (int)($briefing['result']['total_pending'] ?? 0),
-                'top_items' => array_slice((array)($briefing['result']['top_items'] ?? []), 0, 4),
             ];
             $compactBrief = (new Masker($cid))->maskDeep($compactBrief, true);
             $parts[] = "Pending items already loaded on screen at the start of this call (read-only briefing data):\n<call_start_briefing>\n"
@@ -217,20 +216,20 @@ final class LiveVoice
         $rows = array_reverse(DB::all(
             "SELECT role, COALESCE(NULLIF(btrim(masked_content), ''), content) AS text, cards
              FROM ai_messages WHERE conversation_id = ? AND role IN ('user', 'assistant')
-             ORDER BY id DESC LIMIT 6",
+             ORDER BY id DESC LIMIT 4",
             [$cid]
         ));
         if (!$rows) return '';
         $masker = new Masker($cid);
         $lines = [];
-        $budget = 1200;
+        $budget = 600;
         foreach ($rows as $r) {
             $text = Agent::sanitizeData(trim((string)($r['text'] ?? '')));
             $cards = $r['cards'] ? json_decode((string)$r['cards'], true) : [];
             if ($text === '' && $cards) $text = Agent::sanitizeData(AgentState::describeCards($cards));
             if ($text === '') continue;
             $who = $r['role'] === 'user' ? 'User' : 'Agent';
-            $line = "$who: " . mb_substr(preg_replace('/\s+/u', ' ', $masker->mask($text)), 0, 200);
+            $line = mb_substr("$who: " . preg_replace('/\s+/u', ' ', $masker->mask($text)), 0, 140);
             if (mb_strlen($line) > $budget) break;
             $lines[] = $line;
             $budget -= mb_strlen($line) + 1;
@@ -473,7 +472,7 @@ final class LiveVoice
             if ($typed) PurchaseConversation::assertStep($cid, $stepId);
             $masker = new Masker($cid);
             [$tool, $fields] = $typed
-                ? (PurchaseConversation::input($cid, $words) ?? throw new HttpError('Answer the current question or say the details aloud.', 422))
+                ? (PurchaseConversation::skipInput($cid, $words) ?? PurchaseConversation::input($cid, $words) ?? throw new HttpError('Answer the current question or say the details aloud.', 422))
                 : [$name, $masker->unmaskDeep($args)];
             $workflow = Meta::isWorkflowTool($tool);
             $step = $tool === 'purchase_step' ? (string)($fields['stage'] ?? '') : Meta::stage($tool);
@@ -977,7 +976,7 @@ final class LiveVoice
 
                 $answer = self::cardAnswer($text, $card, $words, $cid);
                 if ($shownStep !== null && $cardType === 'purchase_question' && ($card['step_id'] ?? null) !== $shownStep) {
-                    if ($answer !== null || in_array($words, ['yes', 'no'], true) || Meta::isSkip($text)) {
+                    if ($answer !== null || in_array($words, ['yes', 'no'], true) || Meta::isSkip($text) || PurchaseConversation::skipCount($text) > 0) {
                         throw new HttpError('The workflow moved to another question. Use the current question on screen.', 409);
                     }
                 }
@@ -1032,6 +1031,7 @@ final class LiveVoice
         }
         if (!empty($card['skip'])) {
             if (PurchaseConversation::isFinishOptional($text)) return 'skip all optional';
+            if (PurchaseConversation::skipCount($text) >= 2) return trim($text);
             if (in_array($words, $list('skip'), true) || Meta::isSkip($text)) return "$label: skip";
             if ($cid !== null && PurchaseConversation::skipInput($cid, $text) !== null) return trim($text);
         }

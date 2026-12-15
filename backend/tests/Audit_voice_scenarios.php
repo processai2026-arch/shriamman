@@ -1372,6 +1372,282 @@ try {
             && $lastTask === 'voice_thinker',
             "Expected hybrid ask_erp escalation to route via voice_thinker (got task=$lastTask): " . json_encode($escalated));
     });
+
+    $scenario('Live UX & Ergonomics: crisp greeting, compact briefing/history, workflow_steps, multi-input & cascading skip', function () use (&$requests) {
+        $tag = bin2hex(random_bytes(3));
+        verify(Meta::check() === [], 'Metadata check failed after greeting update: ' . json_encode(Meta::check()));
+
+        // 1. Short crisp greeting instruction + ultra-compact <call_start_briefing> (no top_items dump) + compact recentHistory
+        foreach (['direct', 'hybrid', 'talker'] as $design) {
+            AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_design' => $design]);
+            $before = count($requests);
+            $histCid = newConv();
+            for ($i = 1; $i <= 6; $i++) {
+                DB::insert('ai_messages', [
+                    'conversation_id' => $histCid,
+                    'role' => $i % 2 === 1 ? 'user' : 'assistant',
+                    'content' => "Turn $i " . str_repeat('word ', 35),
+                    'masked_content' => "Turn $i " . str_repeat('word ', 35),
+                    'source_channel' => 'chat',
+                ]);
+            }
+            $otherCid = newConv();
+            Agent::runTool('draft_purchase_order', ['party' => "Briefing Pending Party $tag"], $otherCid, 'chat', "Briefing Pending Party $tag");
+
+            [, $started] = startAuditVoice();
+            verify(($started['briefing_card']['briefing'] ?? false) === true, "Expected briefing_card on fresh start ($design)");
+            $post = null;
+            for ($i = count($requests) - 1; $i >= $before; $i--) {
+                if ($requests[$i][0] === 'POST') { $post = $requests[$i][2]; break; }
+            }
+            $sys = (string)($post['bidiGenerateContentSetup']['systemInstruction']['parts'][0]['text'] ?? '');
+            verify(preg_match('/<call_start_briefing>\s*(\{.*?\})\s*<\/call_start_briefing>/s', $sys, $bm) === 1,
+                "Missing <call_start_briefing> block in $design mode");
+            $briefJson = json_decode($bm[1], true);
+            verify(is_array($briefJson) && array_keys($briefJson) === ['total_pending'] && ($briefJson['total_pending'] ?? 0) >= 1
+                && !str_contains($bm[1], 'top_items') && !str_contains($bm[1], "Briefing Pending Party $tag"),
+                "Expected ultra-compact <call_start_briefing> with only total_pending in $design mode: " . $bm[1]);
+            verify(($design !== 'talker' && str_contains($sys, '1 crisp sentence') && str_contains($sys, 'NEVER read pending items aloud'))
+                || ($design === 'talker' && str_contains($sys, '1 crisp sentence') && str_contains($sys, 'do NOT read out pending items')),
+                "Expected 1-sentence greeting instruction in $design mode: $sys");
+
+            $beforeHist = count($requests);
+            startAuditVoice(['conversation_id' => $histCid]);
+            $postHist = null;
+            for ($i = count($requests) - 1; $i >= $beforeHist; $i--) {
+                if ($requests[$i][0] === 'POST') { $postHist = $requests[$i][2]; break; }
+            }
+            $sysHist = (string)($postHist['bidiGenerateContentSetup']['systemInstruction']['parts'][0]['text'] ?? '');
+            verify(preg_match('/<prior_chat_data>\s*(.*?)\s*<\/prior_chat_data>/s', $sysHist, $hm) === 1,
+                "Missing <prior_chat_data> in $design mode");
+            $histLines = array_values(array_filter(explode("\n", trim($hm[1])), fn($l) => $l !== ''));
+            verify(count($histLines) <= 4 && mb_strlen($hm[1]) <= 600,
+                'Expected recentHistory <= 4 lines and <= 600 chars: ' . json_encode($histLines));
+            foreach ($histLines as $hl) {
+                verify(mb_strlen($hl) <= 140, 'Expected recentHistory line <= 140 chars: ' . $hl);
+            }
+        }
+
+        // 2. workflow_steps & remaining_optional_count across workflows + privacy + step_id stability
+        AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_design' => 'hybrid']);
+        $sup = Ledgers::create(['name' => "Chennai - UX Sup $tag", 'group' => 'Sundry Creditors']);
+        $bagUnit = DB::value("SELECT id FROM units WHERE symbol = 'Bag'");
+        DB::exec("UPDATE stock_items SET is_active = false WHERE kind = 'raw' AND name ILIKE '%faq%'");
+        $item1 = "UX FAQ Orid 50kg $tag";
+        $item2 = "UX FAQ Normal Urad $tag";
+        DB::insert('stock_items', ['name' => $item1, 'kind' => 'raw', 'commodity' => 'Urad', 'grade' => 'FAQ', 'pack_kg' => 50, 'unit_id' => $bagUnit]);
+        DB::insert('stock_items', ['name' => $item2, 'kind' => 'raw', 'commodity' => 'Urad', 'grade' => 'FAQ', 'pack_kg' => null, 'unit_id' => $bagUnit]);
+
+        // 2a. Multi-input with ambiguous commodity saves qty/rate/delivery/payment and resolves straight to ETA once commodity is picked
+        [$sMulti] = startAuditVoice();
+        $multiAmbig = LiveVoice::tool($sMulti + [
+            'id' => 'ux-multi-ambig',
+            'name' => 'draft_purchase_order',
+            'user_words' => "{$sup['name']} FAQ urad 120 tons 90 rupees per kg Theni delivery advance",
+            'args' => [
+                'party' => $sup['name'], 'commodity' => 'FAQ urad',
+                'qty_input' => 120, 'qty_unit' => 'ton',
+                'rate_input' => 90, 'rate_unit' => 'kg',
+                'delivery_place' => 'theni', 'payment_terms' => 'advance',
+            ],
+        ]);
+        $cAmbig = $multiAmbig['card'] ?? [];
+        verify(($cAmbig['field'] ?? null) === 'commodity' && count($cAmbig['choices'] ?? []) === 2
+            && in_array($item2, $cAmbig['choices'] ?? [], true),
+            'Expected commodity disambiguation card: ' . json_encode($cAmbig));
+        $byKeyAmbig = array_column($cAmbig['workflow_steps'] ?? [], null, 'key');
+        verify(($byKeyAmbig['party']['status'] ?? null) === 'done' && ($byKeyAmbig['party']['value'] ?? null) === $sup['name']
+            && ($byKeyAmbig['commodity']['status'] ?? null) === 'current' && ($byKeyAmbig['commodity']['value'] ?? null) === null
+            && ($byKeyAmbig['quantity']['status'] ?? null) === 'done' && ($byKeyAmbig['quantity']['value'] ?? null) === '120 ton'
+            && ($byKeyAmbig['rate']['status'] ?? null) === 'done' && ($byKeyAmbig['rate']['value'] ?? null) === '₹90 / kg'
+            && ($byKeyAmbig['delivery_place']['status'] ?? null) === 'done' && ($byKeyAmbig['delivery_place']['value'] ?? null) === 'Theni'
+            && ($byKeyAmbig['eta']['status'] ?? null) === 'pending'
+            && ($byKeyAmbig['payment_terms']['status'] ?? null) === 'done' && ($byKeyAmbig['payment_terms']['value'] ?? null) === 'Advance'
+            && ($cAmbig['remaining_optional_count'] ?? -1) === 0,
+            'Expected workflow_steps to track captured later fields during commodity disambiguation: ' . json_encode($cAmbig));
+
+        // Resolving commodity jumps straight past quantity/rate/delivery_place to eta!
+        $pickItem = LiveVoice::tool($sMulti + [
+            'id' => 'ux-multi-pick',
+            'name' => 'purchase_answer',
+            'user_words' => "Commodity: $item2",
+            'question_step' => $cAmbig['step_id'],
+        ]);
+        verify(($pickItem['card']['field'] ?? null) === 'eta'
+            && ($pickItem['card']['workflow_steps'][1]['status'] ?? null) === 'done'
+            && ($pickItem['card']['workflow_steps'][1]['value'] ?? null) === $item2,
+            'Resolving ambiguous commodity did not jump straight to eta with preserved fields: ' . json_encode($pickItem));
+
+        // step_id stability when repeating an unchanged state
+        $repeatSame = LiveVoice::tool($sMulti + [
+            'id' => 'ux-multi-same',
+            'name' => 'draft_purchase_order',
+            'user_words' => '',
+            'args' => [],
+        ]);
+        verify(($repeatSame['card']['step_id'] ?? null) === ($pickItem['card']['step_id'] ?? null),
+            'Expected deterministic step_id stability when nothing changed');
+
+        // 2b. Direct single-call multi-input with unique item jumps straight to eta
+        [$sOneShot] = startAuditVoice();
+        $oneShot = LiveVoice::tool($sOneShot + [
+            'id' => 'ux-oneshot',
+            'name' => 'draft_purchase_order',
+            'user_words' => "{$sup['name']} $item2 120 tons 90 rupees per kg Theni delivery",
+            'args' => [
+                'party' => $sup['name'], 'commodity' => $item2,
+                'qty_input' => 120, 'qty_unit' => 'ton',
+                'rate_input' => 90, 'rate_unit' => 'kg',
+                'delivery_place' => 'theni',
+            ],
+        ]);
+        verify(($oneShot['card']['field'] ?? null) === 'eta',
+            'Expected single multi-input call to jump straight to eta: ' . json_encode($oneShot));
+
+        // 2c. Multi-term sentence via PurchaseConversation::input() when quantity question is open (no LLM call!)
+        $chatMultiCid = newConv();
+        [, $qCard] = Agent::runTool('draft_purchase_order', ['party' => $sup['name'], 'commodity' => $item2], $chatMultiCid, 'chat', $sup['name']);
+        verify(($qCard['field'] ?? null) === 'quantity', 'Expected quantity question');
+        Http::setTransport(function () {
+            throw new RuntimeException('Thinker/chat LLM must NOT be called when input() parses multi-term answer');
+        });
+        $chatMultiRes = Agent::message($chatMultiCid, '120 tons, 90 rupees per kg, Theni delivery, advance');
+        Http::setTransport(null);
+        $chatWc = $chatMultiRes['workflow_card'] ?? [];
+        verify($chatMultiRes['model'] === null && ($chatWc['field'] ?? null) === 'eta',
+            'Expected deterministic multi-term extraction from open quantity question straight to eta: ' . json_encode($chatMultiRes));
+
+        // 2d. rate_unit keeps rate step current, and vendor redacts private values in workflow_steps
+        $rateCid = newConv();
+        [, $rateUnitCard] = Agent::runTool('draft_purchase_order', ['party' => $sup['name'], 'commodity' => $item2,
+            'qty_input' => 10, 'qty_unit' => 'ton', 'rate_input' => 90], $rateCid, 'agent', '10 ton 90');
+        $rateSteps = array_column($rateUnitCard['workflow_steps'] ?? [], null, 'key');
+        verify(($rateUnitCard['field'] ?? null) === 'rate_unit' && ($rateSteps['rate']['status'] ?? null) === 'current',
+            'Expected rate step marked current on rate_unit: ' . json_encode($rateUnitCard));
+
+        $vCid = newConv();
+        [, $vCard] = Agent::runTool('draft_vendor', [
+            'name' => "UX Vendor $tag", 'place' => 'Madurai', 'gst_status' => 'registered',
+            'gstin' => '33ABCDE1234F1Z5', 'pan' => 'ABCDE1234F', 'phone' => '9876543210',
+            'email' => 'ux@example.com', 'address' => '10 Main Road', 'state_name' => 'Tamil Nadu',
+            'opening_balance' => 500,
+        ], $vCid, 'agent', "UX Vendor $tag Madurai registered 33ABCDE1234F1Z5 ABCDE1234F 9876543210 ux@example.com 10 Main Road Tamil Nadu 500");
+        $vSteps = array_column($vCard['workflow_steps'] ?? [], null, 'key');
+        verify(($vCard['field'] ?? null) === 'opening_side'
+            && ($vSteps['gstin']['value'] ?? null) === 'Entered'
+            && ($vSteps['pan']['value'] ?? null) === 'Entered'
+            && ($vSteps['phone']['value'] ?? null) === 'Entered · ending in 3210'
+            && ($vSteps['email']['value'] ?? null) === 'Entered'
+            && ($vSteps['address']['value'] ?? null) === 'Entered'
+            && ($vSteps['state_name']['value'] ?? null) === 'Entered'
+            && ($vSteps['opening_balance']['status'] ?? null) === 'current'
+            && ($vCard['remaining_optional_count'] ?? -1) === 0
+            && !str_contains(json_encode($vCard['workflow_steps']), '9876543210')
+            && !str_contains(json_encode($vCard['workflow_steps']), '33ABCDE1234F1Z5'),
+            'Expected vendor workflow_steps privacy redaction and opening_side current: ' . json_encode($vCard));
+
+        // 2e. Lorry arrival & purchase revision workflow_steps
+        $poForUx = Purchase::create([
+            'party_ledger_id' => (int)$sup['id'], 'item_id' => (int)DB::value('SELECT id FROM stock_items WHERE name = ?', [$item2]),
+            'order_date' => date('Y-m-d'), 'qty_kg' => 60000, 'rate_input' => 90, 'rate_unit' => 'kg',
+            'delivery_place' => 'theni', 'payment_terms' => 'credit', 'credit_days' => 15,
+        ]);
+        $arrUxCid = newConv();
+        [, $arrUxCard] = Agent::runTool('draft_lorry_arrival', [
+            'ref_no' => (int)$poForUx['ref_no'], 'vehicle_no' => 'TN30UX1234', 'proforma_no' => 'PF-UX-1',
+        ], $arrUxCid, 'agent', "Ref {$poForUx['ref_no']} TN30UX1234 PF-UX-1");
+        $arrSteps = array_column($arrUxCard['workflow_steps'] ?? [], null, 'key');
+        verify(($arrUxCard['field'] ?? null) === 'theni_net_kg'
+            && ($arrSteps['commodity']['status'] ?? null) === 'done'
+            && ($arrSteps['vehicle_no']['status'] ?? null) === 'done' && ($arrSteps['vehicle_no']['value'] ?? null) === 'TN30UX1234'
+            && ($arrSteps['proforma_no']['status'] ?? null) === 'done' && ($arrSteps['proforma_no']['value'] ?? null) === 'PF-UX-1'
+            && ($arrSteps['theni_net_kg']['status'] ?? null) === 'current',
+            'Unexpected arrival workflow_steps: ' . json_encode($arrUxCard));
+
+        $revUxCid = newConv();
+        [, $revUxCard] = Agent::runTool('draft_purchase_revision', [
+            'ref_no' => (int)$poForUx['ref_no'], 'qty_input' => 55, 'qty_unit' => 'ton',
+        ], $revUxCid, 'agent', "Revise Ref {$poForUx['ref_no']} to 55 ton");
+        $revSteps = array_column($revUxCard['workflow_steps'] ?? [], null, 'key');
+        verify(($revUxCard['field'] ?? null) === 'reason'
+            && ($revSteps['ref_no']['status'] ?? null) === 'done'
+            && ($revSteps['change']['status'] ?? null) === 'done' && ($revSteps['change']['value'] ?? null) === '55 ton'
+            && ($revSteps['reason']['status'] ?? null) === 'current',
+            'Unexpected revision workflow_steps: ' . json_encode($revUxCard));
+
+        // 3. Multi-step / cascading skip + skipCount unit checks + required field protection
+        verify(PurchaseConversation::skipCount('skip 2') === 2
+            && PurchaseConversation::skipCount('skip 2 steps') === 2
+            && PurchaseConversation::skipCount('skip skip') === 2
+            && PurchaseConversation::skipCount('next next next') === 3
+            && PurchaseConversation::skipCount('rendu step skip pannu') === 2
+            && PurchaseConversation::skipCount('moonu skip') === 3
+            && PurchaseConversation::skipCount('ரெண்டு ஸ்கிப்') === 2
+            && PurchaseConversation::skipCount('skip') === 1
+            && PurchaseConversation::skipCount('next') === 1
+            && PurchaseConversation::skipCount('skip all optional') === 0
+            && PurchaseConversation::skipCount('skip broker') === 0
+            && PurchaseConversation::skipCount('skip 2?') === 0,
+            'skipCount returned unexpected values');
+
+        // Required fields (party, quantity) must NEVER be skipped even on "skip 3 steps"
+        [$sReq] = startAuditVoice();
+        $reqParty = LiveVoice::tool($sReq + ['id' => 'ux-req-party', 'name' => 'draft_purchase_order', 'args' => [], 'user_words' => 'Create PO']);
+        verify(($reqParty['card']['field'] ?? null) === 'party' && ($reqParty['card']['remaining_optional_count'] ?? -1) === 0,
+            'Expected required party field with 0 remaining_optional_count');
+        verify(PurchaseConversation::skipInput((int)$sReq['conversation_id'], 'skip 3 steps') === null,
+            'Required party field must not be skipped');
+        $reqQty = LiveVoice::tool($sReq + [
+            'id' => 'ux-req-qty', 'name' => 'draft_purchase_order',
+            'args' => ['party' => $sup['name'], 'commodity' => $item2], 'user_words' => "{$sup['name']} $item2",
+        ]);
+        verify(($reqQty['card']['field'] ?? null) === 'quantity'
+            && PurchaseConversation::skipInput((int)$sReq['conversation_id'], 'skip 3 steps') === null,
+            'Required quantity field must not be skipped');
+
+        // On draft_purchase_order optional advance_terms (advance_terms, cd_percent, broker, note remaining):
+        [$sSkip] = startAuditVoice();
+        $atAdv = LiveVoice::tool($sSkip + [
+            'id' => 'ux-skip-start', 'name' => 'draft_purchase_order',
+            'user_words' => "{$sup['name']} $item2 120 ton 90 per kg Theni delivery 2026-12-20 advance",
+            'args' => [
+                'party' => $sup['name'], 'commodity' => $item2,
+                'qty_input' => 120, 'qty_unit' => 'ton', 'rate_input' => 90, 'rate_unit' => 'kg',
+                'delivery_place' => 'theni', 'delivery_from' => '2026-12-20', 'delivery_to' => '2026-12-20',
+                'payment_terms' => 'advance',
+            ],
+        ]);
+        verify(($atAdv['card']['field'] ?? null) === 'advance_terms'
+            && ($atAdv['card']['remaining_optional_count'] ?? -1) === 4,
+            'Expected advance_terms with 4 remaining optional fields: ' . json_encode($atAdv));
+
+        // Saying "skip 2 steps" via LiveVoice::turn() skips advance_terms + cd_percent and lands directly on broker (0 LLM calls)!
+        Http::setTransport(function () {
+            throw new RuntimeException('LLM must NOT be called during LiveVoice::turn multi-skip');
+        });
+        $skip2 = LiveVoice::turn($sSkip + [
+            'turn_id' => 'ux-skip-2', 'text' => 'skip 2 steps', 'question_step' => $atAdv['card']['step_id'],
+        ]);
+        $brokerCard = $skip2['reply']['card'] ?? [];
+        $brokerSteps = array_column($brokerCard['workflow_steps'] ?? [], null, 'key');
+        verify(($skip2['decided'] ?? null) === 'answer'
+            && ($brokerCard['field'] ?? null) === 'broker'
+            && ($brokerCard['remaining_optional_count'] ?? -1) === 2
+            && ($brokerSteps['advance_terms']['status'] ?? null) === 'skipped'
+            && ($brokerSteps['cd_percent']['status'] ?? null) === 'skipped'
+            && ($brokerSteps['broker']['status'] ?? null) === 'current',
+            'Expected "skip 2 steps" to skip advance_terms + cd_percent and land on broker: ' . json_encode($skip2));
+
+        // Saying "skip skip" skips broker + note and lands directly on Save purchase order? confirm card!
+        $skipSkip = LiveVoice::turn($sSkip + [
+            'turn_id' => 'ux-skip-skip', 'text' => 'skip skip', 'question_step' => $brokerCard['step_id'],
+        ]);
+        Http::setTransport(null);
+        verify(($skipSkip['decided'] ?? null) === 'answer'
+            && ($skipSkip['reply']['card']['type'] ?? null) === 'confirm'
+            && ($skipSkip['reply']['card']['title'] ?? null) === 'Save purchase order?',
+            'Expected "skip skip" to skip broker + note and land on Save purchase order? confirm card: ' . json_encode($skipSkip));
+    });
 } catch (Throwable $e) {
     $failures++;
     echo "FAIL audit setup: {$e->getMessage()}\n";
