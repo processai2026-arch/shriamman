@@ -363,7 +363,7 @@ try {
             JOIN ai_providers p ON p.id = m.provider_id WHERE r.task <> 'voice_live' ORDER BY r.task");
         Router::call('PUT', '/ai/preset', [], ['preset' => 'quality']);
         $quality = $first();
-        check(count($quality) === 7 && !array_filter($quality, fn($r) => $r['model_id'] !== 'gemini-3.8-flash' || $r['provider'] !== 'gemini_paid'),
+        check(count($quality) === 8 && !array_filter($quality, fn($r) => $r['model_id'] !== 'gemini-3.8-flash' || $r['provider'] !== 'gemini_paid'),
             'Best quality does not start every task on Gemini 3.8 Flash with the paid key: ' . json_encode($quality));
         check((int)DB::value("SELECT count(*) FROM ai_routes WHERE task <> 'voice_live' AND model_ids[array_length(model_ids, 1)] <> (SELECT id FROM ai_models WHERE model_id = 'scripted-v1')") === 0,
             'A route lost the built-in answer at the end of its chain.');

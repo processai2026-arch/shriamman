@@ -541,7 +541,7 @@ function VoiceAndNoiseCard() {
           {/* 4. Live Talk design */}
           <div className="space-y-2">
             <span className="block text-[13px] font-semibold text-foreground">Live Talk design</span>
-            <div role="radiogroup" aria-label="Live Talk design" className="grid grid-cols-2 gap-2">
+            <div role="radiogroup" aria-label="Live Talk design" className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               {(q.data?.designs ?? []).map((item) => {
                 const active = currentDesign === item.value
                 return (

@@ -1263,6 +1263,36 @@ final class PurchaseConversation
         return Ledgers::findParties($broker ? 'broker' : 'supplier', $name);
     }
 
+    /**
+     * Zero-LLM fast-path for unambiguous bare voice start requests ("Enakku oru pudhu purchase order create pannu",
+     * "Add new supplier", "Record lorry arrival", "Revise purchase order") when no workflow is currently open and
+     * no numbers/entity terms are embedded. Cuts opening a blank workflow card from 7-20 s down to ~15 ms.
+     */
+    public static function voiceFastStart(int $cid, string $text): ?array
+    {
+        $state = self::state($cid);
+        if (!empty($state['active']) || !empty($state['arrival_question']['card'])) return null;
+        $clean = trim(preg_replace('/[^\p{L}\p{N}\s]+/u', ' ', mb_strtolower($text)));
+        $clean = trim(preg_replace('/\s+/u', ' ', $clean));
+        if ($clean === '' || mb_strlen($clean) > 80 || preg_match('/\d/', $clean)) return null;
+        if (preg_match('/^(?:(?:please|hi|hello|vanakkam|wait\s+pannu|oru\s+nimisham|enakku|enaku|naan|i\s+want\s+to|let\s*s|oru|a|an|one|new|pudhu|puthu|புது|எனக்கு|ஒரு)\s+)*(?:(?:create|start|make|open|add|draft)\s+(?:a\s+|an\s+|one\s+|oru\s+)?(?:new\s+|pudhu\s+|puthu\s+)?)?(?:purchase\s+order|po|p\s+o|purchase\s+deal|பர்ச்சேஸ்\s+ஆர்டர்)(?:\s+(?:create|start|make|open|add|draft|podu|podunga|podanum|pannu|pannunga|pannanum|venum|போடு|போடுங்க|பண்ணு|பண்ணுங்க|வேண்டும்))*(?:\s+(?:please|sir|now|ippo|இப்போ))*$/iu', $clean)
+            && preg_match('/\b(create|start|make|open|add|draft|new|pudhu|puthu|podu|podunga|podanum|pannu|pannunga|pannanum|venum)\b|புது|போடு|பண்ணு|வேண்டும்/iu', $clean)) {
+            return ['draft_purchase_order', []];
+        }
+        if (preg_match('/^(?:(?:please|enakku|enaku|naan|i\s+want\s+to|oru|a|an|one|new|pudhu|puthu|புது|எனக்கு|ஒரு)\s+)*(?:(?:create|add|start|open)\s+(?:a\s+|an\s+|one\s+|oru\s+)?(?:new\s+|pudhu\s+|puthu\s+)?)?(?:supplier|vendor)(?:\s+ledger)?(?:\s+(?:create|add|start|open|podu|podunga|podanum|pannu|pannunga|pannanum|சேர்|சேர்க்கணும்))*(?:\s+(?:please|sir|now|ippo))*$/iu', $clean)
+            && preg_match('/\b(create|add|start|open|new|pudhu|puthu|podu|podunga|podanum|pannu|pannunga|pannanum)\b|புது|சேர்/iu', $clean)) {
+            return ['draft_vendor', []];
+        }
+        if (preg_match('/^(?:(?:please|enakku|enaku|naan|oru|a|an|one|new|pudhu|puthu)\s+)*(?:(?:record|add|create|start|log)\s+(?:a\s+|an\s+|one\s+|oru\s+)?(?:new\s+|pudhu\s+|puthu\s+)?)?(?:lorry\s+arrival|arrival)(?:\s+(?:record|add|create|podu|podunga|podanum|pannu|pannunga|pannanum))*(?:\s+(?:please|sir|now|ippo))*$/iu', $clean)
+            && preg_match('/\b(record|add|create|start|log|new|pudhu|puthu|podu|podunga|podanum|pannu|pannunga|pannanum)\b/iu', $clean)) {
+            return ['draft_lorry_arrival', []];
+        }
+        if (preg_match('/^(?:(?:please|enakku|enaku|naan|i\s+want\s+to)\s+)*(?:revise|change|edit|modify)\s+(?:a\s+|an\s+|existing\s+|oru\s+)?(?:purchase\s+order|po|purchase\s+deal)(?:\s+(?:please|sir|now|ippo))*$/iu', $clean)) {
+            return ['draft_purchase_revision', []];
+        }
+        return null;
+    }
+
     private static function items(?string $commodity, ?string $grade): array
     {
         $rows = DB::all("SELECT id, name, commodity, grade, pack_kg FROM stock_items WHERE kind = 'raw' AND is_active ORDER BY name");
@@ -1272,19 +1302,54 @@ final class PurchaseConversation
             if ($exact && (!$grade || strcasecmp($exact[0]['grade'] ?? '', $grade) === 0)) return $exact;
         }
         $said = mb_strtolower(trim(($commodity ?? '') . ' ' . ($grade ?? '')));
+        $canonicalMatched = false;
         $normalized = mb_strtolower(trim($commodity ?? ''));
         foreach (Meta::glossary()['commodities'] as $canonical => $names) {
             if (preg_match('/(?<!\pL)(?:' . Meta::alternation($names) . ')(?!\pL)/u', $said)) {
                 $normalized = $canonical;
+                $canonicalMatched = true;
                 break;
             }
         }
-        $grade = preg_match('/(?<!\pL)(' . Meta::alternation(Meta::words('grades')) . ')(?!\pL)/u', $said, $m) ? $m[1] : mb_strtolower($grade ?? '');
-        return array_values(array_filter($rows, function ($r) use ($normalized, $grade) {
-            return ($normalized === '' || mb_strtolower($r['commodity'] ?? '') === $normalized)
-                && ($grade === '' || mb_strtolower($r['grade'] ?? '') === $grade
-                    || preg_match('/(?<!\pL)' . preg_quote($grade, '/') . '(?!\pL)/iu', $r['name']));
+        $matchedGrade = preg_match('/(?<!\pL)(' . Meta::alternation(Meta::words('grades')) . ')(?!\pL)/u', $said, $m)
+            ? mb_strtolower($m[1])
+            : mb_strtolower(trim($grade ?? ''));
+        // If a known grade (e.g. "FAQ", "Nadu") was spoken but STT distorted the commodity word ("urad" -> "read"/"rate"),
+        // match by grade instead of failing on the garbled commodity token.
+        $commodityFilter = $canonicalMatched ? $normalized : ($matchedGrade !== '' ? '' : $normalized);
+        $matches = array_values(array_filter($rows, function ($r) use ($commodityFilter, $matchedGrade) {
+            return ($commodityFilter === '' || mb_strtolower($r['commodity'] ?? '') === $commodityFilter)
+                && ($matchedGrade === '' || mb_strtolower($r['grade'] ?? '') === $matchedGrade
+                    || preg_match('/(?<!\pL)' . preg_quote($matchedGrade, '/') . '(?!\pL)/iu', $r['name']));
         }));
+        if (count($matches) <= 1) return $matches;
+
+        // Disambiguate multiple matches (e.g. "50kgs Faq Orid" vs "FAQ Normal Urad") using distinctive tokens the user spoke.
+        $saidTokens = preg_split('/[^\pL\pN]+/u', $said, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        $generic = array_flip(['kg', 'kgs', 'kilogram', 'kilo', 'bag', 'bags', 'raw', 'urad', 'orid', 'orad', 'oraid', 'urid', 'urud', 'dal', 'dhall', 'ulundhu', 'ulunthu', 'read', 'rate', 'la', 'in', 'of']);
+        $gradeWords = array_flip(array_map('mb_strtolower', Meta::words('grades')));
+        $alphaExtra = [];
+        $packWanted = preg_match('/\b(\d{1,3})\s*k?g?s?\b/i', $said, $pm) ? (float)$pm[1] : null;
+        foreach ($saidTokens as $tok) {
+            if (mb_strlen($tok) < 3 || is_numeric($tok) || isset($generic[$tok]) || isset($gradeWords[$tok])) continue;
+            if (preg_match('/^\d+k?g?s?$/i', $tok)) continue;
+            $alphaExtra[] = $tok;
+        }
+        if ($alphaExtra) {
+            $byWord = array_values(array_filter($matches, function ($r) use ($alphaExtra) {
+                $nameLow = mb_strtolower($r['name']);
+                foreach ($alphaExtra as $w) {
+                    if (preg_match('/(?<!\pL)' . preg_quote($w, '/') . '(?!\pL)/u', $nameLow)) return true;
+                }
+                return false;
+            }));
+            if (count($byWord) === 1) return $byWord;
+        }
+        if ($packWanted !== null) {
+            $byPack = array_values(array_filter($matches, fn($r) => $r['pack_kg'] !== null && abs((float)$r['pack_kg'] - $packWanted) < 0.01));
+            if (count($byPack) === 1) return $byPack;
+        }
+        return $matches;
     }
 
     private static function choices(array $rows, string $key = 'name'): array

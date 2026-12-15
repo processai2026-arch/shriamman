@@ -20,6 +20,12 @@ use App\Core\HttpError;
  */
 final class ModelRouter
 {
+    /** True when the given routing task exists in ai_routes. */
+    public static function hasRoute(string $task): bool
+    {
+        return DB::value('SELECT 1 FROM ai_routes WHERE task = ?', [$task]) !== null;
+    }
+
     /** @param array $need e.g. ['vision' => true] */
     public static function call(string $task, array $req, array $need = [], ?int $conversationId = null, ?int $userId = null, bool $privateDocument = false, ?string $liveSessionId = null): array
     {
@@ -91,8 +97,8 @@ final class ModelRouter
                         $res = self::provider($m)->chat($m, $req, $key);
                     } catch (ProviderError $busy) {
                         // Google's "high demand" (503) and other brief server errors usually clear within seconds: try once more.
-                        // Interactive agent_chat skips retrying 504 gateway timeouts so it fails over swiftly to the next model.
-                        $retryStatuses = $task === 'agent_chat' ? [500, 502, 503] : [500, 502, 503, 504];
+                        // Interactive agent_chat / voice_thinker skip retrying 504 gateway timeouts so they fail over swiftly to the next model.
+                        $retryStatuses = in_array($task, ['agent_chat', 'voice_thinker'], true) ? [500, 502, 503] : [500, 502, 503, 504];
                         if (!in_array($busy->status, $retryStatuses, true)) throw $busy;
                         usleep(1500000);
                         $res = self::provider($m)->chat($m, $req, $key);

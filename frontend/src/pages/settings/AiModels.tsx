@@ -12,7 +12,8 @@ import { cn } from '@/lib/utils'
 
 const ids = (v: string | number[]) => (Array.isArray(v) ? v : String(v).replace(/[{}]/g, '').split(',').filter(Boolean).map(Number))
 const TASK_HINT: Record<string, string> = {
-  agent_chat: 'Chat and actions in the AI panel', extract_entities: 'Pull party, qty, rate from a voice note or message', ocr_document: 'Read bills, slips, RC, photos',
+  agent_chat: 'Chat and actions in the AI panel', voice_thinker: 'Complex reasoning and advanced actions escalated from Live Talk',
+  extract_entities: 'Pull party, qty, rate from a voice note or message', ocr_document: 'Read bills, slips, RC, photos',
   voice_transcribe: 'Voice notes to text', digest: 'Morning checklist and evening report', bank_categorise: 'Match bank statement lines', compact: 'Summarise long chats to save context',
 }
 const PRICE_FIELDS = { in_usd: 'Text input', out_usd: 'Text output', audio_in_usd: 'Audio input', audio_out_usd: 'Audio output' }

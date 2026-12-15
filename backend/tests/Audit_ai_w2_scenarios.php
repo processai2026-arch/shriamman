@@ -125,7 +125,7 @@ function setupFakeChatModel(): int
         VALUES (?, 'gemini-3-flash-w2', 'Gemini W2 Chat', 32000, true, true, true, false, true, 0.30, 1.50)
         ON CONFLICT (provider_id, model_id) DO UPDATE SET tools = true, is_active = true, context_tokens = 32000 RETURNING id",
         [$providerId]);
-    DB::exec("UPDATE ai_routes SET model_ids = ? WHERE task IN ('agent_chat', 'compact')", [DB::arr([$modelId])]);
+    DB::exec("UPDATE ai_routes SET model_ids = ? WHERE task IN ('agent_chat', 'voice_thinker', 'compact')", [DB::arr([$modelId])]);
     return $modelId;
 }
 

@@ -806,6 +806,52 @@ check(playedAfterToolReply,
   'toolCall / toolResponse clears bargedIn so the agent reply after a tool call is never muted')
 sEcho.stop(); await sleep(20)
 
+// Smart Router ("hybrid") mode: direct tools stay instant (thinking stays false), only ask_erp flips thinking=true
+let hybridState = {}
+let sawHybridThinkingOnDirect = false
+let sawHybridThinkingOnAskErp = false
+let releaseHybridAsk = () => {}
+setHandler(async (path, body) => {
+  if (path === '/agent/live/session') return {
+    ...handlerRef(path, body),
+    design: 'hybrid', non_blocking_tools: false,
+  }
+  if (path === '/agent/live/tool' && body.name === 'draft_purchase_order') {
+    return { result: { status: 'question', say: 'Endha supplier-ku indha purchase order podanum?' }, card: { type: 'purchase_question', field: 'party', text: 'Which supplier ledger is this purchase for?', choices: [] }, voice_confirmation: null, sequence: 1, workflow: true }
+  }
+  if (path === '/agent/live/tool' && body.name === 'ask_erp') {
+    await new Promise((r) => { releaseHybridAsk = r })
+    return { result: { status: 'answered', say: 'Max Impex rate ₹90 per kg.' }, card: null, voice_confirmation: null, sequence: 2, workflow: false }
+  }
+  return handlerRef(path, body)
+})
+const hybridStart = sockets.length
+const sHybrid = new VoiceSession({
+  state: (v) => {
+    hybridState = v
+    if (v.thinking && !sawHybridThinkingOnAskErp) {
+      if (v.workflowCard) sawHybridThinkingOnAskErp = true
+      else sawHybridThinkingOnDirect = true
+    }
+  },
+  done() {},
+  userTurn() {},
+})
+await sHybrid.start(null, 'manual'); await sleep(10)
+const wHybrid = sockets[hybridStart]; msg(wHybrid, { setupComplete: {} }); await sleep(10)
+msg(wHybrid, { serverContent: { inputTranscription: { text: 'pudhu purchase order podu', finished: true } } })
+msg(wHybrid, { toolCall: { functionCalls: [{ id: 'hyb-po', name: 'draft_purchase_order', args: {} }] } })
+await sleep(40)
+const directOk = hybridState.design === 'hybrid' && !sawHybridThinkingOnDirect && !hybridState.thinking && !!hybridState.workflowCard
+msg(wHybrid, { toolCall: { functionCalls: [{ id: 'hyb-ask', name: 'ask_erp', args: { request: 'Compare Max Impex rates' } }] } })
+await sleep(20)
+const askThinking = hybridState.thinking === true && sawHybridThinkingOnAskErp
+releaseHybridAsk(); await sleep(30)
+check(directOk && askThinking && hybridState.thinking === false,
+  'Smart Router (hybrid): direct tools run without Thinking badge while escalated ask_erp flips state.thinking true then false')
+sHybrid.stop(); await sleep(20)
+setHandler(handlerRef)
+
 for (const [ok, what] of results) console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`)
 console.log(`${results.filter(([ok]) => ok).length} of ${results.length} browser checks passed`)
 rmSync(out, { recursive: true, force: true })

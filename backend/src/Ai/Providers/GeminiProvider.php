@@ -9,6 +9,7 @@ final class GeminiProvider implements Provider
     /** Seconds before giving up and letting the next model in the chain answer. */
     private const TIMEOUT = 60;
     private const CHAT_TIMEOUT = 35;
+    private const VOICE_THINKER_TIMEOUT = 20;
     private const AUDIO_TIMEOUT = 150;
     // Base64 expands the bytes by a third. Leave room for the rest of the 20 MB request.
     public const INLINE_AUDIO_BYTES = 14 * 1024 * 1024;
@@ -27,6 +28,7 @@ final class GeminiProvider implements Provider
     {
         return match ($task) {
             'voice_transcribe' => self::AUDIO_TIMEOUT,
+            'voice_thinker' => self::VOICE_THINKER_TIMEOUT,
             'agent_chat' => self::CHAT_TIMEOUT,
             default => self::TIMEOUT,
         };

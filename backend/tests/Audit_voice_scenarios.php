@@ -89,7 +89,7 @@ try {
     putenv("$envKey=$key");
     DB::exec("UPDATE ai_providers SET is_active = false WHERE kind = 'gemini'");
     $providerId = DB::insert('ai_providers', ['key' => 'audit_voice_scenario', 'kind' => 'gemini', 'label' => 'Audit Gemini']);
-    DB::exec("UPDATE ai_routes SET model_ids = '{}' WHERE task IN ('voice_live', 'agent_chat')");
+    DB::exec("UPDATE ai_routes SET model_ids = '{}' WHERE task IN ('voice_live', 'agent_chat', 'voice_thinker')");
     DB::exec('UPDATE wallet SET balance_inr = 1000, reserved_inr = 0, low_alert_inr = 200, usd_to_inr = 100, margin_pct = 0 WHERE id = 1');
 
     $chatModelId = DB::insert('ai_models', [
@@ -100,7 +100,7 @@ try {
         'context_tokens' => 1000000,
         'is_active' => true,
     ]);
-    DB::exec('UPDATE ai_routes SET model_ids = ? WHERE task = ?', [DB::arr([(int)$chatModelId]), 'agent_chat']);
+    DB::exec("UPDATE ai_routes SET model_ids = ? WHERE task IN ('agent_chat', 'voice_thinker')", [DB::arr([(int)$chatModelId])]);
 
     $requests = [];
     $rejectListening = false;
@@ -1175,7 +1175,7 @@ try {
             && in_array('Rate', $unheard['result']['check_values'] ?? [], true),
             'Expected unheard Rate to propagate into card.check and result.check_values: ' . json_encode($unheard));
 
-        // 5. Localized spoken workflow questions: English UI card text stays English, while spoken say + erp_state.question.text match reply_language
+        // 5. Localized spoken workflow questions + zero-LLM voiceFastStart
         $capturedLangBodies = [];
         Http::setTransport(function (string $url, array $body) use (&$capturedLangBodies) {
             $capturedLangBodies[] = $body;
@@ -1184,7 +1184,7 @@ try {
             ]]]]], 'usageMetadata' => []];
         });
 
-        // 5a. Tanglish reply_language -> native Tanglish say + erp_state.question.text, English card.text, concrete Thinker rule
+        // 5a. Tanglish reply_language -> zero-LLM voiceFastStart opens PO card with native Tanglish say + English card.text
         AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_design' => 'talker']);
         [$sTanglish] = startAuditVoice();
         $poTanglish = LiveVoice::tool($sTanglish + [
@@ -1198,14 +1198,9 @@ try {
             && ($poTanglish['card']['text'] ?? null) === 'Which supplier ledger is this purchase for?'
             && ($poTanglish['result']['reply_language'] ?? null) === 'tanglish'
             && ($poTanglish['result']['say'] ?? null) === 'Endha supplier-ku indha purchase order podanum?'
-            && ($poTanglish['result']['erp_state']['question']['text'] ?? null) === 'Endha supplier-ku indha purchase order podanum?',
-            'Expected Tanglish spoken prompt with English card UI: ' . json_encode($poTanglish));
-        $langPrompt = '';
-        foreach (end($capturedLangBodies)['contents'] ?? [] as $m) {
-            foreach ($m['parts'] ?? [] as $p) if (isset($p['text'])) $langPrompt .= "\n" . $p['text'];
-        }
-        verify(str_contains($langPrompt, 'STRICT Reply language (Tanglish'),
-            'Expected concrete STRICT Reply language inside [Voice Thinker output rule]: ' . $langPrompt);
+            && ($poTanglish['result']['erp_state']['question']['text'] ?? null) === 'Endha supplier-ku indha purchase order podanum?'
+            && count($capturedLangBodies) === 0,
+            'Expected zero-LLM Tanglish fast-start with English card UI: ' . json_encode($poTanglish));
 
         // 5b. Screen tap (purchase_answer) on supplier in Tanglish -> next commodity card stays English UI, spoken say/question in Tanglish
         $tapNext = LiveVoice::tool($sTanglish + [
@@ -1221,10 +1216,14 @@ try {
             && ($tapNext['result']['erp_state']['question']['text'] ?? null) === 'Endha raw stock item matrum grade vaangureenga?',
             'Expected Tanglish spoken prompt on purchase_answer tap: ' . json_encode($tapNext));
 
-        // 5c. Unknown supplier in Tanglish -> localized not-found spoken prompt while card text stays English
-        Http::setTransport(fn() => ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [[
-            'functionCall' => ['name' => 'draft_purchase_order', 'args' => ['party' => "MissingVoiceSup $tag"]],
-        ]]]]], 'usageMetadata' => []]);
+        // 5c. Unknown supplier in Tanglish -> localized not-found spoken prompt while card text stays English + concrete Thinker rule
+        $capturedLangBodies = [];
+        Http::setTransport(function (string $url, array $body) use (&$capturedLangBodies, $tag) {
+            $capturedLangBodies[] = $body;
+            return ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [[
+                'functionCall' => ['name' => 'draft_purchase_order', 'args' => ['party' => "MissingVoiceSup $tag"]],
+            ]]]]], 'usageMetadata' => []];
+        });
         [$sMiss] = startAuditVoice();
         $poMiss = LiveVoice::tool($sMiss + [
             'id' => 'opt3-lang-miss',
@@ -1235,6 +1234,12 @@ try {
         verify(str_contains((string)($poMiss['card']['text'] ?? ''), 'active supplier master')
             && str_contains((string)($poMiss['result']['say'] ?? ''), "MissingVoiceSup $tag supplier master-la illa"),
             'Expected localized Tanglish not-found supplier speech: ' . json_encode($poMiss));
+        $langPrompt = '';
+        foreach (end($capturedLangBodies)['contents'] ?? [] as $m) {
+            foreach ($m['parts'] ?? [] as $p) if (isset($p['text'])) $langPrompt .= "\n" . $p['text'];
+        }
+        verify(str_contains($langPrompt, 'STRICT Reply language (Tanglish'),
+            'Expected concrete STRICT Reply language inside [Voice Thinker output rule]: ' . $langPrompt);
 
         // 5d. Tamil script reply_language -> Tamil script say, English card text
         Http::setTransport(fn() => ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [[
@@ -1277,6 +1282,95 @@ try {
         verify(($poAuto['result']['reply_language'] ?? null) === 'tanglish'
             && ($poAuto['result']['say'] ?? null) === 'Endha supplier-ku indha purchase order podanum?',
             'Expected auto mode to resolve Tanglish speech to Tanglish prompt: ' . json_encode($poAuto));
+
+        // 6. Smart Router ("hybrid") mode: direct simple tools (~15 ms PHP) + ask_erp Thinker via voice_thinker route ONLY for complex tasks
+        AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_design' => 'hybrid']);
+        $beforeHybrid = count($requests);
+        [$sHybrid, $hybridStarted] = startAuditVoice();
+        $hybridPost = null;
+        for ($i = count($requests) - 1; $i >= $beforeHybrid; $i--) {
+            if ($requests[$i][0] === 'POST') { $hybridPost = $requests[$i][2]; break; }
+        }
+        $hybridToolNames = array_column($hybridPost['bidiGenerateContentSetup']['tools'][0]['functionDeclarations'] ?? [], 'name');
+        $hybridSys = (string)($hybridPost['bidiGenerateContentSetup']['systemInstruction']['parts'][0]['text'] ?? '');
+        verify(($hybridStarted['design'] ?? null) === 'hybrid'
+            && in_array('draft_purchase_order', $hybridToolNames, true)
+            && in_array('read_data', $hybridToolNames, true)
+            && in_array('ask_erp', $hybridToolNames, true)
+            && !in_array('draft_erp_action', $hybridToolNames, true)
+            && !in_array('draft_purchase_payment', $hybridToolNames, true)
+            && str_contains($hybridSys, 'Smart router rule'),
+            'Expected hybrid mode to mint direct simple tools + ask_erp without heavy action tools: ' . json_encode($hybridToolNames));
+
+        // 6a. Direct simple PO call in hybrid mode runs PHP with ZERO Thinker LLM calls
+        Http::setTransport(function () {
+            throw new RuntimeException('Thinker LLM must NOT be called for direct simple tool in hybrid mode');
+        });
+        $hybridDirectPo = LiveVoice::tool($sHybrid + [
+            'id' => 'hybrid-direct-po',
+            'name' => 'draft_purchase_order',
+            'args' => [],
+            'user_words' => 'Enakku pudhu purchase order podu',
+        ]);
+        verify(($hybridDirectPo['card']['field'] ?? null) === 'party'
+            && ($hybridDirectPo['result']['say'] ?? null) === 'Endha supplier-ku indha purchase order podanum?',
+            'Expected instant direct PO start in hybrid mode: ' . json_encode($hybridDirectPo));
+
+        // 6b. Single-candidate fuzzy supplier confirmation ("Aama, avar thaan.") advances deterministically via LiveVoice::turn()
+        $fuzzySup = Ledgers::create(['name' => "Theni - Devraj Dal Mill $tag", 'group' => 'Sundry Creditors']);
+        $nearRes = LiveVoice::tool($sHybrid + [
+            'id' => 'hybrid-fuzzy-party',
+            'name' => 'draft_purchase_order',
+            'args' => ['party' => "Devaraj Dal Mill $tag"],
+            'user_words' => "Devaraj Dal Mill $tag",
+        ]);
+        verify(($nearRes['card']['field'] ?? null) === 'party' && !empty($nearRes['card']['narrow_choices']) && count($nearRes['card']['choices'] ?? []) === 1,
+            'Expected single fuzzy supplier candidate: ' . json_encode($nearRes));
+        $confirmCand = LiveVoice::turn($sHybrid + [
+            'turn_id' => 'hybrid-cand-yes',
+            'text' => 'Aama, avar thaan.',
+            'question_step' => $nearRes['card']['step_id'],
+        ]);
+        verify(($confirmCand['decided'] ?? null) === 'answer'
+            && ($confirmCand['reply']['card']['field'] ?? null) === 'commodity',
+            'Expected "Aama, avar thaan." to deterministically pick single fuzzy supplier candidate: ' . json_encode($confirmCand));
+
+        // 6c. Commodity disambiguation & STT distortion ("FAQ Normal-la read" / "50 kg FAQ Normal rate" vs "50 kg FAQ oraid")
+        $bagUnit = DB::value("SELECT id FROM units WHERE symbol = 'Bag'");
+        DB::exec("UPDATE stock_items SET is_active = false WHERE kind = 'raw' AND name ILIKE '%faq%'");
+        DB::insert('stock_items', ['name' => "50kgs Faq Orid $tag", 'kind' => 'raw', 'commodity' => 'urad', 'grade' => 'FAQ', 'pack_kg' => 50, 'unit_id' => $bagUnit]);
+        DB::insert('stock_items', ['name' => "FAQ Normal Urad $tag", 'kind' => 'raw', 'commodity' => 'Urad', 'grade' => null, 'pack_kg' => null, 'unit_id' => $bagUnit]);
+        $normPick = LiveVoice::tool($sHybrid + [
+            'id' => 'hybrid-item-normal',
+            'name' => 'draft_purchase_order',
+            'args' => ['commodity' => '50 kg FAQ Normal rate'],
+            'user_words' => '50 kg FAQ Normal rate',
+        ]);
+        verify(($normPick['card']['field'] ?? null) === 'quantity',
+            'Expected "50 kg FAQ Normal rate" (STT urad->rate) to uniquely match FAQ Normal Urad and advance to quantity: ' . json_encode($normPick));
+        $ambigCid = newConv();
+        [, $ambigCard] = Agent::runTool('draft_purchase_order', ['party' => $fuzzySup['name'], 'commodity' => 'FAQ urad'], $ambigCid, 'voice', 'FAQ urad');
+        verify(($ambigCard['field'] ?? null) === 'commodity' && count($ambigCard['choices'] ?? []) === 2
+            && str_contains(Meta::spokenQuestion($ambigCard), "50kgs Faq Orid $tag")
+            && str_contains(Meta::spokenQuestion($ambigCard), "FAQ Normal Urad $tag"),
+            'Expected ambiguous FAQ urad to return both items and speak both choices in Tanglish: ' . json_encode($ambigCard));
+
+        // 6d. Complex analytical question escalated via ask_erp in hybrid mode routes through voice_thinker task in ModelRouter
+        Http::setTransport(fn() => ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [[
+            'text' => 'Max Impex average rate ₹90 per kg, Sakthi ₹92 per kg.',
+        ]]]]], 'usageMetadata' => []]);
+        [$sHybridAsk] = startAuditVoice();
+        $escalated = LiveVoice::tool($sHybridAsk + [
+            'id' => 'hybrid-escalate-1',
+            'name' => 'ask_erp',
+            'args' => ['request' => 'Compare Max Impex and Sakthi average urad rates this month'],
+            'user_words' => 'Compare Max Impex and Sakthi average urad rates this month',
+        ]);
+        $lastTask = DB::value('SELECT task FROM ai_model_calls WHERE live_session_id = ? ORDER BY id DESC LIMIT 1', [$sHybridAsk['session_id']]);
+        verify(($escalated['result']['status'] ?? null) === 'answered'
+            && ($escalated['result']['say'] ?? null) === 'Max Impex average rate ₹90 per kg, Sakthi ₹92 per kg.'
+            && $lastTask === 'voice_thinker',
+            "Expected hybrid ask_erp escalation to route via voice_thinker (got task=$lastTask): " . json_encode($escalated));
     });
 } catch (Throwable $e) {
     $failures++;

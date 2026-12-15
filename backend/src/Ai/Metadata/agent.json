@@ -175,13 +175,17 @@
   },
   "default_live_listening": "office",
   "live_designs": {
+    "hybrid": {
+      "label": "Smart router (fast + thinker)",
+      "hint": "Recommended: live voice runs simple ERP tasks directly in milliseconds and routes only complex analysis, multi-step lookups and advanced actions to the Thinker model router."
+    },
     "direct": {
       "label": "Direct",
       "hint": "The voice model uses the ERP tools itself. Fastest replies."
     },
     "talker": {
       "label": "Talker and thinker",
-      "hint": "Dual-model voice: fast live voice talks and handles interruptions while the smarter reasoning agent runs ERP work in the background (confirmations still require your direct Yes/No or tap)."
+      "hint": "Dual-model voice: fast live voice talks and handles interruptions while the smarter reasoning agent runs every ERP request via ask_erp (confirmations still require your direct Yes/No or tap)."
     }
   },
   "default_live_design": "direct",

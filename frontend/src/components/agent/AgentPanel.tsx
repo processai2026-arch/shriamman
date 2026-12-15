@@ -796,7 +796,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                     <VoiceOrb size={standalone ? 168 : full ? 230 : 172} level={voice.level} speaking={voice.speaking} mood={mood} />
                     <p role="status" className="mt-2.5 text-base font-semibold">{voiceStatus}</p>
                     <p className="text-xs tabular-nums text-muted-foreground">{voiceConnecting ? 'Connecting microphone and AI agent…' : voiceClock}</p>
-                    {!voiceConnecting && voice.design === 'talker' && (
+                    {!voiceConnecting && (voice.design === 'talker' || voice.design === 'hybrid') && (
                       <span
                         className={cn(
                           'mt-1 inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors',
@@ -804,7 +804,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                         )}
                       >
                         {voice.thinking && <span aria-hidden className="h-1.5 w-1.5 animate-pulse rounded-full bg-primary" />}
-                        {voice.thinking ? 'Thinking · Checking ERP…' : 'Talker + Thinker'}
+                        {voice.thinking ? 'Thinking · Checking ERP…' : voice.design === 'hybrid' ? 'Smart Router' : 'Talker + Thinker'}
                       </span>
                     )}
                   </div>

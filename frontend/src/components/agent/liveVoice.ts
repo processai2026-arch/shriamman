@@ -46,7 +46,7 @@ type Session = {
   /** "hold" when the user holds a button while speaking; "auto" when Google detects turns with the owner's profile. */
   listening?: 'hold' | 'auto' | null
   claim_words?: ClaimLists
-  design?: 'direct' | 'talker'
+  design?: 'direct' | 'hybrid' | 'talker'
   non_blocking_tools?: boolean
 }
 type ClaimLists = { saved: string[]; changed: string[]; not: string[] }
@@ -88,7 +88,7 @@ export type VoiceState = {
   answering?: boolean
   /** True while a tool call or spoken turn decision is in flight (disables stale card taps). */
   working?: boolean
-  design?: 'direct' | 'talker'
+  design?: 'direct' | 'hybrid' | 'talker'
   /** True while an ask_erp Thinker call is actively running. */
   thinking?: boolean
   workflowError?: string
@@ -223,7 +223,7 @@ export class VoiceSession {
   private activityOpen = false
   private lastUserWords = 0
   private toolsRunning = 0
-  private design: 'direct' | 'talker' = 'direct'
+  private design: 'direct' | 'hybrid' | 'talker' = 'direct'
   private nonBlockingTools = false
   private thinkingCount = 0
   private updates: string[] = []

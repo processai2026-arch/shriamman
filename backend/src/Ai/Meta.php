@@ -215,8 +215,8 @@ final class Meta
             }
             if (!empty($card['narrow_choices']) && $choiceList !== '') {
                 return $isTamil
-                    ? 'திரையில் உள்ள ஐட்டத்தில் எந்த ஸ்டாக் ஐட்டம் மற்றும் கிரேடு வேண்டும்?'
-                    : 'Screen-la irukka item-la endha stock item matrum grade venum?';
+                    ? "திரையில் உள்ள {$choiceList} இதில் எந்த ஸ்டாக் ஐட்டம் வேண்டும்?"
+                    : "Screen-la irukka {$choiceList} idhula endha stock item venum?";
             }
             if (str_contains($raw, 'receiving') || str_contains($raw, 'purchase Ref')) {
                 return $pick('commodity_arrival') ?? $raw;
@@ -352,7 +352,7 @@ final class Meta
         return [$chosen, $profiles[$chosen]];
     }
 
-    /** Live Talk's design (agent.json live_designs): "direct" or "talker". */
+    /** Live Talk's design (agent.json live_designs): "hybrid", "direct", or "talker". */
     public static function liveDesign(): string
     {
         $chosen = (string)\App\Core\Rules::get('live_design', self::agent()['default_live_design']);

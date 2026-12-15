@@ -111,21 +111,74 @@ TXT;
             . "\nToday is " . date('Y-m-d') . ($pending ? ". $pending" : '.');
     }
 
+    /** Fast, deterministic ERP tools executed directly by Live Talk in Smart router ("hybrid") mode (~20 ms PHP, no Thinker LLM call). */
+    public const HYBRID_DIRECT_TOOLS = [
+        'draft_purchase_order',
+        'draft_vendor',
+        'draft_lorry_arrival',
+        'draft_purchase_revision',
+        'draft_arrival_quality',
+        'draft_purchase_plan',
+        'draft_attach_lorry_documents',
+        'find_lorry',
+        'find_records',
+        'open_screen',
+        'read_data',
+    ];
+
     public static function liveTools(): array
     {
-        return Meta::liveDesign() === 'talker' ? [self::askErpTool()] : self::tools();
+        $design = Meta::liveDesign();
+        if ($design === 'talker') return [self::askErpTool()];
+        $all = self::tools();
+        if ($design === 'hybrid') {
+            $direct = array_values(array_filter($all, fn(array $t) => in_array($t['name'], self::HYBRID_DIRECT_TOOLS, true)));
+            $direct[] = self::askErpTool(true);
+            return $direct;
+        }
+        return $all;
     }
 
-    /** Talker and thinker: the voice model's one tool. The chat agent does the work on the same conversation. */
-    public static function askErpTool(): array
+    /** Talker / Smart router escalation tool: invokes the Thinker model router on the same conversation. */
+    public static function askErpTool(bool $hybrid = false): array
     {
-        return ['name' => 'ask_erp', 'description' => 'Pass the user\'s request to the ERP agent, which looks things up, prepares drafts and cards, and '
-            . 'tells you what to say. Use it for everything about the mill: purchases, lorries, documents, stock, payments, reports, settings, '
-            . 'or refreshing pending items (except a simple opening greeting when <call_start_briefing> is already in context). '
-            . 'Send the request in the user\'s own words, with every name, number and Ref exactly as said.',
+        $desc = $hybrid
+            ? 'Escalate ONLY complex, analytical, multi-step, or advanced ERP tasks to the Thinker model router: '
+              . 'comparing suppliers or rates, explaining balance/shortage/yield discrepancies, settlement or cash-discount math, '
+              . 'multi-table reports, or advanced ERP actions without a direct tool (supplier payments, bank statement allocations, '
+              . 'disputes or resale adjustments, starting/finishing milling, repacking, sales orders/invoices/receipts, expenses, '
+              . 'batta or exception decisions, supplier claim emails, purchase rules, or developer capability requests). '
+              . 'NEVER call ask_erp for simple tasks your direct tools already handle (draft_purchase_order, draft_vendor, '
+              . 'draft_lorry_arrival, draft_purchase_revision, draft_arrival_quality, draft_purchase_plan, '
+              . 'draft_attach_lorry_documents, find_lorry, find_records, open_screen, read_data). '
+              . 'Send the request in the user\'s own words, with every name, number and Ref exactly as said.'
+            : 'Pass the user\'s request to the ERP agent, which looks things up, prepares drafts and cards, and '
+              . 'tells you what to say. Use it for everything about the mill: purchases, lorries, documents, stock, payments, reports, settings, '
+              . 'or refreshing pending items (except a simple opening greeting when <call_start_briefing> is already in context). '
+              . 'Send the request in the user\'s own words, with every name, number and Ref exactly as said.';
+        return ['name' => 'ask_erp', 'description' => $desc,
             'schema' => ['type' => 'object', 'required' => ['request'], 'properties' => [
                 'request' => ['type' => 'string', 'description' => 'What the user asked or answered, in their own words.'],
             ]]];
+    }
+
+    /** Smart router ("hybrid") add-on instruction: direct tools for simple ops, ask_erp Thinker ONLY for complex/advanced tasks. */
+    private const HYBRID_ROUTING = <<<'TXT'
+Smart router rule (strict):
+- For simple, everyday ERP tasks — creating or updating a purchase order (draft_purchase_order), adding a supplier (draft_vendor), recording a lorry arrival (draft_lorry_arrival), revising a PO (draft_purchase_revision), arrival quality (draft_arrival_quality), material plan (draft_purchase_plan), attaching lorry docs (draft_attach_lorry_documents), finding a lorry/record (find_lorry, find_records), opening a screen (open_screen), or quick single-screen lookups (read_data) — ALWAYS call the matching direct tool directly. They run in milliseconds without waiting for the Thinker.
+- Call ask_erp ONLY when the task needs deeper reasoning, multi-step calculations/comparisons (e.g. comparing suppliers/rates, explaining balance/shortage/yield differences, settlement math), OR an advanced ERP action without a direct tool (supplier payments, bank allocations, disputes/resale adjustments, milling start/output, repack, sales orders/invoices/receipts, expenses, batta/exception decisions, claim emails, purchase rules, developer capability requests).
+- NEVER speak filler or waiting phrases like "Oru nimisham, paakkuren", "One second", or "Checking" before or while ask_erp runs (the screen orb already shows Thinking). Once any tool or ask_erp returns a say field, speak that say text naturally in the Reply language — never read an English ERP question word-for-word when Reply language is Tanglish or Tamil.
+TXT;
+
+    public static function hybridInstruction(string $approvalMode, string $pending = ''): string
+    {
+        return self::LIVE
+            . "\n\n" . self::HYBRID_ROUTING
+            . "\n\nReply language: " . Meta::languageInstruction()
+            . "\n\nGreeting: " . Meta::agent()['greeting']
+            . "\n\nCapabilities: " . Meta::capabilities()
+            . "\n\nIn $approvalMode approval mode, every action still needs its card confirmed on screen. Say numbers clearly. Remember: ALWAYS speak in the Reply language above."
+            . "\nToday is " . date('Y-m-d') . ($pending ? ". $pending" : '.');
     }
 
     /** The talker's instruction: talk, pass ERP requests to ask_erp silently, translate into reply language, say only what comes back. */
@@ -278,7 +331,8 @@ TXT;
         // a card's own answer box or button, skipping the question on screen, or attaching a lorry doc to an open arrival draft.
         $directInput = PurchaseConversation::skipInput($cid, $text)
             ?? PurchaseConversation::input($cid, $text)
-            ?? PurchaseConversation::attachmentInput($cid, $attachmentIds, $text);
+            ?? PurchaseConversation::attachmentInput($cid, $attachmentIds, $text)
+            ?? ($source === 'voice' ? PurchaseConversation::voiceFastStart($cid, $text) : null);
         $direct = self::purchaseReply($cid, $text, $directInput, $allowExecute, $cardToken, $source, $persist, $questionStep, $spokenWords);
         if ($direct !== null) {
             [$reply, $card, $destination, $executed, $directScreen] = $direct + [2 => null, 3 => false, 4 => null];
@@ -330,8 +384,9 @@ TXT;
         $charge = 0.0;
         $screen = null;
 
+        $routeTask = ($source === 'voice' && ModelRouter::hasRoute('voice_thinker')) ? 'voice_thinker' : 'agent_chat';
         for ($hop = 0; $hop < self::MAX_HOPS; $hop++) {
-            $res = ModelRouter::call('agent_chat', ['system' => $system, 'messages' => $messages, 'tools' => $tools, 'hop' => $hop, 'voice_fast' => $source === 'voice'], [], $cid, $uid, false, $liveSessionId);
+            $res = ModelRouter::call($routeTask, ['system' => $system, 'messages' => $messages, 'tools' => $tools, 'hop' => $hop, 'voice_fast' => $source === 'voice'], [], $cid, $uid, false, $liveSessionId);
             $model = $res['model'];
             $charge += $res['charge_inr'];
             if ($res['fallback_notes']) $steps[] = ['kind' => 'route', 'label' => 'Answered by ' . $model['label']];
@@ -385,7 +440,7 @@ TXT;
                 try {
                     $retryMsgs = [...$messages, ['role' => 'assistant', 'parts' => [['text' => $reply]]],
                         ['role' => 'user', 'parts' => [['text' => 'Your reply cited figures not on the chart (' . implode(', ', $unknown) . '). Rewrite concisely in the Reply language using ONLY the exact numbers shown in the chart facts.']]]];
-                    $rewrite = ModelRouter::call('agent_chat', ['system' => $system, 'messages' => $retryMsgs, 'tools' => [], 'hop' => self::MAX_HOPS], [], $cid, $uid, false, $liveSessionId);
+                    $rewrite = ModelRouter::call($routeTask, ['system' => $system, 'messages' => $retryMsgs, 'tools' => [], 'hop' => self::MAX_HOPS, 'voice_fast' => $source === 'voice'], [], $cid, $uid, false, $liveSessionId);
                     $charge += $rewrite['charge_inr'];
                     if (trim((string)($rewrite['text'] ?? '')) !== '') {
                         $reply = trim((string)$rewrite['text']);

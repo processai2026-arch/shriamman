@@ -787,12 +787,16 @@ $router->post('/ai/providers/{key}/test', fn($p) => Response::json(ModelRouter::
 $router->put('/ai/preset', function () {
     $preset = V::oneOf(Request::body(), 'preset', ['free', 'quality']);
     $chains = $preset === 'free' ? [
-        'agent_chat' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'], 'extract_entities' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'],
+        'agent_chat' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'],
+        'voice_thinker' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'],
+        'extract_entities' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'],
         'ocr_document' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash'], 'voice_transcribe' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash'],
         'digest' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'], 'bank_categorise' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'], 'compact' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'],
     ] : [
         // Best quality: Gemini 3.8 Flash on the paid Google key for every task, Claude next when connected. Live Talk keeps its own route.
-        'agent_chat' => ['gemini-3.8-flash', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'gemini-3.5-flash'], 'extract_entities' => ['gemini-3.8-flash', 'claude-haiku-5-5', 'gemini-3.5-flash'],
+        'agent_chat' => ['gemini-3.8-flash', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'gemini-3.5-flash'],
+        'voice_thinker' => ['gemini-3.8-flash', 'claude-haiku-5-5', 'gemini-3.5-flash'],
+        'extract_entities' => ['gemini-3.8-flash', 'claude-haiku-5-5', 'gemini-3.5-flash'],
         'ocr_document' => ['gemini-3.8-flash', 'gemini-3.5-flash', 'claude-sonnet-5-5'], 'voice_transcribe' => ['gemini-3.8-flash', 'gemini-3.5-flash'],
         'digest' => ['gemini-3.8-flash', 'claude-haiku-5-5', 'gemini-3.5-flash-lite'], 'bank_categorise' => ['gemini-3.8-flash', 'claude-haiku-5-5', 'gemini-3.5-flash-lite'],
         'compact' => ['gemini-3.8-flash', 'claude-haiku-5-5', 'gemini-3.5-flash-lite'],
@@ -804,7 +808,8 @@ $router->put('/ai/preset', function () {
                 JOIN ai_models m ON m.model_id = u.mid JOIN ai_providers p ON p.id = m.provider_id
                 WHERE p.key <> 'gemini_paid' OR ? = 'quality'
                 ORDER BY u.ord, (p.key = 'gemini_paid') DESC", [DB::arr([...$models, 'scripted-v1']), $preset]);
-            $effort = $task === 'agent_chat' ? ($preset === 'free' ? 'low' : 'medium') : null;
+            $effort = $task === 'agent_chat' ? ($preset === 'free' ? 'low' : 'medium')
+                : ($task === 'voice_thinker' ? 'low' : null);
             DB::exec('UPDATE ai_routes SET model_ids = ?, mode = ?, effort = COALESCE(?, effort), updated_at = now() WHERE task = ?', [DB::arr(array_map(fn($r) => (int)$r['id'], $ids)), $preset === 'free' ? 'test' : 'production', $effort, $task]);
         }
     });
