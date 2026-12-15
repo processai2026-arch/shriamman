@@ -923,7 +923,7 @@ export class VoiceSession {
 
   answer(text: string, step?: string) {
     if (this.state.phase !== 'live') return
-    if (!/^[a-z_ ]+:\s/i.test(text) && !/^skip all optional$/i.test(text.trim())) {
+    if (!/^[a-z_ ]+:\s/i.test(text) && !/^skip (?:all optional|\d+ steps?)$/i.test(text.trim())) {
       const clean = text.replace(/\[\s*(?:erp\s+update|erp|system)\s*[^\]]*\]/gi, '').trim()
       if (clean) this.send({ realtimeInput: { text: clean } })
       return
