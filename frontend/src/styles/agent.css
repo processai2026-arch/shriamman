@@ -77,7 +77,14 @@
 .ai-msg ul { list-style: disc; padding-left: 1.1rem; margin: .25rem 0; }
 .ai-msg ol { list-style: decimal; padding-left: 1.1rem; margin: .25rem 0; }
 .ai-fade-in { animation: ai-in .22s ease-out both; }
+.ai-stage-enter { animation: ai-stage-enter .28s cubic-bezier(.22, 1, .36, 1) both; }
+.vo-dock-bar { animation: vo-dock-in .26s cubic-bezier(.22, 1, .36, 1) both; }
 @keyframes ai-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@keyframes ai-stage-enter { from { opacity: 0; transform: translateY(8px) scale(.99); } to { opacity: 1; transform: none; } }
+@keyframes vo-dock-in { from { opacity: 0; transform: translateY(-6px) scale(.985); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .ai-fade-in, .ai-stage-enter, .vo-dock-bar, .vo-dock, .ai-panel-in { animation: none !important; transition: none !important; }
+}
 .ai-scroll { scrollbar-width: thin; }
 
 /* Grid columns may shrink below their content's width (long names, button rows), so phones never scroll sideways. */
@@ -158,8 +165,6 @@
 @keyframes am-sheen { 0%, 62% { transform: translateX(-120%); } 85%, 100% { transform: translateX(120%); } }
 @media (prefers-reduced-motion: reduce) { .am-swirl, .am-sheen, .vo-rim-soft { animation: none !important; } }
 
-/* Live Talk captions: large, readable lines; the newest is the brightest. */
-.vo-captions p { line-height: 1.55; }
 .vo-dock { animation: ai-in .22s ease-out both; }
 /* The agent panel slides in beside the page, pushing it left. */
 .ai-panel-in { animation: ai-panel-in .2s ease-out both; }

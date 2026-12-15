@@ -5,7 +5,7 @@ import {
   Plus, Maximize2, Minimize2, X, Mic, ArrowUp, ChevronLeft, ChevronRight, ChevronDown, ThumbsUp, ThumbsDown, Copy, Volume2,
   FileText, CalendarClock, ShieldCheck, ShieldOff, Wrench, Database, Shuffle, Archive, Check, Layers, Square, Menu, Search,
   SquarePen, FolderOpen, Zap, MoreHorizontal, Bot, Wallet, ShoppingCart, Truck, BookOpen, Factory, Boxes, Landmark, BellRing, Users, Calculator,
-  PanelRightOpen, AudioLines, ScreenShare, Camera, Paperclip, LogOut, Flag, Settings,
+  PanelRightOpen, ScreenShare, Camera, Paperclip, LogOut, Flag, Settings,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, fileUrl } from '@/lib/api'
@@ -213,7 +213,6 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
     </button>
   )
   const [showEarlier, setShowEarlier] = useState(false)
-  const captionsRef = useRef<HTMLDivElement>(null)
   const [view, setView] = useState<View>('chat')
   const [menu, setMenu] = useState(false)
   const [speaking, setSpeaking] = useState<number | null>(null)
@@ -259,9 +258,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
     return () => window.clearInterval(t)
   }, [pending])
 
-  const voiceCards = voice?.cards.length
-  const voiceQuestion = voice?.followUp?.card.text
-  useEffect(() => { scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' }) }, [msgs, pending, voiceCards, voiceQuestion])
+  useEffect(() => { if (!voiceRef.current) scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' }) }, [msgs, pending])
   useEffect(() => { if (view !== 'chat') scrollRef.current?.scrollTo({ top: 0 }) }, [view])
 
   // Closing the panel keeps a Live voice session running in the small dock; leaving the app ends it.
@@ -287,7 +284,6 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
     window.addEventListener('blur', release)
     return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); window.removeEventListener('blur', release); release() }
   }, [holdToTalk])
-  useEffect(() => { captionsRef.current?.scrollTo({ top: captionsRef.current.scrollHeight }) }, [voice?.user, voice?.assistant])
 
   const openConv = async (id: number) => {
     const gen = ++convGen.current
@@ -568,6 +564,42 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   const mood = orbMood(voice)
   const voiceClock = voiceReady ? `${Math.floor(voice.seconds / 60)}:${String(voice.seconds % 60).padStart(2, '0')}` : ''
   const voiceStatus = voice?.phase === 'retry' ? 'Live voice ended' : MOOD_TEXT[mood]
+  const renderVoiceModeBadge = (compact = false) => !voiceConnecting && (voice?.thinking || voice?.design === 'hybrid' || voice?.design === 'talker') ? (
+    <span
+      className={cn(
+        'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors',
+        !compact && 'mt-1',
+        voice?.thinking ? 'bg-primary/10 text-primary' : 'border border-border/70 bg-muted/40 text-muted-foreground',
+      )}
+    >
+      {voice?.thinking && <span aria-hidden className="h-1.5 w-1.5 animate-pulse rounded-full bg-primary motion-reduce:animate-none" />}
+      {voice?.thinking ? (compact ? 'Thinking…' : 'Thinking · Checking ERP…') : voice?.design === 'hybrid' ? 'Smart Router' : 'Talker + Thinker'}
+    </span>
+  ) : null
+  const earlierChatBlock = msgs.length > 0 && (
+    <>
+      <div className="flex justify-center">
+        <button type="button" onClick={() => setShowEarlier((v) => !v)}
+          className="inline-flex items-center gap-1 rounded-full border bg-card px-3 py-1 text-xs text-muted-foreground shadow-sm hover:text-foreground">
+          <ChevronDown className={cn('h-3.5 w-3.5 transition-transform', showEarlier && 'rotate-180')} />
+          {showEarlier ? 'Hide earlier chat' : `Earlier chat (${msgs.length})`}
+        </button>
+      </div>
+      {showEarlier && <div className="space-y-5 border-b pb-4 opacity-80">{msgs.map(renderMsg)}</div>}
+    </>
+  )
+  const liveShownCards = voice
+    ? voice.cards.filter(({ id, card }) => card !== currentWorkflow && card.type !== 'purchase_question' && id !== 'initial-briefing')
+    : []
+  const liveEngaged = !!voice && !voiceConnecting && (
+    !!currentWorkflow || liveShownCards.length > 0 || !!receipt || !!voice.user || !!voice.assistant
+  )
+  const liveWorkflowKey = currentWorkflow?.step_id ?? currentWorkflow?.token ?? ''
+  useEffect(() => {
+    if (!voice) return
+    if (liveShownCards.length > 1) scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
+    else if (currentWorkflow && liveShownCards.length === 0) scrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+  }, [voice, liveShownCards.length, liveWorkflowKey, currentWorkflow])
   const canEvidence = voiceReady && (isOwner || ['manager', 'accountant', 'mill', 'store'].includes(me?.role ?? ''))
   const stopButton = voice && (voice.phase === 'retry'
     ? <Button size={standalone ? 'default' : 'sm'} className={standalone ? 'h-11 rounded-full px-5' : undefined} onClick={() => voiceRef.current?.retry()}>Retry</Button>
@@ -629,11 +661,12 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   if (!open) {
     if (!voice) return null
     // Only expose interactive cards and mic prompts once the agent is genuinely ready to respond (phase === 'live').
-    const latestVoiceCard = voice.cards.at(-1)?.card
+    const dockCards = voice.cards.filter(({ id }) => id !== 'initial-briefing')
+    const latestVoiceCard = dockCards.at(-1)?.card
     const dockCard = !voiceReady ? null
       : (latestVoiceCard?.briefing ? latestVoiceCard
-        : (currentWorkflow ?? voice.cards.filter(({ card }) => card.type === 'confirm').at(-1)?.card
-          ?? voice.cards.filter(({ card }) => !['purchase_question', 'open_screen', 'notice'].includes(String(card.type))).at(-1)?.card))
+        : (currentWorkflow ?? dockCards.filter(({ card }) => card.type === 'confirm').at(-1)?.card
+          ?? dockCards.filter(({ card }) => !['purchase_question', 'open_screen', 'notice'].includes(String(card.type))).at(-1)?.card))
     return (
       <div className="pointer-events-none fixed inset-x-0 bottom-4 z-40 flex justify-center px-3 print:hidden" aria-label="Live voice">
         <div className="vo-dock pointer-events-auto w-full max-w-xl space-y-2">
@@ -777,7 +810,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
         )}
 
         <div ref={scrollRef} className="ai-scroll min-h-0 flex-1 overflow-y-auto">
-          <div className={cn(standalone ? 'mx-auto flex min-h-full w-full max-w-2xl flex-col' : full && 'mx-auto w-full max-w-3xl')}>
+          <div className={cn('flex min-h-full flex-col', standalone ? 'mx-auto w-full max-w-2xl' : full && 'mx-auto w-full max-w-3xl')}>
             {view === 'files' ? <FilesTab onAsk={(t) => { setView('chat'); void send(t) }} />
               : view === 'skills' ? <SkillsTab onTry={(t) => { setView('chat'); if (t.endsWith(': ')) { setText(t); inputRef.current?.focus() } else void send(t) }} />
               : view === 'jobs' ? <JobsTab />
@@ -785,69 +818,109 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
               : view === 'settings' ? (isOwner ? <AgentSettingsTab standalone={standalone} /> : null)
               : loadingConv ? <SectionLoader label="Opening chat" />
               : voice ? (
-                <div className={cn('flex min-h-full flex-col', standalone ? 'px-3.5 py-3' : 'p-4')}>
-                  {msgs.length > 0 && <button type="button" onClick={() => setShowEarlier((v) => !v)}
-                    className="inline-flex items-center gap-1 self-center rounded-full border bg-card px-3 py-1 text-xs text-muted-foreground shadow-sm hover:text-foreground">
-                    <ChevronDown className={cn('h-3.5 w-3.5 transition-transform', showEarlier && 'rotate-180')} />
-                    {showEarlier ? 'Hide earlier chat' : `Earlier chat (${msgs.length})`}
-                  </button>}
-                  {showEarlier && <div className="mt-4 space-y-5 border-b pb-4 opacity-80">{msgs.map(renderMsg)}</div>}
-                  <div className={cn('flex flex-col items-center gap-1.5', standalone ? 'pb-3 pt-3' : 'pb-5 pt-8')}>
-                    <VoiceOrb size={standalone ? 168 : full ? 230 : 172} level={voice.level} speaking={voice.speaking} mood={mood} />
-                    <p role="status" className="mt-2.5 text-base font-semibold">{voiceStatus}</p>
-                    <p className="text-xs tabular-nums text-muted-foreground">{voiceConnecting ? 'Connecting microphone and AI agent…' : voiceClock}</p>
-                    {!voiceConnecting && (voice.design === 'talker' || voice.design === 'hybrid') && (
-                      <span
-                        className={cn(
-                          'mt-1 inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors',
-                          voice.thinking ? 'bg-primary/10 text-primary' : 'border bg-muted/40 text-muted-foreground',
-                        )}
-                      >
-                        {voice.thinking && <span aria-hidden className="h-1.5 w-1.5 animate-pulse rounded-full bg-primary" />}
-                        {voice.thinking ? 'Thinking · Checking ERP…' : voice.design === 'hybrid' ? 'Smart Router' : 'Talker + Thinker'}
-                      </span>
-                    )}
-                  </div>
-                  {voiceConnecting ? (
-                    <div className="rounded-2xl border border-dashed bg-muted/30 p-4 text-center text-sm text-muted-foreground" role="status">
-                      Preparing Kynetropo Agent… You can speak as soon as it shows <strong>Ready · Listening…</strong>
+                liveEngaged ? (
+                  <div className={cn('flex min-h-full flex-col', standalone ? 'px-3.5 pb-4 pt-2' : 'px-4 pb-4 pt-2')}>
+                    <div className="sticky top-0 z-20 -mx-1 bg-gradient-to-b from-background via-background/95 to-transparent px-1 pb-2.5 pt-1">
+                      <div className="vo-dock-bar flex items-center gap-3 rounded-2xl border border-border/80 bg-card/95 px-3 py-2 shadow-sm backdrop-blur-sm">
+                        <VoiceOrb size={44} level={voice.level} speaking={voice.speaking} mood={mood} />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-baseline gap-2">
+                            <p role="status" className="truncate text-[13.5px] font-semibold text-foreground">{voiceStatus}</p>
+                            {voiceClock && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{voiceClock}</span>}
+                          </div>
+                        </div>
+                        {renderVoiceModeBadge(true)}
+                      </div>
                     </div>
-                  ) : (
-                    <>
-                      <VoiceRim level={voice.level} speaking={voice.speaking} className="rounded-2xl">
-                      <div ref={captionsRef} aria-label="Live captions" aria-live="polite"
-                        className={cn('vo-captions space-y-3 overflow-y-auto rounded-[14px] bg-card p-3.5', standalone ? 'max-h-[28vh]' : 'max-h-[38vh] p-4')}>
-                        {!voice.user && !voice.assistant && <p className="flex items-center justify-center gap-2 text-center text-sm text-muted-foreground">
-                          <AudioLines className="h-4 w-4 shrink-0" />{standalone
-                            ? "Ready — speak in Tamil, Tanglish or English. Ask what's pending, check a lorry or draft a purchase."
-                            : 'Ready — speak in Tamil, Tanglish or English. Ask to open a screen, check a lorry or draft a purchase.'}</p>}
-                        {voice.user && <div className="ai-fade-in">
-                          <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">You</p>
-                          <p className="break-words text-[15px]">{voice.user}</p>
-                        </div>}
-                        {voice.assistant && <div className="ai-fade-in">
-                          <p className="text-[11px] font-semibold uppercase tracking-wide text-primary">Kynetropo Agent</p>
-                          <p className="break-words text-[15px] font-medium text-foreground">{voice.assistant}</p>
-                        </div>}
-                      </div>
-                      </VoiceRim>
-                      {voice.error && <p role="alert" className="mt-3 text-sm text-destructive">{voice.error}</p>}
-                      <div className="mt-3.5 space-y-3">
-                        {/* One current visual stays open; earlier cards fold to their title so the screen shows what is being said. */}
-                        {(() => {
-                          const shown = voice.cards.filter(({ id, card }) => card !== currentWorkflow && card.type !== 'purchase_question' && !(standalone && (id === 'initial-briefing' || card.briefing)))
-                          return shown.map(({ id, card }, i) => i === shown.length - 1 || card.type === 'confirm'
-                            ? <AgentCard key={id} card={card} act={act} />
-                            : <details key={id} className="rounded-xl border bg-card px-3 py-2 text-sm">
-                                <summary className="cursor-pointer text-muted-foreground">{String(card.title ?? card.text ?? 'Earlier result')}</summary>
-                                <div className="mt-2"><AgentCard card={card} act={act} /></div>
-                              </details>)
-                        })()}
-                        {activity && !listening && <ActivityLoader kind={activity} />}
-                      </div>
-                    </>
-                  )}
-                </div>
+
+                    <div className="mt-1 space-y-3">
+                      {earlierChatBlock}
+                      {voice.error && <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-sm text-destructive ai-stage-enter">{voice.error}</p>}
+                      {voice.workflowError && <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-sm text-destructive ai-stage-enter">{voice.workflowError}</p>}
+                      {receipt && (
+                        <div role="status" className="flex items-start gap-2 rounded-xl border border-success/30 bg-success/[0.08] px-3.5 py-2.5 text-sm ai-stage-enter">
+                          <Check className="mt-0.5 h-4 w-4 shrink-0 text-success" />
+                          <span className="min-w-0 flex-1">
+                            <span className="font-medium text-foreground">{receipt.text}</span>
+                            {receipt.destination && (
+                              <Link
+                                to={receipt.destination}
+                                onClick={() => { if (standalone) setFullErpMode(true) }}
+                                className="ml-2 font-medium text-primary hover:underline"
+                              >
+                                Open record
+                              </Link>
+                            )}
+                          </span>
+                        </div>
+                      )}
+                      {currentWorkflow && (
+                        <div className="ai-stage-enter">
+                          <WorkflowCard card={currentWorkflow} act={act} stage />
+                        </div>
+                      )}
+                      {liveShownCards.map(({ id, card }, i) => (
+                        i === liveShownCards.length - 1 || card.type === 'confirm'
+                          ? <div key={id} className="ai-stage-enter"><AgentCard card={card} act={act} /></div>
+                          : <details key={id} className="rounded-xl border border-border/80 bg-card px-3.5 py-2.5 text-sm shadow-sm ai-stage-enter">
+                              <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">{String(card.title ?? card.text ?? 'Earlier result')}</summary>
+                              <div className="mt-2.5"><AgentCard card={card} act={act} /></div>
+                            </details>
+                      ))}
+                      {voiceReady && !currentWorkflow && liveShownCards.length === 0 && !receipt && (
+                        <div className="space-y-2 ai-stage-enter">
+                          <p className="px-0.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Quick actions</p>
+                          <div className={cn('grid gap-2', standalone ? 'grid-cols-1' : full ? 'grid-cols-3' : 'grid-cols-1')}>
+                            {[
+                              { label: 'Show pending tasks', hint: 'Open today’s briefing list', prompt: 'Show pending tasks', icon: BellRing },
+                              { label: 'Create a purchase order', hint: 'Start a guided PO draft', prompt: 'Create a purchase order', icon: ShoppingCart },
+                              { label: 'Lorry arrived', hint: 'Record arrival & check papers', prompt: 'Record a lorry arrival', icon: Truck },
+                            ].map((item) => (
+                              <button
+                                key={item.label}
+                                type="button"
+                                disabled={act.busy}
+                                onClick={() => act.ask(item.prompt)}
+                                className="group flex min-h-[52px] items-center gap-3 rounded-2xl border border-border/80 bg-card px-3.5 py-2.5 text-left shadow-sm transition-all hover:border-primary/50 hover:bg-primary/[0.04] active:scale-[0.99] disabled:opacity-50"
+                              >
+                                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary transition-colors group-hover:bg-primary/15">
+                                  <item.icon className="h-4 w-4" />
+                                </span>
+                                <span className="min-w-0 flex-1">
+                                  <span className="block text-[13.5px] font-semibold text-foreground">{item.label}</span>
+                                  <span className="block truncate text-[11.5px] text-muted-foreground">{item.hint}</span>
+                                </span>
+                                <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground/60 transition-transform group-hover:translate-x-0.5 group-hover:text-primary" />
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {activity && !listening && <ActivityLoader kind={activity} />}
+                    </div>
+                  </div>
+                ) : (
+                  <div className={cn('flex min-h-full flex-col', standalone ? 'px-3.5 py-3' : 'p-4')}>
+                    <div className="space-y-3">{earlierChatBlock}</div>
+                    <div className="my-auto flex flex-col items-center gap-1.5 py-4 text-center">
+                      <VoiceOrb size={standalone ? 160 : full ? 200 : 164} level={voice.level} speaking={voice.speaking} mood={mood} />
+                      <p role="status" className="mt-2.5 text-base font-semibold">{voiceStatus}</p>
+                      <p className="text-xs tabular-nums text-muted-foreground">{voiceConnecting ? 'Connecting microphone and AI agent…' : voiceClock}</p>
+                      {renderVoiceModeBadge()}
+                      {voiceConnecting ? (
+                        <p className="mt-2 max-w-xs rounded-full border border-dashed bg-muted/30 px-3.5 py-1.5 text-xs text-muted-foreground" role="status">
+                          Preparing Kynetropo Agent… You can speak as soon as it shows <strong>Ready · Listening…</strong>
+                        </p>
+                      ) : (
+                        <p className="mt-2 rounded-full border border-border/60 bg-muted/35 px-3.5 py-1 text-xs text-muted-foreground">
+                          Say Hi — view pending tasks or start a new task
+                        </p>
+                      )}
+                      {voice.error && <p role="alert" className="mt-2 text-sm text-destructive">{voice.error}</p>}
+                      {voice.workflowError && <p role="alert" className="mt-2 text-sm text-destructive">{voice.workflowError}</p>}
+                    </div>
+                  </div>
+                )
               )
               : msgs.length === 0 ? (
                 standalone ? (
@@ -909,13 +982,13 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
         {/* composer */}
         {(!standalone || view === 'chat' || !!voice) && (
         <div className={cn('shrink-0 p-3 pt-2', standalone ? 'mx-auto w-full max-w-2xl px-3 pb-2.5 pt-1.5' : full && 'mx-auto w-full max-w-3xl')}>
-          {view === 'chat' && !voiceConnecting && (currentWorkflow || receipt || voice?.workflowError) && <div className="mb-2 space-y-2">
-            {receipt && <div role="status" className="flex items-start gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-sm">
+          {!voice && view === 'chat' && (chatWorkflow || chatReceipt) && <div className="mb-2 space-y-2">
+            {chatReceipt && <div role="status" className="flex items-start gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-sm">
               <span className="min-w-0 flex-1">
-                <span>{receipt.text}</span>
-                {receipt.destination && (
+                <span>{chatReceipt.text}</span>
+                {chatReceipt.destination && (
                   <Link
-                    to={receipt.destination}
+                    to={chatReceipt.destination}
                     onClick={() => { if (standalone) setFullErpMode(true) }}
                     className="ml-2 font-medium text-primary hover:underline"
                   >
@@ -923,11 +996,10 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                   </Link>
                 )}
               </span>
-              {!voice && <button type="button" onClick={() => setChatReceipt(null)} aria-label="Close this note" title="Close"
-                className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"><X className="h-3.5 w-3.5" /></button>}
+              <button type="button" onClick={() => setChatReceipt(null)} aria-label="Close this note" title="Close"
+                className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"><X className="h-3.5 w-3.5" /></button>
             </div>}
-            {voice?.workflowError && <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">{voice.workflowError}</p>}
-            {currentWorkflow && <WorkflowCard card={currentWorkflow} act={act} onClose={voice ? undefined : () => void closeWorkflow()} />}
+            {chatWorkflow && <WorkflowCard card={chatWorkflow} act={act} onClose={() => void closeWorkflow()} />}
           </div>}
           {voiceError && !voice && <div className="mb-2 space-y-2 rounded-lg border border-destructive/30 p-3 text-sm">
             <p role="alert">{voiceError}</p>
