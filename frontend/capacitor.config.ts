@@ -1,18 +1,26 @@
 import type { CapacitorConfig } from '@capacitor/cli'
 
 const isStaging = process.env.CAP_APP_ENV === 'staging'
+const liveServerUrl = process.env.CAP_SERVER_URL?.trim() || (isStaging ? 'https://dallmill-test.kynetropo.com/agent' : '')
 
-// Owner / Agent app for Android. The web build is bundled inside the APK; it talks to the live API set at build time:
-//   VITE_API_URL=https://<erp-domain>/api npm run android:sync
-// The server's CORS_ORIGIN must include https://localhost (the app's own origin).
+// Owner / Agent app for Android.
+// - Staging (CAP_APP_ENV=staging): Live Web APK pointing to https://dallmill-test.kynetropo.com/agent so both
+//   frontend UI and backend updates appear automatically on every staging deploy without reinstalling the APK.
+// - Production (default): bundled web build inside the APK talking to VITE_API_URL (CORS_ORIGIN must allow https://localhost).
 const config: CapacitorConfig = {
   appId: isStaging ? 'com.kynetropo.amman.staging' : 'com.kynetropo.amman',
   appName: isStaging ? 'Amman Agent Test' : 'Amman ERP',
   webDir: 'dist',
-  server: {
-    androidScheme: 'https',
-    hostname: 'localhost',
-  },
+  server: liveServerUrl
+    ? {
+        url: liveServerUrl,
+        cleartext: false,
+        allowNavigation: [new URL(liveServerUrl).hostname],
+      }
+    : {
+        androidScheme: 'https',
+        hostname: 'localhost',
+      },
   android: {
     allowMixedContent: false,
     captureInput: true,

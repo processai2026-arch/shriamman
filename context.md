@@ -1716,9 +1716,9 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
     `ACCESS_COARSE_LOCATION`, `usesCleartextTraffic="false"`, non-required hardware features, `FLAG_KEEP_SCREEN_ON`,
     `setMediaPlaybackRequiresUserGesture(false)`, `setGeolocationEnabled(true)`, `OnBackPressedCallback`), added optional
     Gradle staging flavor properties (`-PappIdSuffix=.staging -PappLabel="Amman Agent Test"` / `CAP_APP_ENV=staging` →
-    `com.kynetropo.amman.staging` so it never collides with production), and added `scripts/build-staging-apk.sh` (which builds
-    the staging APK pointing to `https://dallmill-test.kynetropo.com/api` in `mobile-agent` mode and restores clean default
-    `frontend/dist` on exit).
+    `com.kynetropo.amman.staging` in **Live Web APK** mode with `server.url = https://dallmill-test.kynetropo.com/agent` so
+    both frontend UI and backend staging deploys auto-update inside the app without reinstalling), and added
+    `scripts/build-staging-apk.sh` (which builds the staging Live Web APK and restores clean default `frontend/dist` on exit).
 - **Verification:**
   - `python3 -B scripts/db_scenarios.py .`: **263 / 263** database scenarios passed (`0` files failed).
   - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **46 / 46** Live Talk

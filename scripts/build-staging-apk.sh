@@ -8,6 +8,7 @@ ANDROID_DIR="$FRONTEND_DIR/android"
 OUTPUT_DIR="$REPO_ROOT/builds"
 OUTPUT_APK="$OUTPUT_DIR/amman-agent-staging.apk"
 STAGING_API_URL="https://dallmill-test.kynetropo.com/api"
+STAGING_LIVE_URL="https://dallmill-test.kynetropo.com/agent"
 
 if [[ -z "${ANDROID_HOME:-}" ]]; then
   if [[ -n "${ANDROID_SDK_ROOT:-}" ]]; then
@@ -58,12 +59,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap cleanup EXIT
 
-echo "Building staging web bundle (API=$STAGING_API_URL, mode=mobile-agent)..."
+echo "Building staging Live Web APK (live URL=$STAGING_LIVE_URL, fallback API=$STAGING_API_URL)..."
 NEEDS_DIST_RESTORE=1
 (
   cd "$FRONTEND_DIR"
   VITE_API_URL="$STAGING_API_URL" VITE_APP_MODE="mobile-agent" npm run build
-  CAP_APP_ENV="staging" npx cap sync android
+  CAP_APP_ENV="staging" CAP_SERVER_URL="$STAGING_LIVE_URL" npx cap sync android
 )
 
 echo "Assembling staging debug APK (com.kynetropo.amman.staging / Amman Agent Test)..."

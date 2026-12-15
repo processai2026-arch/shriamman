@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { Lock, User, Eye, EyeOff } from 'lucide-react'
 import { useAuth } from '@/contexts/Auth'
 import { isNativeApp } from '@/lib/mobile'
@@ -14,7 +14,9 @@ import { MillLogo } from '@/components/layout/MillLogo'
 export default function Login() {
   const { login } = useAuth()
   const nav = useNavigate()
+  const location = useLocation()
   const native = isNativeApp()
+  const agentPath = location.pathname === '/agent'
   const [l, setL] = useState('')
   const [p, setP] = useState('')
   const [show, setShow] = useState(false)
@@ -22,7 +24,7 @@ export default function Login() {
   const [busy, setBusy] = useState(false)
   const submit = async (e: React.FormEvent) => {
     e.preventDefault(); setBusy(true); setErr(null)
-    try { await login(l, p); nav(native ? '/agent' : '/') } catch (x: any) { setErr(x.message) } finally { setBusy(false) }
+    try { await login(l, p); nav(native || agentPath ? '/agent' : '/') } catch (x: any) { setErr(x.message) } finally { setBusy(false) }
   }
   return (
     // Desktop: picture on the left, sign-in on the right. Phones keep the single centred card.
