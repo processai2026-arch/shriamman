@@ -1743,6 +1743,14 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
     plus updated draft tool prompts so saying *"Create a purchase order"* (even without a supplier) immediately launches the
     interactive supplier picker card, and polished `WorkflowCard` (live draft summary pills, elevated header), `ConfirmCard`, and
     `BriefingCard` for mobile and desktop.
+  - **In-agent AI Assistant Settings (`AgentSettingsTab.tsx` via `agy2`, `AgentPanel.tsx` via `agy3`):**
+    added a top-level owner-only **AI settings** view directly inside Kynetropo Agent's drawer (`AgentNav`, with `←` Back to chat
+    in both mobile `/agent` and desktop panel, and removed Full ERP `/settings/ai` & `/settings/wallet` escape links in standalone
+    mobile mode) mirroring web ERP `/settings/ai`: **Noise area & listening mode** (`Quiet office`, `Noisy mill`, `Headset`,
+    `Hold to talk`), searchable **Live Talk voice** picker (Google default + all 30 Gemini voices with style badges), **Reply
+    language** (`Tanglish`, `Tamil`, `English`, `Same as the user`), **Live Talk design**, **Live voice** on/off + Gemini Live
+    model picker, **Answer mode** (`Free` vs `Best quality`), **Reading documents with AI** (document privacy), and collapsible
+    **AI keys & wallet** management (with inline 2-step key removal).
 - **Verification:**
   - `python3 -B scripts/db_scenarios.py .`: **264 / 264** database scenarios passed (`0` files failed).
   - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **49 / 49** Live Talk
@@ -1754,7 +1762,7 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
   `8f9607b` (arrival-document auto-extraction + claim guard), `e6a551c` (free-tier Gemini routing), `016b6ac` (first Live
   Voice E2E hardening), `d057b3b` (`agy2`/`agy3` Hydrogen XHigh hardening), `5f907b9` (startup latency & Ready gate),
   Mobile AI Agent UI + Staging Android APK release (`480d52a` + `39208b7`, `v1.0.2`), adaptive Live Talk noise gate (`3a79604`),
-  and this interactive agent cards & input varieties release. Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched;
-  production Android APK remains parked.
+  interactive agent cards & input varieties (`40efc4a`), and this in-agent AI Assistant Settings release. Production
+  (`amman.kynetropo.com` @ `9ba9e08`) is untouched; production Android APK remains parked.
 
 

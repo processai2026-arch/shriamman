@@ -5,7 +5,7 @@ import {
   Plus, Maximize2, Minimize2, X, Mic, ArrowUp, ChevronLeft, ChevronRight, ChevronDown, ThumbsUp, ThumbsDown, Copy, Volume2,
   FileText, CalendarClock, ShieldCheck, ShieldOff, Wrench, Database, Shuffle, Archive, Check, Layers, Square, Menu, Search,
   SquarePen, FolderOpen, Zap, MoreHorizontal, Bot, Wallet, ShoppingCart, Truck, BookOpen, Factory, Boxes, Landmark, BellRing, Users, Calculator,
-  PanelRightOpen, AudioLines, ScreenShare, Camera, Paperclip, LogOut, Flag,
+  PanelRightOpen, AudioLines, ScreenShare, Camera, Paperclip, LogOut, Flag, Settings,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, fileUrl } from '@/lib/api'
@@ -23,11 +23,12 @@ import { VoiceSession, type VoiceState } from './liveVoice'
 import { correctionText, useCorrectionFlow } from './CorrectionFlow'
 import { MOOD_TEXT, VoiceOrb, VoiceRim, orbMood, setLiveLevels } from './VoiceOrb'
 import { AgentMark } from './AgentMark'
+import { AgentSettingsTab } from './AgentSettingsTab'
 
 type Step = { kind: string; label: string }
 type Msg = { id?: number; at?: string; role: 'user' | 'assistant'; content: string; cards?: Card[]; steps?: Step[]; feedback?: number | null; files?: string[]; model?: string; charge?: number }
 type Conv = { id: number; title: string; updated_at: string; approval_mode: 'auto' | 'manual'; tokens_in_context: number }
-type View = 'chat' | 'files' | 'skills' | 'jobs' | 'approvals'
+type View = 'chat' | 'files' | 'skills' | 'jobs' | 'approvals' | 'settings'
 const clock = (v: string) => new Date(v).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' })
 
 const CHIPS = [
@@ -261,6 +262,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   const voiceCards = voice?.cards.length
   const voiceQuestion = voice?.followUp?.card.text
   useEffect(() => { scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' }) }, [msgs, pending, voiceCards, voiceQuestion])
+  useEffect(() => { if (view !== 'chat') scrollRef.current?.scrollTo({ top: 0 }) }, [view])
 
   // Closing the panel keeps a Live voice session running in the small dock; leaving the app ends it.
   useEffect(() => () => {
@@ -687,7 +689,11 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
     const href = anchor.getAttribute('href') ?? ''
     if (href.startsWith('/') && !href.startsWith('/agent')) setFullErpMode(true)
   }
-  const go = (v: View) => { if (!voiceRef.current) setView(v); setMenu(false) }
+  const go = (v: View) => {
+    if (v === 'settings' && !isOwner) return
+    if (!voiceRef.current) setView(v)
+    setMenu(false)
+  }
   const nav = (
     <AgentNav view={view} convs={convs} cid={cid} approvals={approvalCount} wallet={wallet} ctx={ctx} compacting={compacting}
       standalone={standalone} onLogout={handleStandaloneLogout}
@@ -742,6 +748,21 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
         ) : (
           <div className="flex h-14 shrink-0 items-center gap-1.5 border-b px-2.5">
             <button className={cn('rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground', full && 'md:hidden')} title="Menu" aria-label="Open agent menu" onClick={() => setMenu(true)}><Menu className="h-4 w-4" /></button>
+            {view !== 'chat' && (
+              <button
+                type="button"
+                className={cn(
+                  'inline-flex shrink-0 items-center gap-1 rounded-md text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground',
+                  full ? 'p-1.5 md:px-2 md:py-1' : 'p-1.5',
+                )}
+                title="Back to chat"
+                aria-label="Back to chat"
+                onClick={() => setView('chat')}
+              >
+                <ChevronLeft className="h-4 w-4" />
+                {full && <span className="hidden md:inline">Back to chat</span>}
+              </button>
+            )}
             <AgentMark size={32} />
             <div className="min-w-0 flex-1 leading-tight">
               <div className="truncate text-sm font-semibold">{view === 'chat' ? (current?.title ?? 'Kynetropo Agent') : VIEW_TITLE[view]}</div>
@@ -761,6 +782,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
               : view === 'skills' ? <SkillsTab onTry={(t) => { setView('chat'); if (t.endsWith(': ')) { setText(t); inputRef.current?.focus() } else void send(t) }} />
               : view === 'jobs' ? <JobsTab />
               : view === 'approvals' ? <ApprovalsTab act={act} />
+              : view === 'settings' ? (isOwner ? <AgentSettingsTab standalone={standalone} /> : null)
               : loadingConv ? <SectionLoader label="Opening chat" />
               : voice ? (
                 <div className={cn('flex min-h-full flex-col', standalone ? 'px-3.5 py-3' : 'p-4')}>
@@ -1065,14 +1087,14 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
 }
 
 // ── Navigation (menu drawer, or the left column in full screen) ─────────────
-const VIEW_TITLE: Record<View, string> = { chat: 'Chat', files: 'Files', skills: 'Skills', jobs: 'Jobs', approvals: 'Approvals' }
+const VIEW_TITLE: Record<View, string> = { chat: 'Chat', files: 'Files', skills: 'Skills', jobs: 'Jobs', approvals: 'Approvals', settings: 'AI settings' }
 
 function AgentNav({ view, convs, cid, approvals, wallet, ctx, compacting, standalone, onLogout, onView, onNew, onOpen, onCompact, onArchive }: {
   view: View; convs: Conv[]; cid: number | null; approvals: number | null; wallet: number | null; ctx: { tokens: number; window: number }; compacting: boolean
   standalone?: boolean; onLogout?: () => void
   onView: (v: View) => void; onNew: () => void; onOpen: (id: number) => void; onCompact: () => void; onArchive: () => void
 }) {
-  const { me } = useAuth()
+  const { me, isOwner } = useAuth()
   const [q, setQ] = useState('')
   const [searching, setSearching] = useState(false)
   const [chatsOpen, setChatsOpen] = useState(true)
@@ -1102,13 +1124,26 @@ function AgentNav({ view, convs, cid, approvals, wallet, ctx, compacting, standa
         <button className={item(view === 'jobs')} onClick={() => onView('jobs')}><CalendarClock className="h-4 w-4" />Jobs</button>
         <button className={item(view === 'approvals')} onClick={() => onView('approvals')}><ShieldCheck className="h-4 w-4" /><span className="flex-1">Approvals</span>
           {approvals ? <span className="rounded-full bg-destructive px-1.5 text-[10px] font-semibold leading-4 text-white">{approvals}</span> : null}</button>
+        {isOwner && (
+          <button type="button" className={item(view === 'settings')} onClick={() => onView('settings')}>
+            <Settings className="h-4 w-4 shrink-0" />
+            <span className="flex-1">AI settings</span>
+            {wallet !== null && (
+              <span className={cn('text-[11px]', wallet < 200 ? 'text-warning' : 'text-muted-foreground')}>{inr(wallet, 0)}</span>
+            )}
+          </button>
+        )}
         <button className={item(more)} onClick={() => setMore((m) => !m)} aria-expanded={more}><MoreHorizontal className="h-4 w-4" /><span className="flex-1">More</span><ChevronDown className={cn('h-3.5 w-3.5 transition-transform', more && 'rotate-180')} /></button>
         {more && (
           <div className="ml-4 space-y-0.5 border-l pl-2 ai-fade-in">
             <button className={item(false)} onClick={onCompact} disabled={compacting}><Archive className="h-4 w-4" />{compacting ? 'Compacting…' : `Compact chat (${ctx.window ? Math.min(100, Math.round((ctx.tokens / ctx.window) * 100)) : 0}% used)`}</button>
             {cid && <button className={item(false)} onClick={onArchive}><Archive className="h-4 w-4" />Archive this chat</button>}
-            <Link className={item(false)} to="/settings/ai"><Bot className="h-4 w-4" />AI models</Link>
-            {wallet !== null && <Link className={item(false)} to="/settings/wallet"><Wallet className="h-4 w-4" /><span className="flex-1">AI wallet</span><span className={cn('text-[11px]', wallet < 200 ? 'text-warning' : 'text-muted-foreground')}>{inr(wallet, 0)}</span></Link>}
+            {!standalone && isOwner && (
+              <>
+                <Link className={item(false)} to="/settings/ai"><Bot className="h-4 w-4" />AI models</Link>
+                {wallet !== null && <Link className={item(false)} to="/settings/wallet"><Wallet className="h-4 w-4" /><span className="flex-1">AI wallet</span><span className={cn('text-[11px]', wallet < 200 ? 'text-warning' : 'text-muted-foreground')}>{inr(wallet, 0)}</span></Link>}
+              </>
+            )}
           </div>
         )}
       </nav>
