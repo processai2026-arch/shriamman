@@ -1710,10 +1710,13 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
     tailored for phone and APK testing — vertically centered **Tap to talk** `VoiceOrb` only (quick actions removed), clean
     header without **Full ERP** buttons (plus Back button for Files/Approvals/Skills/Jobs tabs, direct **Report** problem
     button in place of the wrench icon with mobile-friendly scrollable dialog + `Past reports` link, and compact header orb when
-    returning to Live Talk from an active text chat), uncrowded bottom composer without redundant **Talk** button (`Camera`,
-    `Manual/Auto`, `Voice Note Mic`, `Send`), safe-area insets (`env(safe-area-inset-top/bottom)`), `16px` mobile inputs,
-    ergonomic Live Talk bottom controls, mobile drawer with **Sign out** (for easy owner/QC/mill role switching), auto-routing
-    `/` → `/agent` inside the native APK, and updated PWA shortcuts (`/agent` and `/agent?talk=1`).
+    returning to Live Talk from an active text chat), uncrowded bottom composer without redundant **Talk** button (`Attach doc`,
+    `Take photo`, `Manual/Auto`, `Voice Note Mic`, `Send`), safe-area insets (`env(safe-area-inset-top/bottom)`), `16px` mobile
+    inputs, calm Live Talk bottom bar with bottom-left **Attach doc** & 1-tap **Take photo** (`capture="environment"`), neutral
+    non-red **End** button, and hidden below-orb initial pending-tasks table while running (AI still answers `"Hi"` verbally in
+    ~0.6 s), plus upgraded incremental camera/doc picker in `DocumentUploadDialog.tsx`, mobile drawer with **Sign out** (for easy
+    owner/QC/mill role switching), auto-routing `/` → `/agent` inside the native APK, and updated PWA shortcuts (`/agent` and
+    `/agent?talk=1`).
   - **Track 2 (`agy3`, `39208b7` + Android status-bar/insets fix):** hardened `frontend/android` for Live Talk + Camera + GPS photos (`ACCESS_FINE_LOCATION`,
     `ACCESS_COARSE_LOCATION`, `usesCleartextTraffic="false"`, non-required hardware features, `FLAG_KEEP_SCREEN_ON`,
     `setMediaPlaybackRequiresUserGesture(false)`, `setGeolocationEnabled(true)`, `OnBackPressedCallback`, `SystemBarStyle.light`
@@ -1725,7 +1728,7 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
     `scripts/build-staging-apk.sh` (which builds the staging Live Web APK and restores clean default `frontend/dist` on exit).
 - **Verification:**
   - `python3 -B scripts/db_scenarios.py .`: **263 / 263** database scenarios passed (`0` files failed).
-  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **46 / 46** Live Talk
+  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **47 / 47** Live Talk
     browser checks passed; TypeScript and Vite production build clean.
   - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (56 cases); secret scan clean; staging
     Android APK (`builds/amman-agent-staging.apk`, gitignored) built and verified.
