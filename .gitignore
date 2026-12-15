@@ -12,3 +12,5 @@ frontend/dist/
 !.env.example
 backend/storage/
 *.tsbuildinfo
+builds/
+*.apk

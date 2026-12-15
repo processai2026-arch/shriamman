@@ -12,6 +12,10 @@ android {
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
         applicationId "com.kynetropo.amman"
+        if (project.hasProperty("appIdSuffix") && project.property("appIdSuffix")) {
+            applicationIdSuffix project.property("appIdSuffix").toString()
+        }
+        manifestPlaceholders = [appName: (project.hasProperty("appLabel") && project.property("appLabel")) ? project.property("appLabel").toString() : "Amman ERP"]
         minSdkVersion rootProject.ext.minSdkVersion
         versionCode 1
         versionName "1.0"
