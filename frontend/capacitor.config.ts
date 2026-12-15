@@ -26,6 +26,13 @@ const config: CapacitorConfig = {
     captureInput: true,
     webContentsDebuggingEnabled: isStaging,
   },
+  plugins: {
+    SystemBars: {
+      style: 'LIGHT',
+      hidden: false,
+      insetsHandling: 'native',
+    },
+  },
 }
 
 export default config

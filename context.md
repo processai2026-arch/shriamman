@@ -1719,9 +1719,10 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
     `/agent?talk=1`).
   - **Track 2 (`agy3`, `39208b7` + Android status-bar/insets fix):** hardened `frontend/android` for Live Talk + Camera + GPS photos (`ACCESS_FINE_LOCATION`,
     `ACCESS_COARSE_LOCATION`, `usesCleartextTraffic="false"`, non-required hardware features, `FLAG_KEEP_SCREEN_ON`,
-    `setMediaPlaybackRequiresUserGesture(false)`, `setGeolocationEnabled(true)`, `OnBackPressedCallback`, `SystemBarStyle.light`
-    + `WindowInsetsCompat` system-bar/notch/IME insets + `Theme.AppCompat.Light.NoActionBar` so Android top status bar icons
-    stay crisp and never overlap the WebView), added optional
+    `setMediaPlaybackRequiresUserGesture(false)`, `setGeolocationEnabled(true)`, `OnBackPressedCallback`, Capacitor 9
+    `plugins.SystemBars` (`style: 'LIGHT'`, `hidden: false`, `insetsHandling: 'native'`) + `AppCompatDelegate.MODE_NIGHT_NO`
+    + `SystemBarStyle.light` + `onResume` light-bar guard + `Theme.AppCompat.Light.NoActionBar` so Android top status bar icons
+    stay crisp even when the phone is in Dark Mode), added optional
     Gradle staging flavor properties (`-PappIdSuffix=.staging -PappLabel="Amman Agent Test"` / `CAP_APP_ENV=staging` →
     `com.kynetropo.amman.staging` in **Live Web APK** mode with `server.url = https://dallmill-test.kynetropo.com/agent` so
     both frontend UI and backend staging deploys auto-update inside the app without reinstalling), and added
