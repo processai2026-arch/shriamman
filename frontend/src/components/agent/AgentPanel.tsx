@@ -5,7 +5,7 @@ import {
   Plus, Maximize2, Minimize2, X, Mic, ArrowUp, ChevronLeft, ChevronRight, ChevronDown, ThumbsUp, ThumbsDown, Copy, Volume2,
   FileText, CalendarClock, ShieldCheck, ShieldOff, Wrench, Database, Shuffle, Archive, Check, Layers, Square, Menu, Search,
   SquarePen, FolderOpen, Zap, MoreHorizontal, Bot, Wallet, ShoppingCart, Truck, BookOpen, Factory, Boxes, Landmark, BellRing, Users, Calculator,
-  PanelRightOpen, AudioLines, ScreenShare, Camera, LogOut,
+  PanelRightOpen, AudioLines, ScreenShare, Camera, LogOut, Flag,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, fileUrl } from '@/lib/api'
@@ -508,6 +508,14 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
     })
     voiceRef.current?.stop()
   }
+  const reportProblem = () => {
+    if (!correction) return
+    if (voice) { reportLiveProblem(); return }
+    correction.report({
+      source: 'chat', observed: '', conversation_id: cid, screen: location.pathname,
+      diagnostics: { visible_cards: currentWorkflow ? 1 : 0, chat_messages: msgs.length },
+    })
+  }
   useEffect(() => {
     if (!talkRequest || talkRequest === lastTalk.current || loadingConv || openingConv.current) return
     lastTalk.current = talkRequest
@@ -694,8 +702,11 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
             )}
             <button type="button" className="grid h-10 w-10 shrink-0 place-items-center rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50" title="New chat" aria-label="New chat" onClick={newChat} disabled={!!voice}><SquarePen className="h-4 w-4" /></button>
             {isOwner && correction && (
-              <button type="button" className="grid h-10 w-10 shrink-0 place-items-center rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground"
-                title="Corrections" aria-label="Open corrections" onClick={correction.inbox}><Wrench className="h-4 w-4" /></button>
+              <Button type="button" size="sm" variant="outline" className="h-9 shrink-0 rounded-full px-2.5 text-xs font-medium"
+                title="Report a problem" aria-label="Report a problem" onClick={reportProblem}>
+                <Flag className="h-3.5 w-3.5" />
+                Report
+              </Button>
             )}
           </div>
         ) : (

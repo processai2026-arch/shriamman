@@ -1708,7 +1708,8 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
 - **Mobile-first AI Agent UI (`/agent`) & Android Staging Web APK (`MobileAgent.tsx`, `mobile.ts`, `AgentPanel.tsx`, `App.tsx`, `Login.tsx`, `AppShell.tsx`, `index.css`, `manifest.webmanifest`, `AndroidManifest.xml`, `MainActivity.java`, `build.gradle`, `capacitor.config.ts`, `scripts/build-staging-apk.sh`):**
   - **Track 1 (`agy2`, `480d52a` + mobile polish):** built a dedicated, full-viewport (`100dvh`), voice-first `/agent` screen
     tailored for phone and APK testing — vertically centered **Tap to talk** `VoiceOrb` only (quick actions removed), clean
-    header without **Full ERP** buttons (plus Back button for Files/Approvals/Skills/Jobs tabs and compact header orb when
+    header without **Full ERP** buttons (plus Back button for Files/Approvals/Skills/Jobs tabs, direct **Report** problem
+    button in place of the wrench icon with mobile-friendly scrollable dialog + `Past reports` link, and compact header orb when
     returning to Live Talk from an active text chat), uncrowded bottom composer without redundant **Talk** button (`Camera`,
     `Manual/Auto`, `Voice Note Mic`, `Send`), safe-area insets (`env(safe-area-inset-top/bottom)`), `16px` mobile inputs,
     ergonomic Live Talk bottom controls, mobile drawer with **Sign out** (for easy owner/QC/mill role switching), auto-routing

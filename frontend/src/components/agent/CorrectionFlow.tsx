@@ -274,7 +274,7 @@ export function CorrectionFlowProvider({ children }: { children: ReactNode }) {
     <Context.Provider value={isOwner ? { report, inbox, fillVoiceReport } : null}>
       {children}
       {isOwner && <Dialog open={!!mode || !!prompt} onOpenChange={(open) => { if (!open) close() }}>
-        <DialogContent>
+        <DialogContent className="max-h-[85dvh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{mode === 'report' ? 'Report an Agent problem' : prompt ? 'A correction needs your input' : 'Corrections'}</DialogTitle>
             <DialogDescription>
@@ -296,12 +296,15 @@ export function CorrectionFlowProvider({ children }: { children: ReactNode }) {
               {!draft?.waitForVoice && <CorrectionRecorder disabled={busy} conversationId={draft?.conversation_id ?? null}
                 onTranscript={addTranscript} onActive={setRecording} />}
               <label className="block space-y-1.5 text-sm"><span>What happened?</span>
-                <Textarea required maxLength={4000} value={observed} onChange={(e) => setObserved(e.target.value)} />
+                <Textarea required maxLength={4000} className="text-base" value={observed} onChange={(e) => setObserved(e.target.value)} />
               </label>
               <label className="block space-y-1.5 text-sm"><span>What should have happened?</span>
-                <Textarea maxLength={3000} value={expected} onChange={(e) => setExpected(e.target.value)} />
+                <Textarea maxLength={3000} className="text-base" value={expected} onChange={(e) => setExpected(e.target.value)} />
               </label>
-              <DialogFooter><Button type="submit" disabled={busy || recording || !observed.trim()}>{busy ? 'Saving…' : 'Save correction'}</Button></DialogFooter>
+              <DialogFooter className="flex-row justify-between gap-2 sm:justify-between">
+                <Button type="button" variant="ghost" size="sm" disabled={busy || recording} onClick={inbox}>Past reports</Button>
+                <Button type="submit" disabled={busy || recording || !observed.trim()}>{busy ? 'Saving…' : 'Save correction'}</Button>
+              </DialogFooter>
             </form>
           ) : prompt ? (
             <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); void submitAnswer() }}>
@@ -310,7 +313,7 @@ export function CorrectionFlowProvider({ children }: { children: ReactNode }) {
                 <p className="mt-2 whitespace-pre-wrap font-medium">{prompt.note.body}</p>
               </div>
               <label className="block space-y-1.5 text-sm"><span>Your answer</span>
-                <Textarea required maxLength={4000} value={answer} onChange={(e) => setAnswer(e.target.value)} />
+                <Textarea required maxLength={4000} className="text-base" value={answer} onChange={(e) => setAnswer(e.target.value)} />
               </label>
               <DialogFooter><Button type="submit" disabled={busy || !answer.trim()}>{busy ? 'Sending…' : 'Send answer'}</Button></DialogFooter>
             </form>
