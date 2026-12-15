@@ -30,12 +30,18 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         // Keep Android in Light mode so Capacitor's SystemBars plugin and OEM skins always paint dark battery/Wi-Fi/clock icons on white.
         AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_NO);
+        super.onCreate(savedInstanceState);
+        if (getSupportActionBar() != null) {
+            getSupportActionBar().hide();
+        }
+        if (getActionBar() != null) {
+            getActionBar().hide();
+        }
         EdgeToEdge.enable(
             this,
             SystemBarStyle.light(Color.WHITE, Color.WHITE),
             SystemBarStyle.light(Color.WHITE, Color.WHITE)
         );
-        super.onCreate(savedInstanceState);
         applyLightSystemBars();
 
         // Keep the screen awake so Android does not sleep and drop Live Talk WebSockets mid-call.
