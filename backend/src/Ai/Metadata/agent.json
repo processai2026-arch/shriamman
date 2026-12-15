@@ -208,5 +208,208 @@
       "tamil": "திரையில் காட்டியிருக்கிறேன்.",
       "english": "It is on the screen."
     }
+  },
+  "spoken_questions": {
+    "about": "Spoken workflow questions for Live Talk in each reply language. On-screen cards stay in English; only the spoken voice prompt uses this map.",
+    "party": {
+      "tanglish": "Endha supplier-ku indha purchase order podanum?",
+      "tamil": "எந்த சப்ளையருக்கு இந்த பர்ச்சேஸ் ஆர்டர் போடணும்?",
+      "english": "Which supplier ledger is this purchase for?"
+    },
+    "vendor": {
+      "tanglish": "Indha lorry endha supplier-lerundhu vandhirukku?",
+      "tamil": "இந்த லாரி எந்த சப்ளையரிடம் இருந்து வந்திருக்கு?",
+      "english": "Which supplier delivered this lorry?"
+    },
+    "commodity": {
+      "tanglish": "Endha raw stock item matrum grade vaangureenga?",
+      "tamil": "எந்த ரா ஸ்டாக் ஐட்டம் மற்றும் கிரேடு வாங்குறீங்க?",
+      "english": "Which raw stock item and grade are you buying?"
+    },
+    "commodity_arrival": {
+      "tanglish": "Endha raw stock item matrum grade receive aagudhu, illa purchase Ref number sollunga.",
+      "tamil": "எந்த ரா ஸ்டாக் ஐட்டம் மற்றும் கிரேடு வந்திருக்கு, இல்ல பர்ச்சேஸ் Ref நம்பர் சொல்லுங்க.",
+      "english": "Which raw stock item and grade are you receiving, or what is the purchase Ref?"
+    },
+    "quantity": {
+      "tanglish": "Evlo quantity vaangureenga? Unit-oda sollunga.",
+      "tamil": "எவ்வளவு அளவு வாங்குறீங்க? யூனிட்டோட சொல்லுங்க.",
+      "english": "What quantity are you buying? Include the unit."
+    },
+    "rate": {
+      "tanglish": "Rate evlo? Per kg, per quintal, illa per tonne-aa sollunga.",
+      "tamil": "விலை எவ்வளவு? கிலோ, குவிண்டால், இல்ல டன்னுக்கா சொல்லுங்க.",
+      "english": "What is the price and unit? Use per kg, per quintal or per tonne."
+    },
+    "rate_unit": {
+      "tanglish": "Indha rate per kg-aa, per quintal-aa, illa per tonne-aa?",
+      "tamil": "இந்த விலை கிலோக்கா, குவிண்டாலுக்கா, இல்ல டன்னுக்கா?",
+      "english": "Is that price per kg, per quintal or per tonne?"
+    },
+    "delivery_place": {
+      "tanglish": "Idhu Theni delivery-aa (supplier freight), illa spot delivery-aa (namma freight)?",
+      "tamil": "இது தேனி டெலிவரியா (சப்ளையர் வாடகை), இல்ல ஸ்பாட் டெலிவரியா (நம்ம வாடகை)?",
+      "english": "Is this Theni delivery (supplier pays freight) or spot (we pay freight)?"
+    },
+    "spot_location": {
+      "tanglish": "Spot pickup place edhu? Illa skip sollalaam.",
+      "tamil": "ஸ்பாட் பிக்கப் இடம் எது? இல்ல ஸ்கிப் சொல்லலாம்.",
+      "english": "What is the spot pickup location?"
+    },
+    "eta": {
+      "tanglish": "Delivery eppo varum? Date illa date window sollunga. Theriyala-na unknown, illa multiple lorries-nu sollalaam.",
+      "tamil": "டெலிவரி எப்போது வரும்? தேதி இல்ல தேதிகள் சொல்லுங்க. தெரியலன்னா unknown இல்ல multiple lorries-னு சொல்லலாம்.",
+      "english": "What date or date window should we expect? You can say unknown or multiple lorries."
+    },
+    "payment_terms": {
+      "tanglish": "Payment terms enna? Advance, against LR, CAD, illa credit-aa?",
+      "tamil": "பேமெண்ட் டேர்ம்ஸ் என்ன? அட்வான்ஸ், அகைன்ஸ்ட் எல்ஆர், சிஏடி, இல்ல கிரெடிட்டா?",
+      "english": "What are the payment terms?"
+    },
+    "credit_days": {
+      "tanglish": "Evlo credit days?",
+      "tamil": "எத்தனை கிரெடிட் நாட்கள்?",
+      "english": "How many credit days?"
+    },
+    "advance_terms": {
+      "tanglish": "Advance evlo, eppo kudukkaradhu? Vera detail illa-na skip sollunga.",
+      "tamil": "அட்வான்ஸ் எவ்வளவு, எப்போது கொடுக்குறது? வேற விவரம் இல்லன்னா ஸ்கிப் சொல்லுங்க.",
+      "english": "What advance amount or timing was agreed? Say skip if there are no further details."
+    },
+    "cd_percent": {
+      "tanglish": "Immediate payment-ku {default_cd_percent}% cash cutting ok-vaa? Illa-na no sollunga, illa agreed percent sollunga.",
+      "tamil": "உடனடி பேமெண்டிற்கு {default_cd_percent}% கேஷ் கட்டிங் சம்மதமா? இல்லன்னா நோ சொல்லுங்க, இல்ல பேசிய சதவீதம் சொல்லுங்க.",
+      "english": "Does the supplier agree to {default_cd_percent}% cash cutting for immediate payment? Say no for none or give the agreed rate."
+    },
+    "broker": {
+      "tanglish": "Indha deal-ku broker yaaru? Broker illa-na skip sollunga.",
+      "tamil": "இந்த டீலுக்கு புரோக்கர் யாரு? புரோக்கர் இல்லன்னா ஸ்கிப் சொல்லுங்க.",
+      "english": "Who is the broker, if any?"
+    },
+    "note": {
+      "tanglish": "Deal note-la vera edhavadhu terms serkkanuma? Illa-na skip sollunga.",
+      "tamil": "டீல் நோட்டில் வேற ஏதாவது விவரம் சேர்க்கணுமா? இல்லன்னா ஸ்கிப் சொல்லுங்க.",
+      "english": "Any other terms to include in the deal note?"
+    },
+    "name": {
+      "tanglish": "Pudhu supplier-oda business name enna?",
+      "tamil": "புது சப்ளையரோட பிசினஸ் பெயர் என்ன?",
+      "english": "What is the supplier's business name?"
+    },
+    "place": {
+      "tanglish": "Supplier ledger-ku endha ooru podanum?",
+      "tamil": "சப்ளையர் லெட்ஜருக்கு எந்த ஊர் போடணும்?",
+      "english": "What town or place goes on the supplier ledger?"
+    },
+    "gst_status": {
+      "tanglish": "Indha supplier GST registered-aa, unregistered-aa?",
+      "tamil": "இந்த சப்ளையர் ஜிஎஸ்டி பதிவு செய்தவரா, இல்லையா?",
+      "english": "Is this supplier registered for GST?"
+    },
+    "gstin": {
+      "tanglish": "Supplier-oda 15-character GSTIN screen-la enter pannunga illa sollunga.",
+      "tamil": "சப்ளையரோட 15 எழுத்து GSTIN-ஐ திரையில் போடுங்க இல்ல சொல்லுங்க.",
+      "english": "Enter the supplier's 15-character GSTIN."
+    },
+    "pan": {
+      "tanglish": "Supplier-oda PAN number enna? Illa-na skip sollalaam.",
+      "tamil": "சப்ளையரோட PAN நம்பர் என்ன? இல்லன்னா ஸ்கிப் சொல்லலாம்.",
+      "english": "What is the supplier's PAN?"
+    },
+    "phone": {
+      "tanglish": "Supplier-oda phone number enna? Illa-na skip sollalaam.",
+      "tamil": "சப்ளையரோட போன் நம்பர் என்ன? இல்லன்னா ஸ்கிப் சொல்லலாம்.",
+      "english": "What is the supplier's phone number?"
+    },
+    "phone_review": {
+      "tanglish": "Screen-la kaatra phone number sariyaa irukkaa? Yes illa No sollunga.",
+      "tamil": "திரையில் காட்டும் போன் நம்பர் சரியா இருக்கா? ஆம் இல்ல இல்லை சொல்லுங்க.",
+      "english": "Use this phone number for the supplier draft?"
+    },
+    "email": {
+      "tanglish": "Supplier-oda email address enna? Illa-na skip sollalaam.",
+      "tamil": "சப்ளையரோட இமெயில் முகவரி என்ன? இல்லன்னா ஸ்கிப் சொல்லலாம்.",
+      "english": "What is the supplier's email address?"
+    },
+    "address": {
+      "tanglish": "Supplier-oda postal address enna? Illa-na skip sollalaam.",
+      "tamil": "சப்ளையரோட அஞ்சல் முகவரி என்ன? இல்லன்னா ஸ்கிப் சொல்லலாம்.",
+      "english": "What is the supplier's postal address?"
+    },
+    "state_name": {
+      "tanglish": "Supplier ledger-ku endha state podanum? Illa-na skip sollalaam.",
+      "tamil": "சப்ளையர் லெட்ஜருக்கு எந்த மாநிலம் போடணும்? இல்லன்னா ஸ்கிப் சொல்லலாம்.",
+      "english": "What state goes on the supplier ledger?"
+    },
+    "opening_balance": {
+      "tanglish": "Opening balance evlo? Dr illa Cr-oda sollunga, illa skip sollalaam.",
+      "tamil": "ஓப்பனிங் பேலன்ஸ் எவ்வளவு? Dr இல்ல Cr-ஓட சொல்லுங்க, இல்ல ஸ்கிப் சொல்லலாம்.",
+      "english": "What opening balance should the ledger carry? Include Dr or Cr, or say skip."
+    },
+    "opening_side": {
+      "tanglish": "Indha opening balance Dr-aa illa Cr-aa?",
+      "tamil": "இந்த ஓப்பனிங் பேலன்ஸ் Dr-ஆ இல்ல Cr-ஆ?",
+      "english": "Is the opening balance Dr or Cr?"
+    },
+    "ref_no": {
+      "tanglish": "Endha purchase Ref number maathanum?",
+      "tamil": "எந்த பர்ச்சேஸ் Ref நம்பர் மாத்தணும்?",
+      "english": "Which purchase Ref are you changing?"
+    },
+    "change": {
+      "tanglish": "Indha Ref-ku pudhu quantity illa rate evlo podanum? Unit-oda sollunga.",
+      "tamil": "இந்த Ref-க்கு புது அளவு இல்ல விலை எவ்வளவு போடணும்? யூனிட்டோட சொல்லுங்க.",
+      "english": "What new quantity or price should I put on this Ref? Include the unit."
+    },
+    "reason": {
+      "tanglish": "Indha revision-ku enna reason?",
+      "tamil": "இந்த மாற்றத்திற்கு என்ன காரணம்?",
+      "english": "What is the reason for this revision?"
+    },
+    "vehicle_no": {
+      "tanglish": "Lorry number sollunga, illa proforma, LR, weighbridge slip attach pannunga — naane read panniduven.",
+      "tamil": "லாரி நம்பர் சொல்லுங்க, இல்ல ப்ரோஃபார்மா, எல்ஆர், வெய்பிரிட்ஜ் சிலிப் அட்டாச் பண்ணுங்க — நானே எடுத்துக்கிறேன்.",
+      "english": "What is the lorry registration, or attach the proforma, LR, or weighbridge slip?"
+    },
+    "proforma_no": {
+      "tanglish": "Proforma invoice number sollunga, illa proforma copy attach pannunga. Documents apram kudukkanum-na Await evidence choose pannalaam.",
+      "tamil": "ப்ரோஃபார்மா இன்வாய்ஸ் நம்பர் சொல்லுங்க, இல்ல ப்ரோஃபார்மா காப்பி அட்டாச் பண்ணுங்க. ஆவணங்கள் அப்புறம் கொடுக்கணும்னா Await evidence தேர்ந்தெடுக்கலாம்.",
+      "english": "What is the proforma invoice number, or attach the proforma?"
+    },
+    "theni_net_kg": {
+      "tanglish": "Theni weighbridge-la vandha actual net weight evlo? Illa weighbridge slip attach pannunga.",
+      "tamil": "தேனி வெய்பிரிட்ஜில் வந்த நெட் எடை எவ்வளவு? இல்ல வெய்பிரிட்ஜ் சிலிப் அட்டாச் பண்ணுங்க.",
+      "english": "What actual net weight was received at Theni, or attach the Theni weighbridge slip?"
+    },
+    "delivery_plan_no": {
+      "tanglish": "Indha lorry endha planned lorry schedule-ku vandhirukku? Illa unscheduled-aa?",
+      "tamil": "இந்த லாரி எந்த திட்டமிட்ட லாரி ஷெட்யூலுக்கு வந்திருக்கு? இல்ல திட்டமிடாததா?",
+      "english": "Which planned lorry is this arrival for?"
+    },
+    "Material plan": {
+      "tanglish": "Indha sarakkai ippo production-ku podalaama, wait pannalaama, illa storage-la vaikkalaama?",
+      "tamil": "இந்த சரக்கை இப்போ பிராஸஸுக்கு போடலாமா, வெயிட் பண்ணலாமா, இல்ல ஸ்டோரேஜில் வைக்கலாமா?",
+      "english": "Will this material go into production or stay in inventory?"
+    },
+    "Plan date": {
+      "tanglish": "Indha load eppo production-ku podanum? Date sollunga, illa undecided-nu sollalaam.",
+      "tamil": "இந்த லோடு எப்போது பிராஸஸுக்கு போடணும்? தேதி சொல்லுங்க, இல்ல undecided-னு சொல்லலாம்.",
+      "english": "When should this load go into production?"
+    },
+    "Plan date_storage": {
+      "tanglish": "Indha load-ai storage-la eppo review pannanum? Date sollunga.",
+      "tamil": "இந்த லோடை ஸ்டோரேஜில் எப்போது ரிவ்யூ பண்ணணும்? தேதி சொல்லுங்க.",
+      "english": "When should we review this load in storage?"
+    },
+    "Quality": {
+      "tanglish": "Indha lorry-la edhavadhu quality problem irukkaa? Problem illa-na no dispute sollunga, irundhaa detail sollunga.",
+      "tamil": "இந்த லாரியில் ஏதாவது குவாலிட்டி பிரச்சனை இருக்கா? பிரச்சனை இல்லன்னா நோ டிஸ்ப்யூட் சொல்லுங்க, இருந்தா விவரம் சொல்லுங்க.",
+      "english": "Was there a quality dispute with this lorry? If there was, describe it."
+    },
+    "Payment": {
+      "tanglish": "Indha lorry documents ellam verify aagi purchase book aagiduchu. Ippo supplier-ku payment record pannalaama, illa apram pannalaama?",
+      "tamil": "இந்த லாரி ஆவணங்கள் எல்லாம் சரிபார்த்து பர்ச்சேஸ் பதிவாகிவிட்டது. இப்போ சப்ளையருக்கு பேமெண்ட் பதிவு செய்யலாமா, இல்ல அப்புறம் செய்யலாமா?",
+      "english": "All documents are verified and the purchase is booked. Shall I record the payment now or later?"
+    }
   }
 }

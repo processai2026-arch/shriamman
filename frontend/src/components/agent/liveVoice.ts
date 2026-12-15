@@ -55,7 +55,7 @@ type VoiceProposal = { id: string; phrase: string; token: string }
 type ToolReply = { result: Record<string, unknown>; card?: Card; voice_confirmation: string | null; sequence: number; workflow: boolean; screen?: string | null }
 /** The ERP's decision on a spoken turn (POST /agent/live/turn). */
 type TurnDecision = { decided: 'confirm' | 'answer' | null; call_id?: string; answer?: string; result?: ApprovalResult; reply?: ToolReply }
-type ArrivalFollowUp = { load_id: number; stage: 'evidence' | 'planning'; card: Card }
+type ArrivalFollowUp = { load_id: number; stage: 'evidence' | 'planning'; card: Card; say?: string }
 type ApprovalResult = {
   text: string; destination?: string | null; card?: Card | null; declined?: boolean; resume_purchase?: boolean; follow_up?: ArrivalFollowUp
   erp_state?: Record<string, unknown>
@@ -1403,7 +1403,8 @@ export class VoiceSession {
         ? ' Continue the pending purchase by calling ask_erp with "continue the pending purchase order".'
         : ' Continue the pending purchase by calling draft_purchase_order with no new terms.')
       : ''
-    const question = result.follow_up ? ` Next ERP question for lorry ${result.follow_up.load_id}: ${result.follow_up.card.text}` : ''
+    const followText = result.follow_up?.say || result.follow_up?.card.text || ''
+    const question = result.follow_up ? ` Next ERP question for lorry ${result.follow_up.load_id}: ${followText}` : ''
     this.erpUpdate(`Confirmation result (${result.declined ? 'declined, nothing saved' : 'saved'}): ${result.text}${followUp}${question} ${JSON.stringify({ erp_state: result.erp_state ?? null })}`)
     if (result.attach_call && !result.declined && !this.stopping) {
       // Documents uploaded before this arrival: their attach card is now the card to answer, by tap or by voice.

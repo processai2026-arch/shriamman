@@ -1174,6 +1174,109 @@ try {
             && in_array('Rate', $unheard['card']['check'] ?? [], true)
             && in_array('Rate', $unheard['result']['check_values'] ?? [], true),
             'Expected unheard Rate to propagate into card.check and result.check_values: ' . json_encode($unheard));
+
+        // 5. Localized spoken workflow questions: English UI card text stays English, while spoken say + erp_state.question.text match reply_language
+        $capturedLangBodies = [];
+        Http::setTransport(function (string $url, array $body) use (&$capturedLangBodies) {
+            $capturedLangBodies[] = $body;
+            return ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [[
+                'functionCall' => ['name' => 'draft_purchase_order', 'args' => []],
+            ]]]]], 'usageMetadata' => []];
+        });
+
+        // 5a. Tanglish reply_language -> native Tanglish say + erp_state.question.text, English card.text, concrete Thinker rule
+        AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_design' => 'talker']);
+        [$sTanglish] = startAuditVoice();
+        $poTanglish = LiveVoice::tool($sTanglish + [
+            'id' => 'opt3-lang-tanglish',
+            'name' => 'ask_erp',
+            'args' => ['request' => 'Enakku oru pudhu purchase order create pannu.'],
+            'user_words' => 'Enakku oru pudhu purchase order create pannu.',
+        ]);
+        verify(($poTanglish['card']['type'] ?? null) === 'purchase_question'
+            && ($poTanglish['card']['field'] ?? null) === 'party'
+            && ($poTanglish['card']['text'] ?? null) === 'Which supplier ledger is this purchase for?'
+            && ($poTanglish['result']['reply_language'] ?? null) === 'tanglish'
+            && ($poTanglish['result']['say'] ?? null) === 'Endha supplier-ku indha purchase order podanum?'
+            && ($poTanglish['result']['erp_state']['question']['text'] ?? null) === 'Endha supplier-ku indha purchase order podanum?',
+            'Expected Tanglish spoken prompt with English card UI: ' . json_encode($poTanglish));
+        $langPrompt = '';
+        foreach (end($capturedLangBodies)['contents'] ?? [] as $m) {
+            foreach ($m['parts'] ?? [] as $p) if (isset($p['text'])) $langPrompt .= "\n" . $p['text'];
+        }
+        verify(str_contains($langPrompt, 'STRICT Reply language (Tanglish'),
+            'Expected concrete STRICT Reply language inside [Voice Thinker output rule]: ' . $langPrompt);
+
+        // 5b. Screen tap (purchase_answer) on supplier in Tanglish -> next commodity card stays English UI, spoken say/question in Tanglish
+        $tapNext = LiveVoice::tool($sTanglish + [
+            'id' => 'opt3-lang-tap',
+            'name' => 'purchase_answer',
+            'user_words' => 'Supplier: ' . $sup['name'],
+            'question_step' => $poTanglish['card']['step_id'],
+        ]);
+        verify(($tapNext['card']['field'] ?? null) === 'commodity'
+            && ($tapNext['card']['text'] ?? null) === 'Which raw stock item and grade are you buying?'
+            && ($tapNext['result']['say'] ?? null) === 'Endha raw stock item matrum grade vaangureenga?'
+            && ($tapNext['result']['question'] ?? null) === 'Endha raw stock item matrum grade vaangureenga?'
+            && ($tapNext['result']['erp_state']['question']['text'] ?? null) === 'Endha raw stock item matrum grade vaangureenga?',
+            'Expected Tanglish spoken prompt on purchase_answer tap: ' . json_encode($tapNext));
+
+        // 5c. Unknown supplier in Tanglish -> localized not-found spoken prompt while card text stays English
+        Http::setTransport(fn() => ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [[
+            'functionCall' => ['name' => 'draft_purchase_order', 'args' => ['party' => "MissingVoiceSup $tag"]],
+        ]]]]], 'usageMetadata' => []]);
+        [$sMiss] = startAuditVoice();
+        $poMiss = LiveVoice::tool($sMiss + [
+            'id' => 'opt3-lang-miss',
+            'name' => 'ask_erp',
+            'args' => ['request' => "MissingVoiceSup $tag-ku purchase order podu"],
+            'user_words' => "MissingVoiceSup $tag-ku purchase order podu",
+        ]);
+        verify(str_contains((string)($poMiss['card']['text'] ?? ''), 'active supplier master')
+            && str_contains((string)($poMiss['result']['say'] ?? ''), "MissingVoiceSup $tag supplier master-la illa"),
+            'Expected localized Tanglish not-found supplier speech: ' . json_encode($poMiss));
+
+        // 5d. Tamil script reply_language -> Tamil script say, English card text
+        Http::setTransport(fn() => ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [[
+            'functionCall' => ['name' => 'draft_purchase_order', 'args' => []],
+        ]]]]], 'usageMetadata' => []]);
+        AgentPreferences::save(['reply_language' => 'tamil', 'live_voice' => '', 'live_design' => 'talker']);
+        [$sTamil] = startAuditVoice();
+        $poTamil = LiveVoice::tool($sTamil + [
+            'id' => 'opt3-lang-tamil',
+            'name' => 'ask_erp',
+            'args' => ['request' => 'புது பர்ச்சேஸ் ஆர்டர் போடுங்க'],
+            'user_words' => 'புது பர்ச்சேஸ் ஆர்டர் போடுங்க',
+        ]);
+        verify(($poTamil['card']['text'] ?? null) === 'Which supplier ledger is this purchase for?'
+            && ($poTamil['result']['reply_language'] ?? null) === 'tamil'
+            && ($poTamil['result']['say'] ?? null) === 'எந்த சப்ளையருக்கு இந்த பர்ச்சேஸ் ஆர்டர் போடணும்?',
+            'Expected Tamil script spoken prompt: ' . json_encode($poTamil));
+
+        // 5e. English reply_language -> English say; auto + Tanglish utterance -> Tanglish say
+        AgentPreferences::save(['reply_language' => 'english', 'live_voice' => '', 'live_design' => 'talker']);
+        [$sEng] = startAuditVoice();
+        $poEng = LiveVoice::tool($sEng + [
+            'id' => 'opt3-lang-eng',
+            'name' => 'ask_erp',
+            'args' => ['request' => 'Create a new purchase order'],
+            'user_words' => 'Create a new purchase order',
+        ]);
+        verify(($poEng['result']['reply_language'] ?? null) === 'english'
+            && ($poEng['result']['say'] ?? null) === 'Which supplier ledger is this purchase for?',
+            'Expected English spoken prompt when reply_language=english: ' . json_encode($poEng));
+
+        AgentPreferences::save(['reply_language' => 'auto', 'live_voice' => '', 'live_design' => 'talker']);
+        [$sAuto] = startAuditVoice();
+        $poAuto = LiveVoice::tool($sAuto + [
+            'id' => 'opt3-lang-auto',
+            'name' => 'ask_erp',
+            'args' => ['request' => 'Enakku oru pudhu purchase order create pannu'],
+            'user_words' => 'Enakku oru pudhu purchase order create pannu',
+        ]);
+        verify(($poAuto['result']['reply_language'] ?? null) === 'tanglish'
+            && ($poAuto['result']['say'] ?? null) === 'Endha supplier-ku indha purchase order podanum?',
+            'Expected auto mode to resolve Tanglish speech to Tanglish prompt: ' . json_encode($poAuto));
     });
 } catch (Throwable $e) {
     $failures++;

@@ -487,7 +487,24 @@ final class LiveVoice
             if ($step && $step !== $lastRuleStep && ($rules = PurchaseRules::forStage($step))) $result['rules'] = $rules;
             $phrase = $action && $workflow && isset($card['token']) ? Meta::phrase((string)Agent::tokenAction($card['token'])) : null;
             if ($phrase !== null) $result['voice_confirmation'] = $phrase;
-            $result['erp_state'] = AgentState::snapshot($cid);
+            $voiceLang = Meta::resolveVoiceLanguage($words);
+            $erpState = AgentState::snapshot($cid);
+            if (($card['type'] ?? null) === 'purchase_question' && is_string($card['text'] ?? null) && trim($card['text']) !== '') {
+                $spoken = Meta::spokenQuestion($card, $words);
+                if (!isset($result['say']) || trim((string)$result['say']) === '') {
+                    $result['say'] = $spoken;
+                }
+                if ($voiceLang !== 'english') {
+                    $result['question'] = $spoken;
+                    if (isset($erpState['question']['text'])) {
+                        $erpState['question']['text'] = $spoken;
+                    }
+                }
+            } elseif ($action && (!isset($result['say']) || trim((string)$result['say']) === '')) {
+                $result['say'] = Meta::line('review_card', $voiceLang);
+            }
+            $result['reply_language'] = $voiceLang;
+            $result['erp_state'] = $erpState;
             $seqNo = count(array_filter($calls, fn($c) => empty($c['pending']))) + 1;
             $response = ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $card,
                 'voice_confirmation' => $phrase, 'sequence' => $seqNo, 'workflow' => $workflow,
@@ -604,10 +621,16 @@ final class LiveVoice
             if ($changed) DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
             // One follow-up for Chat and Live Talk, kept in the conversation (quality, then production or storage and its date).
             // While the attach or next card is open it is the one card to answer; the follow-up comes after it.
+            $confirmVoiceLang = Meta::resolveVoiceLanguage($rawSpoken);
+            $confirmErpState = AgentState::snapshot($cid);
             if (!isset($response['attach_call']) && !isset($response['next_call']) && ($next = PurchaseConversation::followUp($cid))) {
-                $response['follow_up'] = ['load_id' => $next['load_id'], 'stage' => $next['stage'], 'card' => $next['card']];
+                $followSay = Meta::spokenQuestion($next['card'], $rawSpoken);
+                $response['follow_up'] = ['load_id' => $next['load_id'], 'stage' => $next['stage'], 'card' => $next['card'], 'say' => $followSay];
+                if ($confirmVoiceLang !== 'english' && isset($confirmErpState['follow_up']['question'])) {
+                    $confirmErpState['follow_up']['question'] = $followSay;
+                }
             }
-            $response['erp_state'] = (new Masker($cid))->maskDeep(AgentState::snapshot($cid), true);
+            $response['erp_state'] = (new Masker($cid))->maskDeep($confirmErpState, true);
             // A figure that was not in the user's words when they confirmed is the heard-versus-recorded measure.
             if ($changed) self::event($s['id'], 'confirm', ['id' => $id, 'status' => $response['status'], 'action' => $action,
                 'spoken' => (new Masker($cid))->mask($rawSpoken), 'unheard' => $proposal['card']['check'] ?? [], 'text' => $saved['text']]
@@ -1165,19 +1188,25 @@ final class LiveVoice
             ?? ($cards ? end($cards) : null);
         $confirm = ($card['type'] ?? null) === 'confirm' && isset($card['token']);
         $phrase = $confirm ? Meta::phrase((string)Agent::tokenAction($card['token'])) : null;
+        $voiceSample = $spokenWords !== '' ? $spokenWords : $request;
+        $voiceLang = Meta::resolveVoiceLanguage($voiceSample);
+        $erpState = AgentState::snapshot($cid);
         $say = trim((string)($answer['message']['content'] ?? ''));
         if ($say === '' && $card) {
             if (($card['type'] ?? null) === 'purchase_question' && is_string($card['text'] ?? null) && trim($card['text']) !== '') {
-                $say = trim($card['text']);
+                $say = Meta::spokenQuestion($card, $voiceSample);
+                if (isset($erpState['question']['text'])) {
+                    $erpState['question']['text'] = $say;
+                }
             } elseif ($confirm) {
-                $say = Meta::line('review_card');
+                $say = Meta::line('review_card', $voiceLang);
             } else {
-                $say = Meta::line('on_screen');
+                $say = Meta::line('on_screen', $voiceLang);
             }
         }
-        $result = ['say' => $say, 'reply_language' => Meta::replyLanguage(),
+        $result = ['say' => $say, 'reply_language' => $voiceLang,
             'status' => $confirm ? 'awaiting_confirmation' : (($card['type'] ?? null) === 'purchase_question' ? 'question' : 'answered'),
-            'record_saved' => $executed, 'safe_propose_only' => !$executed, 'erp_state' => AgentState::snapshot($cid)]
+            'record_saved' => $executed, 'safe_propose_only' => !$executed, 'erp_state' => $erpState]
             + ($phrase ? ['voice_confirmation' => $phrase] : []);
         if (!empty($card['check']) && is_array($card['check'])) {
             $result['check_values'] = $card['check'];

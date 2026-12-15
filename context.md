@@ -1773,6 +1773,8 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
       follow-up (`ask_erp`), raised speakerphone barge-in threshold (`0.05` min RMS / `4×` floor) to ignore residual Android
       speaker echo, added 700 ms auto-recovery when a local barge-in receives no Google `interrupted` / `inputTranscription`
       (preventing silent muted replies), and cleared `bargedIn` on `toolCall` / `toolResponse` / `turnComplete`.
+    - **Deterministic localized spoken workflow questions & strict Thinker reply language (`agent.json`, `Meta.php`, `LiveVoice.php`, `Agent.php`, `liveVoice.ts`):**
+      fixed Talker reading raw English workflow prompts verbatim after `ask_erp` by adding `spoken_questions` (Tanglish, Tamil, English) in `agent.json` and `Meta::spokenQuestion()` / `Meta::resolveVoiceLanguage()` (which also resolves `auto` from Tamil script or Tanglish speech). On-screen cards remain strictly English per the English UI rule, while `LiveVoice::askErp()`, `LiveVoice::tool()` (including screen card taps via `purchase_answer`), and `LiveVoice::confirmCall()` (`follow_up.say`) send native Tanglish/Tamil speech in `say`, `question`, and `erp_state.question.text`; `[Voice Thinker output rule]` now includes the concrete `STRICT Reply language` instruction for `read_data` / analytical Thinker answers too.
 - **Verification:**
   - `python3 -B scripts/db_scenarios.py .`: **265 / 265** database scenarios passed (`0` files failed).
   - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **56 / 56** Live Talk

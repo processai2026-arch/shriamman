@@ -123,11 +123,213 @@ final class Meta
         return self::agent()['reply_languages'][self::replyLanguage()]['instruction'];
     }
 
-    /** A fixed line the ERP says itself (agent.json lines), in the reply language; English for "same as the user". */
-    public static function line(string $key): string
+    /** Effective spoken language for Live Talk ("tanglish", "tamil", or "english"), resolving "auto" from the user's words. */
+    public static function resolveVoiceLanguage(?string $userText = null): string
+    {
+        $lang = self::replyLanguage();
+        if ($lang !== 'auto') return $lang;
+        $sample = trim((string)$userText);
+        if ($sample === '') return 'english';
+        if (preg_match('/\p{Tamil}/u', $sample)) return 'tamil';
+        if (preg_match('/\b(vanakkam|pannu|pannunga|pannalam|pannalaam|panniruken|evlo|irukku|iruka|venum|vendam|sollunga|sollu|pudhu|oru|podu|podunga|kaattu|paaru|enna|edhu|endha|aachu|illa|aama|sari|seri|konjam|enakku|unga|namma)\b/iu', $sample)) {
+            return 'tanglish';
+        }
+        return 'english';
+    }
+
+    /** A fixed line the ERP says itself (agent.json lines), in the reply language; English for "same as the user" unless resolved. */
+    public static function line(string $key, ?string $lang = null): string
     {
         $line = self::agent()['lines'][$key];
-        return $line[self::replyLanguage()] ?? $line['english'];
+        $chosen = $lang ?? self::replyLanguage();
+        return $line[$chosen] ?? $line['english'];
+    }
+
+    /**
+     * Localized spoken question for a purchase_question card in Live Talk.
+     * On-screen card text stays strictly in English; this method returns native Tanglish or Tamil speech so
+     * Gemini Live never echoes raw English workflow prompts verbatim when the user configured Tanglish/Tamil.
+     */
+    public static function spokenQuestion(array $card, ?string $userText = null): string
+    {
+        $raw = trim((string)($card['text'] ?? ''));
+        $lang = self::resolveVoiceLanguage($userText);
+        if ($lang === 'english') return $raw;
+
+        $map = self::agent()['spoken_questions'] ?? [];
+        $pick = static fn(string $key): ?string => is_string($map[$key][$lang] ?? null) ? $map[$key][$lang] : null;
+        $field = (string)($card['field'] ?? '');
+        $choices = array_values(array_filter(array_map('strval', is_array($card['choices'] ?? null) ? $card['choices'] : [])));
+        $choiceList = $choices ? implode(', ', array_slice($choices, 0, 5)) : '';
+        $isTamil = $lang === 'tamil';
+
+        if (!empty($card['phone_review'])) {
+            return $pick('phone_review') ?? $raw;
+        }
+
+        // Preserve "Ref 1234 · Party." context prefix on lorry arrival questions so the user hears which PO matched.
+        $refPrefix = '';
+        if (preg_match('/^(Ref\s+\d+\s*·\s*[^.]+)\.\s*/u', $raw, $m)) {
+            $refClean = preg_replace('/\s*·\s*/u', ', ', $m[1]);
+            $refPrefix = $isTamil ? "{$refClean}-க்கு — " : "{$refClean}-ku — ";
+        }
+
+        if (in_array($field, ['party', 'vendor', 'broker'], true)) {
+            $isBroker = $field === 'broker';
+            if (str_contains($raw, 'Did you mean one of these') && $choiceList !== '') {
+                if ($isTamil) {
+                    return "நீங்கள் சொன்ன பெயர் சரியாக கிடைக்கவில்லை. திரையில் உள்ள {$choiceList} இதில் எது வேண்டும்? இல்ல "
+                        . ($isBroker ? 'புது புரோக்கர் சேர்க்கலாம், இல்ல ஸ்கிப் சொல்லுங்க.' : 'புது சப்ளையர் சேர்க்கலாமா?');
+                }
+                return "Neenga sonna peru exact-aa kidaikkala. Screen-la irukka {$choiceList} idhula edhu venum? Illa "
+                    . ($isBroker ? 'pudhu broker add pannalaam, illa skip sollunga.' : 'pudhu supplier add pannalaama?');
+            }
+            if (!empty($card['narrow_choices']) && $choiceList !== '') {
+                if ($isTamil) {
+                    $noun = $isBroker ? 'புரோக்கர்' : 'சப்ளையர்';
+                    return "திரையில் காட்டும் {$choiceList} இதில் எந்த {$noun} பயன்படுத்தணும்?";
+                }
+                $noun = $isBroker ? 'broker' : 'supplier';
+                return "Screen-la kaatra {$choiceList} idhula endha {$noun} use pannanum?";
+            }
+            if (str_contains($raw, 'couldn’t find') || str_contains($raw, 'could not find') || str_contains($raw, 'couldn’t match')) {
+                $who = trim((string)($card['suggested_new'] ?? ''));
+                $whoLabel = $who !== '' ? $who : ($isTamil ? 'அந்த பெயர்' : 'Andha peru');
+                if ($isBroker) {
+                    return $isTamil
+                        ? "{$whoLabel} புரோக்கர் மாஸ்டரில் இல்லை. திரையில் உள்ள புரோக்கரை தேர்ந்தெடுக்கவும், புது புரோக்கர் சேர்க்கலாம், இல்ல ஸ்கிப் சொல்லுங்க."
+                        : "{$whoLabel} broker master-la illa. Screen-la irukka broker choose pannunga, pudhu broker add pannalaam, illa skip sollunga.";
+                }
+                return $isTamil
+                    ? "{$whoLabel} சப்ளையர் மாஸ்டரில் இல்லை. வேற சப்ளையர் பெயர் சொல்லுங்க, இல்ல புது சப்ளையர் சேர்க்கலாமா?"
+                    : "{$whoLabel} supplier master-la illa. Vera supplier peru sollunga, illa pudhu supplier add pannalaama?";
+            }
+            return $pick($field) ?? $raw;
+        }
+
+        if ($field === 'commodity') {
+            if (str_contains($raw, 'couldn’t match')) {
+                return $isTamil
+                    ? 'நீங்கள் சொன்ன ஐட்டம் பொருந்தவில்லை. எந்த ரா ஸ்டாக் ஐட்டம் மற்றும் கிரேடு என்று சொல்லுங்க.'
+                    : 'Neenga sonna item match aagala. Endha raw stock item matrum grade sollunga.';
+            }
+            if (!empty($card['narrow_choices']) && $choiceList !== '') {
+                return $isTamil
+                    ? 'திரையில் உள்ள ஐட்டத்தில் எந்த ஸ்டாக் ஐட்டம் மற்றும் கிரேடு வேண்டும்?'
+                    : 'Screen-la irukka item-la endha stock item matrum grade venum?';
+            }
+            if (str_contains($raw, 'receiving') || str_contains($raw, 'purchase Ref')) {
+                return $pick('commodity_arrival') ?? $raw;
+            }
+            return $pick('commodity') ?? $raw;
+        }
+
+        if ($field === 'cd_percent') {
+            $pct = preg_match('/(\d+(?:\.\d+)?)%/', $raw, $m) ? $m[1] : (string)\App\Core\Rules::num('default_cd_percent', 3);
+            $tpl = $pick('cd_percent');
+            return $tpl !== null ? str_replace('{default_cd_percent}', $pct, $tpl) : $raw;
+        }
+
+        if ($field === 'quantity') {
+            if (str_contains($raw, 'already assigned')) {
+                return $isTamil
+                    ? 'புது அளவு ஏற்கனவே லாரிகளுக்கு ஒதுக்கிய எடையை விட குறைவாக உள்ளது. சரியான புது அளவை சொல்லுங்க.'
+                    : 'Pudhu quantity already lorries-ku assign panna weight-ai vida kammiyaa irukku. Sariyana pudhu quantity sollunga.';
+            }
+            if (str_contains($raw, 'What unit')) {
+                return $isTamil
+                    ? 'புது அளவு எந்த யூனிட்டில்? கிலோ, குவிண்டால், இல்ல டன்னா?'
+                    : 'Pudhu quantity endha unit-la? Kg, quintal, illa ton-aa?';
+            }
+            return $pick('quantity') ?? $raw;
+        }
+
+        if ($field === 'eta' && str_contains($raw, 'on or after')) {
+            return $isTamil
+                ? 'ETA முடிவு தேதி தொடக்க தேதிக்குப் பிறகு இருக்க வேண்டும். சரியான தேதியை சொல்லுங்க.'
+                : 'ETA end date, start date-ku apram irukkanum. Sariyana date sollunga.';
+        }
+
+        if ($field === 'credit_days' && str_contains($raw, 'whole number')) {
+            return $isTamil ? 'கிரெடிட் நாட்களை முழு எண்ணாக சொல்லுங்க.' : 'Credit days muzhu ennaa sollunga.';
+        }
+
+        if ($field === 'ref_no') {
+            if (str_contains($raw, 'no longer eligible') || str_contains($raw, 'No eligible open purchase')) {
+                return $isTamil
+                    ? 'இந்த ரசீதுக்கு பொருத்தமான ஓப்பன் பர்ச்சேஸ் ஆர்டர் கிடைக்கவில்லை. வேற பர்ச்சேஸ் Ref நம்பர் சொல்லுங்க, இல்ல ஐட்டம் மற்றும் எடையை சரிபார்க்கவும்.'
+                    : 'Indha receipt-ku eligible open purchase order kidaikkala. Vera purchase Ref number sollunga, illa item matrum weight check pannunga.';
+            }
+            if (str_contains($raw, 'unsettled')) {
+                return $isTamil
+                    ? 'நிலுவையில் உள்ள பர்ச்சேஸ் Ref நம்பர் சொல்லுங்க.'
+                    : 'Existing unsettled purchase Ref number sollunga.';
+            }
+            return $pick('ref_no') ?? $raw;
+        }
+
+        if ($field === 'theni_net_kg') {
+            if (str_contains($raw, 'remaining quantity')) {
+                return $isTamil
+                    ? 'இந்த எடை Ref-இன் மீதமுள்ள அளவை விட அதிகமாக உள்ளது. சரியான எடையை மீண்டும் சரிபார்த்து சொல்லுங்க.'
+                    : 'Indha weight Ref-oda remaining quantity-ai vida adhigamaa irukku. Actual weight thirumba check panni sollunga.';
+            }
+            $base = $pick('theni_net_kg');
+            return $base !== null ? $refPrefix . $base : $raw;
+        }
+
+        if ($field === 'vehicle_no' || $field === 'proforma_no') {
+            $base = $pick($field);
+            return $base !== null ? $refPrefix . $base : $raw;
+        }
+
+        if ($field === 'delivery_place') {
+            if (str_contains($raw, 'already posted')) {
+                return $isTamil
+                    ? 'இந்த லாரி ஏற்கனவே போஸ்ட் ஆகிவிட்டது. விவரங்களை மாற்றுவதற்கு முன் திரையில் சரிபார்க்கவும்.'
+                    : 'Indha lorry already post aagiduchu. Terms maathuradhukku munnaadi posted lorry-ai screen-la check pannunga.';
+            }
+            $base = $pick('delivery_place');
+            return $base !== null ? $refPrefix . $base : $raw;
+        }
+
+        if ($field === 'evidence') {
+            return $isTamil
+                ? 'இந்த லாரி ஏற்கனவே இந்த Ref-இல் உள்ளது. புது ஆவணங்களை லாரி திரையில் அட்டாச் பண்ணுங்க.'
+                : 'Indha lorry already indha Ref-la irukku. Pudhu documents-ai lorry screen-la attach pannunga.';
+        }
+
+        if ($field === 'name' && str_contains($raw, 'already uses')) {
+            return $isTamil
+                ? 'இந்த பெயர் இல்ல GSTIN-இல் ஏற்கனவே ஒரு சப்ளையர் லெட்ஜர் உள்ளது. அதையே பயன்படுத்தலாம், இல்ல வேற பெயர் சொல்லுங்க.'
+                : 'Indha peru illa GSTIN-la already oru supplier ledger irukku. Adhaye use pannalaam, illa vera peru sollunga.';
+        }
+
+        if ($field === 'Plan date' && str_contains($raw, 'storage')) {
+            return $pick('Plan date_storage') ?? $raw;
+        }
+
+        if ($field === 'Payment') {
+            $base = $pick('Payment');
+            if ($base !== null) {
+                if (preg_match('/Balance to pay:\s*([^\s.]+(?:\s*[^\s.]+)?)/u', $raw, $m)) {
+                    $bal = rtrim($m[1], '.');
+                    $base .= $isTamil ? " மீதி செலுத்த வேண்டியது {$bal}." : " Meedhi pay panna vendiyadhu {$bal}.";
+                }
+                return $base;
+            }
+            return $raw;
+        }
+
+        // Format validation errors from Meta::problem() (e.g., invalid GSTIN, PAN, phone, email).
+        if (preg_match('/^That does not look like a valid ([^.]+)\./u', $raw, $m)) {
+            $label = trim($m[1]);
+            return $isTamil
+                ? "அது சரியான {$label} போல இல்லை. மீண்டும் சரியாக சொல்லுங்க."
+                : "Adhu sariyana {$label} maadhiri illa. Thirumba sariyaa sollunga.";
+        }
+
+        return $pick($field) ?? $raw;
     }
 
     /** The Gemini Live voice the owner chose, or null for Google's default voice. */
@@ -1005,6 +1207,17 @@ final class Meta
         foreach (['{vehicle}', '{party}', '{ref}'] as $slot) if (!str_contains((string)($pay['question'] ?? ''), $slot)) $problems[] = "agent.payment_follow_up.question must contain $slot.";
         if (!str_contains((string)($pay['balance'] ?? ''), '{amount}') || count($pay['choices'] ?? []) !== 2 || !str_contains((string)($pay['later'] ?? ''), '{ref}')) {
             $problems[] = 'agent.payment_follow_up needs balance with {amount}, two choices (record, later) and later with {ref}.';
+        }
+        if (isset($ag['spoken_questions']) && is_array($ag['spoken_questions'])) {
+            foreach ($ag['spoken_questions'] as $sKey => $entry) {
+                if ($sKey === 'about') continue;
+                if (!is_array($entry)) { $problems[] = "agent.spoken_questions.$sKey must be an object with tanglish, tamil and english."; continue; }
+                foreach (['tanglish', 'tamil', 'english'] as $langKey) {
+                    if (!is_string($entry[$langKey] ?? null) || trim($entry[$langKey]) === '') {
+                        $problems[] = "agent.spoken_questions.$sKey.$langKey must be a non-empty string.";
+                    }
+                }
+            }
         }
 
         $g = $all['glossary'] ?? [];
