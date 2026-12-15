@@ -1727,9 +1727,14 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
     `com.kynetropo.amman.staging` in **Live Web APK** mode with `server.url = https://dallmill-test.kynetropo.com/agent` so
     both frontend UI and backend staging deploys auto-update inside the app without reinstalling), and added
     `scripts/build-staging-apk.sh` (which builds the staging Live Web APK and restores clean default `frontend/dist` on exit).
+  - **Adaptive ambient-noise gate (`liveVoice.ts`, `Agent.php`):** added a 160 ms pre-roll / 320 ms hangover adaptive noise gate
+    in `VoiceSession::microphone()` (plus `AudioContext.resume()` after `getUserMedia` and in `maybeGoLive()`), sending clean
+    zero-byte `SILENCE` during steady phone/AGC ambient hum so Google's VAD triggers in **~1.0 s** after speech ends instead of
+    stalling **6–15 s** on room noise, and strengthened `<call_start_briefing>` guidance so Gemini never runs a redundant
+    `read_data(briefing)` call on opening greetings.
 - **Verification:**
   - `python3 -B scripts/db_scenarios.py .`: **263 / 263** database scenarios passed (`0` files failed).
-  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **47 / 47** Live Talk
+  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **49 / 49** Live Talk
     browser checks passed; TypeScript and Vite production build clean.
   - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (56 cases); secret scan clean; staging
     Android APK (`builds/amman-agent-staging.apk`, gitignored) built and verified.

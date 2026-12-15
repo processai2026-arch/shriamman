@@ -13,6 +13,9 @@ const TURN_FALLBACK_MS = 3000
 /** While the agent is audible, the mic is held back unless the user speaks this long over it (20 ms chunks). */
 const BARGE_IN_CHUNKS = 4
 const HELD_BACK_CHUNKS = 15
+/** Pre-roll (160 ms) and post-speech hangover (320 ms) for the adaptive ambient-noise gate (20 ms chunks). */
+const PRE_SPEECH_CHUNKS = 8
+const SPEECH_HANGOVER = 16
 const SILENCE = btoa(String.fromCharCode(...new Uint8Array(640)))
 type Line = { role: 'user' | 'assistant'; text: string }
 type ToolCall = { id: string; name: string; args?: Record<string, unknown> }
@@ -199,6 +202,8 @@ export class VoiceSession {
   /** The agent's voice is still playing (from the playback worklet, not network arrival). */
   private agentAudible = false
   private heldBack: string[] = []
+  private preSpeech: string[] = []
+  private speechHangover = 0
   private loudChunks = 0
   private noiseFloor = 0
   private bargedIn = false
@@ -282,6 +287,8 @@ export class VoiceSession {
 
       const [, mic] = await Promise.all([workletPromise, micPromise])
       if (this.stopping) { mic.getTracks().forEach((track) => track.stop()); return }
+      // Mobile WebViews can suspend AudioContext while getUserMedia acquires hardware mic focus.
+      void context.resume().catch(() => {})
       this.mic = mic
       if (this.purpose === 'talk') {
         this.playback = new AudioWorkletNode(context, 'voice-playback', { numberOfInputs: 0, outputChannelCount: [1] })
@@ -317,6 +324,7 @@ export class VoiceSession {
   /** Only expose the live microphone & cards once BOTH audio capture and Google setupComplete are ready to respond. */
   private maybeGoLive() {
     if (this.stopping || !this.audioReady || !this.setupDone || this.state.phase === 'live') return
+    if (this.context && (this.context as { state?: string }).state === 'suspended') void this.context.resume().catch(() => {})
     window.clearTimeout(this.connectTimeout)
     const firstGoLive = !this.timer
     if (firstGoLive) {
@@ -402,6 +410,8 @@ export class VoiceSession {
     this.socketGen++
     this.setupDone = false
     this.activityOpen = false
+    this.speechHangover = 0
+    this.preSpeech = []
     if (this.holding) {
       this.holding = false
       this.update({ holding: false })
@@ -773,9 +783,12 @@ export class VoiceSession {
   }
 
   /**
-   * One 20 ms microphone chunk. Hold to talk sends only while held. Otherwise, while the agent's voice plays, the mic
-   * is held back (silence is sent) so the agent never hears itself or the room as the user; speaking over it for a
-   * moment barges in: playback stops and the held-back audio is sent first, so the first word is not lost.
+   * One 20 ms microphone chunk. Hold to talk sends only while held. Otherwise:
+   * - While the agent is quiet, an adaptive noise gate sends clean SILENCE during steady phone/AGC ambient hum (keeping
+   *   a 160 ms pre-roll so the first syllable is never clipped and a 320 ms hangover so trailing Tamil syllables finish)
+   *   so Google's VAD triggers in ~1 s instead of stalling 6–15 s on room noise.
+   * - While the agent's voice plays, the mic is held back (silence is sent) so the agent never hears itself or the room;
+   *   speaking over it for a moment barges in: playback stops and the held-back audio is sent first.
    */
   private microphone(pcm: string, level: number) {
     const send = (data: string) => this.send({ realtimeInput: { audio: { mimeType: 'audio/pcm;rate=16000', data } } })
@@ -784,8 +797,36 @@ export class VoiceSession {
       return
     }
     if (!this.agentAudible || this.bargedIn) {
-      if (!this.agentAudible) this.noiseFloor = this.noiseFloor ? this.noiseFloor * 0.98 + Math.min(level, this.noiseFloor * 3) * 0.02 : level
-      send(pcm)
+      if (!this.agentAudible) {
+        const capped = Math.min(level, 0.022)
+        if (!this.noiseFloor) {
+          this.noiseFloor = level < 0.008 ? level : 0.004
+        } else if (capped < this.noiseFloor) {
+          this.noiseFloor = this.noiseFloor * 0.88 + capped * 0.12
+        } else if (this.speechHangover === 0) {
+          this.noiseFloor = this.noiseFloor * 0.96 + capped * 0.04
+        } else if (level <= 0.022) {
+          // Gentle upward tracking lets a fan-noise room settle even if noise started above the initial floor, without clipping speech.
+          this.noiseFloor = this.noiseFloor * 0.994 + capped * 0.006
+        }
+      }
+      const openThreshold = Math.min(0.045, Math.max(0.008, this.noiseFloor * 2.2))
+      const keepThreshold = Math.min(0.032, Math.max(0.0055, this.noiseFloor * 1.6))
+      if (this.speechHangover > 0) {
+        if (level >= keepThreshold) this.speechHangover = SPEECH_HANGOVER
+        else this.speechHangover--
+        send(pcm)
+        return
+      }
+      if (level >= openThreshold) {
+        this.speechHangover = SPEECH_HANGOVER
+        for (const pre of this.preSpeech.splice(0)) send(pre)
+        send(pcm)
+        return
+      }
+      this.preSpeech.push(pcm)
+      if (this.preSpeech.length > PRE_SPEECH_CHUNKS) this.preSpeech.shift()
+      send(SILENCE)
       return
     }
     this.heldBack.push(pcm)
@@ -796,6 +837,8 @@ export class VoiceSession {
       return
     }
     this.bargedIn = true
+    this.speechHangover = SPEECH_HANGOVER
+    this.preSpeech = []
     this.log('barge_in')
     this.playback?.port.postMessage('clear')
     this.update({ speaking: 0 })

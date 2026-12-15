@@ -639,6 +639,41 @@ check(seededBriefing
 sCam.stop(); await sleep(20)
 setHandler(handlerRef)
 
+// Adaptive noise gate: steady phone AGC room hiss is gated to pure SILENCE so Google's VAD triggers in ~1s instead of stalling 6-15s,
+// while real speech flushes 160ms pre-roll + speech and closes back to SILENCE after 320ms hangover.
+nodes = {}
+const gateSocketsStart = sockets.length
+const sGate = new VoiceSession({ state() {}, done() {}, userTurn() {} })
+await sGate.start(null, 'manual'); await sleep(10)
+const wGate = sockets[gateSocketsStart]; msg(wGate, { setupComplete: {} }); await sleep(10)
+for (let i = 0; i < 12; i++) mic(0.005)
+const idleHissAllSilence = audioSent(wGate).length === 12 && audioSent(wGate).every((d) => d === SILENCE)
+const beforeSpeech = audioSent(wGate).length
+mic(0.08); mic(0.09)
+const afterSpeech = audioSent(wGate).slice(beforeSpeech)
+const flushedPreRollAndSpeech = afterSpeech.length === 10 && afterSpeech.every((d) => d !== SILENCE)
+for (let i = 0; i < 20; i++) mic(0.005)
+const trailing = audioSent(wGate).slice(-4)
+const closedBackToSilence = trailing.every((d) => d === SILENCE)
+check(idleHissAllSilence && flushedPreRollAndSpeech && closedBackToSilence,
+  'Adaptive noise gate sends SILENCE during phone AGC hiss, flushes 160ms pre-roll on speech, and returns to SILENCE after 320ms hangover')
+sGate.stop(); await sleep(20)
+
+// Adaptive noise gate in a noisier fan room (level=0.015): settles noise floor and gates steady fan hum to SILENCE while still passing speech.
+nodes = {}
+const fanSocketsStart = sockets.length
+const sFan = new VoiceSession({ state() {}, done() {}, userTurn() {} })
+await sFan.start(null, 'manual'); await sleep(10)
+const wFan = sockets[fanSocketsStart]; msg(wFan, { setupComplete: {} }); await sleep(10)
+for (let i = 0; i < 180; i++) mic(0.015)
+const fanSettled = audioSent(wFan).slice(-5).every((d) => d === SILENCE)
+const beforeFanSpeech = audioSent(wFan).length
+mic(0.09)
+const fanSpeechPassed = audioSent(wFan).slice(beforeFanSpeech).some((d) => d !== SILENCE)
+check(fanSettled && fanSpeechPassed,
+  'Adaptive noise gate adapts to steady fan noise (0.015 RMS) and gates it to SILENCE while still passing real speech')
+sFan.stop(); await sleep(20)
+
 for (const [ok, what] of results) console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`)
 console.log(`${results.filter(([ok]) => ok).length} of ${results.length} browser checks passed`)
 rmSync(out, { recursive: true, force: true })
