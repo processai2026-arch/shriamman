@@ -537,6 +537,65 @@ check(claims('பதிவு செய்துவிட்டேன்', liveC
   && claims('Adhu error aagiduchu.', liveClaimLists).changed.length === 0,
   'Claim guard flags Tamil/Tanglish பதிவு செய்துவிட்டேன், record pannen & register aayiduchu as saved while ignoring Adhu error aagiduchu.')
 
+// Parallel startup & strict Ready gate: WebSocket opens immediately while getUserMedia is pending,
+// and VoiceSession stays in phase=connecting (hiding briefing_card and holding mic) until BOTH setupComplete AND audioReady finish.
+const origGetUserMedia = navigator.mediaDevices.getUserMedia
+let releaseReadyMic
+navigator.mediaDevices.getUserMedia = (c) => {
+  micConstraints = c
+  return new Promise((resolve) => {
+    releaseReadyMic = () => resolve({ getTracks: () => [track], getAudioTracks: () => [track] })
+  })
+}
+let readyState
+const readySocketsStart = sockets.length
+setHandler((path, body) => {
+  if (path === '/agent/live/session') {
+    return {
+      ...handlerRef(path, body),
+      briefing_card: { type: 'table', briefing: true, title: "What's pending", columns: ['Item', ''], rows: [['Ref 3791', 'Due today']] },
+    }
+  }
+  return handlerRef(path, body)
+})
+nodes = {}
+const sReady = new VoiceSession({ state: (v) => { readyState = v }, done() {}, userTurn() {} })
+const startPromise = sReady.start(null, 'manual')
+await sleep(15)
+const wsOpenedWhileMicPending = sockets.length === readySocketsStart + 1
+const wReady = sockets[readySocketsStart]
+msg(wReady, { setupComplete: {} })
+await sleep(10)
+const gatedBeforeMicReady = readyState.phase === 'connecting' && readyState.cards.length === 0
+releaseReadyMic()
+await startPromise
+await sleep(10)
+const liveOnceBothReady = readyState.phase === 'live' && readyState.cards.length === 1 && readyState.cards[0].card.briefing === true
+check(wsOpenedWhileMicPending && gatedBeforeMicReady && liveOnceBothReady,
+  'Parallel startup opens WebSocket while mic loads and gates phase=live + briefing_card until BOTH setupComplete and audioReady complete')
+sReady.stop(); await sleep(20)
+navigator.mediaDevices.getUserMedia = origGetUserMedia
+
+// Reverse ordering: mic audio chunks arriving after getUserMedia resolves but BEFORE setupComplete are never sent to Google,
+// and briefing_card appears only after setupComplete flips phase to live.
+let revState
+const revSocketsStart = sockets.length
+nodes = {}
+const sRev = new VoiceSession({ state: (v) => { revState = v }, done() {}, userTurn() {} })
+await sRev.start(null, 'manual'); await sleep(10)
+const wRev = sockets[revSocketsStart]
+const gatedBeforeSetup = revState.phase === 'connecting' && revState.cards.length === 0
+mic(0.2); mic(0.2)
+const sentWhileConnecting = audioSent(wRev).length
+msg(wRev, { setupComplete: {} })
+await sleep(10)
+mic(0.2)
+const sentAfterLive = audioSent(wRev).length
+check(gatedBeforeSetup && sentWhileConnecting === 0 && revState.phase === 'live' && revState.cards[0]?.card?.briefing === true && sentAfterLive === 1,
+  'Strict Ready gate drops mic audio and hides briefing_card before setupComplete, then goes live immediately once setupComplete arrives')
+sRev.stop(); await sleep(20)
+setHandler(handlerRef)
+
 for (const [ok, what] of results) console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`)
 console.log(`${results.filter(([ok]) => ok).length} of ${results.length} browser checks passed`)
 rmSync(out, { recursive: true, force: true })

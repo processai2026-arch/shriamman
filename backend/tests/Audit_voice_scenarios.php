@@ -794,6 +794,45 @@ try {
         verify($arrFuzzyRes['model'] === null && ($arrFuzzyRes['workflow_card']['field'] ?? null) === 'vehicle_no',
             'Chat "ஆமாம்." did not advance past single-choice fuzzy vendor deterministically: ' . json_encode($arrFuzzyRes));
     });
+
+    $scenario('Startup latency & Ready gate: pre-loaded briefing_card, masked <call_start_briefing>, and responsive office VAD', function () use (&$requests) {
+        AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_design' => 'direct', 'live_listening' => 'office']);
+        // Seed another recent chat with a phone number in its title and an open draft so Briefing::read(null) includes it
+        $otherCid = DB::insert('ai_conversations', [
+            'user_id' => Auth::id(),
+            'title' => 'Call supplier 9876543210 urgent',
+            'approval_mode' => 'manual',
+        ]);
+        Agent::runTool('draft_purchase_order', ['party' => 'Startup Test Party'], $otherCid, 'chat', 'Startup Test Party');
+
+        $beforeCount = count($requests);
+        [, $res] = startAuditVoice();
+        verify(($res['briefing_card']['briefing'] ?? false) === true && ($res['workflow_card'] ?? null) === null,
+            'Expected pre-loaded briefing_card on fresh Live Talk start: ' . json_encode($res));
+
+        $mintPayload = null;
+        for ($i = count($requests) - 1; $i >= $beforeCount; $i--) {
+            if ($requests[$i][0] === 'POST') { $mintPayload = $requests[$i][2]; break; }
+        }
+        verify(is_array($mintPayload), 'Expected GeminiLive POST mint payload');
+        $sysText = (string)($mintPayload['bidiGenerateContentSetup']['systemInstruction']['parts'][0]['text'] ?? '');
+        verify(str_contains($sysText, '<call_start_briefing>') && str_contains($sysText, '</call_start_briefing>'),
+            'Expected <call_start_briefing> injected into Live Voice system instruction');
+        verify(!str_contains($sysText, '9876543210'),
+            'Phone number leaked unmasked into <call_start_briefing> when conversation_id was null');
+        $aad = $mintPayload['bidiGenerateContentSetup']['realtimeInputConfig']['automaticActivityDetection'] ?? [];
+        verify(($aad['startOfSpeechSensitivity'] ?? null) === 'START_SENSITIVITY_HIGH'
+            && ($aad['endOfSpeechSensitivity'] ?? null) === 'END_SENSITIVITY_LOW'
+            && ($aad['prefixPaddingMs'] ?? null) === 200
+            && ($aad['silenceDurationMs'] ?? null) === 750,
+            'Expected responsive office VAD config (HIGH/LOW/200ms/750ms), got: ' . json_encode($aad));
+
+        // When an open workflow card exists in the conversation, workflow_card wins and briefing_card is omitted
+        [, $resWithDraft] = startAuditVoice(['conversation_id' => $otherCid]);
+        verify(($resWithDraft['workflow_card']['type'] ?? null) === 'purchase_question'
+            && ($resWithDraft['briefing_card'] ?? null) === null,
+            'Expected workflow_card without briefing_card when resuming a conversation with an open draft');
+    });
 } catch (Throwable $e) {
     $failures++;
     echo "FAIL audit setup: {$e->getMessage()}\n";

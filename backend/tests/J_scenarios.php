@@ -175,14 +175,15 @@ try {
             'realtimeInputConfig', 'contextWindowCompression', 'sessionResumption'], 'Session constraints are not all locked');
         // The owner's listening profile (default: quiet office) decides when the user has finished; tools block the reply.
         $vad = $setup['realtimeInputConfig']['automaticActivityDetection'] ?? [];
-        verify($vad === ['disabled' => false, 'startOfSpeechSensitivity' => 'START_SENSITIVITY_LOW', 'endOfSpeechSensitivity' => 'END_SENSITIVITY_LOW',
-            'prefixPaddingMs' => 300, 'silenceDurationMs' => 1000], 'The listening profile was not sent');
+        verify($vad === ['disabled' => false, 'startOfSpeechSensitivity' => 'START_SENSITIVITY_HIGH', 'endOfSpeechSensitivity' => 'END_SENSITIVITY_LOW',
+            'prefixPaddingMs' => 200, 'silenceDurationMs' => 750], 'The listening profile was not sent');
         verify(array_unique(array_column($tools, 'behavior')) === ['BLOCKING'], 'Tools are not declared blocking');
         verify(($response['listening'] ?? null) === 'auto', 'The browser was not told how Google listens');
         verify(isset($setup['contextWindowCompression']['slidingWindow']) && is_object($setup['sessionResumption']), 'The session cannot outlast 15 minutes or resume');
         verify(is_string($response['expires_at'] ?? null) && strtotime($response['expires_at']) > time(), 'Live start omitted valid expires_at');
+        verify(($response['briefing_card']['briefing'] ?? false) === true, 'Live start omitted pre-loaded briefing_card');
         verify($response === ['token' => $token, 'model' => "models/$model", 'conversation_id' => (int)$cid,
-            'ws_url' => GeminiLive::WS_URL, 'workflow_card' => null,
+            'ws_url' => GeminiLive::WS_URL, 'workflow_card' => null, 'briefing_card' => $response['briefing_card'],
             'meta_version' => App\Ai\Meta::version(), 'listening' => 'auto', 'claim_words' => App\Ai\Meta::glossary()['claims'],
             'expires_at' => $response['expires_at'], 'durable' => true], 'Unexpected token response fields');
         verify(!str_contains(json_encode($response), $key), 'API key leaked to the browser');

@@ -145,11 +145,11 @@
   "live_listening": {
     "office": {
       "label": "Quiet office",
-      "hint": "Waits for about a second of silence before it answers, so you can pause while you speak.",
-      "start": "START_SENSITIVITY_LOW",
+      "hint": "Picks up speech immediately and waits briefly after you pause before answering.",
+      "start": "START_SENSITIVITY_HIGH",
       "end": "END_SENSITIVITY_LOW",
-      "prefix_ms": 300,
-      "silence_ms": 1000
+      "prefix_ms": 200,
+      "silence_ms": 750
     },
     "mill": {
       "label": "Noisy mill",

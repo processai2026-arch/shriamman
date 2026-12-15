@@ -35,7 +35,7 @@ type LiveMessage = {
   }
 }
 type Session = {
-  token: string; model: string; conversation_id: number; ws_url: string; workflow_card?: Card | null
+  token: string; model: string; conversation_id: number; ws_url: string; workflow_card?: Card | null; briefing_card?: Card | null
   durable?: boolean; resumed?: boolean
   expires_at?: string
   /** "hold" when the user holds a button while speaking; "auto" when Google detects turns with the owner's profile. */
@@ -228,6 +228,9 @@ export class VoiceSession {
   private flushChain: Promise<void> = Promise.resolve()
   /** Increments on every WebSocket connect, so tool replies finished across a reconnect recover cleanly. */
   private socketGen = 0
+  private audioReady = false
+  private setupDone = false
+  private initialBriefingCard: Card | null = null
 
   constructor(private readonly events: {
     state: (state: VoiceState) => void
@@ -252,20 +255,32 @@ export class VoiceSession {
       this.connectTimeout = window.setTimeout(() => this.stop('Live voice took too long to connect. Tap Talk to try again.'), 60_000)
       this.started = Date.now()
       this.visibility()
-      this.timer = window.setInterval(this.tick, 1000)
-      this.opening = api<Session>('/agent/live/session', { body: {
+      // Start token minting, AudioWorklet loading, and microphone setup in parallel to cut startup latency.
+      const sessionPromise = this.opening = api<Session>('/agent/live/session', { body: {
         session_id: this.id, conversation_id: conversationId, approval_mode: approvalMode, purpose: this.purpose,
       } })
-      const session = await this.opening
+      const workletPromise = context.audioWorklet.addModule(`${import.meta.env.BASE_URL}live-voice-audio.js`)
+      const micPromise = navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
+      // Prevent unhandled rejections if one leg fails before Promise.all awaits the others.
+      void workletPromise.catch(() => {})
+      void micPromise.catch(() => {})
+
+      const session = await sessionPromise
       this.conversationId = session.conversation_id
       this.durable = !!session.durable
       if (session.claim_words) claimLists = session.claim_words
       this.intendedListening = this.listening = session.listening ?? null
-      if (this.stopping) return
+      this.initialBriefingCard = session.briefing_card ?? null
+      if (this.stopping) {
+        void micPromise.then((m) => m.getTracks().forEach((t) => t.stop()), () => {})
+        return
+      }
       this.update({ conversationId: this.conversationId, workflowCard: session.workflow_card ?? undefined, listening: this.listening })
-      await context.audioWorklet.addModule(`${import.meta.env.BASE_URL}live-voice-audio.js`)
-      if (this.stopping) return
-      const mic = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
+      // Open the WebSocket immediately so Google's setupComplete runs in parallel with mic/worklet setup.
+      this.connect(session)
+      this.applySession(session)
+
+      const [, mic] = await Promise.all([workletPromise, micPromise])
       if (this.stopping) { mic.getTracks().forEach((track) => track.stop()); return }
       this.mic = mic
       if (this.purpose === 'talk') {
@@ -287,8 +302,8 @@ export class VoiceSession {
         }
         this.microphone(encode(data.pcm), data.level)
       }
-      this.connect(session)
-      this.applySession(session)
+      this.audioReady = true
+      this.maybeGoLive()
     } catch (e) {
       if (this.stopping) return
       let message = 'Live voice could not start. Check your microphone and try again.'
@@ -297,6 +312,47 @@ export class VoiceSession {
       else if (!this.context && e instanceof Error) message = e.message
       this.stop(message)
     }
+  }
+
+  /** Only expose the live microphone & cards once BOTH audio capture and Google setupComplete are ready to respond. */
+  private maybeGoLive() {
+    if (this.stopping || !this.audioReady || !this.setupDone || this.state.phase === 'live') return
+    window.clearTimeout(this.connectTimeout)
+    const firstGoLive = !this.timer
+    if (firstGoLive) {
+      this.started = Date.now()
+      this.timer = window.setInterval(this.tick, 1000)
+    } else if (this.purpose === 'correction') {
+      this.started = Date.now()
+    }
+    this.liveSince = Date.now()
+    const seedBriefing = this.initialBriefingCard && !this.state.workflowCard && this.state.cards.length === 0
+      ? [{ id: 'initial-briefing', card: this.initialBriefingCard }]
+      : null
+    this.initialBriefingCard = null
+    this.update({ phase: 'live', ...(this.state.seconds === 0 ? { seconds: 0 } : {}), ...(seedBriefing ? { cards: seedBriefing } : {}) })
+    if (firstGoLive) this.playReadyChime()
+    this.flushUpdates()
+  }
+
+  /** Soft 90ms audio cue so the user hears the exact moment the agent is ready to listen and respond. */
+  private playReadyChime() {
+    if (this.purpose !== 'talk' || !this.context || typeof this.context.createOscillator !== 'function') return
+    try {
+      const ctx = this.context
+      const now = ctx.currentTime
+      const osc = ctx.createOscillator()
+      const gain = ctx.createGain()
+      osc.type = 'sine'
+      osc.frequency.setValueAtTime(660, now)
+      osc.frequency.exponentialRampToValueAtTime(880, now + 0.07)
+      gain.gain.setValueAtTime(0.001, now)
+      gain.gain.linearRampToValueAtTime(0.05, now + 0.015)
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.09)
+      osc.connect(gain).connect(ctx.destination)
+      osc.start(now)
+      osc.stop(now + 0.095)
+    } catch { /* ignore in headless or restricted audio contexts */ }
   }
 
   private renewPending = false
@@ -344,6 +400,7 @@ export class VoiceSession {
     url.searchParams.set('access_token', session.token)
     const socket = this.socket = new WebSocket(url)
     this.socketGen++
+    this.setupDone = false
     this.activityOpen = false
     if (this.holding) {
       this.holding = false
@@ -874,11 +931,8 @@ export class VoiceSession {
 
   private receive(message: LiveMessage) {
     if (message.setupComplete && !this.stopping) {
-      window.clearTimeout(this.connectTimeout)
-      if (this.purpose === 'correction') this.started = Date.now()
-      this.liveSince = Date.now()
-      this.update({ phase: 'live' })
-      this.flushUpdates()
+      this.setupDone = true
+      this.maybeGoLive()
     }
     const content = message.serverContent
     if (content?.interrupted) {

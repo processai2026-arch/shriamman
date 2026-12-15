@@ -159,8 +159,8 @@ function AppSidebar({ needs }: { needs: number | null }) {
   )
 }
 
-function TopNavbar({ notes, aiOpen, onToggleAi, talking, onTalk }: {
-  notes: any[]; aiOpen: boolean; onToggleAi: () => void; talking: boolean; onTalk: () => void
+function TopNavbar({ notes, aiOpen, onToggleAi, talkPhase, onTalk }: {
+  notes: any[]; aiOpen: boolean; onToggleAi: () => void; talkPhase: 'idle' | 'connecting' | 'live'; onTalk: () => void
 }) {
   const { me, logout, seesMoney } = useAuth()
   const correction = useCorrectionFlow()
@@ -200,9 +200,10 @@ function TopNavbar({ notes, aiOpen, onToggleAi, talking, onTalk }: {
         </div>
         <div className="flex shrink-0 items-center gap-0.5 md:gap-1">
           <div className="sm:hidden"><GlobalSearch compact /></div>
-          {agent && tip(talking ? 'Live voice is on' : 'Talk to Kynetropo Agent (Alt V)',
+          {agent && tip(talkPhase === 'live' ? 'Live voice is ready' : talkPhase === 'connecting' ? 'Preparing Kynetropo Agent…' : 'Talk to Kynetropo Agent (Alt V)',
             <span className="grid h-9 w-9 place-items-center">
-              <VoiceOrb size={30} mood={talking ? 'listening' : 'idle'} follow={talking} onClick={onTalk} label={talking ? 'Live voice is on' : 'Talk to Kynetropo Agent'} />
+              <VoiceOrb size={30} mood={talkPhase === 'live' ? 'listening' : talkPhase === 'connecting' ? 'connecting' : 'idle'} follow={talkPhase === 'live'} onClick={onTalk}
+                label={talkPhase === 'live' ? 'Live voice is ready' : talkPhase === 'connecting' ? 'Preparing Kynetropo Agent…' : 'Talk to Kynetropo Agent'} />
             </span>)}
           {agent && tip(aiOpen ? 'Close Kynetropo Agent (Alt J)' : 'Kynetropo Agent (Alt J)',
             <button type="button" onClick={onToggleAi} aria-label="Kynetropo Agent" aria-pressed={aiOpen} className={cn(iconBtn, aiOpen && 'bg-primary/10 text-primary')}>
@@ -309,7 +310,8 @@ function ShellContents() {
   const [question, setQuestion] = useState<{ text: string } | null>(null)
   // Talk works with the panel open or closed: each request starts Live voice once; the panel reports while it runs.
   const [talkRequest, setTalkRequest] = useState(0)
-  const [talking, setTalking] = useState(false)
+  const [talkPhase, setTalkPhase] = useState<'idle' | 'connecting' | 'live'>('idle')
+  const talking = talkPhase !== 'idle'
   const talk = () => {
     if (fieldSales) return
     if (talking) { setAgent('open'); return }
@@ -355,7 +357,7 @@ function ShellContents() {
         <AppSidebar needs={needs} />
         <div className="flex min-w-0 flex-1 flex-col">
           <TopNavbar notes={notes} aiOpen={!fieldSales && aiOpen} onToggleAi={() => setAgent((state) => state === 'open' ? 'closed' : 'open')}
-            talking={talking} onTalk={talk} />
+            talkPhase={talkPhase} onTalk={talk} />
           <main ref={mainRef} className={cn('flex-1 overflow-auto p-4 md:p-6', !fieldSales && (!aiOpen || talking) && 'pb-24 md:pb-24')}><Suspense fallback={<PageLoader />}><Outlet /></Suspense></main>
         </div>
         {!fieldSales && !aiOpen && !talking && <AskBar onOpen={() => setAgent('open')} onAsk={askAI} onTalk={talk} />}
@@ -366,7 +368,7 @@ function ShellContents() {
               <SectionLoader label="Opening Kynetropo Agent" />
             </aside>
           )}>
-            <AgentPanel open={aiOpen} question={question} full={aiFull} talkRequest={talkRequest} onTalking={setTalking}
+            <AgentPanel open={aiOpen} question={question} full={aiFull} talkRequest={talkRequest} onTalking={setTalkPhase}
               onOpen={() => setAgent('open')} onExitFull={() => setAiFull(false)}
               onClose={() => { setAgent('closed'); setAiFull(false) }} onToggleFull={() => setAiFull((f) => !f)} />
           </Suspense>

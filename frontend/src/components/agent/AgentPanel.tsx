@@ -138,7 +138,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   open: boolean; onClose: () => void; full: boolean; onToggleFull: () => void; question: { text: string } | null
   /** Each new number starts Live voice, with the panel open or closed. */
   talkRequest?: number
-  onTalking?: (talking: boolean) => void
+  onTalking?: (phase: 'idle' | 'connecting' | 'live') => void
   onOpen?: () => void
   onExitFull?: () => void
 }) {
@@ -234,8 +234,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
 
   // Closing the panel keeps a Live voice session running in the small dock; leaving the app ends it.
   useEffect(() => () => voiceRef.current?.stop(), [])
-  const talking = !!voice
-  useEffect(() => { onTalking?.(talking); if (talking) setShowEarlier(false) }, [talking]) // eslint-disable-line react-hooks/exhaustive-deps
+  const talkPhase: 'idle' | 'connecting' | 'live' = !voice ? 'idle' : voice.phase === 'live' ? 'live' : 'connecting'
+  useEffect(() => { onTalking?.(talkPhase); if (talkPhase !== 'idle') setShowEarlier(false) }, [talkPhase]) // eslint-disable-line react-hooks/exhaustive-deps
   // Share the voice levels with the header's Talk orb, which lives outside this panel.
   useEffect(() => { setLiveLevels(voice?.level ?? 0, voice?.speaking ?? 0) }, [voice?.level, voice?.speaking])
   // Hold to talk: the space bar works like the button, except while typing in a field.
@@ -519,10 +519,12 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                       </div>
                     </div>
                   )
+  const voiceReady = voice?.phase === 'live'
+  const voiceConnecting = voice?.phase === 'connecting'
   const mood = orbMood(voice)
-  const voiceClock = voice ? `${Math.floor(voice.seconds / 60)}:${String(voice.seconds % 60).padStart(2, '0')}` : ''
+  const voiceClock = voiceReady ? `${Math.floor(voice.seconds / 60)}:${String(voice.seconds % 60).padStart(2, '0')}` : ''
   const voiceStatus = voice?.phase === 'retry' ? 'Live voice ended' : MOOD_TEXT[mood]
-  const canEvidence = voice?.phase === 'live' && (isOwner || ['manager', 'accountant', 'mill', 'store'].includes(me?.role ?? ''))
+  const canEvidence = voiceReady && (isOwner || ['manager', 'accountant', 'mill', 'store'].includes(me?.role ?? ''))
   const stopButton = voice && (voice.phase === 'retry'
     ? <Button size="sm" onClick={() => voiceRef.current?.retry()}>Retry</Button>
     : <button type="button" onClick={() => voiceRef.current?.stop()} disabled={voice.phase === 'saving'} aria-label="Stop Live voice" title="Stop Live voice"
@@ -552,11 +554,12 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   // Panel closed during Live voice: a small dock with the orb, the latest words and any card waiting for a decision.
   if (!open) {
     if (!voice) return null
-    // Show the latest briefing card immediately if the user just greeted; otherwise prefer active workflow/confirm cards.
+    // Only expose interactive cards and mic prompts once the agent is genuinely ready to respond (phase === 'live').
     const latestVoiceCard = voice.cards.at(-1)?.card
-    const dockCard = latestVoiceCard?.briefing ? latestVoiceCard
-      : (currentWorkflow ?? voice.cards.filter(({ card }) => card.type === 'confirm').at(-1)?.card
-        ?? voice.cards.filter(({ card }) => !['purchase_question', 'open_screen', 'notice'].includes(String(card.type))).at(-1)?.card)
+    const dockCard = !voiceReady ? null
+      : (latestVoiceCard?.briefing ? latestVoiceCard
+        : (currentWorkflow ?? voice.cards.filter(({ card }) => card.type === 'confirm').at(-1)?.card
+          ?? voice.cards.filter(({ card }) => !['purchase_question', 'open_screen', 'notice'].includes(String(card.type))).at(-1)?.card))
     return (
       <div className="pointer-events-none fixed inset-x-0 bottom-4 z-40 flex justify-center px-3 print:hidden" aria-label="Live voice">
         <div className="vo-dock pointer-events-auto w-full max-w-xl space-y-2">
@@ -572,8 +575,10 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
           <div className="flex items-center gap-3 rounded-full bg-card p-1.5 pr-2">
             <VoiceOrb size={56} level={voice.level} speaking={voice.speaking} mood={mood} />
             <div className="min-w-0 flex-1" aria-live="polite">
-              <p role="status" className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">{voiceStatus} · <span className="tabular-nums">{voiceClock}</span></p>
-              <p className="line-clamp-2 text-sm">{voice.assistant || voice.user || 'Speak now. Ask to open a screen, check a lorry or draft a purchase.'}</p>
+              <p role="status" className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">{voiceStatus}{voiceClock ? <> · <span className="tabular-nums">{voiceClock}</span></> : null}</p>
+              <p className="line-clamp-2 text-sm">{voiceConnecting
+                ? 'Preparing Kynetropo Agent… Please wait until Ready.'
+                : (voice.assistant || voice.user || 'Ready — speak now. Ask to open a screen, check a lorry or draft a purchase.')}</p>
             </div>
             {canEvidence && <button type="button" onClick={() => setChooseLiveEvidence(voiceRef.current)} disabled={voice.evidence?.uploading}
               className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" title="Attach evidence" aria-label="Attach evidence"><Plus className="h-4 w-4" /></button>}
@@ -642,37 +647,45 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                   <div className="flex flex-col items-center gap-1.5 pb-5 pt-8">
                     <VoiceOrb size={full ? 230 : 172} level={voice.level} speaking={voice.speaking} mood={mood} />
                     <p role="status" className="mt-3 text-base font-semibold">{voiceStatus}</p>
-                    <p className="text-xs tabular-nums text-muted-foreground">{voiceClock}</p>
+                    <p className="text-xs tabular-nums text-muted-foreground">{voiceConnecting ? 'Connecting microphone and AI agent…' : voiceClock}</p>
                   </div>
-                  <VoiceRim level={voice.level} speaking={voice.speaking} className="rounded-2xl">
-                  <div ref={captionsRef} aria-label="Live captions" aria-live="polite"
-                    className="vo-captions max-h-[38vh] space-y-3 overflow-y-auto rounded-[14px] bg-card p-4">
-                    {!voice.user && !voice.assistant && <p className="flex items-center justify-center gap-2 text-center text-sm text-muted-foreground">
-                      <AudioLines className="h-4 w-4" />Speak in Tamil, Tanglish or English. Ask to open a screen, check a lorry or draft a purchase.</p>}
-                    {voice.user && <div className="ai-fade-in">
-                      <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">You</p>
-                      <p className="break-words text-[15px]">{voice.user}</p>
-                    </div>}
-                    {voice.assistant && <div className="ai-fade-in">
-                      <p className="text-[11px] font-semibold uppercase tracking-wide text-primary">Kynetropo Agent</p>
-                      <p className="break-words text-[15px] font-medium text-foreground">{voice.assistant}</p>
-                    </div>}
-                  </div>
-                  </VoiceRim>
-                  {voice.error && <p role="alert" className="mt-3 text-sm text-destructive">{voice.error}</p>}
-                  <div className="mt-4 space-y-3">
-                    {/* One current visual stays open; earlier cards fold to their title so the screen shows what is being said. */}
-                    {(() => {
-                      const shown = voice.cards.filter(({ card }) => card !== currentWorkflow && card.type !== 'purchase_question')
-                      return shown.map(({ id, card }, i) => i === shown.length - 1 || card.type === 'confirm'
-                        ? <AgentCard key={id} card={card} act={act} />
-                        : <details key={id} className="rounded-xl border bg-card px-3 py-2 text-sm">
-                            <summary className="cursor-pointer text-muted-foreground">{String(card.title ?? card.text ?? 'Earlier result')}</summary>
-                            <div className="mt-2"><AgentCard card={card} act={act} /></div>
-                          </details>)
-                    })()}
-                    {activity && !listening && <ActivityLoader kind={activity} />}
-                  </div>
+                  {voiceConnecting ? (
+                    <div className="rounded-2xl border border-dashed bg-muted/30 p-4 text-center text-sm text-muted-foreground" role="status">
+                      Preparing Kynetropo Agent… You can speak as soon as it shows <strong>Ready · Listening…</strong>
+                    </div>
+                  ) : (
+                    <>
+                      <VoiceRim level={voice.level} speaking={voice.speaking} className="rounded-2xl">
+                      <div ref={captionsRef} aria-label="Live captions" aria-live="polite"
+                        className="vo-captions max-h-[38vh] space-y-3 overflow-y-auto rounded-[14px] bg-card p-4">
+                        {!voice.user && !voice.assistant && <p className="flex items-center justify-center gap-2 text-center text-sm text-muted-foreground">
+                          <AudioLines className="h-4 w-4" />Ready — speak in Tamil, Tanglish or English. Ask to open a screen, check a lorry or draft a purchase.</p>}
+                        {voice.user && <div className="ai-fade-in">
+                          <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">You</p>
+                          <p className="break-words text-[15px]">{voice.user}</p>
+                        </div>}
+                        {voice.assistant && <div className="ai-fade-in">
+                          <p className="text-[11px] font-semibold uppercase tracking-wide text-primary">Kynetropo Agent</p>
+                          <p className="break-words text-[15px] font-medium text-foreground">{voice.assistant}</p>
+                        </div>}
+                      </div>
+                      </VoiceRim>
+                      {voice.error && <p role="alert" className="mt-3 text-sm text-destructive">{voice.error}</p>}
+                      <div className="mt-4 space-y-3">
+                        {/* One current visual stays open; earlier cards fold to their title so the screen shows what is being said. */}
+                        {(() => {
+                          const shown = voice.cards.filter(({ card }) => card !== currentWorkflow && card.type !== 'purchase_question')
+                          return shown.map(({ id, card }, i) => i === shown.length - 1 || card.type === 'confirm'
+                            ? <AgentCard key={id} card={card} act={act} />
+                            : <details key={id} className="rounded-xl border bg-card px-3 py-2 text-sm">
+                                <summary className="cursor-pointer text-muted-foreground">{String(card.title ?? card.text ?? 'Earlier result')}</summary>
+                                <div className="mt-2"><AgentCard card={card} act={act} /></div>
+                              </details>)
+                        })()}
+                        {activity && !listening && <ActivityLoader kind={activity} />}
+                      </div>
+                    </>
+                  )}
                 </div>
               )
               : msgs.length === 0 ? (
@@ -720,7 +733,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
 
         {/* composer */}
         <div className={cn('shrink-0 p-3 pt-2', full && 'mx-auto w-full max-w-3xl')}>
-          {view === 'chat' && (currentWorkflow || receipt || voice?.workflowError) && <div className="mb-2 space-y-2">
+          {view === 'chat' && !voiceConnecting && (currentWorkflow || receipt || voice?.workflowError) && <div className="mb-2 space-y-2">
             {receipt && <div role="status" className="flex items-start gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-sm">
               <span className="min-w-0 flex-1">
                 <span>{receipt.text}</span>

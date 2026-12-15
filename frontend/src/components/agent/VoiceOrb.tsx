@@ -89,8 +89,8 @@ export function orbMood(voice: { phase: string; speaking: number; level: number 
 
 export const MOOD_TEXT: Record<OrbMood, string> = {
   idle: 'Tap to talk',
-  connecting: 'Connecting…',
-  listening: 'Listening…',
+  connecting: 'Getting ready…',
+  listening: 'Ready · Listening…',
   speaking: 'Speaking…',
   saving: 'Saving the talk…',
 }

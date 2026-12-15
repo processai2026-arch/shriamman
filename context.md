@@ -1690,15 +1690,30 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
     `GeminiProvider` plus full-error timeout/cooldown failover in `ModelRouter`; added `staff_kpi` chart view (`bar`/`compare`/`kpis`/`table`)
     in `entities.json`; added synonym/grade/lorry-first `RouteActions::prepareMilling()` with clear missing-field prompts;
     added Live Voice browser tests for mid-draft document refresh & updated claim guards (`44 / 44`).
+- **Live Talk startup latency & strict Ready gate (`liveVoice.ts`, `AgentPanel.tsx`, `VoiceOrb.tsx`, `AppShell.tsx`, `LiveVoice.php`, `Agent.php`, `agent.json`, `routes.php`):**
+  - **Parallel startup:** `VoiceSession::start()` now runs `POST /agent/live/session`, `audioWorklet.addModule()`, and
+    `getUserMedia()` concurrently, opening the Gemini Live WebSocket the instant `/agent/live/session` returns so Google's
+    `setupComplete` overlaps microphone/worklet initialization.
+  - **Strict Ready gate ("only available when ready to respond"):** `maybeGoLive()` holds `phase = 'connecting'` until BOTH
+    `audioReady` AND `setupDone` are true, blocking mic audio, hiding the call clock / interactive cards / `"Speak now"` text,
+    showing `"Getting ready…"` / `"Preparing Kynetropo Agent…"` in the header orb, dock, and panel, and only flipping to
+    `"Ready · Listening…"` (with a soft 90 ms ready chime on initial connect) once the agent can immediately hear and reply.
+  - **Zero-round-trip call-start briefing & responsive office VAD:** `LiveVoice::start()` pre-loads `Briefing::read($cid)`
+    (~87 ms), injects a compact masked `<call_start_briefing>` block into the Live setup instruction (so `"Hi"` / `"Vanakkam"`
+    answers directly without an extra `read_data(briefing)` round-trip), and returns `briefing_card` (displayed only once
+    `phase === 'live'`, unless a workflow card is open). Tuned `live_listening.office` in `agent.json` to
+    `START_SENSITIVITY_HIGH`, `prefix_ms: 200`, `silence_ms: 750` (keeping `END_SENSITIVITY_LOW` for Tamil pauses).
+  - **Faster free-tier chat:** `PUT /ai/preset` sets `agent_chat.effort = 'low'` for the `free` preset (and `'medium'` for
+    `quality`) to cut hidden thinking-token latency on `Gemini 3.5 Flash-Lite`.
 - **Verification:**
-  - `python3 -B scripts/db_scenarios.py .`: **262 / 262** database scenarios passed (`0` files failed).
-  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **44 / 44** Live Talk
+  - `python3 -B scripts/db_scenarios.py .`: **263 / 263** database scenarios passed (`0` files failed).
+  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **46 / 46** Live Talk
     browser checks passed; TypeScript and Vite production build clean.
   - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (56 cases); secret scan clean.
 - **Deployed to staging (`dallmill-test.kynetropo.com`, 15 Dec 2026):** `da354c5` (migrations `044–049`), `c7ef8e9`
   (greeting/pending list), `43d7b11` (broker loop/skip reliability), `e4be337` (272k cap + `#9`/`#8`, migration `050`),
   `8f9607b` (arrival-document auto-extraction + claim guard), `e6a551c` (free-tier Gemini routing), `016b6ac` (first Live
-  Voice E2E hardening), and this `agy2`/`agy3` Hydrogen XHigh hardening release. Production (`amman.kynetropo.com` @ `9ba9e08`)
-  is untouched; Android APK remains parked.
+  Voice E2E hardening), `d057b3b` (`agy2`/`agy3` Hydrogen XHigh hardening), and this startup-latency & Ready-gate release.
+  Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched; Android APK remains parked.
 
 

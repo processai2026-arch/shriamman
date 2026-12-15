@@ -803,7 +803,8 @@ $router->put('/ai/preset', function () {
                 JOIN ai_models m ON m.model_id = u.mid JOIN ai_providers p ON p.id = m.provider_id
                 WHERE p.key <> 'gemini_paid' OR ? = 'quality'
                 ORDER BY u.ord, (p.key = 'gemini_paid') DESC", [DB::arr([...$models, 'scripted-v1']), $preset]);
-            DB::exec('UPDATE ai_routes SET model_ids = ?, mode = ?, updated_at = now() WHERE task = ?', [DB::arr(array_map(fn($r) => (int)$r['id'], $ids)), $preset === 'free' ? 'test' : 'production', $task]);
+            $effort = $task === 'agent_chat' ? ($preset === 'free' ? 'low' : 'medium') : null;
+            DB::exec('UPDATE ai_routes SET model_ids = ?, mode = ?, effort = COALESCE(?, effort), updated_at = now() WHERE task = ?', [DB::arr(array_map(fn($r) => (int)$r['id'], $ids)), $preset === 'free' ? 'test' : 'production', $effort, $task]);
         }
     });
     Audit::log('route', 'ai_route', null, null, ['preset' => $preset]);
