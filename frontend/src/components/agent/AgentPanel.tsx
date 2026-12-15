@@ -5,7 +5,7 @@ import {
   Plus, Maximize2, Minimize2, X, Mic, ArrowUp, ChevronLeft, ChevronRight, ChevronDown, ThumbsUp, ThumbsDown, Copy, Volume2,
   FileText, CalendarClock, ShieldCheck, ShieldOff, Wrench, Database, Shuffle, Archive, Check, Layers, Square, Menu, Search,
   SquarePen, FolderOpen, Zap, MoreHorizontal, Bot, Wallet, ShoppingCart, Truck, BookOpen, Factory, Boxes, Landmark, BellRing, Users, Calculator,
-  PanelRightOpen, AudioLines, ScreenShare, Camera, LogOut, Flag,
+  PanelRightOpen, AudioLines, ScreenShare, Camera, Paperclip, LogOut, Flag,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, fileUrl } from '@/lib/api'
@@ -241,6 +241,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   const lastTalk = useRef(0)
   const scrollRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  const livePhotoInputRef = useRef<HTMLInputElement>(null)
+  const chatPhotoInputRef = useRef<HTMLInputElement>(null)
   const openingConv = useRef(false)
   const convGen = useRef(0)
   const handledQuestion = useRef<typeof question>(null)
@@ -566,22 +568,50 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   const voiceStatus = voice?.phase === 'retry' ? 'Live voice ended' : MOOD_TEXT[mood]
   const canEvidence = voiceReady && (isOwner || ['manager', 'accountant', 'mill', 'store'].includes(me?.role ?? ''))
   const stopButton = voice && (voice.phase === 'retry'
-    ? <Button size={standalone ? 'default' : 'sm'} className={standalone ? 'h-12 rounded-full px-5' : undefined} onClick={() => voiceRef.current?.retry()}>Retry</Button>
-    : <button type="button" onClick={() => voiceRef.current?.stop()} disabled={voice.phase === 'saving'} aria-label="Stop Live voice" title="Stop Live voice"
-        className={cn('grid shrink-0 place-items-center rounded-full bg-destructive text-white shadow-md transition-transform hover:scale-105 disabled:opacity-50',
-          standalone ? 'h-12 w-12' : 'h-11 w-11')}>
-        <Square className={cn('fill-current', standalone ? 'h-5 w-5' : 'h-4 w-4')} />
-      </button>)
+    ? <Button size={standalone ? 'default' : 'sm'} className={standalone ? 'h-11 rounded-full px-5' : undefined} onClick={() => voiceRef.current?.retry()}>Retry</Button>
+    : standalone
+      ? <button type="button" onClick={() => voiceRef.current?.stop()} disabled={voice.phase === 'saving'} aria-label="End Live Talk" title="End Live Talk"
+          className="inline-flex h-11 shrink-0 items-center justify-center gap-1.5 rounded-full border bg-muted/90 px-4 text-sm font-medium text-foreground shadow-sm hover:bg-muted disabled:opacity-50">
+          <X className="h-4 w-4" />End
+        </button>
+      : <button type="button" onClick={() => voiceRef.current?.stop()} disabled={voice.phase === 'saving'} aria-label="Stop Live voice" title="Stop Live voice"
+          className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-destructive text-white shadow-md transition-transform hover:scale-105 disabled:opacity-50">
+          <Square className="h-4 w-4 fill-current" />
+        </button>)
   const holdButton = holdToTalk && <button type="button" aria-pressed={!!voice?.holding}
       onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); voiceRef.current?.holdStart() }}
       onPointerUp={() => voiceRef.current?.holdEnd()} onPointerCancel={() => voiceRef.current?.holdEnd()}
       onContextMenu={(e) => e.preventDefault()}
       title="Hold while you speak (or hold the space bar); the agent answers when you let go"
       className={cn('inline-flex items-center justify-center select-none touch-none rounded-full text-sm font-semibold shadow-md transition-colors',
-        standalone ? 'h-12 flex-1 px-5' : 'h-11 shrink-0 px-4',
+        standalone ? 'h-11 min-w-0 flex-1 whitespace-nowrap px-3' : 'h-11 shrink-0 px-4',
         voice?.holding ? 'bg-primary text-primary-foreground' : 'bg-muted text-foreground hover:bg-muted/80')}>
       <Mic className="mr-1.5 inline h-4 w-4" />{voice?.holding ? 'Listening…' : 'Hold to talk'}
     </button>
+  const mobileAttachPair = (onDoc: () => void, onPhoto: () => void, disabled?: boolean) => (
+    <>
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={onDoc}
+        title="Attach document"
+        aria-label="Attach document"
+        className="grid h-11 w-11 shrink-0 place-items-center rounded-full border bg-background text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
+      >
+        <Paperclip className="h-5 w-5" />
+      </button>
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={onPhoto}
+        title="Take photo"
+        aria-label="Take photo"
+        className="grid h-11 w-11 shrink-0 place-items-center rounded-full border bg-background text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
+      >
+        <Camera className="h-5 w-5" />
+      </button>
+    </>
+  )
   const confirmPrompt = voice?.confirmation
     ? <p className="text-sm">Say <strong>“Yes”</strong> or <strong>“{voice.confirmation}”</strong> to confirm, or <strong>“No”</strong> to decline.</p>
     : voice?.confirmationMessage ? <p role="status" className="text-sm">{voice.confirmationMessage}</p> : null
@@ -772,7 +802,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                       <div className="mt-3.5 space-y-3">
                         {/* One current visual stays open; earlier cards fold to their title so the screen shows what is being said. */}
                         {(() => {
-                          const shown = voice.cards.filter(({ card }) => card !== currentWorkflow && card.type !== 'purchase_question')
+                          const shown = voice.cards.filter(({ id, card }) => card !== currentWorkflow && card.type !== 'purchase_question' && !(standalone && (id === 'initial-briefing' || card.briefing)))
                           return shown.map(({ id, card }, i) => i === shown.length - 1 || card.type === 'confirm'
                             ? <AgentCard key={id} card={card} act={act} />
                             : <details key={id} className="rounded-xl border bg-card px-3 py-2 text-sm">
@@ -873,38 +903,25 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
           {voice && (standalone ? (
             <div className="space-y-2.5 rounded-2xl border bg-card p-3 shadow-sm">
               {confirmHint}
-              {voice.evidence && <p role="status" className="text-sm text-muted-foreground">{voice.evidence.message}</p>}
-              {holdToTalk ? (
-                <>
-                  {(canEvidence || voice.evidence?.retry || correction) && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      {canEvidence && (
-                        <Button type="button" variant="outline" className="h-11 rounded-full px-3.5 text-xs font-medium" disabled={voice.evidence?.uploading} onClick={() => setChooseLiveEvidence(voiceRef.current)}>
-                          <Camera className="h-4 w-4" />Attach evidence
-                        </Button>
-                      )}
-                      {voice.evidence?.retry && <Button type="button" variant="outline" className="h-11 rounded-full px-3.5 text-xs" onClick={() => voiceRef.current?.retryEvidence()}>Retry evidence</Button>}
-                      {correction && <Button type="button" variant="ghost" className="h-11 rounded-full px-3 text-xs" onClick={reportLiveProblem}>Report a problem</Button>}
-                    </div>
-                  )}
-                  <div className="flex items-center gap-2.5">
-                    {holdButton}
-                    {stopButton}
-                  </div>
-                </>
-              ) : (
-                <div className="flex flex-wrap items-center gap-2">
-                  {canEvidence && (
-                    <Button type="button" variant="outline" className="h-11 rounded-full px-3.5 text-xs font-medium" disabled={voice.evidence?.uploading} onClick={() => setChooseLiveEvidence(voiceRef.current)}>
-                      <Camera className="h-4 w-4" />Attach evidence
+              {voice.evidence && (
+                <div className="flex items-center justify-between gap-2">
+                  <p role="status" className="text-sm text-muted-foreground">{voice.evidence.message}</p>
+                  {voice.evidence.retry && (
+                    <Button type="button" variant="outline" size="sm" className="h-9 shrink-0 rounded-full px-3 text-xs" onClick={() => voiceRef.current?.retryEvidence()}>
+                      Retry evidence
                     </Button>
                   )}
-                  {voice.evidence?.retry && <Button type="button" variant="outline" className="h-11 rounded-full px-3.5 text-xs" onClick={() => voiceRef.current?.retryEvidence()}>Retry evidence</Button>}
-                  {correction && <Button type="button" variant="ghost" className="h-11 rounded-full px-3 text-xs" onClick={reportLiveProblem}>Report a problem</Button>}
-                  <div className="flex-1" />
-                  {stopButton}
                 </div>
               )}
+              <div className="flex items-center gap-2">
+                {canEvidence && mobileAttachPair(
+                  () => setChooseLiveEvidence(voiceRef.current),
+                  () => livePhotoInputRef.current?.click(),
+                  voice.evidence?.uploading,
+                )}
+                {holdToTalk ? holdButton : <div className="flex-1" />}
+                {stopButton}
+              </div>
             </div>
           ) : (
             <div className="space-y-2 rounded-2xl border bg-card p-2.5 shadow-sm">
@@ -941,15 +958,20 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                 standalone ? 'text-[16px] leading-snug' : 'text-[13.5px]')}
               style={{ height: Math.min(160, 48 + Math.max(0, text.split('\n').length - 1) * 20) }} />
             <div className={cn('flex items-center px-2 pb-2', standalone ? 'gap-1.5' : 'gap-1')}>
-              <button
-                type="button"
-                className={cn('grid shrink-0 place-items-center rounded-full border text-muted-foreground hover:bg-muted hover:text-foreground', standalone ? 'h-11 w-11' : 'h-8 w-8')}
-                title="Attach bills, slips, photos or voice notes"
-                aria-label="Attach files"
-                onClick={() => setChooseFiles(true)}
-              >
-                {standalone ? <Camera className="h-5 w-5" /> : <Plus className="h-4 w-4" />}
-              </button>
+              {standalone ? mobileAttachPair(
+                () => setChooseFiles(true),
+                () => chatPhotoInputRef.current?.click(),
+              ) : (
+                <button
+                  type="button"
+                  className="grid h-8 w-8 shrink-0 place-items-center rounded-full border text-muted-foreground hover:bg-muted hover:text-foreground"
+                  title="Attach bills, slips, photos or voice notes"
+                  aria-label="Attach files"
+                  onClick={() => setChooseFiles(true)}
+                >
+                  <Plus className="h-4 w-4" />
+                </button>
+              )}
               <button type="button" onClick={() => setMode(approval === 'manual' ? 'auto' : 'manual')} aria-pressed={approval === 'auto'}
                 title={approval === 'manual' ? 'Manual: every change waits for your OK. Click for Auto.' : 'Auto: lorries that pass every check are accepted by themselves. Click for Manual.'}
                 className={cn('inline-flex shrink-0 items-center gap-1.5 rounded-full border text-xs font-medium',
@@ -1003,6 +1025,41 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
       {chooseFiles && <DocumentUploadDialog title="Attach files" accept={`${DOCUMENT_FILES},${AUDIO_FILES}`} multiple submitLabel="Attach files"
         onClose={() => setChooseFiles(false)} onSubmit={(attachments) => { setFiles((current) => [...current, ...attachments]) }} />}
       {liveEvidenceDialog}
+      {standalone && (
+        <>
+          <input
+            ref={livePhotoInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0]
+              e.target.value = ''
+              if (!file) return
+              try {
+                if (!voiceRef.current) throw new Error('Live Talk ended before the photo was attached.')
+                voiceRef.current.attachEvidence([{ file, category: 'general' }])
+              } catch (err: any) {
+                toast.error(err?.message ?? 'Could not attach photo')
+              }
+            }}
+          />
+          <input
+            ref={chatPhotoInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0]
+              e.target.value = ''
+              if (!file) return
+              setFiles((current) => [...current, { file, category: 'general' }])
+            }}
+          />
+        </>
+      )}
     </aside>
   )
 }
