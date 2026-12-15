@@ -1705,15 +1705,31 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
     `START_SENSITIVITY_HIGH`, `prefix_ms: 200`, `silence_ms: 750` (keeping `END_SENSITIVITY_LOW` for Tamil pauses).
   - **Faster free-tier chat:** `PUT /ai/preset` sets `agent_chat.effort = 'low'` for the `free` preset (and `'medium'` for
     `quality`) to cut hidden thinking-token latency on `Gemini 3.5 Flash-Lite`.
+- **Mobile-first AI Agent UI (`/agent`) & Android Staging Web APK (`MobileAgent.tsx`, `mobile.ts`, `AgentPanel.tsx`, `App.tsx`, `Login.tsx`, `AppShell.tsx`, `index.css`, `manifest.webmanifest`, `AndroidManifest.xml`, `MainActivity.java`, `build.gradle`, `capacitor.config.ts`, `scripts/build-staging-apk.sh`):**
+  - **Track 1 (`agy2`, `480d52a`):** built a dedicated, full-viewport (`100dvh`), voice-first `/agent` screen tailored for phone
+    and APK testing — centered `VoiceOrb` ("Tap to talk"), live pending/approvals pill, 2-column mill quick-action grid
+    (including one-tap camera/bill upload), safe-area insets (`env(safe-area-inset-top/bottom)`), `16px` mobile inputs,
+    ergonomic Live Talk bottom controls, mobile drawer with **Open Full ERP** & **Sign out** (for easy owner/QC/mill role
+    switching), auto-routing `/` → `/agent` inside the native APK (with `?erp=1` / session toggle back to Full ERP and one-tap
+    **AI App** return in mobile `TopNavbar`), and updated PWA shortcuts (`/agent` and `/agent?talk=1`).
+  - **Track 2 (`agy3`, `39208b7`):** hardened `frontend/android` for Live Talk + Camera + GPS photos (`ACCESS_FINE_LOCATION`,
+    `ACCESS_COARSE_LOCATION`, `usesCleartextTraffic="false"`, non-required hardware features, `FLAG_KEEP_SCREEN_ON`,
+    `setMediaPlaybackRequiresUserGesture(false)`, `setGeolocationEnabled(true)`, `OnBackPressedCallback`), added optional
+    Gradle staging flavor properties (`-PappIdSuffix=.staging -PappLabel="Amman Agent Test"` / `CAP_APP_ENV=staging` →
+    `com.kynetropo.amman.staging` so it never collides with production), and added `scripts/build-staging-apk.sh` (which builds
+    the staging APK pointing to `https://dallmill-test.kynetropo.com/api` in `mobile-agent` mode and restores clean default
+    `frontend/dist` on exit).
 - **Verification:**
   - `python3 -B scripts/db_scenarios.py .`: **263 / 263** database scenarios passed (`0` files failed).
   - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **46 / 46** Live Talk
     browser checks passed; TypeScript and Vite production build clean.
-  - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (56 cases); secret scan clean.
+  - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (56 cases); secret scan clean; staging
+    Android APK (`builds/amman-agent-staging.apk`, gitignored) built and verified.
 - **Deployed to staging (`dallmill-test.kynetropo.com`, 15 Dec 2026):** `da354c5` (migrations `044–049`), `c7ef8e9`
   (greeting/pending list), `43d7b11` (broker loop/skip reliability), `e4be337` (272k cap + `#9`/`#8`, migration `050`),
   `8f9607b` (arrival-document auto-extraction + claim guard), `e6a551c` (free-tier Gemini routing), `016b6ac` (first Live
-  Voice E2E hardening), `d057b3b` (`agy2`/`agy3` Hydrogen XHigh hardening), and this startup-latency & Ready-gate release.
-  Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched; Android APK remains parked.
+  Voice E2E hardening), `d057b3b` (`agy2`/`agy3` Hydrogen XHigh hardening), `5f907b9` (startup latency & Ready gate), and
+  this Mobile AI Agent UI + Staging Android APK release (`480d52a` + `39208b7`). Production (`amman.kynetropo.com` @ `9ba9e08`)
+  is untouched; production Android APK remains parked.
 
 
