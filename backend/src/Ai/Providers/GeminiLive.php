@@ -38,13 +38,13 @@ final class GeminiLive
      * Mints a one-use token locked to this setup. $durable adds context compression, so a call can run past Google's
      * 15-minute audio limit, and session resumption, so a dropped connection continues with $resumeHandle.
      * $listening (agent.json live_listening) sets how Google decides the user has finished speaking; "manual" turns
-     * Google's detection off so the browser marks each turn (hold to talk). $blocking declares every tool BLOCKING:
-     * the model waits for the ERP's answer before it speaks about it.
+     * Google's detection off so the browser marks each turn (hold to talk). $toolBehavior controls function
+     * declaration behavior: true/'BLOCKING' declares BLOCKING, 'NON_BLOCKING' declares NON_BLOCKING, and false/'' omits it.
      */
     public static function mint(string $key, string $model, string $instruction, array $tools, int $now, int $seconds = 900,
-        bool $durable = false, ?string $resumeHandle = null, ?string $voice = null, ?array $listening = null, bool $blocking = false): string
+        bool $durable = false, ?string $resumeHandle = null, ?string $voice = null, ?array $listening = null, bool|string $toolBehavior = false): string
     {
-        $setup = self::setup($model, $instruction, $tools, $listening, $blocking);
+        $setup = self::setup($model, $instruction, $tools, $listening, $toolBehavior);
         $mask = 'model,generationConfig.responseModalities,inputAudioTranscription,outputAudioTranscription,systemInstruction,tools';
         if ($listening !== null) $mask .= ',realtimeInputConfig';
         if ($voice !== null) {
@@ -90,8 +90,9 @@ final class GeminiLive
     }
 
     /** The locked setup for one Live call. */
-    public static function setup(string $model, string $instruction, array $tools, ?array $listening = null, bool $blocking = false): array
+    public static function setup(string $model, string $instruction, array $tools, ?array $listening = null, bool|string $toolBehavior = false): array
     {
+        $behavior = self::resolveToolBehavior($toolBehavior);
         $setup = [
             'model' => 'models/' . $model,
             'generationConfig' => ['responseModalities' => ['AUDIO']],
@@ -100,7 +101,7 @@ final class GeminiLive
             'systemInstruction' => ['parts' => [['text' => $instruction]]],
             'tools' => $tools ? [['functionDeclarations' => array_map(fn($tool) => [
                 'name' => $tool['name'], 'description' => $tool['description'], 'parameters' => GeminiProvider::schema($tool['schema']),
-            ] + ($blocking ? ['behavior' => 'BLOCKING'] : []), $tools)]] : [],
+            ] + ($behavior !== null ? ['behavior' => $behavior] : []), $tools)]] : [],
         ];
         if ($listening !== null) {
             $setup['realtimeInputConfig'] = ['automaticActivityDetection' => !empty($listening['manual']) ? ['disabled' => true] : [
@@ -112,6 +113,15 @@ final class GeminiLive
             ]];
         }
         return $setup;
+    }
+
+    private static function resolveToolBehavior(bool|string $toolBehavior): ?string
+    {
+        return match ($toolBehavior) {
+            true, 'BLOCKING' => 'BLOCKING',
+            'NON_BLOCKING' => 'NON_BLOCKING',
+            default => null,
+        };
     }
 
     private static function request(string $method, string $path, string $key, ?array $body = null): array

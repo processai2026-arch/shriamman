@@ -180,8 +180,8 @@
       "hint": "The voice model uses the ERP tools itself. Fastest replies."
     },
     "talker": {
-      "label": "Talker and thinker (trial)",
-      "hint": "The voice model only talks; every request goes to the chat agent in read-and-propose-only mode (confirmations still require your direct Yes/No or tap)."
+      "label": "Talker and thinker",
+      "hint": "Dual-model voice: fast live voice talks and handles interruptions while the smarter reasoning agent runs ERP work in the background (confirmations still require your direct Yes/No or tap)."
     }
   },
   "default_live_design": "direct",

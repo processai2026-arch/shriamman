@@ -146,9 +146,10 @@ final class LiveVoice
         $instruction = $correction ? self::CORRECTION_INSTRUCTION : self::instruction($mode, $cid, $briefing);
         $durable = false;
         $listening = null;
+        $nonBlocking = false;
         foreach ($keys as $key) {
             try {
-                [$token, $durable, $listening] = self::mint($key, $m['model_id'], $instruction, $correction ? [] : Agent::liveTools(), $now, $seconds, !$correction);
+                [$token, $durable, $listening, $nonBlocking] = self::mint($key, $m['model_id'], $instruction, $correction ? [] : Agent::liveTools(), $now, $seconds, !$correction);
                 break;
             } catch (HttpError $e) {
                 $error = $e;
@@ -156,7 +157,7 @@ final class LiveVoice
         }
         if (!$token) throw $error ?? new HttpError('Check the Gemini connection in AI settings.', 502);
 
-        return DB::tx(function () use ($sessionId, $cid, $uid, $m, $mode, $now, $token, $purpose, $correction, $seconds, $durable, $listening, $briefing) {
+        return DB::tx(function () use ($sessionId, $cid, $uid, $m, $mode, $now, $token, $purpose, $correction, $seconds, $durable, $listening, $nonBlocking, $briefing) {
             if ($cid && !$correction) {
                 if (!DB::exec("UPDATE ai_conversations SET channel = 'voice', updated_at = now() WHERE id = ? AND user_id = ? AND NOT archived", [$cid, $uid])) {
                     throw new HttpError('Open a chat before starting Live voice.', 404);
@@ -175,7 +176,7 @@ final class LiveVoice
                 'workflow_card' => $workflowCard,
                 'briefing_card' => !$correction && !$workflowCard ? ($briefing['card'] ?? null) : null,
                 'meta_version' => Meta::version(), 'listening' => $listening, 'claim_words' => Meta::glossary()['claims'],
-                'expires_at' => $expiresAt] + ($durable ? ['durable' => true] : []);
+                'expires_at' => $expiresAt, 'design' => Meta::liveDesign(), 'non_blocking_tools' => $nonBlocking] + ($durable ? ['durable' => true] : []);
         });
     }
 
@@ -234,11 +235,13 @@ final class LiveVoice
     }
 
     /**
-     * A durable session in the owner's chosen voice, listening profile and blocking tools first. If Google refuses part
-     * of that setup for this model, it drops one feature at a time (blocking tools, then the listening profile, then
-     * resumption, then the voice), so Talk still works; each refusal is logged.
-     * @return array{0: string, 1: bool, 2: ?string} the token, whether the session is durable, and the listening mode
-     *   in force ("hold" when the browser marks each turn, "auto" for a profile, null for Google's default)
+     * A durable session in the owner's chosen voice, listening profile and tool behavior ('NON_BLOCKING' for talker,
+     * 'BLOCKING' for direct) first. If Google refuses part of that setup for this model, it drops one feature at a time
+     * (tool behavior, then the listening profile except hold-to-talk, then resumption, then the voice), so Talk still
+     * works; each refusal is logged.
+     * @return array{0: string, 1: bool, 2: ?string, 3: bool} the token, whether the session is durable, the listening
+     *   mode in force ("hold" when the browser marks each turn, "auto" for a profile, null for Google's default), and
+     *   whether tools were declared NON_BLOCKING
      */
     private static function mint(string $key, string $model, string $instruction, array $tools, int $now, int $seconds, bool $durable, ?string $handle = null): array
     {
@@ -247,25 +250,41 @@ final class LiveVoice
         $talk = $tools !== [];
         $hold = $talk && !empty($profile['manual']);
         $keep = $durable || $handle !== null;
+        $desiredBehavior = $talk ? (Meta::liveDesign() === 'talker' ? 'NON_BLOCKING' : 'BLOCKING') : false;
         if ($hold) {
             // Hold-to-talk must NEVER silently degrade to continuous auto-VAD open microphone.
-            $attempts = [[$keep, $voice, $profile, $talk], [$keep, $voice, $profile, false]];
+            $attempts = [[$keep, $voice, $profile, $desiredBehavior], [$keep, $voice, $profile, false]];
             if ($keep && $handle === null) $attempts[] = [false, $voice, $profile, false];
             if ($voice !== null) $attempts[] = [$handle !== null, null, $profile, false];
         } else {
-            $attempts = [[$keep, $voice, $talk ? $profile : null, $talk], [$keep, $voice, $talk ? $profile : null, false], [$keep, $voice, null, false]];
+            $attempts = [
+                [$keep, $voice, $talk ? $profile : null, $desiredBehavior],
+                [$keep, $voice, $talk ? $profile : null, false],
+                [$keep, $voice, null, false],
+            ];
             if ($keep && $handle === null) $attempts[] = [false, $voice, null, false];
             if ($voice !== null) $attempts[] = [$handle !== null, null, null, false];
         }
         $attempts = array_values(array_unique($attempts, SORT_REGULAR));
         $error = null;
-        foreach ($attempts as $i => [$resumable, $chosen, $listening, $blocking]) {
+        foreach ($attempts as $i => [$resumable, $chosen, $listening, $toolBehavior]) {
             try {
-                $token = GeminiLive::mint($key, $model, $instruction, $tools, $now, $seconds, $resumable, $handle, $chosen, $listening, $blocking);
-                if ($i > 0) error_log('[live voice] started without: ' . implode(', ', array_keys(array_filter([
-                    'blocking tools' => $talk && !$blocking, 'listening profile' => $talk && $listening === null,
-                    'resumption' => $keep && !$resumable, 'chosen voice' => $voice !== null && $chosen === null]))));
-                return [$token, $resumable, $listening === null ? null : (!empty($listening['manual']) ? 'hold' : 'auto')];
+                $token = GeminiLive::mint($key, $model, $instruction, $tools, $now, $seconds, $resumable, $handle, $chosen, $listening, $toolBehavior);
+                if ($i > 0) {
+                    $behaviorLabel = $desiredBehavior === 'NON_BLOCKING' ? 'non-blocking tools' : 'blocking tools';
+                    error_log('[live voice] started without: ' . implode(', ', array_keys(array_filter([
+                        $behaviorLabel => $talk && $toolBehavior === false,
+                        'listening profile' => $talk && $listening === null,
+                        'resumption' => $keep && !$resumable,
+                        'chosen voice' => $voice !== null && $chosen === null,
+                    ]))));
+                }
+                return [
+                    $token,
+                    $resumable,
+                    $listening === null ? null : (!empty($listening['manual']) ? 'hold' : 'auto'),
+                    $toolBehavior === 'NON_BLOCKING',
+                ];
             } catch (HttpError $e) {
                 // Only a refused setup can succeed with a simpler one; a refused key, missing model or limit cannot.
                 if ($e->status !== 502) throw $e;
@@ -304,9 +323,10 @@ final class LiveVoice
         $token = null;
         $error = null;
         $listening = null;
+        $nonBlocking = false;
         foreach ($keys as $key) {
             try {
-                [$token, , $listening] = self::mint($key, $m['model_id'], $prep['instruction'], Agent::liveTools(), $now, 900, true, $handle);
+                [$token, , $listening, $nonBlocking] = self::mint($key, $m['model_id'], $prep['instruction'], Agent::liveTools(), $now, 900, true, $handle);
                 break;
             } catch (HttpError $e) {
                 $error = $e;
@@ -315,7 +335,7 @@ final class LiveVoice
         if (!$token) throw $error ?? new HttpError('Check the Gemini connection in AI settings.', 502);
 
         // Short transaction 2: re-verify session under lock before writing new expiry.
-        return DB::tx(function () use ($in, $m, $now, $token, $listening) {
+        return DB::tx(function () use ($in, $m, $now, $token, $listening, $nonBlocking) {
             $s = self::activeTalk($in, true);
             if ((int)$s['model_id'] !== (int)$m['id']) throw new HttpError('The Live voice model changed. Start a new session.', 409);
             if (time() - strtotime($s['started_at']) > self::RESUME_SECONDS) throw new HttpError('This Live voice session is too old to resume. Start a new session.', 410);
@@ -326,6 +346,7 @@ final class LiveVoice
             return ['token' => $token, 'model' => 'models/' . $m['model_id'], 'conversation_id' => $cid, 'ws_url' => GeminiLive::WS_URL,
                 'workflow_card' => PurchaseConversation::currentCard($cid),
                 'meta_version' => Meta::version(), 'resumed' => true, 'durable' => true, 'listening' => $listening,
+                'design' => Meta::liveDesign(), 'non_blocking_tools' => $nonBlocking,
                 'claim_words' => Meta::glossary()['claims'], 'expires_at' => $expiresAt];
         });
     }
@@ -995,9 +1016,91 @@ final class LiveVoice
     }
 
     /**
-     * Talker and thinker (trial, read-and-propose-only): reserves the call_id under lock before invoking the
-     * non-persisting Thinker (Agent::thinkerMessage) outside the session lock so concurrent retries cannot run twice
-     * and approvals/declines can never execute through ask_erp.
+     * Compact, masked summary (budget ~1800 chars) of earlier completed turns in this live call from completed
+     * ask_erp calls and recent user_turn / agent_turn events, deduplicated cleanly without touching ai_messages.
+     */
+    public static function liveSessionMemory(int $cid, string $sessionId, array $calls): string
+    {
+        $masker = new Masker($cid);
+        $clean = static fn(string $text): string => trim((string)preg_replace('/\s+/u', ' ', Agent::sanitizeData($masker->mask(trim($text)))));
+        $norm = static fn(string $text): string => mb_strtolower(trim((string)preg_replace('/[\s.,!?]+/u', ' ', $text)));
+
+        $callEntries = [];
+        $seenUser = [];
+        $seenAgent = [];
+        $hasAllCallTimes = true;
+        $order = 0;
+        foreach ($calls as $call) {
+            if (!is_array($call) || !empty($call['pending']) || ($call['name'] ?? '') !== 'ask_erp') continue;
+            $ts = is_string($call['at'] ?? null) ? self::parseIsoTime($call['at']) : null;
+            if ($ts === null) $hasAllCallTimes = false;
+            $req = $clean((string)($call['args']['request'] ?? ''));
+            $say = $clean((string)($call['say'] ?? $call['response']['result']['say'] ?? ''));
+            $title = $clean((string)($call['card_title'] ?? $call['response']['card']['title'] ?? $call['response']['card']['field'] ?? ''));
+            if ($req !== '') {
+                $seenUser[$norm($req)] = true;
+                $callEntries[] = ['ts' => $ts ?? 0.0, 'ord' => $order++, 'line' => 'User: ' . mb_substr($req, 0, 260)];
+            }
+            if ($say !== '' || $title !== '') {
+                if ($say !== '') $seenAgent[$norm($say)] = true;
+                $label = $title !== '' ? "Agent [$title]" : 'Agent';
+                $body = $say !== '' ? $say : $title;
+                $callEntries[] = ['ts' => $ts ?? 0.0, 'ord' => $order++, 'line' => "$label: " . mb_substr($body, 0, 320)];
+            }
+        }
+
+        $eventRows = preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iD', $sessionId)
+            ? array_reverse(DB::all(
+                "SELECT kind, data, EXTRACT(EPOCH FROM COALESCE(client_at, at))::double precision AS epoch
+                 FROM ai_live_events
+                 WHERE session_id = ? AND kind IN ('user_turn', 'agent_turn')
+                 ORDER BY COALESCE(client_at, at) DESC, COALESCE(seq, 0) DESC, id DESC
+                 LIMIT 12",
+                [$sessionId]
+            ))
+            : [];
+        $eventEntries = [];
+        foreach ($eventRows as $row) {
+            $data = json_decode((string)$row['data'], true);
+            $text = $clean((string)($data['text'] ?? ''));
+            if ($text === '') continue;
+            $key = $norm($text);
+            $ts = isset($row['epoch']) ? (float)$row['epoch'] : 0.0;
+            if ($row['kind'] === 'user_turn') {
+                if (isset($seenUser[$key])) continue;
+                $seenUser[$key] = true;
+                $eventEntries[] = ['ts' => $ts, 'ord' => $order++, 'line' => 'User: ' . mb_substr($text, 0, 260)];
+            } else {
+                if (isset($seenAgent[$key])) continue;
+                $seenAgent[$key] = true;
+                $eventEntries[] = ['ts' => $ts, 'ord' => $order++, 'line' => 'Agent: ' . mb_substr($text, 0, 320)];
+            }
+        }
+
+        $all = array_merge($eventEntries, $callEntries);
+        if (!$all) return '';
+        if ($hasAllCallTimes) {
+            usort($all, fn($a, $b) => ($a['ts'] <=> $b['ts']) ?: ($a['ord'] <=> $b['ord']));
+        }
+        $kept = [];
+        $budget = 1800;
+        foreach (array_reverse($all) as $entry) {
+            $line = $entry['line'];
+            $cost = mb_strlen($line) + ($kept ? 1 : 0);
+            if ($cost > $budget) {
+                if (!$kept && $budget > 40) $kept[] = mb_substr($line, 0, $budget);
+                break;
+            }
+            $kept[] = $line;
+            $budget -= $cost;
+        }
+        return implode("\n", array_reverse($kept));
+    }
+
+    /**
+     * Talker and thinker (read-and-propose-only): reserves the call_id under lock while capturing compact live session
+     * memory, invokes the non-persisting Thinker (Agent::thinkerMessage) outside the session lock so concurrent retries
+     * cannot run twice, and ensures approvals/declines can never execute through ask_erp.
      */
     private static function askErp(array $in, string $id): array
     {
@@ -1005,6 +1108,7 @@ final class LiveVoice
         $args = is_array($in['args'] ?? null) ? $in['args'] : [];
         $request = trim((string)($args['request'] ?? ''));
         if ($request === '' || mb_strlen($request) > 2000) throw new HttpError('Say what the user asked.', 422);
+        $spokenWords = V::str($in, 'user_words', false, 4000) ?? '';
         $clientSeq = isset($in['client_seq']) && is_int($in['client_seq']) && $in['client_seq'] >= 0 ? $in['client_seq'] : null;
         if (self::overDailyCap()) {
             throw new HttpError('Live voice has reached today’s spend limit. Try again tomorrow or ask the owner to adjust it.', 429);
@@ -1022,15 +1126,17 @@ final class LiveVoice
                 }
                 return ['cached' => $calls[$id]['response']];
             }
+            $cid = (int)$s['conversation_id'];
+            $liveHistory = self::liveSessionMemory($cid, (string)$s['id'], $calls);
             $calls[$id] = ['name' => 'ask_erp', 'args' => $args, 'pending' => true, 'tool' => 'ask_erp'];
             DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
-            return ['session_id' => $s['id'], 'conversation_id' => (int)$s['conversation_id']];
+            return ['session_id' => $s['id'], 'conversation_id' => $cid, 'live_history' => $liveHistory];
         });
         if (isset($reserved['cached'])) return $reserved['cached'];
 
         $cid = $reserved['conversation_id'];
         try {
-            $answer = Agent::thinkerMessage($cid, $request, null, (string)$reserved['session_id']);
+            $answer = Agent::thinkerMessage($cid, $request, null, (string)$reserved['session_id'], $spokenWords, $reserved['live_history']);
         } catch (\Throwable $e) {
             DB::tx(function () use ($in, $id) {
                 $s = self::lock($in);
@@ -1045,15 +1151,37 @@ final class LiveVoice
 
         $executed = !empty($answer['executed']);
         $cards = $answer['message']['cards'] ?? [];
-        $card = array_values(array_filter($cards, fn($c) => ($c['type'] ?? null) === 'confirm'))[0] ?? $answer['workflow_card'] ?? end($cards) ?: null;
+        $confirmCard = array_values(array_filter($cards, fn($c) => ($c['type'] ?? null) === 'confirm'))[0] ?? null;
+        $nonOpenCards = array_values(array_filter($cards, fn($c) => ($c['type'] ?? null) !== 'open_screen'));
+        $openScreenCard = null;
+        foreach ($cards as $c) {
+            if (($c['type'] ?? null) === 'open_screen' && is_string($c['path'] ?? null)) $openScreenCard = $c;
+        }
+        $card = $confirmCard
+            ?? ($answer['workflow_card'] ?? null)
+            ?? ($nonOpenCards ? end($nonOpenCards) : null)
+            ?? ($cards ? end($cards) : null);
         $confirm = ($card['type'] ?? null) === 'confirm' && isset($card['token']);
         $phrase = $confirm ? Meta::phrase((string)Agent::tokenAction($card['token'])) : null;
         $say = trim((string)($answer['message']['content'] ?? ''));
-        if ($say === '' && $card) $say = Meta::line('on_screen');
+        if ($say === '' && $card) {
+            if (($card['type'] ?? null) === 'purchase_question' && is_string($card['text'] ?? null) && trim($card['text']) !== '') {
+                $say = trim($card['text']);
+            } elseif ($confirm) {
+                $say = Meta::line('review_card');
+            } else {
+                $say = Meta::line('on_screen');
+            }
+        }
         $result = ['say' => $say, 'status' => $confirm ? 'awaiting_confirmation' : (($card['type'] ?? null) === 'purchase_question' ? 'question' : 'answered'),
             'record_saved' => $executed, 'safe_propose_only' => !$executed, 'erp_state' => AgentState::snapshot($cid)]
             + ($phrase ? ['voice_confirmation' => $phrase] : []);
-        return DB::tx(function () use ($in, $id, $args, $card, $phrase, $result, $cid, $clientSeq) {
+        if (!empty($card['check']) && is_array($card['check'])) {
+            $result['check_values'] = $card['check'];
+        }
+        $screen = $answer['screen'] ?? ($openScreenCard['path'] ?? null);
+        $thinkerModel = $answer['model']['label'] ?? null;
+        return DB::tx(function () use ($in, $id, $args, $card, $phrase, $result, $cid, $clientSeq, $say, $screen, $thinkerModel) {
             $s = self::activeTalk($in);
             $calls = json_decode($s['tool_calls'], true, flags: JSON_THROW_ON_ERROR);
             if (isset($calls[$id]) && empty($calls[$id]['pending']) && isset($calls[$id]['response'])) {
@@ -1061,10 +1189,15 @@ final class LiveVoice
             }
             $seqNo = count(array_filter($calls, fn($c, $k) => $k !== $id && empty($c['pending']), ARRAY_FILTER_USE_BOTH)) + 1;
             $response = ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $card, 'voice_confirmation' => $phrase,
-                'sequence' => $seqNo, 'workflow' => in_array($card['type'] ?? null, ['confirm', 'purchase_question'], true), 'screen' => null];
-            $calls[$id] = ['name' => 'ask_erp', 'args' => $args, 'response' => $response, 'tool' => 'ask_erp'];
+                'sequence' => $seqNo, 'workflow' => in_array($card['type'] ?? null, ['confirm', 'purchase_question'], true), 'screen' => $screen];
+            $cardTitle = $card['title'] ?? $card['field'] ?? null;
+            $calls[$id] = ['name' => 'ask_erp', 'args' => $args, 'response' => $response, 'tool' => 'ask_erp',
+                'say' => $say, 'card_title' => $cardTitle, 'thinker_model' => $thinkerModel,
+                'at' => self::formatIsoTime(microtime(true))];
             DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
-            self::event($s['id'], 'tool_call', ['id' => $id, 'name' => 'ask_erp', 'status' => $result['status'], 'card' => $card['type'] ?? null]
+            self::event($s['id'], 'tool_call', ['id' => $id, 'name' => 'ask_erp', 'status' => $result['status'],
+                'card' => $card['type'] ?? null, 'title' => $cardTitle, 'check' => $card['check'] ?? null,
+                'thinker_model' => $thinkerModel]
                 + ($clientSeq !== null ? ['client_seq' => $clientSeq] : []));
             return $response;
         });

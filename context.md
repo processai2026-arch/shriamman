@@ -1751,9 +1751,22 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
     language** (`Tanglish`, `Tamil`, `English`, `Same as the user`), **Live Talk design**, **Live voice** on/off + Gemini Live
     model picker, **Answer mode** (`Free` vs `Best quality`), **Reading documents with AI** (document privacy), and collapsible
     **AI keys & wallet** management (with inline 2-step key removal).
+  - **Production Dual-Model Talker + Thinker (`GeminiLive.php`, `LiveVoice.php`, `Agent.php`, `agent.json` via `agy2`; `liveVoice.ts`, `VoiceOrb.tsx`, `agent.css`, `AgentPanel.tsx` via `agy3`):**
+    graduated Option 3 (`live_design = 'talker'`) from trial to full-duplex production architecture:
+    - **`NON_BLOCKING` + `WHEN_IDLE` / `SILENT` scheduling:** `GeminiLive::setup()` declares `ask_erp` as `'NON_BLOCKING'`
+      in Talker mode (with automatic 502 degradation fallback, keeping `'BLOCKING'` for Direct), while `liveVoice.ts` sends
+      `scheduling: 'WHEN_IDLE'` (so the Talker finishes its 1-second spoken filler seamlessly before reading the Thinker's reply)
+      and `'SILENT'` when `handled_by_erp` / `confirmation_in_progress`.
+    - **Multi-turn Live-call Thinker memory, grounding & voice output:** `LiveVoice::liveSessionMemory()` builds a masked,
+      sanitized `<live_call_context>` from completed `ask_erp` calls + deduplicated `ai_live_events` without premature
+      `ai_messages` writes; `Agent::thinkerMessage()` injects `[Voice Thinker output rule]` (1–3 crisp spoken sentences, no
+      markdown), grounds `check_values` against both `user_words` and `args.request`, propagates `screen` / `open_screen` /
+      `check_values`, and adds the `<call_start_briefing>` greeting fast-path to `Agent::TALKER`.
+    - **Live Talk Thinking UI:** added `'thinking'` mood (`Thinking · Checking ERP…`) on `VoiceOrb` + animated nebula pulse and
+      `Talker + Thinker` status badge in `AgentPanel`, plus Talker-aware `resume_purchase` follow-up (`ask_erp`).
 - **Verification:**
-  - `python3 -B scripts/db_scenarios.py .`: **264 / 264** database scenarios passed (`0` files failed).
-  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **49 / 49** Live Talk
+  - `python3 -B scripts/db_scenarios.py .`: **265 / 265** database scenarios passed (`0` files failed).
+  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **54 / 54** Live Talk
     browser checks passed; TypeScript and Vite production build clean.
   - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (56 cases); secret scan clean; staging
     Android APK (`builds/amman-agent-staging.apk`, gitignored) built and verified.
@@ -1762,7 +1775,8 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
   `8f9607b` (arrival-document auto-extraction + claim guard), `e6a551c` (free-tier Gemini routing), `016b6ac` (first Live
   Voice E2E hardening), `d057b3b` (`agy2`/`agy3` Hydrogen XHigh hardening), `5f907b9` (startup latency & Ready gate),
   Mobile AI Agent UI + Staging Android APK release (`480d52a` + `39208b7`, `v1.0.2`), adaptive Live Talk noise gate (`3a79604`),
-  interactive agent cards & input varieties (`40efc4a`), and this in-agent AI Assistant Settings release. Production
-  (`amman.kynetropo.com` @ `9ba9e08`) is untouched; production Android APK remains parked.
+  interactive agent cards & input varieties (`40efc4a`), in-agent AI Assistant Settings (`4cb13ae`), and this full-duplex
+  Dual-Model Talker + Thinker release. Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched; production Android APK
+  remains parked.
 
 

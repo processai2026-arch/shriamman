@@ -117,6 +117,11 @@
 .vo-speaking .vo-blob-a { animation-duration: 3s; }
 .vo-speaking .vo-blob-b { animation-duration: 4.2s; }
 .vo-speaking .vo-blob-c { animation-duration: 6s; }
+.vo-thinking .vo-blob-a { animation-duration: 3.6s; }
+.vo-thinking .vo-blob-b { animation-duration: 4.8s; }
+.vo-thinking .vo-blob-c { animation-duration: 7s; }
+.vo-thinking .vo-halo { opacity: .72; animation: vo-spin 6s linear infinite, vo-breathe 1.8s ease-in-out infinite; }
+.vo-thinking .vo-ball { animation: vo-breathe 1.8s ease-in-out infinite; }
 .vo-connecting, .vo-saving { --sat: .35; }
 .vo-connecting .vo-ball, .vo-saving .vo-ball, .vo-idle .vo-ball { animation: vo-breathe 2.4s ease-in-out infinite; }
 .vo-connecting .vo-halo, .vo-saving .vo-halo { opacity: .25; }

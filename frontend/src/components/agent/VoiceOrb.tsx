@@ -1,7 +1,7 @@
 import { useEffect, useRef, type ReactNode } from 'react'
 import { cn } from '@/lib/utils'
 
-export type OrbMood = 'idle' | 'connecting' | 'listening' | 'speaking' | 'saving'
+export type OrbMood = 'idle' | 'connecting' | 'listening' | 'thinking' | 'speaking' | 'saving'
 
 /**
  * The live voice's latest levels, shared with orbs that sit outside the agent panel (the header's Talk button).
@@ -80,17 +80,19 @@ export function VoiceRim({ level = 0, speaking = 0, className, children }: {
 }
 
 /** What the orb is doing, from the voice session's state. */
-export function orbMood(voice: { phase: string; speaking: number; level: number } | null | undefined): OrbMood {
+export function orbMood(voice: { phase: string; speaking: number; level: number; thinking?: boolean } | null | undefined): OrbMood {
   if (!voice) return 'idle'
   if (voice.phase === 'connecting') return 'connecting'
   if (voice.phase === 'saving' || voice.phase === 'retry') return 'saving'
-  return voice.speaking > 0.04 ? 'speaking' : 'listening'
+  if (voice.speaking > 0.04) return 'speaking'
+  return voice.thinking ? 'thinking' : 'listening'
 }
 
 export const MOOD_TEXT: Record<OrbMood, string> = {
   idle: 'Tap to talk',
   connecting: 'Getting ready…',
   listening: 'Ready · Listening…',
+  thinking: 'Thinking · Checking ERP…',
   speaking: 'Speaking…',
   saving: 'Saving the talk…',
 }

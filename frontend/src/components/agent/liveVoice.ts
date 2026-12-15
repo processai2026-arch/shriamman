@@ -44,6 +44,8 @@ type Session = {
   /** "hold" when the user holds a button while speaking; "auto" when Google detects turns with the owner's profile. */
   listening?: 'hold' | 'auto' | null
   claim_words?: ClaimLists
+  design?: 'direct' | 'talker'
+  non_blocking_tools?: boolean
 }
 type ClaimLists = { saved: string[]; changed: string[]; not: string[] }
 
@@ -84,6 +86,9 @@ export type VoiceState = {
   answering?: boolean
   /** True while a tool call or spoken turn decision is in flight (disables stale card taps). */
   working?: boolean
+  design?: 'direct' | 'talker'
+  /** True while an ask_erp Thinker call is actively running. */
+  thinking?: boolean
   workflowError?: string
   receipt?: { text: string; destination?: string | null }
   followUp?: ArrivalFollowUp
@@ -215,6 +220,9 @@ export class VoiceSession {
   private activityOpen = false
   private lastUserWords = 0
   private toolsRunning = 0
+  private design: 'direct' | 'talker' = 'direct'
+  private nonBlockingTools = false
+  private thinkingCount = 0
   private updates: string[] = []
   private updateTimer?: number
   private updatesAsText = false
@@ -275,12 +283,14 @@ export class VoiceSession {
       this.durable = !!session.durable
       if (session.claim_words) claimLists = session.claim_words
       this.intendedListening = this.listening = session.listening ?? null
+      this.design = session.design ?? 'direct'
+      this.nonBlockingTools = !!session.non_blocking_tools
       this.initialBriefingCard = session.briefing_card ?? null
       if (this.stopping) {
         void micPromise.then((m) => m.getTracks().forEach((t) => t.stop()), () => {})
         return
       }
-      this.update({ conversationId: this.conversationId, workflowCard: session.workflow_card ?? undefined, listening: this.listening })
+      this.update({ conversationId: this.conversationId, workflowCard: session.workflow_card ?? undefined, listening: this.listening, design: this.design })
       // Open the WebSocket immediately so Google's setupComplete runs in parallel with mic/worklet setup.
       this.connect(session)
       this.applySession(session)
@@ -478,7 +488,9 @@ export class VoiceSession {
         }
         this.listening = nextListening
         if (this.listening !== 'hold') this.holding = false
-        this.update({ workflowCard: session.workflow_card ?? this.state.workflowCard, listening: this.listening, holding: this.holding })
+        this.design = session.design ?? 'direct'
+        this.nonBlockingTools = !!session.non_blocking_tools
+        this.update({ workflowCard: session.workflow_card ?? this.state.workflowCard, listening: this.listening, holding: this.holding, design: this.design })
         this.connect(session)
         this.applySession(session)
       })
@@ -510,8 +522,9 @@ export class VoiceSession {
     window.clearTimeout(this.renewTimer)
     window.clearTimeout(this.updateTimer)
     document.removeEventListener('visibilitychange', this.visibility)
+    this.thinkingCount = 0
     const wasLive = this.state.phase === 'live'
-    this.update({ phase: 'saving', level: 0, speaking: 0 })
+    this.update({ phase: 'saving', level: 0, speaking: 0, thinking: false })
     if (!leaving && !message && wasLive && this.socket?.readyState === WebSocket.OPEN) {
       this.send({ realtimeInput: { audioStreamEnd: true } })
       this.drainTimeout = window.setTimeout(() => void this.finish(), this.purpose === 'correction' ? 4500 : 1500)
@@ -1086,7 +1099,8 @@ export class VoiceSession {
 
   private syncWorking() {
     const working = this.toolsRunning > 0 || this.decidingTurns > 0
-    if (!!this.state.working !== working) this.update({ working })
+    const thinking = this.thinkingCount > 0
+    if (!!this.state.working !== working || !!this.state.thinking !== thinking) this.update({ working, thinking })
   }
 
   /** Sends a finished user turn to the ERP's decider; true when the ERP handled it (the model must not act on it). */
@@ -1222,7 +1236,20 @@ export class VoiceSession {
               return { id, name, response: { status: 'confirmation_in_progress',
                 note: 'The ERP is saving the user’s reply to the approval on screen. An [ERP update] with the result follows.' } }
             }
-            const reply = await post<ToolReply>('tool', this.body({ id, name, args: args ?? {}, user_words: this.recentWords(), client_seq: this.eventSeq }))
+            const isAskErp = name === 'ask_erp'
+            let reply: ToolReply
+            if (isAskErp) {
+              this.thinkingCount++
+              this.syncWorking()
+            }
+            try {
+              reply = await post<ToolReply>('tool', this.body({ id, name, args: args ?? {}, user_words: this.recentWords(), client_seq: this.eventSeq }))
+            } finally {
+              if (isAskErp) {
+                this.thinkingCount = Math.max(0, this.thinkingCount - 1)
+                this.syncWorking()
+              }
+            }
             if (reply.screen && reply.card?.type !== 'open_screen') this.events.follow?.(reply.screen)
             this.showTool(id, reply)
             if (!['read_data', 'find_records', 'open_screen'].includes(name)) this.turnTool = true
@@ -1259,7 +1286,17 @@ export class VoiceSession {
     }
     const functionResponses = replies.filter((r): r is CompletedToolReply => !!r)
     if (!this.stopping && functionResponses.length) {
-      if (this.socketGen === callSocketGen && this.send({ toolResponse: { functionResponses } })) {
+      const payload = functionResponses.map((r) => (
+        this.nonBlockingTools && r.name === 'ask_erp'
+          ? {
+              ...r,
+              scheduling: r.response.status === 'handled_by_erp' || r.response.status === 'confirmation_in_progress'
+                ? 'SILENT' as const
+                : 'WHEN_IDLE' as const,
+            }
+          : r
+      ))
+      if (this.socketGen === callSocketGen && this.send({ toolResponse: { functionResponses: payload } })) {
         for (const r of functionResponses) this.deliveredToolResponses.add(r.id)
       } else {
         // The socket dropped or reconnected while this tool call was in flight: sending an orphaned toolResponse on a
@@ -1324,7 +1361,11 @@ export class VoiceSession {
     this.update({ cards, workflowCard, confirmation: this.proposal?.phrase ?? undefined, confirmationMessage: undefined,
       followUp: result.follow_up, workflowError: undefined, receipt: { text: result.text, destination: result.destination } })
     if (!result.declined) this.events.savedRecord?.(result.destination)
-    const followUp = result.resume_purchase ? ' Continue the pending purchase by calling draft_purchase_order with no new terms.' : ''
+    const followUp = result.resume_purchase
+      ? (this.design === 'talker'
+        ? ' Continue the pending purchase by calling ask_erp with "continue the pending purchase order".'
+        : ' Continue the pending purchase by calling draft_purchase_order with no new terms.')
+      : ''
     const question = result.follow_up ? ` Next ERP question for lorry ${result.follow_up.load_id}: ${result.follow_up.card.text}` : ''
     this.erpUpdate(`Confirmation result (${result.declined ? 'declined, nothing saved' : 'saved'}): ${result.text}${followUp}${question} ${JSON.stringify({ erp_state: result.erp_state ?? null })}`)
     if (result.attach_call && !result.declined && !this.stopping) {

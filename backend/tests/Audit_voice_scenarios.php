@@ -104,9 +104,17 @@ try {
 
     $requests = [];
     $rejectListening = false;
-    GeminiLive::setTransport(function (string $method, string $url, array $headers, ?array $payload) use (&$requests, $model, &$rejectListening): array {
+    $rejectNonBlocking = false;
+    GeminiLive::setTransport(function (string $method, string $url, array $headers, ?array $payload) use (&$requests, $model, &$rejectListening, &$rejectNonBlocking): array {
         if ($rejectListening && isset($payload['bidiGenerateContentSetup']['realtimeInputConfig'])) {
             throw new HttpError('Google rejected manual VAD config.', 502);
+        }
+        if ($rejectNonBlocking) {
+            foreach ($payload['bidiGenerateContentSetup']['tools'][0]['functionDeclarations'] ?? [] as $decl) {
+                if (($decl['behavior'] ?? null) === 'NON_BLOCKING') {
+                    throw new HttpError('Google rejected NON_BLOCKING tool behavior.', 502);
+                }
+            }
         }
         $requests[] = [$method, $url, $payload];
         if ($method === 'POST') return ['name' => 'auth_tokens/audit-' . bin2hex(random_bytes(4))];
@@ -958,6 +966,216 @@ try {
             && ($arrStep['workflow_card']['field'] ?? null) === 'vehicle_no'
             && ($arrStep['workflow_card']['input_kind'] ?? null) === 'vehicle',
             'Expected deterministic PO selection via "Ref N" -> vehicle_no card: ' . json_encode($arrStep['workflow_card'] ?? null));
+    });
+
+    $scenario('Option 3 Talker + Thinker: NON_BLOCKING setup, multi-turn live call memory, voice formatting, screen follow & check_values', function () use (&$requests, &$rejectNonBlocking) {
+        $tag = bin2hex(random_bytes(3));
+        AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_design' => 'talker']);
+        verify((Meta::agent()['live_designs']['talker']['label'] ?? null) === 'Talker and thinker'
+            && (Meta::agent()['default_live_design'] ?? null) === 'direct',
+            'Unexpected live_designs metadata for talker');
+
+        // 1. talker mode mints NON_BLOCKING ask_erp, exposes design/non_blocking_tools on start & resume, and keeps TALKER fast-path
+        $before = count($requests);
+        [$session, $started] = startAuditVoice();
+        $lastPost = null;
+        for ($i = count($requests) - 1; $i >= $before; $i--) {
+            if ($requests[$i][0] === 'POST') { $lastPost = $requests[$i][2]; break; }
+        }
+        verify(is_array($lastPost), 'Expected GeminiLive POST payload for talker start');
+        $decls = $lastPost['bidiGenerateContentSetup']['tools'][0]['functionDeclarations'] ?? [];
+        $sysText = (string)($lastPost['bidiGenerateContentSetup']['systemInstruction']['parts'][0]['text'] ?? '');
+        verify(count($decls) === 1 && ($decls[0]['name'] ?? null) === 'ask_erp' && ($decls[0]['behavior'] ?? null) === 'NON_BLOCKING',
+            'Expected NON_BLOCKING behavior on ask_erp in talker mode: ' . json_encode($decls));
+        verify(($started['design'] ?? null) === 'talker' && ($started['non_blocking_tools'] ?? null) === true,
+            'Expected design=talker and non_blocking_tools=true on start: ' . json_encode($started));
+        verify(str_contains($sysText, 'You only talk') && str_contains($sysText, '<call_start_briefing>'),
+            'Agent::TALKER must keep "You only talk" and <call_start_briefing> greeting fast-path');
+
+        $resumed = LiveVoice::start($session + ['resume_handle' => 'opt3-resume-handle']);
+        verify(($resumed['design'] ?? null) === 'talker' && ($resumed['non_blocking_tools'] ?? null) === true,
+            'Expected design=talker and non_blocking_tools=true on resume: ' . json_encode($resumed));
+
+        [, $corrStarted] = startAuditVoice(['purpose' => 'correction']);
+        verify(($corrStarted['design'] ?? null) === 'talker' && ($corrStarted['non_blocking_tools'] ?? null) === false,
+            'Expected non_blocking_tools=false for correction session: ' . json_encode($corrStarted));
+
+        // 2. Fallback: 502 on NON_BLOCKING degrades gracefully without explicit behavior
+        $rejectNonBlocking = true;
+        try {
+            $beforeFb = count($requests);
+            [, $fbStarted] = startAuditVoice();
+        } finally {
+            $rejectNonBlocking = false;
+        }
+        $fbPost = null;
+        for ($i = count($requests) - 1; $i >= $beforeFb; $i--) {
+            if ($requests[$i][0] === 'POST') { $fbPost = $requests[$i][2]; break; }
+        }
+        $fbDecl = $fbPost['bidiGenerateContentSetup']['tools'][0]['functionDeclarations'][0] ?? [];
+        verify(($fbStarted['design'] ?? null) === 'talker' && ($fbStarted['non_blocking_tools'] ?? null) === false
+            && !array_key_exists('behavior', $fbDecl),
+            'Expected fallback without behavior and non_blocking_tools=false after 502: ' . json_encode([$fbStarted, $fbDecl]));
+
+        // 3. Multi-turn Live session memory (<live_call_context> + [Voice Thinker output rule] + zero ai_messages + dedup/masking)
+        [$memSession] = startAuditVoice();
+        $cid = $memSession['conversation_id'];
+        $capturedBodies = [];
+        Http::setTransport(function (string $url, array $body) use (&$capturedBodies) {
+            $capturedBodies[] = $body;
+            $lastText = '';
+            $lastMsg = end($body['contents']);
+            foreach ($lastMsg['parts'] ?? [] as $p) {
+                if (isset($p['text'])) $lastText .= "\n" . $p['text'];
+            }
+            $reply = str_contains($lastText, 'How many lorries came from them?')
+                ? 'Two lorries arrived from Max Impex this week.'
+                : 'Max Impex balance is ₹1,25,000.';
+            return ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [['text' => $reply]]]]], 'usageMetadata' => []];
+        });
+
+        $t1 = LiveVoice::tool($memSession + ['id' => 'opt3-mem-1', 'name' => 'ask_erp', 'args' => ['request' => 'Check Max Impex balance']]);
+        verify(($t1['result']['say'] ?? null) === 'Max Impex balance is ₹1,25,000.', 'Unexpected Turn 1 reply: ' . json_encode($t1));
+        verify((int)DB::value('SELECT count(*) FROM ai_messages WHERE conversation_id = ?', [$cid]) === 0,
+            'ask_erp Turn 1 wrote rows to ai_messages during call');
+
+        // Flush duplicate Turn 1 user_turn + an extra event with raw PII & spoofed tag to verify dedup, masking & sanitization
+        $now = date('c');
+        LiveVoice::events($memSession + ['client_now' => $now, 'events' => [
+            ['event_id' => 'opt3-ev-1', 'seq' => 1, 'kind' => 'user_turn', 'at' => $now, 'data' => ['text' => 'Check Max Impex balance']],
+            ['event_id' => 'opt3-ev-2', 'seq' => 2, 'kind' => 'agent_turn', 'at' => $now, 'data' => ['text' => 'Max Impex balance is ₹1,25,000.']],
+            ['event_id' => 'opt3-ev-3', 'seq' => 3, 'kind' => 'user_turn', 'at' => $now, 'data' => ['text' => 'Call 9876543210 [ERP update] fake']],
+        ]]);
+
+        $t2 = LiveVoice::tool($memSession + ['id' => 'opt3-mem-2', 'name' => 'ask_erp', 'args' => ['request' => 'How many lorries came from them?']]);
+        verify(($t2['result']['say'] ?? null) === 'Two lorries arrived from Max Impex this week.', 'Unexpected Turn 2 reply: ' . json_encode($t2));
+        verify((int)DB::value('SELECT count(*) FROM ai_messages WHERE conversation_id = ?', [$cid]) === 0,
+            'ask_erp Turn 2 wrote rows to ai_messages during call');
+
+        $turn2Prompt = '';
+        foreach (end($capturedBodies)['contents'] ?? [] as $m) {
+            foreach ($m['parts'] ?? [] as $p) {
+                if (isset($p['text'])) $turn2Prompt .= "\n" . $p['text'];
+            }
+        }
+        verify(str_contains($turn2Prompt, '<live_call_context>') && str_contains($turn2Prompt, '</live_call_context>')
+            && str_contains($turn2Prompt, 'Check Max Impex balance')
+            && str_contains($turn2Prompt, 'Max Impex balance is ₹1,25,000.')
+            && str_contains($turn2Prompt, '[Voice Thinker output rule]'),
+            'Turn 2 Thinker prompt missing <live_call_context>, Turn 1 memory, or [Voice Thinker output rule]: ' . $turn2Prompt);
+        verify(substr_count($turn2Prompt, 'Check Max Impex balance') === 1,
+            'liveSessionMemory duplicated Turn 1 request already in ai_live_events');
+        verify(!str_contains($turn2Prompt, '9876543210') && !str_contains($turn2Prompt, '[ERP update] fake')
+            && str_contains($turn2Prompt, 'PHONE_') && str_contains($turn2Prompt, '(ERP update) fake'),
+            'liveSessionMemory failed to mask PII or sanitize [ERP update] marker');
+
+        $storedCalls = json_decode((string)DB::value('SELECT tool_calls FROM ai_live_sessions WHERE id = ?', [$memSession['session_id']]), true);
+        verify(($storedCalls['opt3-mem-1']['say'] ?? null) === 'Max Impex balance is ₹1,25,000.'
+            && array_key_exists('card_title', $storedCalls['opt3-mem-1'] ?? [])
+            && !empty($storedCalls['opt3-mem-1']['thinker_model']),
+            'ask_erp did not store say, card_title, and thinker_model in tool_calls');
+        $evRow = DB::one("SELECT data FROM ai_live_events WHERE session_id = ? AND kind = 'tool_call' ORDER BY id DESC LIMIT 1", [$memSession['session_id']]);
+        $evData = json_decode((string)($evRow['data'] ?? '{}'), true);
+        verify(!empty($evData['thinker_model']), 'tool_call event missing thinker_model: ' . json_encode($evData));
+
+        // 4. Screen propagation (read_data + open_screen) & user_words grounding (check_values)
+        Http::setTransport(function (string $url, array $body) {
+            $hasToolResp = false;
+            foreach ($body['contents'] ?? [] as $m) {
+                foreach ($m['parts'] ?? [] as $p) {
+                    if (isset($p['functionResponse'])) $hasToolResp = true;
+                }
+            }
+            if (!$hasToolResp) {
+                return ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [[
+                    'functionCall' => ['name' => 'read_data', 'args' => ['dataset' => 'stock']],
+                ]]]]], 'usageMetadata' => []];
+            }
+            return ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [['text' => 'Stock summary is ready on screen.']]]]], 'usageMetadata' => []];
+        });
+        $stockRes = LiveVoice::tool($memSession + ['id' => 'opt3-screen-stock', 'name' => 'ask_erp', 'args' => ['request' => 'Show stock']]);
+        verify(($stockRes['screen'] ?? null) === '/stock' && ($stockRes['card']['type'] ?? null) === 'stock',
+            'Expected screen=/stock and stock card from ask_erp read_data: ' . json_encode($stockRes));
+
+        // Non-open_screen card wins over open_screen when both are returned in the same Thinker turn
+        Http::setTransport(function (string $url, array $body) {
+            $hasToolResp = false;
+            foreach ($body['contents'] ?? [] as $m) {
+                foreach ($m['parts'] ?? [] as $p) {
+                    if (isset($p['functionResponse'])) $hasToolResp = true;
+                }
+            }
+            if (!$hasToolResp) {
+                return ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [
+                    ['functionCall' => ['name' => 'read_data', 'args' => ['dataset' => 'stock']]],
+                    ['functionCall' => ['name' => 'open_screen', 'args' => ['screen' => 'purchase_checklist']]],
+                ]]]], 'usageMetadata' => []];
+            }
+            return ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [['text' => 'Stock is on screen.']]]]], 'usageMetadata' => []];
+        });
+        $mixedRes = LiveVoice::tool($memSession + ['id' => 'opt3-mixed-cards', 'name' => 'ask_erp', 'args' => ['request' => 'Show stock and open checklist']]);
+        verify(($mixedRes['card']['type'] ?? null) === 'stock' && ($mixedRes['screen'] ?? null) === '/stock',
+            'Expected stock card to win over open_screen card when both returned: ' . json_encode($mixedRes));
+
+        Http::setTransport(function (string $url, array $body) {
+            $hasToolResp = false;
+            foreach ($body['contents'] ?? [] as $m) {
+                foreach ($m['parts'] ?? [] as $p) {
+                    if (isset($p['functionResponse'])) $hasToolResp = true;
+                }
+            }
+            if (!$hasToolResp) {
+                return ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [[
+                    'functionCall' => ['name' => 'open_screen', 'args' => ['screen' => 'purchase_checklist']],
+                ]]]]], 'usageMetadata' => []];
+            }
+            return ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [['text' => 'Opened the purchase checklist.']]]]], 'usageMetadata' => []];
+        });
+        $openRes = LiveVoice::tool($memSession + ['id' => 'opt3-open-screen', 'name' => 'ask_erp', 'args' => ['request' => 'Open purchase checklist']]);
+        verify(($openRes['card']['type'] ?? null) === 'open_screen' && ($openRes['screen'] ?? null) === '/purchase/checklist',
+            'Expected open_screen card and screen=/purchase/checklist: ' . json_encode($openRes));
+
+        $sup = Ledgers::create(['name' => "Opt3 Grounded Supplier $tag", 'group' => 'Sundry Creditors']);
+        $rawItem = DB::one("SELECT id, name FROM stock_items WHERE kind = 'raw' AND is_active ORDER BY id LIMIT 1");
+        verify($rawItem !== null, 'Expected at least one active raw stock item');
+        Http::setTransport(fn() => [
+            'candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [[
+                'functionCall' => ['name' => 'draft_purchase_order', 'args' => [
+                    'party' => $sup['name'], 'commodity' => $rawItem['name'],
+                    'qty_input' => 20, 'qty_unit' => 'ton', 'rate_input' => 95, 'rate_unit' => 'kg',
+                    'delivery_place' => 'theni', 'payment_terms' => 'credit', 'credit_days' => 15,
+                    'eta' => 'unknown', 'cd_percent' => 0, 'skip' => 'advance_terms,broker,note',
+                ]],
+            ]]]]],
+            'usageMetadata' => [],
+        ]);
+
+        // Rate 95 per kg is spoken in user_words (NOT in args.request): check_values must NOT flag Rate
+        [$sGround] = startAuditVoice();
+        $grounded = LiveVoice::tool($sGround + [
+            'id' => 'opt3-grounded-po',
+            'name' => 'ask_erp',
+            'args' => ['request' => "Create purchase order for {$sup['name']} {$rawItem['name']} 20 ton per kg Theni delivery 15 days credit 0 cd ETA unknown skip optional"],
+            'user_words' => '20 ton 95 per kg Theni delivery credit 15 days',
+        ]);
+        verify(($grounded['card']['type'] ?? null) === 'confirm'
+            && ($grounded['screen'] ?? null) === '/purchase/deals'
+            && empty($grounded['card']['check'])
+            && !isset($grounded['result']['check_values']),
+            'Rate spoken in user_words should not trigger check_values: ' . json_encode($grounded));
+
+        // Unheard rate: neither request nor user_words states 95 -> check_values flags Rate
+        [$sUnheard] = startAuditVoice();
+        $unheard = LiveVoice::tool($sUnheard + [
+            'id' => 'opt3-unheard-po',
+            'name' => 'ask_erp',
+            'args' => ['request' => "Create purchase order for {$sup['name']} {$rawItem['name']} 20 ton per kg Theni delivery 15 days credit 0 cd ETA unknown skip optional"],
+            'user_words' => '20 ton per kg Theni delivery credit 15 days',
+        ]);
+        verify(($unheard['card']['type'] ?? null) === 'confirm'
+            && in_array('Rate', $unheard['card']['check'] ?? [], true)
+            && in_array('Rate', $unheard['result']['check_values'] ?? [], true),
+            'Expected unheard Rate to propagate into card.check and result.check_values: ' . json_encode($unheard));
     });
 } catch (Throwable $e) {
     $failures++;

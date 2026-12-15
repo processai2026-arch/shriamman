@@ -185,7 +185,7 @@ try {
         verify($response === ['token' => $token, 'model' => "models/$model", 'conversation_id' => (int)$cid,
             'ws_url' => GeminiLive::WS_URL, 'workflow_card' => null, 'briefing_card' => $response['briefing_card'],
             'meta_version' => App\Ai\Meta::version(), 'listening' => 'auto', 'claim_words' => App\Ai\Meta::glossary()['claims'],
-            'expires_at' => $response['expires_at'], 'durable' => true], 'Unexpected token response fields');
+            'expires_at' => $response['expires_at'], 'design' => 'direct', 'non_blocking_tools' => false, 'durable' => true], 'Unexpected token response fields');
         verify(!str_contains(json_encode($response), $key), 'API key leaked to the browser');
         verify(DB::value('SELECT channel FROM ai_conversations WHERE id = ?', [$cid]) === 'voice', 'Existing chat was not marked as voice');
         verify((bool)DB::value("SELECT 1 FROM audit_log WHERE action = 'live_start' AND entity = 'ai_conversation' AND entity_id = ?", [$cid]), 'Session start was not audited');

@@ -674,6 +674,103 @@ check(fanSettled && fanSpeechPassed,
   'Adaptive noise gate adapts to steady fan noise (0.015 RMS) and gates it to SILENCE while still passing real speech')
 sFan.stop(); await sleep(20)
 
+// Option 3: Dual-Model Talker + Thinker (non_blocking_tools, state.thinking, WHEN_IDLE/SILENT scheduling, resume, and resume_purchase follow-up)
+nodes = {}
+let talkerState
+let sawThinkingTrue = false
+let releaseAskErp
+const talkerStart = sockets.length
+setHandler((path, body) => {
+  if (path === '/agent/live/session') {
+    return {
+      ...handlerRef(path, body),
+      design: 'talker',
+      non_blocking_tools: true,
+    }
+  }
+  if (path === '/agent/live/tool' && body.name === 'ask_erp') {
+    if (body.id === 'ask-1') {
+      return new Promise((resolve) => {
+        releaseAskErp = () => resolve({
+          result: { status: 'answered', say: 'Urad dal stock is 120 bags.', record_saved: false, safe_propose_only: true },
+          card: null, voice_confirmation: null, sequence: 1, workflow: false, screen: null,
+        })
+      })
+    }
+    if (body.id === 'ask-resumed') {
+      return {
+        result: { status: 'answered', say: 'Resumed ok.', record_saved: false, safe_propose_only: true },
+        card: null, voice_confirmation: null, sequence: 3, workflow: false, screen: null,
+      }
+    }
+    return {
+      result: { status: 'awaiting_confirmation', prepared: true },
+      card: { type: 'confirm', token: 'T-TALK-1', title: 'Confirm purchase' },
+      voice_confirmation: 'confirm purchase',
+      sequence: 2,
+      workflow: true,
+      screen: null,
+    }
+  }
+  if (path === '/agent/live/turn' && body.card_token === 'T-TALK-1') {
+    return {
+      decided: 'confirm',
+      call_id: 'ask-card',
+      result: {
+        text: 'Vendor saved.',
+        card: { type: 'vendor' },
+        declined: false,
+        resume_purchase: true,
+      },
+    }
+  }
+  return handlerRef(path, body)
+})
+const sTalker = new VoiceSession({
+  state: (v) => { talkerState = v; if (v.thinking) sawThinkingTrue = true },
+  done() {},
+  userTurn() {},
+})
+await sTalker.start(null, 'manual'); await sleep(10)
+const wTalker = sockets[talkerStart]; msg(wTalker, { setupComplete: {} }); await sleep(10)
+check(talkerState.design === 'talker' && !talkerState.thinking, 'Option 3: start() with design=talker sets state.design="talker"')
+
+msg(wTalker, { toolCall: { functionCalls: [{ id: 'ask-1', name: 'ask_erp', args: { request: 'stock evlo?' } }] } })
+await sleep(20)
+const thinkingWhileInFlight = sawThinkingTrue && talkerState.thinking === true
+releaseAskErp(); await sleep(30)
+const ask1Resp = wTalker.sent.filter((m) => m.toolResponse).flatMap((m) => m.toolResponse.functionResponses).find((r) => r.id === 'ask-1')
+check(thinkingWhileInFlight && talkerState.thinking === false && ask1Resp?.scheduling === 'WHEN_IDLE',
+  'Option 3: state.thinking flips true while ask_erp is in flight, back to false when done, and sends scheduling=WHEN_IDLE')
+
+msg(wTalker, { toolCall: { functionCalls: [{ id: 'ask-card', name: 'ask_erp', args: { request: 'draft PO' } }] } })
+await sleep(30)
+msg(wTalker, { serverContent: { turnComplete: true } })
+msg(wTalker, { serverContent: { inputTranscription: { text: 'yes', finished: true } } })
+msg(wTalker, { toolCall: { functionCalls: [{ id: 'ask-dup', name: 'ask_erp', args: { request: 'yes' } }] } })
+await sleep(40)
+const askDupResp = wTalker.sent.filter((m) => m.toolResponse).flatMap((m) => m.toolResponse.functionResponses).find((r) => r.id === 'ask-dup')
+check(askDupResp?.response?.status === 'handled_by_erp' && askDupResp?.scheduling === 'SILENT',
+  'Option 3: handled_by_erp ask_erp response in non-blocking talker mode sends scheduling=SILENT')
+
+await sleep(1300)
+const talkerUpdates = updates(wTalker)
+check(talkerUpdates.some((u) => u.includes('Continue the pending purchase by calling ask_erp with "continue the pending purchase order".'))
+  && !talkerUpdates.some((u) => u.includes('draft_purchase_order')),
+  'Option 3: showApproval with resume_purchase=true in talker mode tells Talker to call ask_erp (not draft_purchase_order)')
+
+// Reconnect via resume() preserves design='talker' and non_blocking_tools=true
+msg(wTalker, { sessionResumptionUpdate: { resumable: true, newHandle: 'h-talker' } })
+wTalker.onclose({ code: 1006 }); await sleep(20)
+const wTalker2 = sockets[talkerStart + 1]; msg(wTalker2, { setupComplete: {} }); await sleep(10)
+msg(wTalker2, { toolCall: { functionCalls: [{ id: 'ask-resumed', name: 'ask_erp', args: { request: 'check again' } }] } })
+await sleep(30)
+const askResumedResp = wTalker2.sent.filter((m) => m.toolResponse).flatMap((m) => m.toolResponse.functionResponses).find((r) => r.id === 'ask-resumed')
+check(talkerState.design === 'talker' && askResumedResp?.scheduling === 'WHEN_IDLE' && !('scheduling' in dup),
+  'Option 3: resume() preserves talker design and non_blocking_tools while direct mode omits scheduling')
+sTalker.stop(); await sleep(20)
+setHandler(handlerRef)
+
 for (const [ok, what] of results) console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`)
 console.log(`${results.filter(([ok]) => ok).length} of ${results.length} browser checks passed`)
 rmSync(out, { recursive: true, force: true })
