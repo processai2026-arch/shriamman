@@ -1751,12 +1751,18 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
     language** (`Tanglish`, `Tamil`, `English`, `Same as the user`), **Live Talk design**, **Live voice** on/off + Gemini Live
     model picker, **Answer mode** (`Free` vs `Best quality`), **Reading documents with AI** (document privacy), and collapsible
     **AI keys & wallet** management (with inline 2-step key removal).
-  - **Production Dual-Model Talker + Thinker (`GeminiLive.php`, `LiveVoice.php`, `Agent.php`, `agent.json` via `agy2`; `liveVoice.ts`, `VoiceOrb.tsx`, `agent.css`, `AgentPanel.tsx` via `agy3`):**
-    graduated Option 3 (`live_design = 'talker'`) from trial to full-duplex production architecture:
-    - **`NON_BLOCKING` + `WHEN_IDLE` / `SILENT` scheduling:** `GeminiLive::setup()` declares `ask_erp` as `'NON_BLOCKING'`
-      in Talker mode (with automatic 502 degradation fallback, keeping `'BLOCKING'` for Direct), while `liveVoice.ts` sends
-      `scheduling: 'WHEN_IDLE'` (so the Talker finishes its 1-second spoken filler seamlessly before reading the Thinker's reply)
-      and `'SILENT'` when `handled_by_erp` / `confirmation_in_progress`.
+  - **Production Dual-Model Talker + Thinker (`GeminiLive.php`, `LiveVoice.php`, `Agent.php`, `GeminiProvider.php`, `agent.json`, `glossary.json`, `liveVoice.ts`, `VoiceOrb.tsx`, `agent.css`, `AgentPanel.tsx`):**
+    graduated Option 3 (`live_design = 'talker'`) from trial to production architecture (and tuned from live staging call telemetry):
+    - **Strict turn-locked `BLOCKING` sync (zero late fillers or overlapping audio):** keeps `ask_erp` strictly `'BLOCKING'`
+      (preventing overlapping `ask_erp` turns and chopped speech) while `Agent::TALKER` explicitly forbids spoken filler
+      phrases (`"Oru nimisham, paakkuren"`, `"One second, checking"`) and relies on the live **`Thinking · Checking ERP…`**
+      orb & pill while `ask_erp` runs; `GeminiLive::setup()` and `liveVoice.ts` retain full `NON_BLOCKING` + `WHEN_IDLE` /
+      `SILENT` capability for future models.
+    - **Strict Reply-language translation & fast Flash-Lite Thinker:** `Agent::TALKER` and `LiveVoice::askErp()` (`reply_language`
+      in every response) ensure English ERP workflow questions (`workflows.json`) are always spoken naturally in the configured
+      Reply language (`tanglish`/`tamil`/`english`); `GeminiProvider` uses `thinkingLevel: 'minimal'` for low-effort voice
+      Thinker calls on `flash-lite` to avoid ~5–7 s of hidden thinking tokens; added phonetic urad variants (`oraid`, `urid`,
+      `urud`, `ulundhu`, `ulunthu`) to `glossary.json`.
     - **Multi-turn Live-call Thinker memory, grounding & voice output:** `LiveVoice::liveSessionMemory()` builds a masked,
       sanitized `<live_call_context>` from completed `ask_erp` calls + deduplicated `ai_live_events` without premature
       `ai_messages` writes; `Agent::thinkerMessage()` injects `[Voice Thinker output rule]` (1–3 crisp spoken sentences, no

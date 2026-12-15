@@ -968,14 +968,14 @@ try {
             'Expected deterministic PO selection via "Ref N" -> vehicle_no card: ' . json_encode($arrStep['workflow_card'] ?? null));
     });
 
-    $scenario('Option 3 Talker + Thinker: NON_BLOCKING setup, multi-turn live call memory, voice formatting, screen follow & check_values', function () use (&$requests, &$rejectNonBlocking) {
+    $scenario('Option 3 Talker + Thinker: strict BLOCKING sync, language rule, minimal flash-lite thinking, live call memory, screen follow & oraid match', function () use (&$requests) {
         $tag = bin2hex(random_bytes(3));
         AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_design' => 'talker']);
         verify((Meta::agent()['live_designs']['talker']['label'] ?? null) === 'Talker and thinker'
             && (Meta::agent()['default_live_design'] ?? null) === 'direct',
             'Unexpected live_designs metadata for talker');
 
-        // 1. talker mode mints NON_BLOCKING ask_erp, exposes design/non_blocking_tools on start & resume, and keeps TALKER fast-path
+        // 1. talker mode mints strictly BLOCKING ask_erp (no overlapping turns or late verbal fillers), exposes design, and reinforces Reply language translation
         $before = count($requests);
         [$session, $started] = startAuditVoice();
         $lastPost = null;
@@ -985,39 +985,37 @@ try {
         verify(is_array($lastPost), 'Expected GeminiLive POST payload for talker start');
         $decls = $lastPost['bidiGenerateContentSetup']['tools'][0]['functionDeclarations'] ?? [];
         $sysText = (string)($lastPost['bidiGenerateContentSetup']['systemInstruction']['parts'][0]['text'] ?? '');
-        verify(count($decls) === 1 && ($decls[0]['name'] ?? null) === 'ask_erp' && ($decls[0]['behavior'] ?? null) === 'NON_BLOCKING',
-            'Expected NON_BLOCKING behavior on ask_erp in talker mode: ' . json_encode($decls));
-        verify(($started['design'] ?? null) === 'talker' && ($started['non_blocking_tools'] ?? null) === true,
-            'Expected design=talker and non_blocking_tools=true on start: ' . json_encode($started));
-        verify(str_contains($sysText, 'You only talk') && str_contains($sysText, '<call_start_briefing>'),
-            'Agent::TALKER must keep "You only talk" and <call_start_briefing> greeting fast-path');
+        verify(count($decls) === 1 && ($decls[0]['name'] ?? null) === 'ask_erp' && ($decls[0]['behavior'] ?? null) === 'BLOCKING',
+            'Expected BLOCKING behavior on ask_erp in talker mode: ' . json_encode($decls));
+        verify(($started['design'] ?? null) === 'talker' && ($started['non_blocking_tools'] ?? null) === false,
+            'Expected design=talker and non_blocking_tools=false on start: ' . json_encode($started));
+        verify(str_contains($sysText, 'You only talk')
+            && str_contains($sysText, '<call_start_briefing>')
+            && str_contains($sysText, 'NEVER speak filler')
+            && str_contains($sysText, 'Translate every ERP question and reply naturally into the Reply language'),
+            'Agent::TALKER missing required talker, fast-path, no-filler, or translation rules');
+
+        // GeminiLive::setup still supports explicit NON_BLOCKING when passed directly
+        $nbSetup = GeminiLive::setup('gemini-4-live', 'test', [Agent::askErpTool()], null, 'NON_BLOCKING');
+        verify(($nbSetup['tools'][0]['functionDeclarations'][0]['behavior'] ?? null) === 'NON_BLOCKING',
+            'GeminiLive::setup should still support NON_BLOCKING when requested explicitly');
 
         $resumed = LiveVoice::start($session + ['resume_handle' => 'opt3-resume-handle']);
-        verify(($resumed['design'] ?? null) === 'talker' && ($resumed['non_blocking_tools'] ?? null) === true,
-            'Expected design=talker and non_blocking_tools=true on resume: ' . json_encode($resumed));
+        verify(($resumed['design'] ?? null) === 'talker' && ($resumed['non_blocking_tools'] ?? null) === false,
+            'Expected design=talker and non_blocking_tools=false on resume: ' . json_encode($resumed));
 
         [, $corrStarted] = startAuditVoice(['purpose' => 'correction']);
         verify(($corrStarted['design'] ?? null) === 'talker' && ($corrStarted['non_blocking_tools'] ?? null) === false,
             'Expected non_blocking_tools=false for correction session: ' . json_encode($corrStarted));
 
-        // 2. Fallback: 502 on NON_BLOCKING degrades gracefully without explicit behavior
-        $rejectNonBlocking = true;
-        try {
-            $beforeFb = count($requests);
-            [, $fbStarted] = startAuditVoice();
-        } finally {
-            $rejectNonBlocking = false;
-        }
-        $fbPost = null;
-        for ($i = count($requests) - 1; $i >= $beforeFb; $i--) {
-            if ($requests[$i][0] === 'POST') { $fbPost = $requests[$i][2]; break; }
-        }
-        $fbDecl = $fbPost['bidiGenerateContentSetup']['tools'][0]['functionDeclarations'][0] ?? [];
-        verify(($fbStarted['design'] ?? null) === 'talker' && ($fbStarted['non_blocking_tools'] ?? null) === false
-            && !array_key_exists('behavior', $fbDecl),
-            'Expected fallback without behavior and non_blocking_tools=false after 502: ' . json_encode([$fbStarted, $fbDecl]));
+        // 2. Phonetic STT variant "50 kg FAQ oraid" matches raw urad item immediately
+        $supOraid = Ledgers::create(['name' => "Theni - Oraid Match $tag", 'group' => 'Sundry Creditors']);
+        $oraidCid = newConv();
+        [, $oraidCard] = Agent::runTool('draft_purchase_order', ['party' => $supOraid['name'], 'commodity' => '50 kg FAQ oraid'], $oraidCid, 'voice', '50 kg FAQ oraid');
+        verify(($oraidCard['field'] ?? null) === 'quantity',
+            'Expected "50 kg FAQ oraid" to match urad item and advance to quantity: ' . json_encode($oraidCard));
 
-        // 3. Multi-turn Live session memory (<live_call_context> + [Voice Thinker output rule] + zero ai_messages + dedup/masking)
+        // 3. Multi-turn Live session memory (<live_call_context> + [Voice Thinker output rule] + zero ai_messages + dedup/masking + reply_language)
         [$memSession] = startAuditVoice();
         $cid = $memSession['conversation_id'];
         $capturedBodies = [];

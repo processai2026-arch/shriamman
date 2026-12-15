@@ -250,7 +250,9 @@ final class LiveVoice
         $talk = $tools !== [];
         $hold = $talk && !empty($profile['manual']);
         $keep = $durable || $handle !== null;
-        $desiredBehavior = $talk ? (Meta::liveDesign() === 'talker' ? 'NON_BLOCKING' : 'BLOCKING') : false;
+        // Keep both Direct and Talker tools strictly BLOCKING so Gemini waits for ask_erp without overlapping turns
+        // or speaking late fillers after the Thinker has already returned.
+        $desiredBehavior = $talk ? 'BLOCKING' : false;
         if ($hold) {
             // Hold-to-talk must NEVER silently degrade to continuous auto-VAD open microphone.
             $attempts = [[$keep, $voice, $profile, $desiredBehavior], [$keep, $voice, $profile, false]];
@@ -1173,7 +1175,8 @@ final class LiveVoice
                 $say = Meta::line('on_screen');
             }
         }
-        $result = ['say' => $say, 'status' => $confirm ? 'awaiting_confirmation' : (($card['type'] ?? null) === 'purchase_question' ? 'question' : 'answered'),
+        $result = ['say' => $say, 'reply_language' => Meta::replyLanguage(),
+            'status' => $confirm ? 'awaiting_confirmation' : (($card['type'] ?? null) === 'purchase_question' ? 'question' : 'answered'),
             'record_saved' => $executed, 'safe_propose_only' => !$executed, 'erp_state' => AgentState::snapshot($cid)]
             + ($phrase ? ['voice_confirmation' => $phrase] : []);
         if (!empty($card['check']) && is_array($card['check'])) {

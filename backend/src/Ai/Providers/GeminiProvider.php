@@ -165,9 +165,13 @@ final class GeminiProvider implements Provider
             ], $req['tools'])]];
         }
         if (!empty($req['json']) && empty($req['tools'])) $body['generationConfig']['responseMimeType'] = 'application/json';
-        // The task's thinking level (route effort): Gemini 3 and 4 take low, medium or high; other models keep their own.
+        // The task's thinking level (route effort): Gemini 3 and 4 take minimal/low/medium/high; voice Thinker on Flash-Lite
+        // uses minimal at low effort to avoid 5-7s of hidden thinking tokens on simple ERP tool dispatch.
         if (in_array($req['effort'] ?? null, ['low', 'medium', 'high'], true) && preg_match('/^gemini-[34]/', $model['model_id'])) {
-            $body['generationConfig']['thinkingConfig'] = ['thinkingLevel' => $req['effort']];
+            $level = (!empty($req['voice_fast']) && $req['effort'] === 'low' && str_contains($model['model_id'], 'flash-lite'))
+                ? 'minimal'
+                : $req['effort'];
+            $body['generationConfig']['thinkingConfig'] = ['thinkingLevel' => $level];
         }
 
         $preferAiStudio = (($model['provider_key'] ?? null) === 'gemini') || !empty($model['is_free_tier']);
