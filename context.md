@@ -1732,8 +1732,19 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
     zero-byte `SILENCE` during steady phone/AGC ambient hum so Google's VAD triggers in **~1.0 s** after speech ends instead of
     stalling **6–15 s** on room noise, and strengthened `<call_start_briefing>` guidance so Gemini never runs a redundant
     `read_data(briefing)` call on opening greetings.
+  - **Interactive agent cards & field-specific input varieties (`PurchaseConversation.php`, `routes.php`, `workflows.json`, `Agent.php`, `QuestionInputs.tsx`, `Cards.tsx`):**
+    added role-safe, zero-PII, zero-money `GET /agent/picker/{kind}` (`suppliers`, `brokers`, `commodities`, `open_pos`, `states`)
+    and `PurchaseConversation::uiHints()` so every workflow question card renders a tailored interactive control — expandable
+    searchable picker buttons (`List suppliers`, `List items`, `List brokers`, `List open POs`, `List states`, plus
+    `+ Add new supplier` / `+ Add new broker` and secondary `List open POs` on empty lorry arrivals), quantity presets + unit pills,
+    rate `₹` + `/ kg` `/ qtl` `/ ton`, 2-column segmented option cards with hints (`delivery_place`, `payment_terms`, `gst_status`,
+    `opening_side`, `rate_unit`), ETA quick dates + calendar date/window picker, `Plan date` calendar picker, number presets
+    (`credit_days`, `cd_percent`), `opening_balance` `₹` + `Cr`/`Dr`, `advance_terms` presets, and uppercase `vehicle_no` input —
+    plus updated draft tool prompts so saying *"Create a purchase order"* (even without a supplier) immediately launches the
+    interactive supplier picker card, and polished `WorkflowCard` (live draft summary pills, elevated header), `ConfirmCard`, and
+    `BriefingCard` for mobile and desktop.
 - **Verification:**
-  - `python3 -B scripts/db_scenarios.py .`: **263 / 263** database scenarios passed (`0` files failed).
+  - `python3 -B scripts/db_scenarios.py .`: **264 / 264** database scenarios passed (`0` files failed).
   - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **49 / 49** Live Talk
     browser checks passed; TypeScript and Vite production build clean.
   - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (56 cases); secret scan clean; staging
@@ -1741,8 +1752,9 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
 - **Deployed to staging (`dallmill-test.kynetropo.com`, 15 Dec 2026):** `da354c5` (migrations `044–049`), `c7ef8e9`
   (greeting/pending list), `43d7b11` (broker loop/skip reliability), `e4be337` (272k cap + `#9`/`#8`, migration `050`),
   `8f9607b` (arrival-document auto-extraction + claim guard), `e6a551c` (free-tier Gemini routing), `016b6ac` (first Live
-  Voice E2E hardening), `d057b3b` (`agy2`/`agy3` Hydrogen XHigh hardening), `5f907b9` (startup latency & Ready gate), and
-  this Mobile AI Agent UI + Staging Android APK release (`480d52a` + `39208b7`). Production (`amman.kynetropo.com` @ `9ba9e08`)
-  is untouched; production Android APK remains parked.
+  Voice E2E hardening), `d057b3b` (`agy2`/`agy3` Hydrogen XHigh hardening), `5f907b9` (startup latency & Ready gate),
+  Mobile AI Agent UI + Staging Android APK release (`480d52a` + `39208b7`, `v1.0.2`), adaptive Live Talk noise gate (`3a79604`),
+  and this interactive agent cards & input varieties release. Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched;
+  production Android APK remains parked.
 
 

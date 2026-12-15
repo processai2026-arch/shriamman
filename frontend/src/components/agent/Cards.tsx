@@ -1,10 +1,11 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Check, X, AlertTriangle, FileText, ArrowUpRight, CircleDashed, Info } from 'lucide-react'
+import { Check, X, AlertTriangle, FileText, ArrowUpRight, CircleDashed, Info, Sparkles, ChevronDown, SkipForward } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { BusyLabel } from '@/components/ui/loader'
 import { cn } from '@/lib/utils'
 import { ViewCard } from './ViewCard'
+import { QuestionInputVariety } from './QuestionInputs'
 import { YieldBreakdownEditor } from '@/components/stock/YieldBreakdownEditor'
 import { inr, issue, kg, num, words } from '@/lib/format'
 
@@ -20,8 +21,8 @@ export type CardActions = {
   busy?: boolean
 }
 
-const shell = 'rounded-xl border bg-card text-card-foreground shadow-sm overflow-hidden ai-fade-in'
-const head = 'flex items-center justify-between gap-2 border-b bg-muted/40 px-3 py-2 text-[13px] font-semibold'
+const shell = 'rounded-2xl border border-border/80 bg-card text-card-foreground shadow-sm overflow-hidden ai-fade-in'
+const head = 'flex items-center justify-between gap-2 border-b border-border/70 bg-muted/35 px-3.5 py-2.5 text-[13px] font-semibold'
 
 function OpenLink({ to, label = 'Open' }: { to?: string; label?: string }) {
   if (!to) return null
@@ -148,46 +149,51 @@ function BriefingCard({ c, act }: { c: Card; act: CardActions }) {
         <OpenLink to={c.link} label="Open" />
       </div>
       {items.length === 0 ? (
-        <div className="space-y-2.5 px-3 py-3 text-[13px]">
+        <div className="space-y-2.5 px-3.5 py-3 text-[13px]">
           <p className="text-muted-foreground">No pending tasks right now. Pick a quick task or tell me what you need:</p>
           <div className="flex flex-wrap gap-1.5">
-            {['New purchase order', 'Show stock now', 'Show party balances', 'What needs me today?'].map((q) => (
-              <Button key={q} size="sm" variant="outline" className="h-7 text-xs" disabled={act.busy} onClick={() => act.ask(q)}>{q}</Button>
+            {['Create a purchase order', 'Lorry arrived', 'Show stock now', 'Show party balances'].map((q) => (
+              <Button key={q} size="sm" variant="outline" className="h-8 rounded-xl px-3 text-xs font-medium hover:border-primary/50 hover:bg-primary/[0.06] hover:text-primary" disabled={act.busy} onClick={() => act.ask(q)}>{q}</Button>
             ))}
           </div>
         </div>
       ) : (
         <>
-          <ol className="divide-y">
+          <ol className="divide-y divide-border/60">
             {visible.map((it) => (
-              <li key={it.index} className="flex items-start justify-between gap-2 px-3 py-2 text-[13px]">
+              <li key={it.index} className="flex items-start justify-between gap-2.5 px-3.5 py-2.5 text-[13px] transition-colors hover:bg-muted/25">
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded bg-muted px-1 text-[10px] font-semibold tabular-nums text-muted-foreground">{it.index}</span>
+                    <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-md bg-primary/10 px-1 text-[11px] font-semibold tabular-nums text-primary">{it.index}</span>
                     <span className="text-[11px] font-medium text-muted-foreground">{it.area}</span>
                   </div>
                   <div className="leading-snug">
-                    {it.link ? <Link to={it.link} className="font-medium text-primary hover:underline">{it.label}</Link> : <span>{it.label}</span>}
+                    {it.link ? <Link to={it.link} className="font-medium text-foreground hover:text-primary hover:underline">{it.label}</Link> : <span className="font-medium">{it.label}</span>}
                   </div>
                 </div>
-                <Button size="sm" variant="outline" className="mt-0.5 h-7 shrink-0 px-2.5 text-xs" disabled={act.busy} onClick={() => act.ask(it.prompt || `Work on ${it.short || it.label}`)}>
+                <Button size="sm" variant="outline" className="mt-0.5 h-8 shrink-0 rounded-xl border-primary/35 px-3 text-xs font-medium text-primary hover:bg-primary/[0.08]" disabled={act.busy} onClick={() => act.ask(it.prompt || `Work on ${it.short || it.label}`)}>
                   Start
                 </Button>
               </li>
             ))}
           </ol>
           {items.length > 6 && (
-            <div className="border-t px-3 py-1.5 text-center">
+            <div className="border-t px-3.5 py-2 text-center">
               <button type="button" onClick={() => setExpanded((v) => !v)} className="text-xs font-medium text-primary hover:underline">
                 {expanded ? 'Show fewer' : `Show all ${items.length} pending items`}
               </button>
             </div>
           )}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t bg-muted/30 px-3 py-2">
-            <span className="text-xs text-muted-foreground">Pick a pending task above, or do something else:</span>
-            <Button size="sm" variant="secondary" className="h-7 text-xs" disabled={act.busy} onClick={() => act.ask(c.other_task_prompt || 'I want to do another task')}>
-              Another task
-            </Button>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t bg-muted/25 px-3.5 py-2.5">
+            <span className="text-xs text-muted-foreground">Or start something else:</span>
+            <div className="flex flex-wrap gap-1.5">
+              <Button size="sm" variant="outline" className="h-8 rounded-xl px-2.5 text-xs" disabled={act.busy} onClick={() => act.ask('Create a purchase order')}>
+                New PO
+              </Button>
+              <Button size="sm" variant="secondary" className="h-8 rounded-xl px-2.5 text-xs" disabled={act.busy} onClick={() => act.ask(c.other_task_prompt || 'I want to do another task')}>
+                Another task
+              </Button>
+            </div>
           </div>
         </>
       )}
@@ -275,43 +281,43 @@ function ChecklistCard({ c }: { c: Card }) {
   )
 }
 
-function PurchaseQuestion({ c, act }: { c: Card; act: CardActions }) {
-  const [answer, setAnswer] = useState('')
-  const submit = (value: string) => {
-    const text = `${c.reply_label ?? c.field}: ${value}`
+function PurchaseQuestion({ c, act, embedded }: { c: Card; act: CardActions; embedded?: boolean }) {
+  const submit = (value: string, rawPrefix?: string) => {
+    const text = rawPrefix !== undefined ? `${rawPrefix}${value}` : `${c.reply_label ?? c.field}: ${value}`
     if (act.answer) act.answer(text, c.step_id)
     else act.ask(text)
   }
   return (
-    <div className={cn(shell, 'space-y-2 px-3 py-2 text-[13px]')}>
-      <p>{c.text}</p>
-      {c.draft_feedback && <p className="text-xs font-medium text-success" role="status">{c.draft_feedback}</p>}
-      {c.phone_review && <p className="rounded-md bg-muted/40 px-2 py-1 text-base font-semibold tabular-nums"
-        aria-label="Phone number awaiting confirmation">{c.phone_review}</p>}
-      {c.link && <OpenLink to={c.link} label="Open lorry" />}
-      <div className="flex flex-wrap gap-1.5">
-        {(c.choices ?? []).map((choice: string) => <Button key={choice} size="sm" variant="outline" onClick={() => submit(choice)} disabled={act.busy}>{choice}</Button>)}
-        {c.skip && <Button size="sm" variant="outline" onClick={() => submit('skip')} disabled={act.busy}>Skip {c.reply_label ?? c.field}</Button>}
-        {c.skip && c.workflow === 'Purchase order draft' && (
-          <Button size="sm" variant="secondary" disabled={act.busy}
-            onClick={() => (act.answer ? act.answer('skip all optional', c.step_id) : act.ask('skip all optional'))}>
-            Skip rest &amp; review
-          </Button>
-        )}
+    <div className={cn(embedded ? 'space-y-3 p-3.5 text-[13.5px]' : cn(shell, 'space-y-3 p-3.5 text-[13.5px]'))}>
+      <div className="space-y-1">
+        <p className="text-[14px] font-medium leading-snug text-foreground">{c.text}</p>
+        {c.draft_feedback && <p className="text-xs font-medium text-success" role="status">{c.draft_feedback}</p>}
       </div>
-      {c.field && c.field !== 'evidence' && (
-        <form className="flex gap-1.5" onSubmit={(e) => { e.preventDefault(); if (answer.trim()) submit(answer.trim()) }}>
-          <input className="h-8 min-w-0 flex-1 rounded-md border bg-field px-2" value={answer} onChange={(e) => setAnswer(e.target.value)}
-            aria-label={c.phone_review ? 'Corrected phone number' : c.reply_label ?? c.field}
-            inputMode={c.field === 'phone' ? 'tel' : undefined} disabled={act.busy} />
-          <Button size="sm" variant="outline" type="submit" disabled={!answer.trim() || act.busy}>Send answer</Button>
-        </form>
+      {c.phone_review && (
+        <p className="rounded-xl border bg-muted/40 px-3 py-2 text-base font-semibold tabular-nums"
+          aria-label="Phone number awaiting confirmation">{c.phone_review}</p>
+      )}
+      {c.link && <OpenLink to={c.link} label="Open lorry" />}
+      <QuestionInputVariety key={`${c.step_id ?? ''}:${c.field ?? ''}:${c.picker ?? ''}:${c.text ?? ''}`} c={c} act={act} submit={submit} />
+      {c.skip && (
+        <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2.5">
+          <Button size="sm" variant="ghost" className="h-8 rounded-lg px-2.5 text-xs text-muted-foreground hover:text-foreground" onClick={() => submit('skip')} disabled={act.busy}>
+            Skip {c.reply_label ?? c.field}
+          </Button>
+          {c.workflow === 'Purchase order draft' && (
+            <Button size="sm" variant="secondary" className="h-8 rounded-lg px-2.5 text-xs" disabled={act.busy}
+              onClick={() => (act.answer ? act.answer('skip all optional', c.step_id) : act.ask('skip all optional'))}>
+              <SkipForward className="mr-1 h-3.5 w-3.5" />
+              Skip rest &amp; review
+            </Button>
+          )}
+        </div>
       )}
     </div>
   )
 }
 
-function ConfirmCard({ c, act }: { c: Card; act: CardActions }) {
+function ConfirmCard({ c, act, embedded }: { c: Card; act: CardActions; embedded?: boolean }) {
   const [busy, setBusy] = useState(false)
   const [state, setState] = useState<'open' | 'done' | 'cancelled'>('open')
   const [err, setErr] = useState<string | null>(null)
@@ -320,29 +326,35 @@ function ConfirmCard({ c, act }: { c: Card; act: CardActions }) {
     try { await act.execute(c.token, decline ? { decline: true } : undefined); setState(decline ? 'cancelled' : 'done') } catch (e: any) { setErr(e.message) } finally { setBusy(false) }
   }
   return (
-    <div className={cn(shell, 'border-primary/40')}>
-      <div className={head}><span>{c.title}</span><span className="text-[11px] font-normal text-muted-foreground">
-        {state === 'open' ? 'Awaiting confirmation' : state === 'done' ? 'ERP confirmed' : 'Declined'}
-      </span></div>
-      <dl className="space-y-1 px-3 py-2 text-[13px]">
+    <div className={cn(embedded ? 'bg-card' : cn(shell, 'border-primary/40'))}>
+      <div className={cn('flex items-center justify-between gap-2 border-b border-border/70 px-3.5 py-2.5 text-[13px] font-semibold', !embedded && 'bg-primary/[0.05]')}>
+        <span>{c.title}</span>
+        <span className={cn(
+          'rounded-full px-2 py-0.5 text-[11px] font-medium',
+          state === 'open' ? 'bg-primary/10 text-primary' : state === 'done' ? 'bg-success/15 text-success' : 'bg-muted text-muted-foreground',
+        )}>
+          {state === 'open' ? 'Awaiting confirmation' : state === 'done' ? 'ERP confirmed' : 'Declined'}
+        </span>
+      </div>
+      <dl className="divide-y divide-border/50 px-3.5 py-1 text-[13px]">
         {(c.lines ?? []).map(([k, v]: [string, string], index: number) => {
           // A quantity, rate or weight that was not in the user's own words: check it before confirming.
           const check = (c.check as string[] | undefined)?.includes(k)
-          return <div key={`${k}-${index}`} className={cn('flex justify-between gap-3', check && '-mx-1 rounded bg-warning/15 px-1')}>
+          return <div key={`${k}-${index}`} className={cn('flex items-baseline justify-between gap-3 py-1.5', check && '-mx-1.5 rounded-lg bg-warning/15 px-1.5')}>
             <dt className="text-muted-foreground">{k}{check && <span className="ml-1 text-[11px] font-semibold text-foreground">· check this</span>}</dt>
-            <dd className="text-right [overflow-wrap:anywhere] tabular-nums">{v}</dd></div>
+            <dd className="text-right font-medium [overflow-wrap:anywhere] tabular-nums">{v}</dd></div>
         })}
       </dl>
-      {(c.check as string[] | undefined)?.length ? <p className="mx-3 mb-2 flex items-start gap-1.5 text-xs text-muted-foreground">
-        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />I could not find the highlighted figure in what you said. Check it before you confirm.</p> : null}
-      {c.note && <p className="mx-3 mb-2 text-xs text-muted-foreground">{c.note}</p>}
-      {err && <div className="mx-3 mb-2 rounded-md bg-destructive/10 px-2 py-1.5 text-xs text-destructive">{err}</div>}
-      <div className="flex justify-end gap-2 border-t px-3 py-2">
+      {(c.check as string[] | undefined)?.length ? <p className="mx-3.5 mb-2.5 flex items-start gap-1.5 rounded-lg border border-warning/30 bg-warning/10 px-2.5 py-1.5 text-xs text-foreground">
+        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" />I could not find the highlighted figure in what you said. Check it before you confirm.</p> : null}
+      {c.note && <p className="mx-3.5 mb-2.5 text-xs text-muted-foreground">{c.note}</p>}
+      {err && <div className="mx-3.5 mb-2.5 rounded-lg bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">{err}</div>}
+      <div className="flex items-center justify-end gap-2 border-t border-border/70 bg-muted/20 px-3.5 py-2.5">
         {state === 'open' && <>
-          <Button size="sm" variant="ghost" className="h-8" onClick={() => c.decline ? void go(true) : setState('cancelled')} disabled={busy || act.busy}>{c.decline ? 'No' : 'Cancel'}</Button>
-          <Button size="sm" className="h-8" onClick={() => void go()} disabled={busy || act.busy}><BusyLabel busy={busy}>{c.button ?? 'Confirm'}</BusyLabel></Button>
+          <Button size="sm" variant="outline" className="h-9 rounded-xl px-3.5" onClick={() => c.decline ? void go(true) : setState('cancelled')} disabled={busy || act.busy}>{c.decline ? 'No' : 'Cancel'}</Button>
+          <Button size="sm" className="h-9 rounded-xl px-4 font-semibold shadow-sm" onClick={() => void go()} disabled={busy || act.busy}><BusyLabel busy={busy}>{c.button ?? 'Confirm'}</BusyLabel></Button>
         </>}
-        {state === 'done' && <span className="text-xs font-medium text-success">Confirmed by the ERP</span>}
+        {state === 'done' && <span className="inline-flex items-center gap-1 text-xs font-semibold text-success"><Check className="h-3.5 w-3.5" />Confirmed by the ERP</span>}
         {state === 'cancelled' && <span className="text-xs text-muted-foreground">Cancelled</span>}
       </div>
     </div>
@@ -352,28 +364,58 @@ function ConfirmCard({ c, act }: { c: Card; act: CardActions }) {
 /** The open draft pinned above the message box. onClose sets it aside so the chat can move on; asking resumes it. */
 export function WorkflowCard({ card, act, onClose }: { card: Card; act: CardActions; onClose?: () => void }) {
   const question = card.type === 'purchase_question'
+  const [showAllDraft, setShowAllDraft] = useState(false)
+  const draftLines: [string, string][] = Array.isArray(card.draft_lines) ? card.draft_lines : []
+  const skipped: string[] = Array.isArray(card.skipped) ? card.skipped : []
+  const visibleLines = showAllDraft ? draftLines : draftLines.slice(0, 4)
+
   return (
-    <section aria-label="Current ERP step" className="max-h-[42vh] overflow-y-auto rounded-xl border bg-background p-2">
-      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1 px-1 text-xs">
-        <span className="font-semibold">{card.workflow ?? 'Current ERP step'}</span>
+    <section aria-label="Current ERP step" className="max-h-[56vh] overflow-y-auto rounded-2xl border border-primary/25 bg-card shadow-md ai-fade-in ai-scroll">
+      <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b border-primary/15 bg-primary/[0.06] px-3.5 py-2 backdrop-blur-sm">
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
+          <Sparkles className="h-3.5 w-3.5 text-primary" />
+          <span>{card.workflow ?? 'Current ERP step'}</span>
+        </span>
         <span className="flex items-center gap-1.5">
-          <span className="text-muted-foreground" role="status">{act.busy ? 'Waiting for the ERP…'
-            : card.phone_review ? 'Draft · phone needs confirmation' : question ? 'Draft · needs your answer' : 'Draft · review required'}</span>
+          <span className={cn(
+            'rounded-full px-2 py-0.5 text-[11px] font-medium',
+            act.busy ? 'bg-primary/15 text-primary' : 'bg-background/80 text-muted-foreground border border-border/70',
+          )} role="status">
+            {act.busy ? 'Waiting for the ERP…'
+              : card.phone_review ? 'Phone needs confirmation' : question ? 'Your turn' : 'Review & confirm'}
+          </span>
           {onClose && <button type="button" onClick={onClose} disabled={act.busy} aria-label="Close this step" title="Close: set this draft aside and carry on. Ask to continue it any time."
-            className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"><X className="h-3.5 w-3.5" /></button>}
+            className="grid h-7 w-7 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"><X className="h-3.5 w-3.5" /></button>}
         </span>
       </div>
-      {question && (card.draft_lines?.length > 0 || card.skipped?.length > 0) && (
-        <details className="mb-1.5 rounded-lg border bg-muted/30 p-2 text-xs">
-          <summary className="cursor-pointer font-medium">Draft details{card.skipped?.length ? ` · Skipped ${card.skipped.join(', ')}` : ''}</summary>
-          <dl className="mt-2 space-y-1">
-            {(card.draft_lines ?? []).map(([label, value]: [string, string]) => <div key={label} className="flex justify-between gap-2">
-              <dt className="text-muted-foreground">{label}</dt><dd className="text-right [overflow-wrap:anywhere]">{value}</dd>
-            </div>)}
-          </dl>
-        </details>
+      {question && (draftLines.length > 0 || skipped.length > 0) && (
+        <div className="border-b border-border/60 bg-muted/25 px-3.5 py-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {visibleLines.map(([label, value]) => (
+              <span key={label} className="inline-flex max-w-full items-center gap-1 rounded-full border border-border/80 bg-background px-2.5 py-0.5 text-[11px]">
+                <span className="text-muted-foreground">{label}:</span>
+                <span className="truncate font-medium text-foreground">{value}</span>
+              </span>
+            ))}
+            {draftLines.length > 4 && (
+              <button
+                type="button"
+                onClick={() => setShowAllDraft((v) => !v)}
+                className="inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10"
+              >
+                {showAllDraft ? 'Less' : `+${draftLines.length - 4} more`}
+                <ChevronDown className={cn('h-3 w-3 transition-transform', showAllDraft && 'rotate-180')} />
+              </button>
+            )}
+            {skipped.length > 0 && (
+              <span className="inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                Skipped: {skipped.join(', ')}
+              </span>
+            )}
+          </div>
+        </div>
       )}
-      <AgentCard key={card.token ?? card.step_id ?? card.text} card={card} act={act} />
+      <AgentCard key={card.token ?? card.step_id ?? card.text} card={card} act={act} embedded />
     </section>
   )
 }
@@ -401,7 +443,7 @@ function MillingYieldBoxCard({ c }: { c: Card }) {
   )
 }
 
-export function AgentCard({ card, act }: { card: Card; act: CardActions }) {
+export function AgentCard({ card, act, embedded }: { card: Card; act: CardActions; embedded?: boolean }) {
   switch (card.type) {
     case 'lorry': return <LorryCard c={card} act={act} />
     case 'needs_you': return <NeedsYouCard c={card} act={act} />
@@ -411,8 +453,8 @@ export function AgentCard({ card, act }: { card: Card; act: CardActions }) {
     case 'checklist': return <ChecklistCard c={card} />
     case 'milling_yield_box': return <MillingYieldBoxCard c={card} />
     case 'po_form': return <NoticeCard c={{ type: 'notice', text: 'Ask to review this purchase again before saving it.' }} />
-    case 'purchase_question': return <PurchaseQuestion c={card} act={act} />
-    case 'confirm': return <ConfirmCard c={card} act={act} />
+    case 'purchase_question': return <PurchaseQuestion c={card} act={act} embedded={embedded} />
+    case 'confirm': return <ConfirmCard c={card} act={act} embedded={embedded} />
     case 'notice': return <NoticeCard c={card} />
     case 'open_screen': return <OpenedScreen c={card} />
     case 'view': return <ViewCard c={card} />

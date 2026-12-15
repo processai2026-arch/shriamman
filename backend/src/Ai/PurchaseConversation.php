@@ -953,9 +953,244 @@ final class PurchaseConversation
 
     private static function question(string $field, string $prompt, array $choices = [], bool $skip = false, array $extra = []): array
     {
+        $uiOnly = ['narrow_choices', 'secondary_picker', 'secondary_picker_label', 'secondary_submit_prefix', 'suggested_new'];
+        $resultExtra = array_diff_key($extra, array_flip($uiOnly));
         $card = ['type' => 'purchase_question', 'field' => $field, 'reply_label' => self::replyLabel($field),
-            'text' => $prompt, 'choices' => array_values($choices), 'skip' => $skip];
-        return ['card' => $card + (isset($extra['lorry_id']) ? ['link' => '/purchase/lorries/' . $extra['lorry_id']] : []), 'result' => ['question' => $prompt, 'choices' => array_values($choices), 'can_skip' => $skip] + $extra];
+            'text' => $prompt, 'choices' => array_values($choices), 'skip' => $skip]
+            + self::uiHints($field, $extra);
+        if (isset($extra['lorry_id'])) $card['link'] = '/purchase/lorries/' . $extra['lorry_id'];
+        return ['card' => $card, 'result' => ['question' => $prompt, 'choices' => array_values($choices), 'can_skip' => $skip] + $resultExtra];
+    }
+
+    /** Rich interactive input hints for workflow question cards (picker, quantity, rate, segmented options, date/ETA, presets). */
+    private static function uiHints(string $field, array $extra = []): array
+    {
+        $hints = match ($field) {
+            'party', 'vendor' => [
+                'input_kind' => 'picker',
+                'picker' => 'suppliers',
+                'picker_label' => 'List suppliers',
+                'placeholder' => 'Type supplier name…',
+                'allow_add_new' => true,
+                'add_new_label' => 'Add new supplier',
+                'add_new_prompt' => 'Add a new supplier',
+            ],
+            'broker' => [
+                'input_kind' => 'picker',
+                'picker' => 'brokers',
+                'picker_label' => 'List brokers',
+                'placeholder' => 'Type broker name…',
+                'allow_add_new' => true,
+                'add_new_label' => 'Add new broker',
+                'add_new_prompt' => 'Add a new broker',
+            ],
+            'commodity' => [
+                'input_kind' => 'picker',
+                'picker' => 'commodities',
+                'picker_label' => 'List items',
+                'placeholder' => 'Type stock item or grade…',
+            ],
+            'ref_no' => [
+                'input_kind' => 'picker',
+                'picker' => 'open_pos',
+                'picker_label' => 'List open POs',
+                'placeholder' => 'Enter Ref number…',
+            ],
+            'state_name' => [
+                'input_kind' => 'picker',
+                'picker' => 'states',
+                'picker_label' => 'List states',
+                'placeholder' => 'Type state name…',
+            ],
+            'quantity' => [
+                'input_kind' => 'quantity',
+                'units' => ['ton', 'qtl', 'kg', 'bag'],
+                'default_unit' => 'ton',
+                'presets' => ['10 ton', '25 ton', '30 ton', '50 ton', '120 ton'],
+                'placeholder' => 'e.g. 30',
+            ],
+            'theni_net_kg' => [
+                'input_kind' => 'quantity',
+                'units' => ['kg', 'ton', 'qtl'],
+                'default_unit' => 'kg',
+                'presets' => ['10 ton', '25 ton', '30 ton'],
+                'placeholder' => 'e.g. 29850',
+            ],
+            'rate' => [
+                'input_kind' => 'rate',
+                'units' => [
+                    ['value' => 'kg', 'label' => '/ kg'],
+                    ['value' => 'qtl', 'label' => '/ qtl'],
+                    ['value' => 'mt', 'label' => '/ ton'],
+                ],
+                'default_unit' => 'kg',
+                'placeholder' => 'e.g. 90',
+            ],
+            'rate_unit' => [
+                'input_kind' => 'segmented',
+                'option_meta' => [
+                    'kg' => ['label' => 'Per kg', 'hint' => '₹ per kilogram'],
+                    'qtl' => ['label' => 'Per quintal', 'hint' => '₹ per 100 kg'],
+                    'mt' => ['label' => 'Per tonne', 'hint' => '₹ per 1,000 kg'],
+                ],
+            ],
+            'delivery_place' => [
+                'input_kind' => 'segmented',
+                'option_meta' => [
+                    'theni' => ['label' => 'Theni delivery', 'hint' => 'Supplier pays freight'],
+                    'Theni delivery' => ['label' => 'Theni delivery', 'hint' => 'Supplier pays freight'],
+                    'spot' => ['label' => 'Spot / Camp', 'hint' => 'Mill pays freight'],
+                    'Spot delivery' => ['label' => 'Spot / Camp', 'hint' => 'Mill pays freight'],
+                ],
+            ],
+            'payment_terms' => [
+                'input_kind' => 'segmented',
+                'option_meta' => [
+                    'Advance' => ['label' => 'Advance', 'hint' => 'Paid before dispatch'],
+                    'Against LR' => ['label' => 'Against LR', 'hint' => 'Paid on lorry receipt'],
+                    'Cash against documents' => ['label' => 'Cash against docs', 'hint' => 'CAD on bill & LR'],
+                    'Credit' => ['label' => 'Credit', 'hint' => 'Pay after credit days'],
+                ],
+            ],
+            'gst_status' => [
+                'input_kind' => 'segmented',
+                'option_meta' => [
+                    'registered' => ['label' => 'GST registered', 'hint' => 'Has 15-char GSTIN'],
+                    'unregistered' => ['label' => 'Unregistered', 'hint' => 'No GSTIN'],
+                ],
+            ],
+            'opening_side' => [
+                'input_kind' => 'segmented',
+                'option_meta' => [
+                    'cr' => ['label' => 'Cr (Payable)', 'hint' => 'Mill owes supplier'],
+                    'dr' => ['label' => 'Dr (Receivable)', 'hint' => 'Supplier owes mill'],
+                ],
+            ],
+            'eta' => [
+                'input_kind' => 'eta',
+                'placeholder' => 'YYYY-MM-DD',
+            ],
+            'Plan date' => [
+                'input_kind' => 'date',
+                'placeholder' => 'YYYY-MM-DD',
+            ],
+            'credit_days' => [
+                'input_kind' => 'number_presets',
+                'unit_suffix' => 'days',
+                'presets' => ['7 days', '15 days', '30 days', '45 days'],
+                'placeholder' => 'e.g. 15',
+            ],
+            'cd_percent' => [
+                'input_kind' => 'number_presets',
+                'unit_suffix' => '%',
+                'presets' => ['0%', '1%', '2%', '3%'],
+                'placeholder' => 'e.g. 2',
+            ],
+            'opening_balance' => [
+                'input_kind' => 'opening_balance',
+                'placeholder' => 'e.g. 50000',
+            ],
+            'advance_terms' => [
+                'input_kind' => 'text_presets',
+                'presets' => ['100% advance', '50% advance', '25% advance'],
+                'placeholder' => 'e.g. 50% advance before loading',
+            ],
+            'vehicle_no' => [
+                'input_kind' => 'vehicle',
+                'placeholder' => 'e.g. TN 30 BS 3659',
+            ],
+            'change' => [
+                'input_kind' => 'text',
+                'placeholder' => 'e.g. 50 ton or ₹92 per kg',
+            ],
+            default => [],
+        };
+        if (!empty($extra['narrow_choices'])) $hints['narrow_choices'] = true;
+        if (!empty($extra['new_party']) && is_string($extra['new_party'])) $hints['suggested_new'] = $extra['new_party'];
+        if (!empty($extra['suggested_new']) && is_string($extra['suggested_new'])) $hints['suggested_new'] = $extra['suggested_new'];
+        if (!empty($extra['secondary_picker'])) {
+            $hints['secondary_picker'] = $extra['secondary_picker'];
+            $hints['secondary_picker_label'] = $extra['secondary_picker_label'] ?? 'List options';
+            if (!empty($extra['secondary_submit_prefix'])) {
+                $hints['secondary_submit_prefix'] = $extra['secondary_submit_prefix'];
+            }
+        }
+        return $hints;
+    }
+
+    /** Role-safe, zero-PII, zero-money record lists backing the interactive picker button on agent question cards. */
+    public static function pickerOptions(string $kind): array
+    {
+        if (in_array($kind, ['suppliers', 'commodities', 'open_pos'], true)) {
+            if (!Auth::is('manager', 'accountant', 'mill', 'store')) {
+                throw new HttpError('Not allowed for your role.', 403);
+            }
+        } elseif ($kind === 'brokers') {
+            if (!Auth::seesMoney()) {
+                throw new HttpError('Not allowed for your role.', 403);
+            }
+        } elseif ($kind === 'states') {
+            if (!Auth::is('manager', 'accountant', 'mill', 'store', 'qc')) {
+                throw new HttpError('Not allowed for your role.', 403);
+            }
+        } else {
+            throw new HttpError('Unknown picker list.', 404);
+        }
+
+        if ($kind === 'suppliers' || $kind === 'brokers') {
+            $rows = Ledgers::findParties($kind === 'brokers' ? 'broker' : 'supplier');
+            $items = array_map(static function (array $r): array {
+                $label = trim((string)($r['party_name'] ?: $r['name']));
+                $place = trim((string)($r['place'] ?? ''));
+                $sub = $place !== '' ? $place : ($label !== $r['name'] ? (string)$r['name'] : '');
+                return ['value' => (string)$r['name'], 'label' => $label, 'sub' => $sub];
+            }, $rows);
+            return ['kind' => $kind, 'items' => array_values($items)];
+        }
+
+        if ($kind === 'commodities') {
+            $rows = DB::all("SELECT name, grade, pack_kg FROM stock_items WHERE kind = 'raw' AND is_active ORDER BY name");
+            $items = array_map(static function (array $r): array {
+                $parts = [];
+                if (!empty($r['grade'])) $parts[] = (string)$r['grade'];
+                if (!empty($r['pack_kg'])) $parts[] = self::decimal((float)$r['pack_kg'], 2) . ' kg bag';
+                return ['value' => (string)$r['name'], 'label' => (string)$r['name'], 'sub' => implode(' · ', $parts)];
+            }, $rows);
+            return ['kind' => $kind, 'items' => array_values($items)];
+        }
+
+        if ($kind === 'open_pos') {
+            $rows = DB::all("SELECT p.ref_no, p.qty_kg, l.name AS party, l.party_name, i.name AS item,
+                    GREATEST(0, p.qty_kg - COALESCE((
+                        SELECT SUM(COALESCE(NULLIF(ld.origin_net_kg, 0), ld.theni_net_kg))
+                        FROM loads ld WHERE ld.po_id = p.id AND ld.status <> 'rejected'
+                    ), 0)) AS remaining_kg
+                FROM purchase_orders p
+                JOIN ledgers l ON l.id = p.party_ledger_id
+                JOIN stock_items i ON i.id = p.item_id
+                WHERE p.status = 'open'
+                ORDER BY p.ref_no DESC
+                LIMIT 60");
+            $items = array_map(static function (array $r): array {
+                $partyLabel = trim((string)($r['party_name'] ?: $r['party']));
+                return [
+                    'value' => (string)$r['ref_no'],
+                    'label' => 'Ref ' . $r['ref_no'] . ' · ' . $partyLabel,
+                    'sub' => $r['item'] . ' · ' . self::weight((float)$r['remaining_kg']) . ' left of ' . self::weight((float)$r['qty_kg']),
+                ];
+            }, $rows);
+            return ['kind' => $kind, 'items' => array_values($items)];
+        }
+
+        $states = [
+            'Tamil Nadu', 'Karnataka', 'Kerala', 'Andhra Pradesh', 'Telangana', 'Maharashtra', 'Gujarat',
+            'Madhya Pradesh', 'Rajasthan', 'Uttar Pradesh', 'Puducherry', 'Delhi', 'West Bengal', 'Odisha',
+            'Punjab', 'Haryana', 'Bihar', 'Chhattisgarh', 'Jharkhand', 'Assam', 'Goa', 'Himachal Pradesh',
+            'Uttarakhand', 'Jammu and Kashmir', 'Chandigarh', 'Tripura', 'Meghalaya', 'Manipur', 'Nagaland',
+            'Arunachal Pradesh', 'Mizoram', 'Sikkim', 'Ladakh', 'Andaman and Nicobar Islands',
+            'Dadra and Nagar Haveli and Daman and Diu', 'Lakshadweep',
+        ];
+        return ['kind' => $kind, 'items' => array_map(static fn(string $s): array => ['value' => $s, 'label' => $s, 'sub' => ''], $states)];
     }
 
     private static function replyLabel(string $field): string
@@ -1068,18 +1303,20 @@ final class PurchaseConversation
             // A name that sounds like one in the books: ask, never pick it. Explicit candidate pick teaches learnAlias.
             $draft['said']['party'] = ['said' => $party, 'candidates' => array_column($near, 'id')];
             return self::question('party', "I couldn’t find $party exactly. Did you mean one of these? If not, ask to add a supplier.",
-                self::choices($near), false, ['new_party' => $party]);
+                self::choices($near), false, ['new_party' => $party, 'narrow_choices' => true]);
         }
         if ($party === null || count($parties) !== 1) {
             $prompt = $party === null ? Meta::ask('draft_purchase_order', 'party') : ($parties
                 ? 'Which of these supplier ledgers should I use?' : "I couldn’t find $party in the active supplier master. Check the ledger name and its Sundry Creditors group, or ask to add a supplier.");
-            return self::question('party', $prompt, self::choices($parties), false, ['new_party' => $parties ? null : $party]);
+            return self::question('party', $prompt, self::choices($parties), false,
+                ['new_party' => $parties ? null : $party] + ($party !== null && $parties ? ['narrow_choices' => true] : []));
         }
         self::learnSaid($draft, 'party', $parties[0]);
         $draft['fields']['party'] = $parties[0]['name'];
         $draft['supplier'] = ['id' => (int)$parties[0]['id'], 'name' => $parties[0]['name']];
         $items = self::items(V::str($f, 'commodity', false, 120), V::str($f, 'grade', false, 120));
-        if (count($items) !== 1) return self::question('commodity', $items ? 'Which stock item and grade?' : Meta::ask('draft_purchase_order', 'commodity'), self::choices($items));
+        if (count($items) !== 1) return self::question('commodity', $items ? 'Which stock item and grade?' : Meta::ask('draft_purchase_order', 'commodity'),
+            self::choices($items), false, $items ? ['narrow_choices' => true] : []);
         $item = $items[0];
         $qty = self::quantity($f, $item);
         if ($qty === null) return self::question('quantity', Meta::ask('draft_purchase_order', 'qty_input'));
@@ -1120,7 +1357,8 @@ final class PurchaseConversation
         if ($broker && !$brokers && !isset($skip['broker']) && ($near = Ledgers::candidates('broker', $broker))) {
             unset($draft['fields']['broker']);
             $draft['said']['broker'] = ['said' => $broker, 'candidates' => array_column($near, 'id')];
-            return self::question('broker', "I couldn’t find the broker $broker exactly. Did you mean one of these? You can skip this.", self::choices($near), true);
+            return self::question('broker', "I couldn’t find the broker $broker exactly. Did you mean one of these? You can skip this.",
+                self::choices($near), true, ['narrow_choices' => true, 'suggested_new' => $broker]);
         }
         if ($broker && !$brokers && !isset($skip['broker'])) {
             unset($draft['fields']['broker']);
@@ -1129,10 +1367,12 @@ final class PurchaseConversation
             $hint = $activeBrokers
                 ? " Pick an active broker below, say \"create broker $broker\" to add them, or say \"skip\" to leave broker blank."
                 : " No active broker ledgers are set up yet — say \"create broker $broker\" to add them, or say \"skip\" to continue without a broker.";
-            return self::question('broker', "I could not find an active broker ledger named \"$broker\".$hint", self::choices($activeBrokers), true);
+            return self::question('broker', "I could not find an active broker ledger named \"$broker\".$hint",
+                self::choices($activeBrokers), true, ['suggested_new' => $broker]);
         }
         if (count($brokers) !== 1 && !isset($skip['broker'])) return self::question('broker', $broker
-            ? 'Which active broker ledger should I use? You can skip this.' : Meta::ask('draft_purchase_order', 'broker'), self::choices($brokers), true);
+            ? 'Which active broker ledger should I use? You can skip this.' : Meta::ask('draft_purchase_order', 'broker'),
+            self::choices($brokers), true, $brokers ? ['narrow_choices' => true] : []);
         if ($brokers) self::learnSaid($draft, 'broker', $brokers[0]);
         $note = V::str($f, 'note', false);
         if (!$note && !isset($skip['note'])) return self::question('note', Meta::ask('draft_purchase_order', 'note'), [], true);
@@ -1439,11 +1679,15 @@ final class PurchaseConversation
         if (($commodity || $grade) && !$items) return self::question('commodity', 'Which raw stock item and grade are you receiving? I couldn’t match the item you gave.');
         if ($vendor && !$parties && ($near = Ledgers::candidates('supplier', $vendor))) {
             $draft['said']['vendor'] = ['said' => $vendor, 'candidates' => array_column($near, 'id')];
-            return self::question('vendor', "I couldn’t find $vendor exactly. Did you mean one of these? Or give the purchase Ref.", self::choices($near));
+            return self::question('vendor', "I couldn’t find $vendor exactly. Did you mean one of these? Or give the purchase Ref.",
+                self::choices($near), false, ['narrow_choices' => true, 'suggested_new' => $vendor]);
         }
-        if ($vendor && !$parties) return self::question('vendor', 'I couldn’t match that supplier. Give the supplier ledger name or the purchase Ref.');
+        if ($vendor && !$parties) return self::question('vendor', 'I couldn’t match that supplier. Give the supplier ledger name or the purchase Ref.', [], false, ['suggested_new' => $vendor]);
         if ($parties && count($parties) === 1) self::learnSaid($draft, 'vendor', $parties[0]);
-        if (!$items && !$ref && !$vendor && !isset($draft['po_id'])) return self::question('commodity', 'Which raw stock item and grade are you receiving, or what is the purchase Ref?');
+        if (!$items && !$ref && !$vendor && !isset($draft['po_id'])) {
+            return self::question('commodity', 'Which raw stock item and grade are you receiving, or what is the purchase Ref?', [], false,
+                ['secondary_picker' => 'open_pos', 'secondary_picker_label' => 'List open POs', 'secondary_submit_prefix' => 'Ref ']);
+        }
 
         $orders = self::openOrders($draft['po_id'] ?? null, $ref, array_column($items, 'id'), array_column($parties, 'id'));
         $candidates = [];
@@ -1463,10 +1707,10 @@ final class PurchaseConversation
         $eligibleParties = array_column($candidates, 'party', 'party_ledger_id');
         if (count($eligibleParties) > 1) {
             return self::question('vendor', 'Which supplier delivered this lorry?', $eligibleParties,
-                false, ['received_kg' => $kg]);
+                false, ['received_kg' => $kg, 'narrow_choices' => true]);
         }
         $eligibleItems = array_column($candidates, 'item', 'item_id');
-        if (count($eligibleItems) > 1) return self::question('commodity', 'Which stock item or grade is on this lorry?', $eligibleItems);
+        if (count($eligibleItems) > 1) return self::question('commodity', 'Which stock item or grade is on this lorry?', $eligibleItems, false, ['narrow_choices' => true]);
         $order = $candidates[0];
         $draft['po_id'] = $id = (int)$order['id'];
         $ref = (int)$order['ref_no'];

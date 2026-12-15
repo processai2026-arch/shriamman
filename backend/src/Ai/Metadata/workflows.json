@@ -12,7 +12,7 @@
         "manager",
         "accountant"
       ],
-      "description": "Create a new supplier (Sundry Creditor ledger). Use it only when the user asks to add a supplier, or when a purchase needs a supplier that is not in the master. Send each value the user gives as soon as they give it; the ERP asks the next question.",
+      "description": "Create a new supplier (Sundry Creditor ledger). Use it when the user asks to add a supplier, or when a purchase needs a supplier that is not in the master. Call it immediately on the first turn (even with empty arguments {}) so the interactive supplier card opens right away. Send each value the user gives as soon as they give it; the ERP asks the next question.",
       "fields": {
         "name": {
           "type": "string",
@@ -171,7 +171,7 @@
         "manager",
         "accountant"
       ],
-      "description": "Collect a new purchase deal (purchase order), or change the quantity or price on its unsaved draft. Call it on the first turn with the supplier name the user gave; it checks the supplier master. Send only the terms the user stated; the ERP asks for each missing term in order.",
+      "description": "Collect a new purchase deal (purchase order), or change the quantity or price on its unsaved draft. Call it immediately on the first turn whenever the user wants to create a purchase order — even if they have not named a supplier or any terms yet (pass {}) so the interactive supplier picker card opens on screen right away. If the user gave a supplier name, pass it so the ERP checks the supplier master. Send only the terms the user stated; the ERP asks for each missing term in order.",
       "fields": {
         "party": {
           "type": "string",
@@ -385,7 +385,7 @@
         "manager",
         "accountant"
       ],
-      "description": "Change the quantity or price on an existing saved purchase order, with its Ref and the user’s reason.",
+      "description": "Change the quantity or price on an existing saved purchase order, with its Ref and the user’s reason. Call it immediately on the first turn even if the user has not given the Ref yet (pass {}) so the interactive open-PO picker opens right away.",
       "fields": {
         "ref_no": {
           "type": "integer",
@@ -451,7 +451,7 @@
         "mill",
         "store"
       ],
-      "description": "Record goods arriving against an existing purchase order. Start with the commodity, actual net weight, or Ref the user reports — or call it right after lorry documents (proforma, LR, final bill, Theni weighbridge slip) are uploaded in the chat, as the ERP automatically extracts lorry registration, proforma number, and Theni net weight from uploaded documents without needing them dictated aloud. Never use it to create an order.",
+      "description": "Record goods arriving against an existing purchase order. Call it immediately on the first turn whenever the user reports a lorry arrival — even if they have not given a commodity, weight, or Ref yet (pass {}) so the interactive picker card opens right away — or right after lorry documents (proforma, LR, final bill, Theni weighbridge slip) are uploaded in the chat, as the ERP automatically extracts lorry registration, proforma number, and Theni net weight from uploaded documents without needing them dictated aloud. Never use it to create an order.",
       "fields": {
         "commodity": {
           "type": "string",

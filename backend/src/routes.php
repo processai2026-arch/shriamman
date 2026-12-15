@@ -749,6 +749,7 @@ $router->post('/agent/messages/{id}/feedback', function ($p) {
     DB::exec('UPDATE ai_messages m SET feedback = ? FROM ai_conversations c WHERE m.id = ? AND c.id = m.conversation_id AND c.user_id = ?', [$v === 1 ? 1 : -1, (int)$p['id'], Auth::id()]);
     Response::json(['ok' => true]);
 }, QC_LORRY_ROLES);
+$router->get('/agent/picker/{kind}', fn($p) => Response::json(\App\Ai\PurchaseConversation::pickerOptions((string)$p['kind'])), QC_LORRY_ROLES);
 $router->get('/agent/privacy', function () {
     $cid = (int)(Request::query('conversation_id') ?? DB::value('SELECT id FROM ai_conversations WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1', [Auth::id()]) ?? 0);
     if ($cid && !DB::value('SELECT 1 FROM ai_conversations WHERE id = ? AND user_id = ?', [$cid, Auth::id()])) throw new HttpError('Not found', 404);

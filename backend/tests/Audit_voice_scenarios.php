@@ -833,6 +833,132 @@ try {
             && ($resWithDraft['briefing_card'] ?? null) === null,
             'Expected workflow_card without briefing_card when resuming a conversation with an open draft');
     });
+
+    $scenario('Interactive chat cards: role-safe picker API (zero PII/money) & deterministic field input varieties', function () {
+        $tag = substr(bin2hex(random_bytes(3)), 0, 6);
+        $sup = Ledgers::create([
+            'name' => "Theni - Picker Test Traders $tag",
+            'group' => 'Sundry Creditors',
+            'gstin' => '33ABCDE1234F1Z5',
+            'phone' => '9876543219',
+        ]);
+        $brk = Ledgers::create([
+            'name' => "Theni - Picker Broker $tag",
+            'group' => 'Sundry Creditors',
+            'is_broker' => true,
+        ]);
+        $rawItem = DB::one("SELECT id, name FROM stock_items WHERE kind = 'raw' AND is_active ORDER BY id LIMIT 1");
+        verify($rawItem !== null, 'Expected at least one active raw stock item');
+        $po = Purchase::create([
+            'party_ledger_id' => (int)$sup['id'],
+            'item_id' => (int)$rawItem['id'],
+            'qty_kg' => 30000,
+            'rate_input' => 92.75,
+            'rate_unit' => 'kg',
+            'delivery_place' => 'theni',
+            'payment_terms' => 'advance',
+        ]);
+
+        // 1. Role-safe picker endpoint & zero-PII / zero-money guarantees
+        $sups = PurchaseConversation::pickerOptions('suppliers');
+        verify($sups['kind'] === 'suppliers' && count($sups['items']) > 0, 'Expected suppliers picker items');
+        $foundSup = null;
+        foreach ($sups['items'] as $it) {
+            verify(array_keys($it) === ['value', 'label', 'sub'], 'Picker item must expose only value, label, sub: ' . json_encode($it));
+            if ($it['value'] === $sup['name']) $foundSup = $it;
+        }
+        verify($foundSup !== null && $foundSup['label'] === "Picker Test Traders $tag" && $foundSup['sub'] === 'Theni',
+            'Expected supplier label/sub split without PII: ' . json_encode($foundSup));
+        verify(!str_contains(json_encode($sups), '33ABCDE1234F1Z5') && !str_contains(json_encode($sups), '9876543219'),
+            'Supplier picker leaked GSTIN or phone');
+
+        $brks = PurchaseConversation::pickerOptions('brokers');
+        verify(in_array($brk['name'], array_column($brks['items'], 'value'), true), 'Expected broker in brokers picker');
+
+        $comms = PurchaseConversation::pickerOptions('commodities');
+        verify(in_array($rawItem['name'], array_column($comms['items'], 'value'), true), 'Expected raw stock item in commodities picker');
+
+        $pos = PurchaseConversation::pickerOptions('open_pos');
+        $foundPo = null;
+        foreach ($pos['items'] as $it) {
+            if ($it['value'] === (string)$po['ref_no']) $foundPo = $it;
+        }
+        verify($foundPo !== null && str_contains($foundPo['label'], 'Ref ' . $po['ref_no'])
+            && array_keys($foundPo) === ['value', 'label', 'sub']
+            && !str_contains($foundPo['label'] . ' ' . $foundPo['sub'], '₹')
+            && !str_contains($foundPo['label'] . ' ' . $foundPo['sub'], '92.75'),
+            'Expected open PO picker entry without prices/money: ' . json_encode($foundPo));
+
+        $states = PurchaseConversation::pickerOptions('states');
+        verify(($states['items'][0]['value'] ?? null) === 'Tamil Nadu', 'Expected Tamil Nadu first in states picker');
+        refused(fn() => PurchaseConversation::pickerOptions('invalid_kind'), 404, 'Unknown picker list');
+
+        // Role enforcement: mill gets suppliers/commodities/open_pos but not brokers; qc is denied commercial lists
+        Auth::actAs('mill');
+        try {
+            verify(count(PurchaseConversation::pickerOptions('suppliers')['items']) > 0, 'Mill should list suppliers for arrivals');
+            verify(count(PurchaseConversation::pickerOptions('open_pos')['items']) > 0, 'Mill should list open POs for arrivals');
+            refused(fn() => PurchaseConversation::pickerOptions('brokers'), 403, 'Not allowed');
+        } finally { Auth::actAs('owner'); }
+
+        Auth::actAs('qc');
+        try {
+            refused(fn() => PurchaseConversation::pickerOptions('suppliers'), 403, 'Not allowed');
+            refused(fn() => PurchaseConversation::pickerOptions('open_pos'), 403, 'Not allowed');
+            refused(fn() => PurchaseConversation::pickerOptions('brokers'), 403, 'Not allowed');
+            verify(count(PurchaseConversation::pickerOptions('states')['items']) > 0, 'QC should still read static states list');
+        } finally { Auth::actAs('owner'); }
+
+        // 2. Turn-1 draft_purchase_order({}) emits supplier picker card & advances deterministically through every input variety
+        $cid = newConv();
+        [, $c1] = Agent::runTool('draft_purchase_order', [], $cid, 'agent', 'Create a purchase order');
+        verify(($c1['type'] ?? null) === 'purchase_question'
+            && ($c1['field'] ?? null) === 'party'
+            && ($c1['input_kind'] ?? null) === 'picker'
+            && ($c1['picker'] ?? null) === 'suppliers'
+            && ($c1['picker_label'] ?? null) === 'List suppliers'
+            && !empty($c1['allow_add_new'])
+            && empty($c1['narrow_choices']),
+            'Expected expandable supplier picker card on turn 1: ' . json_encode($c1));
+
+        $steps = [
+            [$sup['name'], 'commodity', 'picker', 'commodities'],
+            [$rawItem['name'], 'quantity', 'quantity', null],
+            ['30 ton', 'rate', 'rate', null],
+            ['90 per kg', 'delivery_place', 'segmented', null],
+            ['theni', 'eta', 'eta', null],
+            ['2026-12-20', 'payment_terms', 'segmented', null],
+            ['Advance', 'advance_terms', 'text_presets', null],
+            ['50% advance', 'cd_percent', 'number_presets', null],
+            ['2%', 'broker', 'picker', 'brokers'],
+        ];
+        $cur = $c1;
+        foreach ($steps as [$val, $expectField, $expectKind, $expectPicker]) {
+            $replyText = ($cur['reply_label'] ?? $cur['field']) . ': ' . $val;
+            $res = Agent::message($cid, $replyText);
+            $wc = $res['workflow_card'] ?? null;
+            verify($res['model'] === null
+                && ($wc['field'] ?? null) === $expectField
+                && ($wc['input_kind'] ?? null) === $expectKind
+                && ($expectPicker === null || ($wc['picker'] ?? null) === $expectPicker),
+                "Expected deterministic advance on '$replyText' -> field=$expectField kind=$expectKind, got: " . json_encode($wc));
+            $cur = $wc;
+        }
+
+        // 3. Turn-1 draft_lorry_arrival({}) emits commodity picker + secondary open_pos picker and accepts "Ref <no>" deterministically
+        $arrCid = newConv();
+        [, $arrCard] = Agent::runTool('draft_lorry_arrival', [], $arrCid, 'agent', 'Lorry arrived');
+        verify(($arrCard['field'] ?? null) === 'commodity'
+            && ($arrCard['picker'] ?? null) === 'commodities'
+            && ($arrCard['secondary_picker'] ?? null) === 'open_pos'
+            && ($arrCard['secondary_submit_prefix'] ?? null) === 'Ref ',
+            'Expected commodity + secondary open_pos picker on empty lorry arrival: ' . json_encode($arrCard));
+        $arrStep = Agent::message($arrCid, 'Ref ' . $po['ref_no']);
+        verify($arrStep['model'] === null
+            && ($arrStep['workflow_card']['field'] ?? null) === 'vehicle_no'
+            && ($arrStep['workflow_card']['input_kind'] ?? null) === 'vehicle',
+            'Expected deterministic PO selection via "Ref N" -> vehicle_no card: ' . json_encode($arrStep['workflow_card'] ?? null));
+    });
 } catch (Throwable $e) {
     $failures++;
     echo "FAIL audit setup: {$e->getMessage()}\n";
