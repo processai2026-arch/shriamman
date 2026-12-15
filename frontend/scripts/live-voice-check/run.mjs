@@ -771,6 +771,41 @@ check(talkerState.design === 'talker' && askResumedResp?.scheduling === 'WHEN_ID
 sTalker.stop(); await sleep(20)
 setHandler(handlerRef)
 
+// Speakerphone echo resistance + false barge-in audio recovery + post-toolResponse unmute
+const echoStart = sockets.length
+nodes = {}
+const sEcho = new VoiceSession({ state() {}, done() {}, userTurn() {} })
+await sEcho.start(null, 'manual'); await sleep(10)
+const wEcho = sockets[echoStart]; msg(wEcho, { setupComplete: {} }); await sleep(10)
+const pcmB64 = btoa(String.fromCharCode(0, 16, 0, 16, 0, 16, 0, 16))
+// Simulate agent speaking; moderate speakerphone echo (0.035 RMS) must NOT trigger barge_in
+msg(wEcho, { serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcmB64 } }] } } })
+speaker(true)
+for (let i = 0; i < 6; i++) mic(0.035)
+const ignoredEcho = !nodes['voice-playback'].port.sent.includes('clear')
+// Stronger burst (0.2) triggers local barge-in, but if Google NEVER interrupts or transcribes speech within 700ms, audio playback recovers
+for (let i = 0; i < 4; i++) mic(0.2)
+const mutedImmediately = nodes['voice-playback'].port.sent.includes('clear')
+const playsBeforeRecover = nodes['voice-playback'].port.sent.filter((x) => x instanceof ArrayBuffer).length
+msg(wEcho, { serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcmB64 } }] } } })
+const droppedWhileBarged = nodes['voice-playback'].port.sent.filter((x) => x instanceof ArrayBuffer).length === playsBeforeRecover
+await sleep(760)
+msg(wEcho, { serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcmB64 } }] } } })
+const playedAfterRecover = nodes['voice-playback'].port.sent.filter((x) => x instanceof ArrayBuffer).length === playsBeforeRecover + 1
+check(ignoredEcho && mutedImmediately && droppedWhileBarged && playedAfterRecover,
+  'Speakerphone echo (0.035) does not barge in, and unconfirmed local barge-in recovers playback after 700 ms instead of muting the whole turn')
+
+// Even if local barge-in fired just before a toolCall/toolResponse, sending toolResponse clears bargedIn so the spoken reply always plays
+for (let i = 0; i < 4; i++) mic(0.2)
+msg(wEcho, { toolCall: { functionCalls: [{ id: 'unmute-after-tool', name: 'draft_lorry_arrival', args: {} }] } })
+await sleep(40)
+const playsBeforeToolReply = nodes['voice-playback'].port.sent.filter((x) => x instanceof ArrayBuffer).length
+msg(wEcho, { serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcmB64 } }] } } })
+const playedAfterToolReply = nodes['voice-playback'].port.sent.filter((x) => x instanceof ArrayBuffer).length === playsBeforeToolReply + 1
+check(playedAfterToolReply,
+  'toolCall / toolResponse clears bargedIn so the agent reply after a tool call is never muted')
+sEcho.stop(); await sleep(20)
+
 for (const [ok, what] of results) console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`)
 console.log(`${results.filter(([ok]) => ok).length} of ${results.length} browser checks passed`)
 rmSync(out, { recursive: true, force: true })

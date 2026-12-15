@@ -1768,11 +1768,14 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
       `ai_messages` writes; `Agent::thinkerMessage()` injects `[Voice Thinker output rule]` (1–3 crisp spoken sentences, no
       markdown), grounds `check_values` against both `user_words` and `args.request`, propagates `screen` / `open_screen` /
       `check_values`, and adds the `<call_start_briefing>` greeting fast-path to `Agent::TALKER`.
-    - **Live Talk Thinking UI:** added `'thinking'` mood (`Thinking · Checking ERP…`) on `VoiceOrb` + animated nebula pulse and
-      `Talker + Thinker` status badge in `AgentPanel`, plus Talker-aware `resume_purchase` follow-up (`ask_erp`).
+    - **Live Talk Thinking UI & speakerphone barge-in recovery:** added `'thinking'` mood (`Thinking · Checking ERP…`) on
+      `VoiceOrb` + animated nebula pulse and `Talker + Thinker` status badge in `AgentPanel`, Talker-aware `resume_purchase`
+      follow-up (`ask_erp`), raised speakerphone barge-in threshold (`0.05` min RMS / `4×` floor) to ignore residual Android
+      speaker echo, added 700 ms auto-recovery when a local barge-in receives no Google `interrupted` / `inputTranscription`
+      (preventing silent muted replies), and cleared `bargedIn` on `toolCall` / `toolResponse` / `turnComplete`.
 - **Verification:**
   - `python3 -B scripts/db_scenarios.py .`: **265 / 265** database scenarios passed (`0` files failed).
-  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **54 / 54** Live Talk
+  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **56 / 56** Live Talk
     browser checks passed; TypeScript and Vite production build clean.
   - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (56 cases); secret scan clean; staging
     Android APK (`builds/amman-agent-staging.apk`, gitignored) built and verified.

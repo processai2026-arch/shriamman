@@ -13,6 +13,8 @@ const TURN_FALLBACK_MS = 3000
 /** While the agent is audible, the mic is held back unless the user speaks this long over it (20 ms chunks). */
 const BARGE_IN_CHUNKS = 4
 const HELD_BACK_CHUNKS = 15
+/** If Google neither interrupts nor transcribes speech within this window after a local barge-in, unmute playback (false speaker echo). */
+const BARGE_IN_RECOVER_MS = 700
 /** Pre-roll (160 ms) and post-speech hangover (320 ms) for the adaptive ambient-noise gate (20 ms chunks). */
 const PRE_SPEECH_CHUNKS = 8
 const SPEECH_HANGOVER = 16
@@ -212,6 +214,7 @@ export class VoiceSession {
   private loudChunks = 0
   private noiseFloor = 0
   private bargedIn = false
+  private bargeInResetTimer?: number
   /** A reply from the agent is under way (from its first audio or words to turn complete or interrupted). */
   private modelTurnOpen = false
   private intendedListening?: 'hold' | 'auto' | null
@@ -458,6 +461,8 @@ export class VoiceSession {
     this.goAwayPending = false
     this.modelTurnOpen = false
     this.bargedIn = false
+    window.clearTimeout(this.bargeInResetTimer)
+    this.bargeInResetTimer = undefined
     this.activityOpen = false
     if (this.holding) {
       this.holding = false
@@ -521,6 +526,8 @@ export class VoiceSession {
     window.clearTimeout(this.goAwayTimer)
     window.clearTimeout(this.renewTimer)
     window.clearTimeout(this.updateTimer)
+    window.clearTimeout(this.bargeInResetTimer)
+    this.bargeInResetTimer = undefined
     document.removeEventListener('visibilitychange', this.visibility)
     this.thinkingCount = 0
     const wasLive = this.state.phase === 'live'
@@ -844,12 +851,19 @@ export class VoiceSession {
     }
     this.heldBack.push(pcm)
     if (this.heldBack.length > HELD_BACK_CHUNKS) this.heldBack.shift()
-    this.loudChunks = level > Math.max(0.02, this.noiseFloor * 3.5) ? this.loudChunks + 1 : Math.max(0, this.loudChunks - 1)
+    this.loudChunks = level > Math.max(0.05, this.noiseFloor * 4.0) ? this.loudChunks + 1 : Math.max(0, this.loudChunks - 1)
     if (this.loudChunks < BARGE_IN_CHUNKS) {
       send(SILENCE)
       return
     }
     this.bargedIn = true
+    window.clearTimeout(this.bargeInResetTimer)
+    this.bargeInResetTimer = window.setTimeout(() => {
+      this.bargeInResetTimer = undefined
+      if (this.bargedIn && this.modelTurnOpen && !this.lastLine.user) {
+        this.bargedIn = false
+      }
+    }, BARGE_IN_RECOVER_MS)
     this.speechHangover = SPEECH_HANGOVER
     this.preSpeech = []
     this.log('barge_in')
@@ -992,9 +1006,15 @@ export class VoiceSession {
     }
     const content = message.serverContent
     if (content?.interrupted) {
+      window.clearTimeout(this.bargeInResetTimer)
+      this.bargeInResetTimer = undefined
       this.playback?.port.postMessage('clear')
       this.audible(false)
       this.log('interrupted', { text: this.lastLine.assistant?.text.slice(0, 500) ?? '' })
+    }
+    if (content?.inputTranscription?.text) {
+      window.clearTimeout(this.bargeInResetTimer)
+      this.bargeInResetTimer = undefined
     }
     this.caption('user', content?.inputTranscription?.text)
     // A new reply from the agent is Google's sign that the user's turn ended (its voice detection, not a browser
@@ -1004,9 +1024,18 @@ export class VoiceSession {
       this.modelTurnOpen = true
       this.modelTurns++
       this.bargedIn = false
+      window.clearTimeout(this.bargeInResetTimer)
+      this.bargeInResetTimer = undefined
       if (this.lastLine.user) this.endUserTurn()
     }
-    if (content?.turnComplete || content?.interrupted) this.modelTurnOpen = false
+    if (content?.turnComplete || content?.interrupted) {
+      this.modelTurnOpen = false
+      if (content?.turnComplete) {
+        this.bargedIn = false
+        window.clearTimeout(this.bargeInResetTimer)
+        this.bargeInResetTimer = undefined
+      }
+    }
     if (this.purpose === 'talk') this.caption('assistant', content?.outputTranscription?.text)
     if (this.playback && !this.stopping && !content?.interrupted && !this.bargedIn && !this.holding) for (const part of content?.modelTurn?.parts ?? []) {
       if (part.inlineData?.mimeType.startsWith('audio/pcm')) {
@@ -1033,9 +1062,14 @@ export class VoiceSession {
     }
     // Google closes the connection soon after goAway: reconnect first, at a quiet moment.
     if (message.goAway && this.purpose === 'talk') this.goingAway(message.goAway.timeLeft)
-    if (message.toolCall && !this.modelTurnOpen) {
-      this.modelTurnOpen = true
-      this.modelTurns++
+    if (message.toolCall) {
+      this.bargedIn = false
+      window.clearTimeout(this.bargeInResetTimer)
+      this.bargeInResetTimer = undefined
+      if (!this.modelTurnOpen) {
+        this.modelTurnOpen = true
+        this.modelTurns++
+      }
     }
     if (message.toolCall && !this.stopping && this.purpose === 'talk') this.track(this.tools(message.toolCall.functionCalls))
     if (message.usageMetadata) {
@@ -1297,6 +1331,9 @@ export class VoiceSession {
           : r
       ))
       if (this.socketGen === callSocketGen && this.send({ toolResponse: { functionResponses: payload } })) {
+        this.bargedIn = false
+        window.clearTimeout(this.bargeInResetTimer)
+        this.bargeInResetTimer = undefined
         for (const r of functionResponses) this.deliveredToolResponses.add(r.id)
       } else {
         // The socket dropped or reconnected while this tool call was in flight: sending an orphaned toolResponse on a
