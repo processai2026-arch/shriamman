@@ -1,11 +1,13 @@
-import { lazy, Suspense } from 'react'
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
+import { lazy, Suspense, useEffect } from 'react'
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { AuthProvider, useAuth } from '@/contexts/Auth'
 import { PageLoader } from '@/components/ui/loader'
 import { Toaster } from '@/components/ui/sonner'
+import { isNativeApp, setFullErpMode, wantsFullErp } from '@/lib/mobile'
 import Login from '@/pages/Login'
 
 const AppShell = lazy(() => import('@/components/layout/AppShell').then((m) => ({ default: m.AppShell })))
+const MobileAgent = lazy(() => import('@/pages/MobileAgent'))
 const Dashboard = lazy(() => import('@/pages/Dashboard'))
 const NeedsYou = lazy(() => import('@/pages/NeedsYou'))
 const Deals = lazy(() => import('@/pages/purchase/Deals'))
@@ -60,6 +62,12 @@ const Visits = lazy(() => import('@/pages/sales/Visits'))
 
 function Gate() {
   const { me, ready, seesMoney, isOwner, isQc } = useAuth()
+  const location = useLocation()
+  const erpParam = new URLSearchParams(location.search).get('erp')
+  useEffect(() => {
+    if (erpParam === '1') setFullErpMode(true)
+    else if (erpParam === '0') setFullErpMode(false)
+  }, [erpParam])
   if (!ready) return <PageLoader fullScreen />
   if (!me) return <Routes><Route path="*" element={<Login />} /></Routes>
   const fieldSales = me.role === 'sales'
@@ -68,12 +76,15 @@ function Gate() {
   const qcAccess = isOwner || ['qc', 'mill', 'manager'].includes(me.role)
   const incidentAccess = isOwner || ['qc', 'mill', 'store', 'manager'].includes(me.role)
   const staffKpiAccess = isOwner || me.role === 'manager'
-  const home = fieldSales ? '/sales/orders' : isQc ? '/purchase/qc' : '/'
+  const fullErp = erpParam === '1' || (erpParam !== '0' && wantsFullErp())
+  const mobileHome = !fieldSales && isNativeApp() && !fullErp
+  const home = fieldSales ? '/sales/orders' : mobileHome ? '/agent' : isQc ? '/purchase/qc' : '/'
   return (
     <Routes>
         {seesMoney && <Route path="vouchers/:id/print" element={<Suspense fallback={<PageLoader fullScreen />}><VoucherPrint /></Suspense>} />}
+        {!fieldSales && <Route path="agent" element={<Suspense fallback={<PageLoader fullScreen />}><MobileAgent /></Suspense>} />}
         <Route element={<Suspense fallback={<PageLoader fullScreen />}><AppShell /></Suspense>}>
-          {(fieldSales || isQc) && <Route index element={<Navigate to={home} replace />} />}
+          {(fieldSales || isQc || mobileHome) && <Route index element={<Navigate to={home} replace />} />}
           {!fieldSales && <>
             <Route path="purchase/lorries" element={<Lorries />} />
             <Route path="purchase/lorries/:id" element={<LorryDetail />} />
@@ -100,7 +111,7 @@ function Gate() {
             <Route path="sales/customers/:id" element={<Statement />} />
           </>}
           {!fieldSales && !isQc && <>
-          <Route index element={<Dashboard />} />
+          {!mobileHome && <Route index element={<Dashboard />} />}
           <Route path="needs-you" element={<NeedsYou />} />
           <Route path="purchase/deals" element={<Deals />} />
           <Route path="purchase/checklist" element={<PurchaseChecklist />} />

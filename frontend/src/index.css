@@ -202,6 +202,7 @@
   body {
     height: 100%;
     overflow: hidden;
+    overscroll-behavior-y: none;
   }
 }
 
@@ -249,6 +250,8 @@
 /* Numbers in the app font with even-width digits, so columns of bill numbers line up. */
 @layer utilities {
   .font-mono { font-variant-numeric: tabular-nums; letter-spacing: 0; }
+  .safe-top { padding-top: env(safe-area-inset-top); }
+  .safe-bottom { padding-bottom: env(safe-area-inset-bottom); }
 }
 
 /* The shared loader (components/ui/loader.tsx), always three spans in the theme's primary colour.

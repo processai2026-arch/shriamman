@@ -13,6 +13,7 @@ import { ChangePassword } from './ChangePassword'
 import { useAuth } from '@/contexts/Auth'
 import { api } from '@/lib/api'
 import { askAI } from '@/lib/askAI'
+import { setFullErpMode } from '@/lib/mobile'
 import { ago } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
@@ -200,6 +201,17 @@ function TopNavbar({ notes, aiOpen, onToggleAi, talkPhase, onTalk }: {
         </div>
         <div className="flex shrink-0 items-center gap-0.5 md:gap-1">
           <div className="sm:hidden"><GlobalSearch compact /></div>
+          {agent && (
+            <Link
+              to="/agent"
+              onClick={() => setFullErpMode(false)}
+              aria-label="Open mobile AI Agent"
+              className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border border-primary/30 bg-primary/10 px-2.5 text-xs font-semibold text-primary transition-colors hover:bg-primary/15 md:hidden"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              AI App
+            </Link>
+          )}
           {agent && tip(talkPhase === 'live' ? 'Live voice is ready' : talkPhase === 'connecting' ? 'Preparing Kynetropo Agent…' : 'Talk to Kynetropo Agent (Alt V)',
             <span className="grid h-9 w-9 place-items-center">
               <VoiceOrb size={30} mood={talkPhase === 'live' ? 'listening' : talkPhase === 'connecting' ? 'connecting' : 'idle'} follow={talkPhase === 'live'} onClick={onTalk}

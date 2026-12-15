@@ -1,15 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { refreshAfterAgentSave } from '@/lib/useApi'
 import {
   Plus, Maximize2, Minimize2, X, Mic, ArrowUp, ChevronRight, ChevronDown, ThumbsUp, ThumbsDown, Copy, Volume2,
   FileText, CalendarClock, ShieldCheck, ShieldOff, Wrench, Database, Shuffle, Archive, Check, Layers, Square, Menu, Search,
   SquarePen, FolderOpen, Zap, MoreHorizontal, Bot, Wallet, ShoppingCart, Truck, BookOpen, Factory, Boxes, Landmark, BellRing, Users, Calculator,
-  PanelRightOpen, AudioLines, ScreenShare,
+  PanelRightOpen, AudioLines, ScreenShare, Camera, LayoutDashboard, LogOut,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, fileUrl } from '@/lib/api'
 import { ago, inr, words } from '@/lib/format'
+import { setFullErpMode } from '@/lib/mobile'
 import { cn } from '@/lib/utils'
 import { useAuth } from '@/contexts/Auth'
 import { useAudioRecorder } from '@/hooks/useAudioRecorder'
@@ -38,6 +39,25 @@ const CHIPS = [
   { label: 'Draft a purchase', hint: 'From a broker call or message', text: 'Draft a purchase: ', icon: SquarePen },
   { label: 'Recent lorries', hint: 'Papers read and checks done', text: 'Show recent lorries', icon: Truck },
   { label: 'Dal cost per kg', hint: 'Raw cost plus running expenses', text: 'What is our dal cost per kg?', icon: Factory },
+]
+
+const ROLE_LABEL: Record<string, string> = {
+  owner: 'Owner',
+  super_admin: 'Owner',
+  manager: 'Manager',
+  accountant: 'Accountant',
+  qc: 'QC',
+  mill: 'Mill Operator',
+  store: 'Store',
+}
+
+const MOBILE_CHIPS = [
+  { label: 'What needs me today?', hint: 'Approvals & mismatches', text: 'What needs me today?', icon: BellRing, action: 'send' as const },
+  { label: 'Draft a purchase', hint: 'From call or WhatsApp', text: 'Draft a purchase: ', icon: SquarePen, action: 'prefill' as const },
+  { label: 'Lorry arrived', hint: 'Weighment & slips', text: 'A lorry arrived at the mill', icon: Truck, action: 'send' as const },
+  { label: 'Upload bill / slip', hint: 'Camera, PDF or audio', text: '', icon: Camera, action: 'upload' as const },
+  { label: 'Supplier balances', hint: 'Payables & party dues', text: 'Show supplier balances', icon: Users, action: 'send' as const },
+  { label: 'Stock & milling', hint: 'Godowns, bags & batches', text: 'Show stock now and active milling batches', icon: Factory, action: 'send' as const },
 ]
 
 /** Bold, bullet and numbered lists, line breaks. Text only: nothing from the model is rendered as HTML. */
@@ -134,40 +154,58 @@ function ApprovalsTab({ act }: { act: CardActions }) {
 }
 
 // ── Panel ────────────────────────────────────────────────────────────────────
-export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRequest = 0, onTalking, onOpen, onExitFull }: {
+export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRequest = 0, onTalking, onOpen, onExitFull, standalone = false, onSwitchToErp }: {
   open: boolean; onClose: () => void; full: boolean; onToggleFull: () => void; question: { text: string } | null
   /** Each new number starts Live voice, with the panel open or closed. */
   talkRequest?: number
   onTalking?: (phase: 'idle' | 'connecting' | 'live') => void
   onOpen?: () => void
   onExitFull?: () => void
+  /** Dedicated mobile-first full-viewport layout (/agent). */
+  standalone?: boolean
+  /** Leave standalone mobile agent mode and open the full ERP shell. */
+  onSwitchToErp?: () => void
 }) {
-  const { me, isOwner } = useAuth()
+  const { me, isOwner, logout } = useAuth()
   const correction = useCorrectionFlow()
   const reportCorrection = correction?.report
   const location = useLocation()
   const navigate = useNavigate()
   const showSavedRecord = useCallback((destination?: string | null) => {
     if (!destination) return
-    if (destination !== window.location.pathname + window.location.search) navigate(destination)
+    if (!standalone && destination !== window.location.pathname + window.location.search) navigate(destination)
     refreshAfterAgentSave()
-  }, [navigate])
+  }, [navigate, standalone])
   const shell = useRef({ onClose, onExitFull, open })
   shell.current = { onClose, onExitFull, open }
   /** The agent showed a screen (open_screen): move there and keep it visible beside the panel. */
   const goTo = useCallback((path: string) => {
+    if (standalone) {
+      if (voiceRef.current) {
+        toast('Screen ready in Full ERP', {
+          action: {
+            label: 'Open',
+            onClick: () => {
+              setFullErpMode(true)
+              navigate(path)
+            },
+          },
+        })
+      }
+      return
+    }
     if (path !== window.location.pathname + window.location.search) navigate(path)
     shell.current.onExitFull?.()
     // On a phone the panel covers the page: during Live voice it steps aside to the small voice dock.
     if (window.innerWidth < 768 && voiceRef.current) shell.current.onClose()
-  }, [navigate])
+  }, [navigate, standalone])
   /** Follow the agent's work to its screen (the switch is kept in this browser). An explicit "open X" always moves. */
   const [followScreens, setFollowScreens] = useState(() => localStorage.getItem('amman_ai_follow') !== '0')
   const followRef = useRef(followScreens)
   followRef.current = followScreens
   useEffect(() => { localStorage.setItem('amman_ai_follow', followScreens ? '1' : '0') }, [followScreens])
   const follow = useCallback((path: string) => {
-    if (!followRef.current) return
+    if (standalone || !followRef.current) return
     const here = window.location.pathname
     // Never pull the user out of a form they are filling in.
     if (/\/(new|capture)(\/|$)/.test(here)) return
@@ -176,7 +214,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
     if (here === target && !path.includes('?')) return
     if (!path.includes('?') && here.startsWith(target + '/') && target !== '/') return
     goTo(path)
-  }, [goTo])
+  }, [goTo, standalone])
   const followChip = (
     <button type="button" onClick={() => setFollowScreens((f) => !f)} aria-pressed={followScreens}
       title={followScreens ? 'Follow: the screen moves to whatever the agent is working on. Click to stay on this screen.' : 'Follow is off: the screen stays where you are. Click to follow the agent.'}
@@ -211,6 +249,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   const [voice, setVoice] = useState<VoiceState | null>(null)
   const [voiceError, setVoiceError] = useState('')
   const voiceRef = useRef<VoiceSession | null>(null)
+  const lastTalk = useRef(0)
   const scrollRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const openingConv = useRef(false)
@@ -233,7 +272,11 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   useEffect(() => { scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' }) }, [msgs, pending, voiceCards, voiceQuestion])
 
   // Closing the panel keeps a Live voice session running in the small dock; leaving the app ends it.
-  useEffect(() => () => voiceRef.current?.stop(), [])
+  useEffect(() => () => {
+    voiceRef.current?.stop()
+    voiceRef.current = null
+    lastTalk.current = 0
+  }, [])
   const talkPhase: 'idle' | 'connecting' | 'live' = !voice ? 'idle' : voice.phase === 'live' ? 'live' : 'connecting'
   useEffect(() => { onTalking?.(talkPhase); if (talkPhase !== 'idle') setShowEarlier(false) }, [talkPhase]) // eslint-disable-line react-hooks/exhaustive-deps
   // Share the voice levels with the header's Talk orb, which lives outside this panel.
@@ -454,6 +497,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
         if (issue) session.stop()
       } else if (correction.fillVoiceReport(spoken)) session.stop()
     }, done: (id, error) => {
+      if (voiceRef.current !== session) return
       setChooseLiveEvidence(null)
       if (id) void openConv(id)
       voiceRef.current = null
@@ -475,12 +519,11 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
     })
     voiceRef.current?.stop()
   }
-  const lastTalk = useRef(0)
   useEffect(() => {
-    if (!talkRequest || talkRequest === lastTalk.current) return
+    if (!talkRequest || talkRequest === lastTalk.current || loadingConv || openingConv.current) return
     lastTalk.current = talkRequest
     talk()
-  }, [talkRequest]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [talkRequest, loadingConv]) // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Read a reply aloud in the browser (Tamil voice when the reply is in Tamil script). */
   const speak = (i: number) => {
@@ -526,19 +569,21 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   const voiceStatus = voice?.phase === 'retry' ? 'Live voice ended' : MOOD_TEXT[mood]
   const canEvidence = voiceReady && (isOwner || ['manager', 'accountant', 'mill', 'store'].includes(me?.role ?? ''))
   const stopButton = voice && (voice.phase === 'retry'
-    ? <Button size="sm" onClick={() => voiceRef.current?.retry()}>Retry</Button>
+    ? <Button size={standalone ? 'default' : 'sm'} className={standalone ? 'h-12 rounded-full px-5' : undefined} onClick={() => voiceRef.current?.retry()}>Retry</Button>
     : <button type="button" onClick={() => voiceRef.current?.stop()} disabled={voice.phase === 'saving'} aria-label="Stop Live voice" title="Stop Live voice"
-        className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-destructive text-white shadow-md transition-transform hover:scale-105 disabled:opacity-50">
-        <Square className="h-4 w-4 fill-current" />
+        className={cn('grid shrink-0 place-items-center rounded-full bg-destructive text-white shadow-md transition-transform hover:scale-105 disabled:opacity-50',
+          standalone ? 'h-12 w-12' : 'h-11 w-11')}>
+        <Square className={cn('fill-current', standalone ? 'h-5 w-5' : 'h-4 w-4')} />
       </button>)
   const holdButton = holdToTalk && <button type="button" aria-pressed={!!voice?.holding}
       onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); voiceRef.current?.holdStart() }}
       onPointerUp={() => voiceRef.current?.holdEnd()} onPointerCancel={() => voiceRef.current?.holdEnd()}
       onContextMenu={(e) => e.preventDefault()}
       title="Hold while you speak (or hold the space bar); the agent answers when you let go"
-      className={cn('h-11 shrink-0 select-none touch-none rounded-full px-4 text-sm font-semibold shadow-md transition-colors',
+      className={cn('inline-flex items-center justify-center select-none touch-none rounded-full text-sm font-semibold shadow-md transition-colors',
+        standalone ? 'h-12 flex-1 px-5' : 'h-11 shrink-0 px-4',
         voice?.holding ? 'bg-primary text-primary-foreground' : 'bg-muted text-foreground hover:bg-muted/80')}>
-      <Mic className="mr-1 inline h-4 w-4" />{voice?.holding ? 'Listening…' : 'Hold to talk'}
+      <Mic className="mr-1.5 inline h-4 w-4" />{voice?.holding ? 'Listening…' : 'Hold to talk'}
     </button>
   const confirmPrompt = voice?.confirmation
     ? <p className="text-sm">Say <strong>“Yes”</strong> or <strong>“{voice.confirmation}”</strong> to confirm, or <strong>“No”</strong> to decline.</p>
@@ -596,57 +641,108 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   const first = me?.name?.split(' ')[0] ?? ''
   const activity: Activity | null = listening ? 'listening' : pending ? pending[phase] : null
   const current = convs.find((c) => c.id === cid)
+  const roleLabel = ROLE_LABEL[me?.role ?? ''] ?? (me?.role ? me.role.replace(/_/g, ' ') : 'Agent')
+  const modeLabel = voice
+    ? (voiceReady ? 'Live Talk' : voice.phase === 'retry' ? 'Talk ended' : 'Connecting…')
+    : (approval === 'auto' ? 'Auto OK' : 'Manual OK')
+  const switchToErp = () => {
+    setMenu(false)
+    if (onSwitchToErp) onSwitchToErp()
+    else { setFullErpMode(true); navigate('/') }
+  }
+  const handleStandaloneLogout = () => {
+    setMenu(false)
+    voiceRef.current?.stop()
+    voiceRef.current = null
+    setFullErpMode(false)
+    localStorage.removeItem('amman_ai_conv')
+    logout()
+  }
+  const handleStandaloneLinkCapture = (e: MouseEvent<HTMLElement>) => {
+    if (!standalone) return
+    const anchor = (e.target as HTMLElement | null)?.closest('a[href]')
+    if (!anchor || anchor.getAttribute('target')) return
+    const href = anchor.getAttribute('href') ?? ''
+    if (href.startsWith('/') && !href.startsWith('/agent')) setFullErpMode(true)
+  }
   const go = (v: View) => { if (!voiceRef.current) setView(v); setMenu(false) }
   const nav = (
     <AgentNav view={view} convs={convs} cid={cid} approvals={approvalCount} wallet={wallet} ctx={ctx} compacting={compacting}
+      standalone={standalone} onSwitchToErp={switchToErp} onLogout={handleStandaloneLogout}
       onView={go} onNew={() => { newChat(); setMenu(false) }} onOpen={(id) => { if (!voiceRef.current) void openConv(id); setMenu(false) }}
       onCompact={() => { if (!voiceRef.current) void compact() }}
       onArchive={async () => { if (!cid || voiceRef.current) return; await api(`/agent/conversations/${cid}`, { method: 'PUT', body: { archived: true } }).catch(() => {}); newChat(); void loadConvs(); toast('Chat archived') }} />
   )
 
   return (
-    <aside className={cn('flex h-full border-l bg-background', full ? 'fixed inset-0 z-50 border-l-0' : 'ai-panel-in relative w-[420px] shrink-0 max-md:fixed max-md:inset-0 max-md:z-50 max-md:w-full')} aria-label="Kynetropo Agent">
-      {full && <div className="hidden w-72 shrink-0 border-r bg-muted/30 md:flex md:flex-col">{nav}</div>}
+    <aside
+      onClickCapture={handleStandaloneLinkCapture}
+      className={standalone
+        ? 'relative flex h-[100dvh] w-full flex-col overflow-hidden bg-background pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]'
+        : cn('flex h-full border-l bg-background', full ? 'fixed inset-0 z-50 border-l-0' : 'ai-panel-in relative w-[420px] shrink-0 max-md:fixed max-md:inset-0 max-md:z-50 max-md:w-full')}
+      aria-label="Kynetropo Agent"
+    >
+      {full && !standalone && <div className="hidden w-72 shrink-0 border-r bg-muted/30 md:flex md:flex-col">{nav}</div>}
       {menu && (
-        <div className={cn('absolute inset-0 z-20 flex', full && 'md:hidden')}>
-          <div className="flex w-72 max-w-[85%] flex-col border-r bg-background shadow-xl ai-fade-in">{nav}</div>
+        <div className={cn('absolute inset-0 z-20 flex', full && !standalone && 'md:hidden')}>
+          <div className={cn('flex w-72 max-w-[85%] flex-col border-r bg-background shadow-xl ai-fade-in', standalone && 'pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]')}>{nav}</div>
           <button type="button" aria-label="Close menu" className="flex-1 bg-foreground/20" onClick={() => setMenu(false)} />
         </div>
       )}
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 flex-1 flex-col">
         {/* header */}
-        <div className="flex h-14 shrink-0 items-center gap-1.5 border-b px-2.5">
-          <button className={cn('rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground', full && 'md:hidden')} title="Menu" aria-label="Open agent menu" onClick={() => setMenu(true)}><Menu className="h-4 w-4" /></button>
-          <AgentMark size={32} />
-          <div className="min-w-0 flex-1 leading-tight">
-            <div className="truncate text-sm font-semibold">{view === 'chat' ? (current?.title ?? 'Kynetropo Agent') : VIEW_TITLE[view]}</div>
-            <div className="truncate text-[11px] text-muted-foreground">{view === 'chat' && current ? 'Kynetropo Agent' : 'Personal Secretary'}</div>
+        {standalone ? (
+          <div className="flex h-14 shrink-0 items-center gap-1.5 border-b px-2">
+            <button type="button" className="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground" title="Menu" aria-label="Open agent menu" onClick={() => setMenu(true)}><Menu className="h-5 w-5" /></button>
+            <AgentMark size={32} />
+            <div className="min-w-0 flex-1 leading-tight">
+              <div className="truncate text-sm font-semibold">{view === 'chat' ? (current?.title ?? 'Kynetropo Agent') : VIEW_TITLE[view]}</div>
+              <div className="truncate text-[11px] text-muted-foreground">{roleLabel} · {modeLabel}</div>
+            </div>
+            <button type="button" className="grid h-10 w-10 shrink-0 place-items-center rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50" title="New chat" aria-label="New chat" onClick={newChat} disabled={!!voice}><SquarePen className="h-4 w-4" /></button>
+            {isOwner && correction && (
+              <button type="button" className="grid h-10 w-10 shrink-0 place-items-center rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground"
+                title="Corrections" aria-label="Open corrections" onClick={correction.inbox}><Wrench className="h-4 w-4" /></button>
+            )}
+            <Button type="button" size="sm" variant="outline" className="h-9 shrink-0 rounded-full px-2.5 text-xs font-medium" onClick={switchToErp}>
+              <LayoutDashboard className="h-3.5 w-3.5" />
+              Full ERP
+            </Button>
           </div>
-          <button className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50" title="New chat" aria-label="New chat" onClick={newChat} disabled={!!voice}><SquarePen className="h-4 w-4" /></button>
-          {correction && <button className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground"
-            title="Corrections" aria-label="Open corrections" onClick={correction.inbox}><Wrench className="h-4 w-4" /></button>}
-          <button className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground max-md:hidden" title={full ? 'Exit full screen' : 'Full screen'} aria-label={full ? 'Exit full screen' : 'Full screen'} onClick={onToggleFull}>{full ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}</button>
-          <button className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground" title="Close" aria-label="Close agent" onClick={onClose}><X className="h-4 w-4" /></button>
-        </div>
+        ) : (
+          <div className="flex h-14 shrink-0 items-center gap-1.5 border-b px-2.5">
+            <button className={cn('rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground', full && 'md:hidden')} title="Menu" aria-label="Open agent menu" onClick={() => setMenu(true)}><Menu className="h-4 w-4" /></button>
+            <AgentMark size={32} />
+            <div className="min-w-0 flex-1 leading-tight">
+              <div className="truncate text-sm font-semibold">{view === 'chat' ? (current?.title ?? 'Kynetropo Agent') : VIEW_TITLE[view]}</div>
+              <div className="truncate text-[11px] text-muted-foreground">{view === 'chat' && current ? 'Kynetropo Agent' : 'Personal Secretary'}</div>
+            </div>
+            <button className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50" title="New chat" aria-label="New chat" onClick={newChat} disabled={!!voice}><SquarePen className="h-4 w-4" /></button>
+            {correction && <button className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+              title="Corrections" aria-label="Open corrections" onClick={correction.inbox}><Wrench className="h-4 w-4" /></button>}
+            <button className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground max-md:hidden" title={full ? 'Exit full screen' : 'Full screen'} aria-label={full ? 'Exit full screen' : 'Full screen'} onClick={onToggleFull}>{full ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}</button>
+            <button className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground" title="Close" aria-label="Close agent" onClick={onClose}><X className="h-4 w-4" /></button>
+          </div>
+        )}
 
         <div ref={scrollRef} className="ai-scroll min-h-0 flex-1 overflow-y-auto">
-          <div className={cn(full && 'mx-auto w-full max-w-3xl')}>
+          <div className={cn(standalone ? 'mx-auto w-full max-w-2xl' : full && 'mx-auto w-full max-w-3xl')}>
             {view === 'files' ? <FilesTab onAsk={(t) => { setView('chat'); void send(t) }} />
               : view === 'skills' ? <SkillsTab onTry={(t) => { setView('chat'); if (t.endsWith(': ')) { setText(t); inputRef.current?.focus() } else void send(t) }} />
               : view === 'jobs' ? <JobsTab />
               : view === 'approvals' ? <ApprovalsTab act={act} />
               : loadingConv ? <SectionLoader label="Opening chat" />
               : voice ? (
-                <div className="flex min-h-full flex-col p-4">
+                <div className={cn('flex min-h-full flex-col', standalone ? 'px-3.5 py-3' : 'p-4')}>
                   {msgs.length > 0 && <button type="button" onClick={() => setShowEarlier((v) => !v)}
                     className="inline-flex items-center gap-1 self-center rounded-full border bg-card px-3 py-1 text-xs text-muted-foreground shadow-sm hover:text-foreground">
                     <ChevronDown className={cn('h-3.5 w-3.5 transition-transform', showEarlier && 'rotate-180')} />
                     {showEarlier ? 'Hide earlier chat' : `Earlier chat (${msgs.length})`}
                   </button>}
                   {showEarlier && <div className="mt-4 space-y-5 border-b pb-4 opacity-80">{msgs.map(renderMsg)}</div>}
-                  <div className="flex flex-col items-center gap-1.5 pb-5 pt-8">
-                    <VoiceOrb size={full ? 230 : 172} level={voice.level} speaking={voice.speaking} mood={mood} />
-                    <p role="status" className="mt-3 text-base font-semibold">{voiceStatus}</p>
+                  <div className={cn('flex flex-col items-center gap-1.5', standalone ? 'pb-3 pt-3' : 'pb-5 pt-8')}>
+                    <VoiceOrb size={standalone ? 168 : full ? 230 : 172} level={voice.level} speaking={voice.speaking} mood={mood} />
+                    <p role="status" className="mt-2.5 text-base font-semibold">{voiceStatus}</p>
                     <p className="text-xs tabular-nums text-muted-foreground">{voiceConnecting ? 'Connecting microphone and AI agent…' : voiceClock}</p>
                   </div>
                   {voiceConnecting ? (
@@ -657,9 +753,9 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                     <>
                       <VoiceRim level={voice.level} speaking={voice.speaking} className="rounded-2xl">
                       <div ref={captionsRef} aria-label="Live captions" aria-live="polite"
-                        className="vo-captions max-h-[38vh] space-y-3 overflow-y-auto rounded-[14px] bg-card p-4">
+                        className={cn('vo-captions space-y-3 overflow-y-auto rounded-[14px] bg-card p-3.5', standalone ? 'max-h-[28vh]' : 'max-h-[38vh] p-4')}>
                         {!voice.user && !voice.assistant && <p className="flex items-center justify-center gap-2 text-center text-sm text-muted-foreground">
-                          <AudioLines className="h-4 w-4" />Ready — speak in Tamil, Tanglish or English. Ask to open a screen, check a lorry or draft a purchase.</p>}
+                          <AudioLines className="h-4 w-4 shrink-0" />Ready — speak in Tamil, Tanglish or English. Ask to open a screen, check a lorry or draft a purchase.</p>}
                         {voice.user && <div className="ai-fade-in">
                           <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">You</p>
                           <p className="break-words text-[15px]">{voice.user}</p>
@@ -671,7 +767,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                       </div>
                       </VoiceRim>
                       {voice.error && <p role="alert" className="mt-3 text-sm text-destructive">{voice.error}</p>}
-                      <div className="mt-4 space-y-3">
+                      <div className="mt-3.5 space-y-3">
                         {/* One current visual stays open; earlier cards fold to their title so the screen shows what is being said. */}
                         {(() => {
                           const shown = voice.cards.filter(({ card }) => card !== currentWorkflow && card.type !== 'purchase_question')
@@ -689,6 +785,65 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                 </div>
               )
               : msgs.length === 0 ? (
+                standalone ? (
+                  <div className="flex min-h-full flex-col justify-between gap-4 px-3.5 py-4">
+                    <div className="text-center">
+                      <div className="text-xl font-semibold tracking-tight">Vanakkam{first ? `, ${first}` : ''}.</div>
+                      <p className="mt-0.5 text-xs text-muted-foreground">Nothing is posted to the books without your OK.</p>
+                    </div>
+                    <div className="flex flex-col items-center gap-2 py-1">
+                      <VoiceOrb size={136} mood="idle" onClick={talk} label="Tap to talk to Kynetropo Agent" />
+                      <div className="text-center">
+                        <p className="text-base font-semibold tracking-tight">Tap to talk</p>
+                        <p className="text-xs text-muted-foreground">Speak in Tamil, Tanglish or English</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void send('What needs me today?')}
+                        disabled={!!pending || loadingConv}
+                        className={cn(
+                          'mt-1 inline-flex min-h-[40px] items-center gap-2 rounded-full border px-4 py-1.5 text-xs font-medium shadow-sm transition-colors disabled:opacity-50',
+                          approvalCount && approvalCount > 0
+                            ? 'border-warning/50 bg-warning/10 text-foreground hover:bg-warning/15'
+                            : 'bg-card text-muted-foreground hover:bg-muted hover:text-foreground',
+                        )}
+                      >
+                        <BellRing className={cn('h-3.5 w-3.5 shrink-0', approvalCount && approvalCount > 0 ? 'text-warning' : 'text-primary')} />
+                        <span>{approvalCount && approvalCount > 0 ? 'Pending · Needs you' : 'Check what needs you today'}</span>
+                        {approvalCount !== null && approvalCount > 0 && (
+                          <span className="grid h-5 min-w-5 place-items-center rounded-full bg-destructive px-1.5 text-[11px] font-semibold tabular-nums text-white">
+                            {approvalCount}
+                          </span>
+                        )}
+                      </button>
+                    </div>
+                    <div className="space-y-2">
+                      <div className="px-0.5 text-xs font-semibold text-foreground">Quick actions</div>
+                      <div className="grid grid-cols-2 gap-2.5">
+                        {MOBILE_CHIPS.map((c) => (
+                          <button
+                            key={c.label}
+                            type="button"
+                            onClick={() => {
+                              if (c.action === 'upload') setChooseFiles(true)
+                              else if (c.action === 'prefill') { setText(c.text); inputRef.current?.focus() }
+                              else void send(c.text)
+                            }}
+                            className="flex min-h-[64px] items-center gap-2.5 rounded-2xl border bg-card px-3 py-2.5 text-left shadow-sm transition-colors hover:border-primary/40 hover:bg-secondary/60 active:scale-[0.99]"
+                          >
+                            <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary">
+                              <c.icon className="h-4 w-4" />
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <span className="block text-[13px] font-semibold leading-snug">{c.label}</span>
+                              <span className="block truncate text-[11px] text-muted-foreground">{c.hint}</span>
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
                 <div className="flex min-h-[calc(100vh-15rem)] flex-col justify-end gap-5 p-4">
                   <div>
                     <div className="text-2xl font-semibold tracking-tight">Vanakkam{first ? `, ${first}` : ''}.</div>
@@ -722,6 +877,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                     <button onClick={() => void send(picked.join('. Also: '))} className="self-start rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground">Ask {picked.length} together</button>
                   )}
                 </div>
+                )
               ) : (
                 <div className="space-y-5 p-4">
                   {msgs.map(renderMsg)}
@@ -732,12 +888,20 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
         </div>
 
         {/* composer */}
-        <div className={cn('shrink-0 p-3 pt-2', full && 'mx-auto w-full max-w-3xl')}>
+        <div className={cn('shrink-0 p-3 pt-2', standalone ? 'mx-auto w-full max-w-2xl px-3 pb-2.5 pt-1.5' : full && 'mx-auto w-full max-w-3xl')}>
           {view === 'chat' && !voiceConnecting && (currentWorkflow || receipt || voice?.workflowError) && <div className="mb-2 space-y-2">
             {receipt && <div role="status" className="flex items-start gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-sm">
               <span className="min-w-0 flex-1">
                 <span>{receipt.text}</span>
-                {receipt.destination && <Link to={receipt.destination} className="ml-2 font-medium text-primary hover:underline">Open record</Link>}
+                {receipt.destination && (
+                  <Link
+                    to={receipt.destination}
+                    onClick={() => { if (standalone) setFullErpMode(true) }}
+                    className="ml-2 font-medium text-primary hover:underline"
+                  >
+                    Open record
+                  </Link>
+                )}
               </span>
               {!voice && <button type="button" onClick={() => setChatReceipt(null)} aria-label="Close this note" title="Close"
                 className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"><X className="h-3.5 w-3.5" /></button>}
@@ -749,21 +913,59 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
             <p role="alert">{voiceError}</p>
             {correction && <Button size="sm" variant="outline" onClick={reportLiveProblem}>Report a problem</Button>}
           </div>}
-          {voice && <div className="space-y-2 rounded-2xl border bg-card p-2.5 shadow-sm">
-            {confirmHint}
-            {voice.evidence && <p role="status" className="text-sm text-muted-foreground">{voice.evidence.message}</p>}
-            <div className="flex flex-wrap items-center gap-2">
-              {canEvidence && <Button size="sm" variant="outline" disabled={voice.evidence?.uploading} onClick={() => setChooseLiveEvidence(voiceRef.current)}>
-                <Plus className="h-4 w-4" />Attach evidence
-              </Button>}
-              {voice.evidence?.retry && <Button size="sm" variant="outline" onClick={() => voiceRef.current?.retryEvidence()}>Retry evidence</Button>}
-              {followChip}
-              {correction && <Button size="sm" variant="ghost" onClick={reportLiveProblem}>Report a problem</Button>}
-              <div className="flex-1" />
-              {holdButton}
-              {stopButton}
+          {voice && (standalone ? (
+            <div className="space-y-2.5 rounded-2xl border bg-card p-3 shadow-sm">
+              {confirmHint}
+              {voice.evidence && <p role="status" className="text-sm text-muted-foreground">{voice.evidence.message}</p>}
+              {holdToTalk ? (
+                <>
+                  {(canEvidence || voice.evidence?.retry || correction) && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {canEvidence && (
+                        <Button type="button" variant="outline" className="h-11 rounded-full px-3.5 text-xs font-medium" disabled={voice.evidence?.uploading} onClick={() => setChooseLiveEvidence(voiceRef.current)}>
+                          <Camera className="h-4 w-4" />Attach evidence
+                        </Button>
+                      )}
+                      {voice.evidence?.retry && <Button type="button" variant="outline" className="h-11 rounded-full px-3.5 text-xs" onClick={() => voiceRef.current?.retryEvidence()}>Retry evidence</Button>}
+                      {correction && <Button type="button" variant="ghost" className="h-11 rounded-full px-3 text-xs" onClick={reportLiveProblem}>Report a problem</Button>}
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2.5">
+                    {holdButton}
+                    {stopButton}
+                  </div>
+                </>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2">
+                  {canEvidence && (
+                    <Button type="button" variant="outline" className="h-11 rounded-full px-3.5 text-xs font-medium" disabled={voice.evidence?.uploading} onClick={() => setChooseLiveEvidence(voiceRef.current)}>
+                      <Camera className="h-4 w-4" />Attach evidence
+                    </Button>
+                  )}
+                  {voice.evidence?.retry && <Button type="button" variant="outline" className="h-11 rounded-full px-3.5 text-xs" onClick={() => voiceRef.current?.retryEvidence()}>Retry evidence</Button>}
+                  {correction && <Button type="button" variant="ghost" className="h-11 rounded-full px-3 text-xs" onClick={reportLiveProblem}>Report a problem</Button>}
+                  <div className="flex-1" />
+                  {stopButton}
+                </div>
+              )}
             </div>
-          </div>}
+          ) : (
+            <div className="space-y-2 rounded-2xl border bg-card p-2.5 shadow-sm">
+              {confirmHint}
+              {voice.evidence && <p role="status" className="text-sm text-muted-foreground">{voice.evidence.message}</p>}
+              <div className="flex flex-wrap items-center gap-2">
+                {canEvidence && <Button size="sm" variant="outline" disabled={voice.evidence?.uploading} onClick={() => setChooseLiveEvidence(voiceRef.current)}>
+                  <Plus className="h-4 w-4" />Attach evidence
+                </Button>}
+                {voice.evidence?.retry && <Button size="sm" variant="outline" onClick={() => voiceRef.current?.retryEvidence()}>Retry evidence</Button>}
+                {followChip}
+                {correction && <Button size="sm" variant="ghost" onClick={reportLiveProblem}>Report a problem</Button>}
+                <div className="flex-1" />
+                {holdButton}
+                {stopButton}
+              </div>
+            </div>
+          ))}
           {!voice && <>
           {listening && <div className="mb-2 flex items-center justify-between"><ActivityLoader kind="listening" label={`Recording ${Math.floor(recSecs / 60)}:${String(recSecs % 60).padStart(2, '0')} · ${recSecs >= 55 * 60 ? 'stops at 60 minutes' : 'tap the mic to send'}`} /></div>}
           <div className="rounded-2xl border bg-card shadow-sm focus-within:ring-2 focus-within:ring-ring">
@@ -778,22 +980,60 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
             <textarea ref={inputRef} rows={1} value={text} onChange={(e) => setText(e.target.value)} aria-label="Message Kynetropo Agent"
               onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send() } }}
               placeholder={msgs.length ? 'Continue the conversation…' : 'Ask Kynetropo Agent anything…'}
-              className="block max-h-40 min-h-[48px] w-full resize-none bg-transparent px-3.5 pt-3 text-[13.5px] outline-none placeholder:text-muted-foreground"
+              className={cn('block max-h-40 min-h-[48px] w-full resize-none bg-transparent px-3.5 pt-3 outline-none placeholder:text-muted-foreground',
+                standalone ? 'text-[16px] leading-snug' : 'text-[13.5px]')}
               style={{ height: Math.min(160, 48 + Math.max(0, text.split('\n').length - 1) * 20) }} />
-            <div className="flex items-center gap-1 px-2 pb-2">
-              <button className="grid h-8 w-8 place-items-center rounded-full border text-muted-foreground hover:bg-muted hover:text-foreground" title="Attach bills, slips, photos or voice notes" aria-label="Attach files" onClick={() => setChooseFiles(true)}><Plus className="h-4 w-4" /></button>
-              <button onClick={() => setMode(approval === 'manual' ? 'auto' : 'manual')} aria-pressed={approval === 'auto'}
+            <div className={cn('flex items-center px-2 pb-2', standalone ? 'gap-1.5' : 'gap-1')}>
+              <button
+                type="button"
+                className={cn('grid shrink-0 place-items-center rounded-full border text-muted-foreground hover:bg-muted hover:text-foreground', standalone ? 'h-11 w-11' : 'h-8 w-8')}
+                title="Attach bills, slips, photos or voice notes"
+                aria-label="Attach files"
+                onClick={() => setChooseFiles(true)}
+              >
+                {standalone ? <Camera className="h-5 w-5" /> : <Plus className="h-4 w-4" />}
+              </button>
+              <button type="button" onClick={() => setMode(approval === 'manual' ? 'auto' : 'manual')} aria-pressed={approval === 'auto'}
                 title={approval === 'manual' ? 'Manual: every change waits for your OK. Click for Auto.' : 'Auto: lorries that pass every check are accepted by themselves. Click for Manual.'}
-                className={cn('inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium', approval === 'auto' ? 'border-amber-300 bg-amber-50 text-amber-700' : 'text-muted-foreground hover:bg-muted')}>
+                className={cn('inline-flex shrink-0 items-center gap-1.5 rounded-full border text-xs font-medium',
+                  standalone ? 'h-11 px-3' : 'h-8 px-2.5',
+                  approval === 'auto' ? 'border-amber-300 bg-amber-50 text-amber-700' : 'text-muted-foreground hover:bg-muted')}>
                 {approval === 'auto' ? <ShieldOff className="h-3.5 w-3.5" /> : <ShieldCheck className="h-3.5 w-3.5" />}{approval === 'auto' ? 'Auto' : 'Manual'}
               </button>
-              {followChip}
+              {!standalone && followChip}
               <div className="flex-1" />
-              <button className={cn('grid h-8 w-8 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground', listening && 'bg-destructive/10 text-destructive')} title={listening ? 'Stop and send' : 'Record a voice note'} aria-label={listening ? 'Stop and send voice note' : 'Record a voice note'} onClick={() => void toggleMic()} disabled={micStarting || loadingConv || (!listening && !!pending)}><Mic className="h-4 w-4" /></button>
-              <Button size="sm" variant="outline" className="h-8 rounded-full" onClick={talk} disabled={!!pending || listening || micStarting || loadingConv}>Talk</Button>
-              <button onClick={() => void send()} disabled={(!text.trim() && !files.length) || !!pending || loadingConv} aria-label="Send"
-                className="grid h-8 w-8 place-items-center rounded-full bg-primary text-primary-foreground transition-opacity disabled:opacity-40" title="Send">
-                <ArrowUp className="h-4 w-4" />
+              <button
+                type="button"
+                className={cn('grid shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground',
+                  standalone ? 'h-11 w-11' : 'h-8 w-8',
+                  listening && 'bg-destructive/10 text-destructive')}
+                title={listening ? 'Stop and send' : 'Record a voice note'}
+                aria-label={listening ? 'Stop and send voice note' : 'Record a voice note'}
+                onClick={() => void toggleMic()}
+                disabled={micStarting || loadingConv || (!listening && !!pending)}
+              >
+                <Mic className={standalone ? 'h-5 w-5' : 'h-4 w-4'} />
+              </button>
+              <Button
+                type="button"
+                size="sm"
+                variant={standalone ? 'secondary' : 'outline'}
+                className={cn('rounded-full', standalone ? 'h-11 border border-primary/30 bg-primary/10 px-4 text-sm font-semibold text-primary hover:bg-primary/15' : 'h-8')}
+                onClick={talk}
+                disabled={!!pending || listening || micStarting || loadingConv}
+              >
+                {standalone && <AudioLines className="h-4 w-4" />}
+                Talk
+              </Button>
+              <button
+                type="button"
+                onClick={() => void send()}
+                disabled={(!text.trim() && !files.length) || !!pending || loadingConv}
+                aria-label="Send"
+                className={cn('grid shrink-0 place-items-center rounded-full bg-primary text-primary-foreground transition-opacity disabled:opacity-40', standalone ? 'h-11 w-11' : 'h-8 w-8')}
+                title="Send"
+              >
+                <ArrowUp className={standalone ? 'h-5 w-5' : 'h-4 w-4'} />
               </button>
             </div>
           </div>
@@ -811,16 +1051,22 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
 // ── Navigation (menu drawer, or the left column in full screen) ─────────────
 const VIEW_TITLE: Record<View, string> = { chat: 'Chat', files: 'Files', skills: 'Skills', jobs: 'Jobs', approvals: 'Approvals' }
 
-function AgentNav({ view, convs, cid, approvals, wallet, ctx, compacting, onView, onNew, onOpen, onCompact, onArchive }: {
+function AgentNav({ view, convs, cid, approvals, wallet, ctx, compacting, standalone, onSwitchToErp, onLogout, onView, onNew, onOpen, onCompact, onArchive }: {
   view: View; convs: Conv[]; cid: number | null; approvals: number | null; wallet: number | null; ctx: { tokens: number; window: number }; compacting: boolean
+  standalone?: boolean; onSwitchToErp?: () => void; onLogout?: () => void
   onView: (v: View) => void; onNew: () => void; onOpen: (id: number) => void; onCompact: () => void; onArchive: () => void
 }) {
+  const { me } = useAuth()
   const [q, setQ] = useState('')
   const [searching, setSearching] = useState(false)
   const [chatsOpen, setChatsOpen] = useState(true)
   const [more, setMore] = useState(false)
   const shown = convs.filter((c) => !q.trim() || c.title.toLowerCase().includes(q.trim().toLowerCase()))
-  const item = (active: boolean) => cn('flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] font-medium text-foreground/80 hover:bg-muted hover:text-foreground', active && 'bg-secondary text-secondary-foreground')
+  const item = (active: boolean) => cn(
+    'flex w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] font-medium text-foreground/80 hover:bg-muted hover:text-foreground',
+    standalone ? 'min-h-[44px] py-2.5' : 'py-2',
+    active && 'bg-secondary text-secondary-foreground',
+  )
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-14 shrink-0 items-center gap-2 border-b px-3">
@@ -831,7 +1077,7 @@ function AgentNav({ view, convs, cid, approvals, wallet, ctx, compacting, onView
         {searching
           ? <div className="relative"><Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Escape' && (setSearching(false), setQ(''))} placeholder="Search chats" aria-label="Search chats"
-                className="h-9 w-full rounded-lg border bg-card pl-8 pr-8 text-[13px] outline-none focus:ring-2 focus:ring-ring" />
+                className={cn('h-9 w-full rounded-lg border bg-card pl-8 pr-8 outline-none focus:ring-2 focus:ring-ring', standalone ? 'text-[16px]' : 'text-[13px]')} />
               <button className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground" aria-label="Close search" onClick={() => { setSearching(false); setQ('') }}><X className="h-3.5 w-3.5" /></button></div>
           : <button className={item(false)} onClick={() => { setSearching(true); setChatsOpen(true) }}><Search className="h-4 w-4" />Search chats</button>}
         <button className={item(false)} onClick={onNew}><SquarePen className="h-4 w-4" />New chat</button>
@@ -857,11 +1103,33 @@ function AgentNav({ view, convs, cid, approvals, wallet, ctx, compacting, onView
         {chatsOpen && (shown.length === 0
           ? <p className="px-2.5 py-3 text-[13px] text-muted-foreground">{q ? 'No chat matches.' : 'No chats yet.'}</p>
           : shown.map((c) => (
-            <button key={c.id} onClick={() => onOpen(c.id)} className={cn('flex w-full flex-col rounded-lg px-2.5 py-2 text-left hover:bg-muted', c.id === cid && view === 'chat' && 'bg-secondary')}>
+            <button key={c.id} onClick={() => onOpen(c.id)} className={cn('flex w-full flex-col rounded-lg px-2.5 text-left hover:bg-muted', standalone ? 'py-2.5' : 'py-2', c.id === cid && view === 'chat' && 'bg-secondary')}>
               <span className="truncate text-[13px]">{c.title}</span><span className="text-[11px] text-muted-foreground">{ago(c.updated_at)}</span>
             </button>
           )))}
       </div>
+      {standalone && (
+        <div className="shrink-0 space-y-2.5 border-t bg-muted/20 p-3">
+          <div className="min-w-0 px-1">
+            <div className="truncate text-sm font-semibold">{me?.name || 'Signed in'}</div>
+            {me?.role && <div className="truncate text-xs text-muted-foreground">{ROLE_LABEL[me.role] ?? me.role.replace(/_/g, ' ')}</div>}
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            {onSwitchToErp && (
+              <Button type="button" variant="outline" size="sm" className="h-10 justify-center gap-1.5 text-xs" onClick={onSwitchToErp}>
+                <LayoutDashboard className="h-3.5 w-3.5" />
+                Open Full ERP
+              </Button>
+            )}
+            {onLogout && (
+              <Button type="button" variant="outline" size="sm" className="h-10 justify-center gap-1.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={onLogout}>
+                <LogOut className="h-3.5 w-3.5" />
+                Sign out
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   )
 }

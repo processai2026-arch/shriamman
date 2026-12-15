@@ -18,6 +18,7 @@
   "shortcuts": [
     { "name": "Needs you", "url": "/needs-you", "icons": [{ "src": "/app-icons/icon-192.png", "sizes": "192x192" }] },
     { "name": "Lorries", "url": "/purchase/lorries", "icons": [{ "src": "/app-icons/icon-192.png", "sizes": "192x192" }] },
-    { "name": "Ask Kynetropo Agent", "url": "/?ai=1", "icons": [{ "src": "/app-icons/icon-192.png", "sizes": "192x192" }] }
+    { "name": "Ask Kynetropo Agent", "url": "/agent", "icons": [{ "src": "/app-icons/icon-192.png", "sizes": "192x192" }] },
+    { "name": "Live Talk", "url": "/agent?talk=1", "icons": [{ "src": "/app-icons/icon-192.png", "sizes": "192x192" }] }
   ]
 }
