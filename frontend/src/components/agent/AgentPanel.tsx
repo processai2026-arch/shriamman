@@ -489,7 +489,10 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
     }, done: (id, error) => {
       if (voiceRef.current !== session) return
       setChooseLiveEvidence(null)
-      if (id) void openConv(id)
+      if (id) {
+        setCid(id)
+        void openConv(id)
+      }
       voiceRef.current = null
       setVoice(null)
       if (error) setVoiceError(error)
@@ -721,6 +724,9 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   const modeLabel = voice
     ? (voiceReady ? 'Live Talk' : voice.phase === 'retry' ? 'Talk ended' : 'Connecting…')
     : (approval === 'auto' ? 'Auto OK' : 'Manual OK')
+  const hasSession = msgs.length > 0 || cid !== null || !!chatWorkflow
+  const canResumeLive = view === 'chat' && !voice && hasSession
+  const liveDisabled = !!pending || listening || micStarting || loadingConv
   const handleStandaloneLogout = () => {
     setMenu(false)
     voiceRef.current?.stop()
@@ -778,10 +784,18 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
               <div className="truncate text-sm font-semibold">{view === 'chat' ? (current?.title ?? 'Kynetropo Agent') : VIEW_TITLE[view]}</div>
               <div className="truncate text-[11px] text-muted-foreground">{roleLabel} · {modeLabel}</div>
             </div>
-            {view === 'chat' && !voice && msgs.length > 0 && (
-              <span className="grid h-10 w-10 shrink-0 place-items-center">
-                <VoiceOrb size={32} mood="idle" onClick={talk} label="Start Live Talk" />
-              </span>
+            {canResumeLive && (
+              <button
+                type="button"
+                onClick={talk}
+                disabled={liveDisabled}
+                title="Continue Live Talk"
+                aria-label="Continue Live Talk"
+                className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-primary/30 bg-primary/10 pl-1.5 pr-3 text-xs font-semibold text-primary shadow-sm transition-colors hover:bg-primary/15 active:scale-[0.98] disabled:opacity-50"
+              >
+                <VoiceOrb size={22} mood="idle" />
+                <span>Live</span>
+              </button>
             )}
             <button type="button" className="grid h-10 w-10 shrink-0 place-items-center rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50" title="New chat" aria-label="New chat" onClick={newChat} disabled={!!voice}><SquarePen className="h-4 w-4" /></button>
             {isOwner && correction && (
@@ -1061,6 +1075,19 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
           ))}
           {!voice && <>
           {listening && <div className="mb-2 flex items-center justify-between"><ActivityLoader kind="listening" label={`Recording ${Math.floor(recSecs / 60)}:${String(recSecs % 60).padStart(2, '0')} · ${recSecs >= 55 * 60 ? 'stops at 60 minutes' : 'tap the mic to send'}`} /></div>}
+          {standalone && canResumeLive && (
+            <div className="mb-2 flex justify-center">
+              <button
+                type="button"
+                onClick={talk}
+                disabled={liveDisabled}
+                className="inline-flex h-10 items-center gap-2 rounded-full border border-primary/30 bg-primary/[0.08] pl-2 pr-4 text-[13px] font-semibold text-primary shadow-sm transition-all hover:bg-primary/15 active:scale-[0.99] disabled:opacity-50"
+              >
+                <VoiceOrb size={24} mood="idle" />
+                <span>Continue Live Talk</span>
+              </button>
+            </div>
+          )}
           <div className="rounded-2xl border bg-card shadow-sm focus-within:ring-2 focus-within:ring-ring">
             {files.length > 0 && (
               <div className="flex flex-wrap gap-1 px-3 pt-2">
@@ -1119,9 +1146,11 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
                   variant="outline"
                   className="h-8 rounded-full"
                   onClick={talk}
-                  disabled={!!pending || listening || micStarting || loadingConv}
+                  disabled={liveDisabled}
+                  title={hasSession ? 'Continue Live Talk' : 'Start Live Talk'}
+                  aria-label={hasSession ? 'Continue Live Talk' : 'Talk'}
                 >
-                  Talk
+                  {hasSession ? 'Continue Live' : 'Talk'}
                 </Button>
               )}
               <button
