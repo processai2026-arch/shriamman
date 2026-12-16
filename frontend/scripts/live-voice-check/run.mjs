@@ -1029,6 +1029,48 @@ check(pickResp?.response?.confirmation_status === 'order_selected'
 sPick.stop(); await sleep(20)
 setHandler(handlerRef)
 
+// Call 127: after "Confirm" the voice announced a result of its own while the ERP was still saving. Its reply to an open
+// card waits for the ERP's decision: dropped when the ERP handled the turn, spoken when it did not.
+const pcm24 = Buffer.from(new Uint8Array(480).fill(3)).toString('base64')
+const speak = (text) => ({ serverContent: { outputTranscription: { text }, modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24 } }] } } })
+const playedOn = (node) => node.port.sent.filter((m) => m instanceof ArrayBuffer).length
+const replyStart = sockets.length
+let replyState = {}
+let decideAs = 'confirm'
+setHandler(async (path, body) => {
+  if (path === '/agent/live/tool') return { result: { status: 'awaiting_confirmation' }, card: { type: 'confirm', token: 'T-GATE', title: 'Save purchase order?' }, voice_confirmation: 'confirm purchase order', sequence: 1, workflow: true }
+  if (path === '/agent/live/turn') {
+    await sleep(120)
+    return decideAs === 'confirm' ? { decided: 'confirm', call_id: 'g1', result: { text: 'Saved Ref 3796.', status: 'saved', declined: false, card: null } } : { decided: null }
+  }
+  return handlerRef(path, body)
+})
+const sReply = new VoiceSession({ state: (v) => { replyState = v }, done() {}, userTurn() {} })
+await sReply.start(null, 'manual'); await sleep(10)
+const wReply = sockets[replyStart], voiceOut = nodes['voice-playback']; msg(wReply, { setupComplete: {} }); await sleep(10)
+msg(wReply, { toolCall: { functionCalls: [{ id: 'g1', name: 'draft_purchase_order', args: {} }] } }); await sleep(330)
+msg(wReply, { serverContent: { turnComplete: true } })
+decideAs = 'model'
+msg(wReply, { serverContent: { inputTranscription: { text: 'Rate evlo?', finished: true } } })
+msg(wReply, speak('Rate 90 rubai.')); await sleep(20)
+check(playedOn(voiceOut) === 0 && !replyState.assistant, 'with a card open, the voice waits while the ERP decides the turn')
+await sleep(160)
+check(playedOn(voiceOut) === 1 && replyState.assistant === 'Rate 90 rubai.', 'a turn that was not an answer to the card is then spoken as usual')
+msg(wReply, { serverContent: { turnComplete: true } })
+decideAs = 'confirm'
+msg(wReply, { serverContent: { inputTranscription: { text: 'Confirm.', finished: true } } })
+msg(wReply, speak('Confirmation result (pending). Purchase order finalise aagadhu.')); await sleep(180)
+msg(wReply, speak(' Details ensure pannikonga.')); await sleep(20)
+check(playedOn(voiceOut) === 1 && !String(replyState.assistant).includes('pending') && replyState.receipt?.text === 'Saved Ref 3796.',
+  'after "Confirm" the voice does not announce a result of its own while the ERP saves')
+await sleep(1500)
+check(updates(wReply).some((u) => u.includes('Confirmation result (saved)')), 'the real result is sent to the voice without waiting for its dropped reply to end')
+msg(wReply, { serverContent: { interrupted: true } })
+msg(wReply, speak('Ref 3796 save aachu.')); await sleep(20)
+check(playedOn(voiceOut) === 2 && replyState.assistant === 'Ref 3796 save aachu.' && !replyState.claimWarning, 'and that result is what the user hears')
+sReply.stop(); await sleep(20)
+setHandler(handlerRef)
+
 for (const [ok, what] of results) console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`)
 console.log(`${results.filter(([ok]) => ok).length} of ${results.length} browser checks passed`)
 rmSync(out, { recursive: true, force: true })

@@ -10,6 +10,8 @@ const MAX_RECONNECTS = 3
 const STABLE_MS = 60_000
 /** With no word from Google that the turn ended, the user's words count as finished after this much quiet. */
 const TURN_FALLBACK_MS = 3000
+/** The model's reply to an open card waits at most this long for the ERP's decision on the turn. */
+const REPLY_HOLD_MS = 1500
 /** While the agent is audible, the mic is held back unless the user speaks this long over it (20 ms chunks). */
 const BARGE_IN_CHUNKS = 4
 const HELD_BACK_CHUNKS = 15
@@ -62,6 +64,16 @@ type TurnDecisionState = {
   turnId: string
   handledPayload?: Record<string, unknown>
   decided: Promise<boolean>
+  /** A card was open: the model's own reply to this turn waits until the ERP says whose turn it is. */
+  gated?: boolean
+  /** The model turn that is its own reply to these words; 0 once an ERP update prompted the next one instead. */
+  replyTurn?: number
+  outcome?: 'erp' | 'model'
+  /** The model called a tool in that reply: what it says next comes from the tool's answer, so it is spoken. */
+  toolSeen?: boolean
+  /** After an ERP update went out, late audio of the dropped reply is ignored until then. */
+  dropUntil?: number
+  held?: { pcm: ArrayBuffer[]; text: string; complete: boolean; timer: number }
 }
 type ArrivalFollowUp = { load_id: number; stage: 'evidence' | 'planning'; card: Card; say?: string }
 type ApprovalResult = {
@@ -795,6 +807,10 @@ export class VoiceSession {
       this.updateTimer = window.setTimeout(this.flushUpdates, 400)
       return
     }
+    // The model now answers this news, not the user's words: that reply is always spoken.
+    const decided = this.turnDecision
+    if (decided && decided.replyTurn === undefined) decided.replyTurn = 0
+    else if (decided?.outcome === 'erp' && decided.replyTurn === this.modelTurns && this.modelTurnOpen) decided.dropUntil = Date.now() + 1500
     if (joined.length <= 12000) {
       this.updates = []
     } else {
@@ -1049,6 +1065,7 @@ export class VoiceSession {
       window.clearTimeout(this.bargeInResetTimer)
       this.bargeInResetTimer = undefined
       if (this.lastLine.user) this.endUserTurn()
+      this.claimReplyTurn()
     }
     if (content?.turnComplete || content?.interrupted) {
       this.modelTurnOpen = false
@@ -1058,14 +1075,12 @@ export class VoiceSession {
         this.bargeInResetTimer = undefined
       }
     }
-    if (this.purpose === 'talk') this.caption('assistant', content?.outputTranscription?.text)
-    if (this.playback && !this.stopping && !content?.interrupted && !this.bargedIn && !this.holding) for (const part of content?.modelTurn?.parts ?? []) {
-      if (part.inlineData?.mimeType.startsWith('audio/pcm')) {
-        const pcm = decode(part.inlineData.data)
-        this.speakLevel(pcm)
-        this.playback?.port.postMessage(pcm, [pcm])
-      }
-    }
+    const gate = this.replyGate()
+    if (content?.interrupted && this.turnDecision?.held) this.dropHeld(this.turnDecision)
+    const pcm = this.playback && !this.stopping && !content?.interrupted && !this.bargedIn && !this.holding
+      ? (content?.modelTurn?.parts ?? []).flatMap((part) => part.inlineData?.mimeType.startsWith('audio/pcm') ? [decode(part.inlineData.data)] : []) : []
+    if (gate === 'wait' && !content?.interrupted) this.holdReply(content?.outputTranscription?.text, pcm, !!content?.turnComplete)
+    else if (gate === 'say') this.say(content?.outputTranscription?.text, pcm)
     // Interruption stops assistant playback. The user's approval transcript can
     // still be arriving, including in the same frame as the interruption.
     if (content?.inputTranscription?.finished || content?.turnComplete) this.endUserTurn()
@@ -1091,7 +1106,10 @@ export class VoiceSession {
       if (!this.modelTurnOpen) {
         this.modelTurnOpen = true
         this.modelTurns++
+        if (this.lastLine.user) this.endUserTurn()
+        this.claimReplyTurn()
       }
+      if (this.turnDecision?.replyTurn === this.modelTurns) this.turnDecision.toolSeen = true
     }
     if (message.toolCall && !this.stopping && this.purpose === 'talk') this.track(this.tools(message.toolCall.functionCalls))
     if (message.usageMetadata) {
@@ -1101,6 +1119,58 @@ export class VoiceSession {
       this.track(this.bill(id, metadata).catch(() => {
         if (!this.stopping) this.stop('Could not report Live voice usage. Check the connection and try again.')
       }))
+    }
+  }
+
+  /** The model's words, on screen and aloud. */
+  private say(text: string | undefined, audio: ArrayBuffer[]) {
+    if (this.purpose === 'talk') this.caption('assistant', text)
+    for (const pcm of audio) {
+      this.speakLevel(pcm)
+      this.playback?.port.postMessage(pcm, [pcm])
+    }
+  }
+
+  /** The first model turn after the user's words is its own reply to them. */
+  private claimReplyTurn() {
+    if (this.turnDecision && this.turnDecision.replyTurn === undefined) this.turnDecision.replyTurn = this.modelTurns
+  }
+
+  /**
+   * Whether the model's words are spoken now. With a card open, "Confirm" or "skip" is the ERP's to settle, and the
+   * voice model, not knowing that yet, used to announce a result of its own. Its reply waits for the decision (about
+   * 0.2 s): dropped when the ERP handled the turn, whose result is spoken instead, and said as usual when it did not.
+   */
+  private replyGate(): 'say' | 'wait' | 'drop' {
+    const d = this.turnDecision
+    if (!d?.gated || d.toolSeen || d.replyTurn !== this.modelTurns) return 'say'
+    if (d.outcome === 'erp') return d.dropUntil !== undefined && Date.now() > d.dropUntil ? 'say' : 'drop'
+    return d.outcome === 'model' ? 'say' : 'wait'
+  }
+
+  private holdReply(text: string | undefined, pcm: ArrayBuffer[], complete: boolean) {
+    const d = this.turnDecision!
+    d.held ??= { pcm: [], text: '', complete: false, timer: window.setTimeout(() => this.settleReply(d, false), REPLY_HOLD_MS) }
+    d.held.text += text ?? ''
+    d.held.pcm.push(...pcm)
+    d.held.complete ||= complete
+  }
+
+  private dropHeld(d: TurnDecisionState) {
+    window.clearTimeout(d.held?.timer)
+    d.held = undefined
+  }
+
+  private settleReply(d: TurnDecisionState, erp: boolean) {
+    if (d.outcome) return
+    d.outcome = erp ? 'erp' : 'model'
+    const held = d.held
+    this.dropHeld(d)
+    if (!held || erp || this.stopping) return
+    this.say(held.text, this.bargedIn || this.holding ? [] : held.pcm)
+    if (held.complete && this.lastLine.assistant) {
+      this.agentTurn(this.lastLine.assistant.text)
+      delete this.lastLine.assistant
     }
   }
 
@@ -1153,8 +1223,13 @@ export class VoiceSession {
       modelTurn: this.modelTurns,
       turnId: turnId!,
       decided: Promise.resolve(false),
+      gated: ['confirm', 'purchase_question'].includes(String(this.state.workflowCard?.type)),
     }
-    decision.decided = this.decideTurn(line, decision)
+    if (this.turnDecision?.held) this.settleReply(this.turnDecision, false)
+    decision.decided = this.decideTurn(line, decision).then((erp) => {
+      this.settleReply(decision, erp)
+      return erp
+    })
     this.turnDecision = decision
     this.track(decision.decided)
   }

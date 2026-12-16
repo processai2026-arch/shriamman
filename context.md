@@ -1832,4 +1832,8 @@ the deployed code with the real model (rolled back) found what the scripts had m
 - **False claims in chat.** `Agent::correctedClaim` replaces a "saved" or "updated" said while the card it needs is
   still open, in chat and for the Thinker, as Live Talk already did for questions.
 - **Busy models.** After one model fails, the next gets 15 seconds, not 35 (`ModelRouter::FALLBACK_TIMEOUT`).
+- **The voice waits for the ERP (`liveVoice.ts` replyGate).** In call 127 "Confirm" saved the order within a second, but
+  the voice model first announced "Confirmation result (pending)" and corrected itself 8 seconds later. With a card
+  open, the model's own reply to a turn is now held until the turn decider answers (at most 1.5 s): dropped when the ERP
+  handled the turn, so only the real result is spoken, and spoken as usual when it did not. 65 browser checks.
 
