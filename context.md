@@ -1793,11 +1793,15 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
     - **Tanglish/Tamil/English skip-all-optional & payment-plus-skip-all grounding (`PurchaseConversation.php`, `Audit_voice_scenarios.php`):**
       - Added `PurchaseConversation::hasExplicitSkipAll()` (called first by `isFinishOptional()` and `explicitSkips()`) to recognize English (`skip all`, `skip rest`, `other all fields skip`, `all other fields skip`), Tanglish (`Illa, mattha ella fields-um skip pannru.`, `Mattha ellam skip pannu`, `Mattha edhume theriyadhu`), and Tamil (`மத்த எல்லா பீல்டும் ஸ்கிப் பண்ணு`) skip-all phrases while strictly rejecting questions, negations (`don't skip`, `skip pannadha`, `ஸ்கிப் பண்ணாத`), and single-field/counted skips.
       - Updated `PurchaseConversation::explicitSkips()` / `prepare()` (`$hasProvided`) so explicit skip-all phrases jump straight to the confirmation card from optional questions OR alongside answered required fields (preserving any already-filled optional fields), and updated `PurchaseConversation::statedPayment()` to discard trailing skip/optional/unknown clauses (`"Credit. Other optional advance, cash cutting, mattha edhume theriyadhu."` -> `'credit'`) while keeping genuinely ambiguous `"Credit or advance"` unpicked.
+    - **Unified System-Wide PO Resolver, Full PO Term Revisions & Conv 128/129 Reliability Guards (`claude` Opus 5.5 `xhigh`, `PurchaseOrderResolver.php`, `PurchaseConversation.php`, `PurchaseAssistant.php`, `PurchasePayment.php`, `Purchase.php`, `RouteActions.php`, `RecordFinder.php`, `DataSets.php`, `LiveVoice.php`, `Agent.php`, `Meta.php`, `NameMatch.php`, `workflows.json`, `agent.json`, `entities.json`, `liveVoice.ts`):**
+      - **Single shared `PurchaseOrderResolver` + conversation-wide active PO memory:** unified PO lookup across `draft_purchase_revision`, `draft_lorry_arrival`, `draft_purchase_payment`, `RouteActions` (`draft_erp_action`), and `RecordFinder` (`find_records(kind=purchase_orders)`) supporting exact/fuzzy supplier names (`"Mac Impact"`, `"Mark Impex"`, `"Max Impex"` via `NameMatch` + `Ledgers::candidates`), commodity/grade (`"FAQ urad"`, `"FAQ order"`), combined queries (`"Mach Impex FAQ"`), and Ref numbers — listing clickable PO choices when multiple match, asking *"Use this purchase order…?"* confirmation on a single vendor/commodity match (`select_revision_order` / `select_arrival_order`), and remembering the created/selected PO across subsequent actions in the same conversation (overridable by naming another PO).
+      - **Full PO term editing in `draft_purchase_revision`:** exposed all `Purchase::update()` terms (`payment_terms`, `credit_days`, `advance_terms`, `cd_percent`, `delivery_place`, `spot_location`, `eta`/`delivery_from`/`delivery_to`, `broker`, `note`, plus `qty`/`rate`) with clean cross-term transitions (e.g. `Credit → Advance` clears `credit_days`), negative/invalid value guards (preventing `-1` from poisoning drafts), and localized Tanglish/Tamil revision questions so the agent never falsely claims the ERP cannot revise PO terms or triggers premature `request_capability`.
+      - **`DataSets` Ref-to-ID resolution & `LiveVoice::askErp()` anti-hallucination guard:** all PO datasets now resolve `ref_no` as well as internal DB `id` (eliminating false `"Deal not found"` on Ref `3796`); `LiveVoice::askErp()` deterministically overrides hallucinated *"approve/confirm on screen"* or *"changed/saved"* speech whenever no `confirm` card was actually created; `liveVoice.ts` distinguishes `order_selected` from `record_saved` so selecting a PO smoothly advances to the follow-up change confirmation card.
 - **Verification:**
-  - `python3 -B scripts/db_scenarios.py .`: **267 / 267** database scenarios passed (`0` files failed).
-  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **59 / 59** Live Talk
+  - `python3 -B scripts/db_scenarios.py .`: **275 / 275** database scenarios passed (`0` files failed).
+  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **60 / 60** Live Talk
     browser checks passed; TypeScript and Vite production build clean.
-  - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (56 cases); secret scan clean; staging
+  - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (58 cases); secret scan clean; staging
     Android APK (`builds/amman-agent-staging.apk`, gitignored) built and verified.
 - **Deployed to staging (`dallmill-test.kynetropo.com`, 16 Dec 2026):** `da354c5` (migrations `044–049`), `c7ef8e9`
   (greeting/pending list), `43d7b11` (broker loop/skip reliability), `e4be337` (272k cap + `#9`/`#8`, migration `050`),
@@ -1805,8 +1809,9 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
   Voice E2E hardening), `d057b3b` (`agy2`/`agy3` Hydrogen XHigh hardening), `5f907b9` (startup latency & Ready gate),
   Mobile AI Agent UI + Staging Android APK release (`480d52a` + `39208b7`, `v1.0.2`), adaptive Live Talk noise gate (`3a79604`),
   interactive agent cards & input varieties (`40efc4a`), in-agent AI Assistant Settings (`4cb13ae`), full-duplex
-  Dual-Model Talker + Thinker + Smart Router (`441c9bb`, `e8f8d8c`), Flight-Deck Live Stage (`84cf7ad`), and this Action-First
-  Voice Grounding & Double-Speak fix. Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched; production Android APK
-  remains parked.
+  Dual-Model Talker + Thinker + Smart Router (`441c9bb`, `e8f8d8c`), Flight-Deck Live Stage (`84cf7ad`), Action-First
+  Voice Grounding (`4062995`), PO Confirmation Scroll & Continue Live Talk (`35a998b`), Tanglish/Tamil Skip-All (`76365a1`),
+  and Unified PO Resolver + Full PO Term Revisions (`4b9f9bd`). Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched;
+  production Android APK remains parked.
 
 
