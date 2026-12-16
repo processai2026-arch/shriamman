@@ -366,7 +366,8 @@ final class Meta
         foreach (self::workflows() as $w) if (in_array($w['kind'], ['conversation', 'action'], true)) $can[] = mb_strtolower($w['label']);
         foreach (self::actions() as $a) $can[] = mb_strtolower($a['label']);
         $read = array_map(fn($d) => mb_strtolower($d['label']), array_filter(self::datasets(), fn($d) => empty($d['builtin'])));
-        return 'You can prepare these for approval: ' . implode(', ', array_unique($can)) . '. You can read: ' . implode(', ', $read)
+        return 'Internal capability reference only — NEVER recite or explain these capabilities aloud unless the user explicitly asks what you can do. '
+            . 'You can prepare these for approval: ' . implode(', ', array_unique($can)) . '. You can read: ' . implode(', ', $read)
             . ', and the summaries in read_data. You can open any screen or record page the user may see with open_screen, and should do so when the user asks to see, open or go to something. Nothing else: you cannot cancel or edit a saved voucher, change settings, users or masters'
             . ' other than suppliers and customers, file GST, make a bank transfer or delete anything. If the user asks for something no'
             . ' tool does, say plainly that the agent cannot do it yet and name the screen where it is done (from read_data links, or open it with'

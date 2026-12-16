@@ -451,7 +451,7 @@
         "mill",
         "store"
       ],
-      "description": "Record goods arriving against an existing purchase order. Call it immediately on the first turn whenever the user reports a lorry arrival — even if they have not given a commodity, weight, or Ref yet (pass {}) so the interactive picker card opens right away — or right after lorry documents (proforma, LR, final bill, Theni weighbridge slip) are uploaded in the chat, as the ERP automatically extracts lorry registration, proforma number, and Theni net weight from uploaded documents without needing them dictated aloud. Never use it to create an order.",
+      "description": "Record goods arriving against an existing purchase order. Call it immediately on the first turn whenever the user reports an arrival (for example \"30 tons of FAQ arrived\" or \"30 ton FAQ vandhirukku\" is theni_net_kg 30000), with whatever commodity, weight (convert tonnes to kg) or Ref they stated, or {} if none so the interactive picker card opens. Call it, then ask only the question it returns; never lecture about how documents are read. Internal only: also call it right after lorry documents are uploaded; it fills the lorry registration, proforma number and Theni net weight from them. Never use it to create an order.",
       "fields": {
         "commodity": {
           "type": "string",
@@ -478,21 +478,21 @@
         "theni_net_kg": {
           "type": "number",
           "label": "Actual net weight",
-          "description": "Weight actually received, converted to kg. 30 tonnes is 30000. Automatically extracted if a Theni weighbridge slip is uploaded.",
+          "description": "Weight actually received, converted to kg. 30 tonnes is 30000.",
           "ask": "What actual net weight was received at Theni, or attach the Theni weighbridge slip?"
         },
         "vehicle_no": {
           "type": "string",
           "label": "Lorry registration",
           "pattern": "^[A-Z]{2}[0-9]{1,2}[A-Z]{0,3}[0-9]{1,4}$",
-          "format": "Indian registration, for example TN30BS3659. Join spoken letters and digits without spaces. Automatically extracted if a lorry document is uploaded.",
+          "format": "Indian registration, for example TN30BS3659. Join spoken letters and digits without spaces.",
           "ask": "What is the lorry registration, or attach the proforma, LR, or weighbridge slip?",
           "code": true
         },
         "proforma_no": {
           "type": "string",
           "label": "Proforma invoice",
-          "description": "Proforma invoice number from the driver’s copy. Automatically extracted if a proforma or bill is uploaded.",
+          "description": "Proforma invoice number from the driver’s copy.",
           "ask": "What is the proforma invoice number, or attach the proforma?"
         },
         "delivery_place": {
