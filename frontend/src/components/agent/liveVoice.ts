@@ -19,6 +19,7 @@ const BARGE_IN_RECOVER_MS = 700
 const PRE_SPEECH_CHUNKS = 8
 const SPEECH_HANGOVER = 16
 const SILENCE = btoa(String.fromCharCode(...new Uint8Array(640)))
+const CONFIRMATION_IN_PROGRESS_NOTE = 'The ERP is saving the user’s reply to the approval on screen. An [ERP update] with the result follows. Wait silently for the [ERP update].'
 type Line = { role: 'user' | 'assistant'; text: string }
 type ToolCall = { id: string; name: string; args?: Record<string, unknown> }
 type CompletedToolReply = { id: string; name: string; response: Record<string, unknown> }
@@ -55,6 +56,13 @@ type VoiceProposal = { id: string; phrase: string; token: string }
 type ToolReply = { result: Record<string, unknown>; card?: Card; voice_confirmation: string | null; sequence: number; workflow: boolean; screen?: string | null }
 /** The ERP's decision on a spoken turn (POST /agent/live/turn). */
 type TurnDecision = { decided: 'confirm' | 'answer' | null; call_id?: string; answer?: string; result?: ApprovalResult; reply?: ToolReply }
+type TurnDecisionState = {
+  line: Line
+  modelTurn: number
+  turnId: string
+  handledPayload?: Record<string, unknown>
+  decided: Promise<boolean>
+}
 type ArrivalFollowUp = { load_id: number; stage: 'evidence' | 'planning'; card: Card; say?: string }
 type ApprovalResult = {
   text: string; destination?: string | null; card?: Card | null; declined?: boolean; resume_purchase?: boolean; follow_up?: ArrivalFollowUp
@@ -226,14 +234,14 @@ export class VoiceSession {
   private design: 'direct' | 'hybrid' | 'talker' = 'direct'
   private nonBlockingTools = false
   private thinkingCount = 0
-  private updates: string[] = []
+  private updates: { text: string; turnId?: string }[] = []
   private updateTimer?: number
   private updatesAsText = false
   private lastClientContent = 0
   /** What happened since the user's last turn, for the claim guard. */
   private turnSaved = false
   /** The ERP's decision on the latest user turn, and which model turn was current when it was made. */
-  private turnDecision?: { line: Line; modelTurn: number; decided: Promise<boolean> }
+  private turnDecision?: TurnDecisionState
   private modelTurns = 0
   private turnTool = false
   private eventLog: VoiceEvent[] = []
@@ -745,10 +753,20 @@ export class VoiceSession {
    * ERP news for the model, marked so it is never taken as the user's words or approval. It waits until nobody is
    * speaking and no ERP work is running, then goes as one merged turn, so it never cuts across the user.
    */
-  private erpUpdate(text: string) {
+  private erpUpdate(text: string, turnId?: string) {
     if (this.stopping) return
-    this.updates.push(text)
+    this.updates.push({ text, turnId })
     this.flushUpdates()
+  }
+
+  private cancelTurnUpdates(turnId: string) {
+    const remaining = this.updates.filter((u) => u.turnId !== turnId)
+    if (remaining.length === this.updates.length) return
+    this.updates = remaining
+    if (!this.updates.length) {
+      window.clearTimeout(this.updateTimer)
+      this.updateTimer = undefined
+    }
   }
 
   private flushUpdates = () => {
@@ -760,7 +778,7 @@ export class VoiceSession {
       this.updateTimer = window.setTimeout(this.flushUpdates, 400)
       return
     }
-    const joined = this.updates.map((u) => `[ERP update] ${u}`).join('\n')
+    const joined = this.updates.map((u) => `[ERP update] ${u.text}`).join('\n')
     const text = joined.slice(0, 12000)
     let ok = false
     if (this.updatesAsText) {
@@ -778,7 +796,7 @@ export class VoiceSession {
     } else {
       let rest = joined.slice(12000)
       if (rest.startsWith('\n')) rest = rest.slice(1)
-      this.updates = [rest]
+      this.updates = [{ text: rest }]
       this.updateTimer = window.setTimeout(this.flushUpdates, 200)
     }
     this.log('update', { text: text.slice(0, 1500) })
@@ -1126,7 +1144,13 @@ export class VoiceSession {
     }
     // The server decides, once, whether these words answer the card on screen (Yes/No, a phone number, skip,
     // "don't know"). The model's tool calls for this turn wait for that decision.
-    const decision = { line, modelTurn: this.modelTurns, decided: this.decideTurn(line, turnId!) }
+    const decision: TurnDecisionState = {
+      line,
+      modelTurn: this.modelTurns,
+      turnId: turnId!,
+      decided: Promise.resolve(false),
+    }
+    decision.decided = this.decideTurn(line, decision)
     this.turnDecision = decision
     this.track(decision.decided)
   }
@@ -1137,15 +1161,58 @@ export class VoiceSession {
     if (!!this.state.working !== working || !!this.state.thinking !== thinking) this.update({ working, thinking })
   }
 
+  /** Builds the direct blocking toolResponse payload when /turn confirms or declines an approval card. */
+  private buildConfirmHandledPayload(result: ApprovalResult): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      confirmation_status: result.declined ? 'declined' : 'saved',
+      record_saved: !result.declined,
+      text: result.text,
+      say: result.follow_up?.say ?? result.text,
+      erp_state: result.erp_state ?? null,
+    }
+    if (result.resume_purchase) payload.resume_purchase = result.resume_purchase
+    if (result.follow_up !== undefined) payload.follow_up = result.follow_up
+    return payload
+  }
+
+  /** Builds the direct blocking toolResponse payload when /turn answers an open workflow question. */
+  private buildAnswerHandledPayload(reply: ToolReply): Record<string, unknown> {
+    const r = reply.result
+    const payload: Record<string, unknown> = {}
+    for (const key of [
+      'say',
+      'reply_language',
+      'question',
+      'erp_state',
+      'voice_confirmation',
+      'check_values',
+      'record_saved',
+      'draft_updated',
+      'confirmation_required',
+      'phone_confirmation_pending',
+      'rules',
+    ] as const) {
+      if (r[key] !== undefined) payload[key] = r[key]
+    }
+    if (r.status !== undefined) payload.erp_status = r.status
+    if ((typeof payload.say !== 'string' || !payload.say.trim()) && typeof reply.card?.text === 'string' && reply.card.text.trim()) {
+      payload.say = reply.card.text
+    }
+    if (payload.voice_confirmation == null && reply.voice_confirmation) {
+      payload.voice_confirmation = reply.voice_confirmation
+    }
+    return payload
+  }
+
   /** Sends a finished user turn to the ERP's decider; true when the ERP handled it (the model must not act on it). */
-  private async decideTurn(line: Line, turnId: string): Promise<boolean> {
+  private async decideTurn(line: Line, decisionState: TurnDecisionState): Promise<boolean> {
     const card = this.state.workflowCard
     const approval = card?.type === 'confirm'
     this.decidingTurns++
     this.syncWorking()
     try {
       const decision = await post<TurnDecision>('turn', this.body({
-        turn_id: turnId,
+        turn_id: decisionState.turnId,
         text: line.text,
         card_token: card?.token ?? null,
         question_step: card?.step_id ?? null,
@@ -1153,17 +1220,19 @@ export class VoiceSession {
       }))
       if (decision.decided === 'confirm' && decision.result) {
         if (this.proposal?.id === decision.call_id) this.proposal = undefined
-        this.showApproval(decision.call_id!, decision.result)
+        decisionState.handledPayload = this.buildConfirmHandledPayload(decision.result)
+        this.showApproval(decision.call_id!, decision.result, decisionState.turnId)
         return true
       }
       if (decision.decided === 'answer' && decision.reply) {
         const prevField = decision.answer?.split(':')[0]?.trim() || card?.field || card?.reply_label || null
         this.transcript.push({ role: 'tool', id: decision.call_id!, name: 'purchase_answer' })
         const summary = this.safeUpdateAnswer(line.text, 'aloud', prevField)
+        decisionState.handledPayload = this.buildAnswerHandledPayload(decision.reply)
         this.showTool(decision.call_id!, decision.reply)
         this.turnTool = true
         this.erpUpdate(`${summary}. ${decision.reply.result.phone_confirmation_pending
-          ? 'Ask the user to check the number shown on the card and say yes or no.' : 'A draft update does not save a record.'} ${JSON.stringify(decision.reply.result)}`)
+          ? 'Ask the user to check the number shown on the card and say yes or no.' : 'A draft update does not save a record.'} ${JSON.stringify(decision.reply.result)}`, decisionState.turnId)
         return true
       }
     } catch (e) {
@@ -1253,8 +1322,7 @@ export class VoiceSession {
         this.calls.add(id)
         const task = (async (): Promise<CompletedToolReply | null> => {
           if (saving) {
-            const handled = { id, name, response: { status: 'handled_by_erp',
-              note: 'The ERP applied the user’s reply to the card on screen itself. An [ERP update] with the result follows. Do not repeat it or claim it yourself.' } }
+            const handled = { id, name, response: this.buildSavingToolResponse(erpDecided, decision) }
             this.completedTools.set(id, handled)
             return handled
           }
@@ -1267,8 +1335,7 @@ export class VoiceSession {
               await new Promise<void>((resolve) => window.setTimeout(resolve, 300))
             }
             if (this.confirming) {
-              return { id, name, response: { status: 'confirmation_in_progress',
-                note: 'The ERP is saving the user’s reply to the approval on screen. An [ERP update] with the result follows.' } }
+              return { id, name, response: { status: 'confirmation_in_progress', note: CONFIRMATION_IN_PROGRESS_NOTE } }
             }
             const isAskErp = name === 'ask_erp'
             let reply: ToolReply
@@ -1349,6 +1416,24 @@ export class VoiceSession {
     this.reconnectNow()
   }
 
+  private buildSavingToolResponse(erpDecided: boolean, decision?: TurnDecisionState): Record<string, unknown> {
+    if (this.confirming) {
+      return { status: 'confirmation_in_progress', note: CONFIRMATION_IN_PROGRESS_NOTE }
+    }
+    if (erpDecided && decision?.handledPayload && !this.nonBlockingTools) {
+      this.cancelTurnUpdates(decision.turnId)
+      return {
+        ...decision.handledPayload,
+        status: 'handled_by_erp',
+        note: 'Already applied by the ERP. Speak the result or say text once concisely in the Reply language — do not add filler.',
+      }
+    }
+    return {
+      status: 'handled_by_erp',
+      note: 'The ERP applied the user’s reply to the card on screen itself. An [ERP update] with the result follows. Do not repeat it or claim it yourself.',
+    }
+  }
+
   /** Loudness of the agent's audio as it arrives (16-bit PCM), eased back to silence when it stops. */
   private speakLevel(pcm: ArrayBuffer) {
     if (++this.speakChunks % 2 === 0) {
@@ -1386,7 +1471,7 @@ export class VoiceSession {
     }
   }
 
-  private showApproval(id: string, result: ApprovalResult) {
+  private showApproval(id: string, result: ApprovalResult, turnId?: string) {
     // A marker the server checks against its own record of the call, for the end-of-call claim check.
     this.transcript.push({ role: 'tool', id: `confirm-${id}`, name: 'confirm' })
     if (!result.declined) this.turnSaved = true
@@ -1405,7 +1490,7 @@ export class VoiceSession {
       : ''
     const followText = result.follow_up?.say || result.follow_up?.card.text || ''
     const question = result.follow_up ? ` Next ERP question for lorry ${result.follow_up.load_id}: ${followText}` : ''
-    this.erpUpdate(`Confirmation result (${result.declined ? 'declined, nothing saved' : 'saved'}): ${result.text}${followUp}${question} ${JSON.stringify({ erp_state: result.erp_state ?? null })}`)
+    this.erpUpdate(`Confirmation result (${result.declined ? 'declined, nothing saved' : 'saved'}): ${result.text}${followUp}${question} ${JSON.stringify({ erp_state: result.erp_state ?? null })}`, turnId)
     if (result.attach_call && !result.declined && !this.stopping) {
       // Documents uploaded before this arrival: their attach card is now the card to answer, by tap or by voice.
       const { id: attachId, ...reply } = result.attach_call

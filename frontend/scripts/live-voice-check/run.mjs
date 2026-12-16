@@ -852,6 +852,144 @@ check(directOk && askThinking && hybridState.thinking === false,
 sHybrid.stop(); await sleep(20)
 setHandler(handlerRef)
 
+// Blocking mode dedup (1): decided='answer' ("Theriyala.") returns localized handled_by_erp payload in toolResponse and cancels duplicate [ERP update]
+let dedupAnsToolHits = 0
+const dedupAnsStart = sockets.length
+setHandler(async (path, body) => {
+  if (path === '/agent/live/session') return { ...handlerRef(path, body), design: 'hybrid', non_blocking_tools: false }
+  if (path === '/agent/live/tool') {
+    dedupAnsToolHits++
+    return {
+      result: { status: 'question', say: 'Lorry eppo varum?' },
+      card: { type: 'purchase_question', field: 'ETA', text: 'When will the lorry arrive?', step_id: 'step-eta' },
+      voice_confirmation: null, sequence: 1, workflow: true, screen: null,
+    }
+  }
+  if (path === '/agent/live/turn') {
+    return {
+      decided: 'answer',
+      call_id: 'dedup-turn-ans',
+      answer: 'ETA: Unknown',
+      reply: {
+        result: {
+          status: 'question',
+          say: 'Payment terms enna? Cash-ah illa credit-ah?',
+          reply_language: 'tanglish',
+          question: 'Payment terms enna? Cash-ah illa credit-ah?',
+          erp_state: { stage: 'purchase', question: { field: 'payment_terms', text: 'Payment terms enna? Cash-ah illa credit-ah?' } },
+          check_values: { eta: 'Unknown' },
+        },
+        card: { type: 'purchase_question', field: 'Payment terms', text: 'Payment terms?', step_id: 'step-pay' },
+        voice_confirmation: null, sequence: 2, workflow: true, screen: null,
+      },
+    }
+  }
+  return handlerRef(path, body)
+})
+const sDedupAns = new VoiceSession({ state() {}, done() {}, userTurn() {} })
+await sDedupAns.start(null, 'manual'); await sleep(10)
+const wDedupAns = sockets[dedupAnsStart]; msg(wDedupAns, { setupComplete: {} }); await sleep(10)
+msg(wDedupAns, { toolCall: { functionCalls: [{ id: 'dedup-q1', name: 'draft_purchase_order', args: {} }] } }); await sleep(30)
+msg(wDedupAns, { serverContent: { turnComplete: true } })
+msg(wDedupAns, { serverContent: { inputTranscription: { text: 'Theriyala.', finished: true } } })
+await sleep(20) // Let /turn resolve and queue its [ERP update] + updateTimer before the duplicate toolCall arrives
+msg(wDedupAns, { toolCall: { functionCalls: [{ id: 'dedup-ans-call', name: 'ask_erp', args: { request: 'ETA unknown' } }] } })
+await sleep(1700)
+const dedupAnsResp = wDedupAns.sent.filter((m) => m.toolResponse).flatMap((m) => m.toolResponse.functionResponses).find((r) => r.id === 'dedup-ans-call')
+check(dedupAnsResp?.response?.status === 'handled_by_erp'
+  && dedupAnsResp?.response?.say === 'Payment terms enna? Cash-ah illa credit-ah?'
+  && dedupAnsResp?.response?.reply_language === 'tanglish'
+  && dedupAnsResp?.response?.question === 'Payment terms enna? Cash-ah illa credit-ah?'
+  && dedupAnsResp?.response?.erp_status === 'question'
+  && dedupAnsResp?.response?.erp_state?.question?.field === 'payment_terms'
+  && dedupAnsResp?.response?.check_values?.eta === 'Unknown'
+  && String(dedupAnsResp?.response?.note).includes('Already applied by the ERP')
+  && !('scheduling' in dedupAnsResp)
+  && dedupAnsToolHits === 1
+  && updates(wDedupAns).length === 0,
+  'Blocking handled_by_erp on decided=answer returns localized say payload in toolResponse and cancels duplicate [ERP update]')
+sDedupAns.stop(); await sleep(20)
+setHandler(handlerRef)
+
+// Blocking mode dedup (2): decided='confirm' ("Confirm.") returns record_saved+text in toolResponse, cancels duplicate confirmation [ERP update], and preserves attach_call [ERP update]
+let dedupConfState = {}
+let dedupConfToolHits = 0
+let releaseInflightTapConfirm = () => {}
+const dedupConfStart = sockets.length
+setHandler(async (path, body) => {
+  if (path === '/agent/live/session') return { ...handlerRef(path, body), design: 'hybrid', non_blocking_tools: false }
+  if (path === '/agent/live/tool') {
+    dedupConfToolHits++
+    return {
+      result: { status: 'awaiting_confirmation', prepared: true },
+      card: { type: 'confirm', token: 'T-DEDUP-CONF', title: 'Confirm purchase' },
+      voice_confirmation: 'confirm', sequence: 1, workflow: true, screen: null,
+    }
+  }
+  if (path === '/agent/live/turn') {
+    await sleep(25)
+    return {
+      decided: 'confirm',
+      call_id: 'dedup-c1',
+      result: {
+        text: 'Saved Ref 3794. Purchase checklist ready-ah irukku.',
+        card: { type: 'purchase' },
+        declined: false,
+        erp_state: { stage: 'checklist', ref_no: 3794 },
+        attach_call: {
+          id: 'dedup-attach-1',
+          result: { prepared: true, documents_waiting: 2 },
+          card: { type: 'confirm', token: 'T-DEDUP-ATTACH', title: 'Attach documents to lorry' },
+          voice_confirmation: 'confirm lorry documents',
+          sequence: 2,
+          workflow: true,
+          screen: null,
+        },
+      },
+    }
+  }
+  if (path === '/agent/live/confirm') {
+    await new Promise((r) => { releaseInflightTapConfirm = r })
+    return { text: 'Documents attached.', card: { type: 'lorry' }, declined: false }
+  }
+  return handlerRef(path, body)
+})
+const sDedupConf = new VoiceSession({ state: (v) => { dedupConfState = v }, done() {}, userTurn() {} })
+await sDedupConf.start(null, 'manual'); await sleep(10)
+const wDedupConf = sockets[dedupConfStart]; msg(wDedupConf, { setupComplete: {} }); await sleep(10)
+msg(wDedupConf, { toolCall: { functionCalls: [{ id: 'dedup-c1', name: 'draft_purchase_order', args: {} }] } }); await sleep(30)
+msg(wDedupConf, { serverContent: { turnComplete: true } })
+msg(wDedupConf, { serverContent: { inputTranscription: { text: 'Confirm.', finished: true } } })
+msg(wDedupConf, { toolCall: { functionCalls: [{ id: 'dedup-conf-call', name: 'ask_erp', args: { request: 'confirm' } }] } })
+await sleep(1700)
+const dedupConfResp = wDedupConf.sent.filter((m) => m.toolResponse).flatMap((m) => m.toolResponse.functionResponses).find((r) => r.id === 'dedup-conf-call')
+const dedupConfUpdates = updates(wDedupConf)
+const workflowTokenBeforeTap = dedupConfState.workflowCard?.token
+const tapConfirmPromise = sDedupConf.executeCard('T-DEDUP-ATTACH', false)
+await sleep(10)
+msg(wDedupConf, { toolCall: { functionCalls: [{ id: 'dedup-tap-inflight', name: 'ask_erp', args: { request: 'attach?' } }] } })
+await sleep(30)
+const dedupInflightResp = wDedupConf.sent.filter((m) => m.toolResponse).flatMap((m) => m.toolResponse.functionResponses).find((r) => r.id === 'dedup-tap-inflight')
+releaseInflightTapConfirm()
+await tapConfirmPromise
+check(dedupConfResp?.response?.status === 'handled_by_erp'
+  && dedupConfResp?.response?.confirmation_status === 'saved'
+  && dedupConfResp?.response?.record_saved === true
+  && dedupConfResp?.response?.text === 'Saved Ref 3794. Purchase checklist ready-ah irukku.'
+  && dedupConfResp?.response?.say === 'Saved Ref 3794. Purchase checklist ready-ah irukku.'
+  && dedupConfResp?.response?.erp_state?.ref_no === 3794
+  && String(dedupConfResp?.response?.note).includes('Already applied by the ERP')
+  && !('scheduling' in dedupConfResp)
+  && dedupConfToolHits === 1
+  && !dedupConfUpdates.some((u) => u.includes('Confirmation result') || u.includes('Saved Ref 3794'))
+  && dedupConfUpdates.some((u) => u.includes('An attach card for the documents uploaded earlier is on screen'))
+  && workflowTokenBeforeTap === 'T-DEDUP-ATTACH'
+  && dedupInflightResp?.response?.status === 'confirmation_in_progress'
+  && String(dedupInflightResp?.response?.note).includes('Wait silently for the [ERP update].'),
+  'Blocking handled_by_erp on decided=confirm delivers saved result in toolResponse, cancels duplicate confirm [ERP update], keeps attach_call update, and reminds in-flight tap confirm to wait silently')
+sDedupConf.stop(); await sleep(20)
+setHandler(handlerRef)
+
 for (const [ok, what] of results) console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`)
 console.log(`${results.filter(([ok]) => ok).length} of ${results.length} browser checks passed`)
 rmSync(out, { recursive: true, force: true })
