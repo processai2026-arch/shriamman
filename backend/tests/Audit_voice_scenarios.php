@@ -1648,6 +1648,196 @@ try {
             && ($skipSkip['reply']['card']['title'] ?? null) === 'Save purchase order?',
             'Expected "skip skip" to skip broker + note and land on Save purchase order? confirm card: ' . json_encode($skipSkip));
     });
+
+    $scenario('Voice Grounding: localized not_heard/auto-skip, hallucinated grade guard & STT FAQ order arrival', function () {
+        $tag = bin2hex(random_bytes(3));
+        $bagUnit = DB::value("SELECT id FROM units WHERE symbol = 'Bag'");
+        $sup = Ledgers::create(['name' => "Theni - Voice Grounding Sup $tag", 'group' => 'Sundry Creditors']);
+        DB::exec("UPDATE stock_items SET is_active = false WHERE kind = 'raw' AND name ILIKE '%faq%'");
+        $oridName = "50kgs Faq Orid $tag";
+        $normalName = "FAQ Normal Urad $tag";
+        $oridId = DB::insert('stock_items', ['name' => $oridName, 'kind' => 'raw', 'commodity' => 'Urad', 'grade' => 'FAQ', 'pack_kg' => 50, 'unit_id' => $bagUnit]);
+        $normalId = DB::insert('stock_items', ['name' => $normalName, 'kind' => 'raw', 'commodity' => 'Urad', 'grade' => 'FAQ', 'pack_kg' => null, 'unit_id' => $bagUnit]);
+        DB::insert('stock_items', ['name' => "Nadu Urad $tag", 'kind' => 'raw', 'commodity' => 'Urad', 'grade' => 'Nadu', 'pack_kg' => 50, 'unit_id' => $bagUnit]);
+
+        // 1a. Localized not_heard & auto-skip refusal in Tanglish (LiveVoice::tool)
+        AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_design' => 'hybrid']);
+        [$sTan] = startAuditVoice();
+        $unheardDelivery = LiveVoice::tool($sTan + [
+            'id' => 'vg-tan-not-heard',
+            'name' => 'draft_purchase_order',
+            'user_words' => '120 tons, rate vandhu 91 rupees per kg',
+            'args' => [
+                'party' => $sup['name'], 'commodity' => $normalName,
+                'qty_input' => 120, 'qty_unit' => 'ton', 'rate_input' => 91, 'rate_unit' => 'kg',
+                'delivery_place' => 'theni',
+            ],
+        ]);
+        verify(($unheardDelivery['result']['not_heard'] ?? null) === ['Delivery place']
+            && str_starts_with((string)($unheardDelivery['result']['say'] ?? ''), 'Neenga sonnadhula Delivery place sariyaa kekkala. ')
+            && str_contains((string)($unheardDelivery['result']['say'] ?? ''), 'Idhu Theni delivery-aa')
+            && !str_contains((string)($unheardDelivery['result']['say'] ?? ''), 'I did not catch'),
+            'Expected Tanglish not_heard speech with localized delivery question: ' . json_encode($unheardDelivery));
+
+        [$sTanVen] = startAuditVoice();
+        $autoSkipTan = LiveVoice::tool($sTanVen + [
+            'id' => 'vg-tan-autoskip',
+            'name' => 'draft_vendor',
+            'user_words' => "Add VG Sup $tag from Chennai, unregistered",
+            'args' => ['name' => "VG Sup $tag", 'place' => 'Chennai', 'gst_status' => 'unregistered', 'skip' => ['pan']],
+        ]);
+        verify(str_contains((string)($autoSkipTan['result']['say'] ?? ''), "Adhu automatic-aa skip aagala. Skip pannanum-na 'skip' sollunga")
+            && !str_contains((string)($autoSkipTan['result']['say'] ?? ''), 'not skipped automatically'),
+            'Expected Tanglish auto-skip refusal speech: ' . json_encode($autoSkipTan));
+
+        // Direct Agent::runTool() keeps returning English say (Agent_scenarios.php contract)
+        $directCid = newConv();
+        [$directRes] = Agent::runTool('draft_vendor', ['name' => "VG Direct $tag", 'place' => 'Chennai', 'gst_status' => 'unregistered', 'pan' => 'ABCDE1234F'], $directCid, 'voice', 'Add vendor');
+        verify(($directRes['not_heard'] ?? null) === ['PAN'] && str_contains((string)($directRes['say'] ?? ''), 'I did not catch'),
+            'Expected PurchaseConversation::prepare() to keep English say: ' . json_encode($directRes));
+
+        // 1b. Localized not_heard & auto-skip refusal in Tamil script (LiveVoice::tool)
+        AgentPreferences::save(['reply_language' => 'tamil', 'live_voice' => '', 'live_design' => 'hybrid']);
+        [$sTam] = startAuditVoice();
+        $unheardPanTam = LiveVoice::tool($sTam + [
+            'id' => 'vg-tam-not-heard',
+            'name' => 'draft_vendor',
+            'user_words' => "VG Tam Sup $tag சேர்க்கணும், சென்னை, unregistered",
+            'args' => ['name' => "VG Tam Sup $tag", 'place' => 'Chennai', 'gst_status' => 'unregistered', 'pan' => 'ABCDE1234F'],
+        ]);
+        verify(($unheardPanTam['result']['not_heard'] ?? null) === ['PAN']
+            && str_starts_with((string)($unheardPanTam['result']['say'] ?? ''), 'நீங்கள் சொன்னதில் PAN சரியாக கேட்கவில்லை. ')
+            && preg_match('/\p{Tamil}/u', (string)($unheardPanTam['result']['say'] ?? '')) === 1
+            && !str_contains((string)($unheardPanTam['result']['say'] ?? ''), 'I did not catch'),
+            'Expected Tamil script not_heard speech: ' . json_encode($unheardPanTam));
+
+        $autoSkipTam = LiveVoice::tool($sTam + [
+            'id' => 'vg-tam-autoskip',
+            'name' => 'draft_vendor',
+            'user_words' => 'பான் அப்புறம் தருகிறேன்',
+            'args' => ['skip' => ['pan']],
+        ]);
+        verify(str_contains((string)($autoSkipTam['result']['say'] ?? ''), 'அது தானாக ஸ்கிப் ஆகவில்லை')
+            && !str_contains((string)($autoSkipTam['result']['say'] ?? ''), 'not skipped automatically'),
+            'Expected Tamil script auto-skip refusal speech: ' . json_encode($autoSkipTam));
+
+        // 1c. LiveVoice::askErp() localizes not_heard from card note / Thinker output in Tanglish & Tamil
+        AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_design' => 'talker']);
+        Http::setTransport(fn() => ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [[
+            'functionCall' => ['name' => 'draft_vendor', 'args' => ['name' => "VG Talker $tag", 'place' => 'Chennai', 'gst_status' => 'unregistered', 'pan' => 'ZZZZZ9999Z']],
+        ]]]]], 'usageMetadata' => []]);
+        [$sTalkTan] = startAuditVoice();
+        $askNotHeardTan = LiveVoice::tool($sTalkTan + [
+            'id' => 'vg-ask-tan-not-heard',
+            'name' => 'ask_erp',
+            'args' => ['request' => "Add VG Talker $tag from Chennai unregistered"],
+            'user_words' => "VG Talker $tag Chennai unregistered add pannu",
+        ]);
+        verify(str_starts_with((string)($askNotHeardTan['result']['say'] ?? ''), 'Neenga sonnadhula PAN sariyaa kekkala. ')
+            && !str_contains((string)($askNotHeardTan['result']['say'] ?? ''), 'I did not catch'),
+            'Expected askErp Tanglish not_heard localization: ' . json_encode($askNotHeardTan));
+
+        AgentPreferences::save(['reply_language' => 'tamil', 'live_voice' => '', 'live_design' => 'talker']);
+        [$sTalkTam] = startAuditVoice();
+        $askNotHeardTam = LiveVoice::tool($sTalkTam + [
+            'id' => 'vg-ask-tam-not-heard',
+            'name' => 'ask_erp',
+            'args' => ['request' => "VG Talker Tam $tag சேர்க்கணும்"],
+            'user_words' => "VG Talker Tam $tag சேர்க்கணும்",
+        ]);
+        verify(str_starts_with((string)($askNotHeardTam['result']['say'] ?? ''), 'நீங்கள் சொன்னதில் PAN சரியாக கேட்கவில்லை. ')
+            && !str_contains((string)($askNotHeardTam['result']['say'] ?? ''), 'I did not catch'),
+            'Expected askErp Tamil not_heard localization: ' . json_encode($askNotHeardTam));
+        Http::setTransport(null);
+
+        // 2. Hallucinated grade guard + spoken-word narrowing (Chat 123 repro)
+        AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_design' => 'hybrid']);
+        [$sChat123] = startAuditVoice();
+        $c123Start = LiveVoice::tool($sChat123 + [
+            'id' => 'vg-c123-party',
+            'name' => 'draft_purchase_order',
+            'user_words' => "{$sup['name']}-ku purchase order podu",
+            'args' => ['party' => $sup['name']],
+        ]);
+        verify(($c123Start['card']['field'] ?? null) === 'commodity', 'Expected commodity step first');
+
+        // Safety: empty commodity/grade NEVER invents an item from user_words alone
+        $c123Empty = LiveVoice::tool($sChat123 + [
+            'id' => 'vg-c123-empty',
+            'name' => 'draft_purchase_order',
+            'user_words' => 'FAQ normal oriented.',
+            'args' => [],
+        ]);
+        verify(($c123Empty['card']['field'] ?? null) === 'commodity',
+            'Empty commodity/grade must not guess an item from user_words alone: ' . json_encode($c123Empty));
+
+        // Model hallucinates grade="Nadu" and strips "normal" from commodity="FAQ urad" while user said "FAQ normal oriented."
+        $c123Item = LiveVoice::tool($sChat123 + [
+            'id' => 'vg-c123-item',
+            'name' => 'draft_purchase_order',
+            'user_words' => 'FAQ normal oriented.',
+            'args' => ['commodity' => 'FAQ urad', 'grade' => 'Nadu'],
+        ]);
+        $c123Steps = array_column($c123Item['card']['workflow_steps'] ?? [], null, 'key');
+        $c123State = PurchaseConversation::state((int)$sChat123['conversation_id']);
+        verify(($c123Item['card']['field'] ?? null) === 'quantity'
+            && !isset($c123State['draft_purchase_order']['fields']['grade'])
+            && ($c123State['draft_purchase_order']['fields']['commodity'] ?? null) === $normalName
+            && ($c123Steps['commodity']['status'] ?? null) === 'done'
+            && ($c123Steps['commodity']['value'] ?? null) === $normalName,
+            'Expected ungrounded grade Nadu dropped and FAQ Normal Urad selected straight to quantity: ' . json_encode($c123Item));
+
+        // Follow-up turn echoing vague commodity="FAQ urad" preserves resolved FAQ Normal Urad
+        $c123Qty = LiveVoice::tool($sChat123 + [
+            'id' => 'vg-c123-qty',
+            'name' => 'draft_purchase_order',
+            'user_words' => '120 tons',
+            'args' => ['commodity' => 'FAQ urad', 'qty_input' => 120, 'qty_unit' => 'ton'],
+        ]);
+        verify(($c123Qty['card']['field'] ?? null) === 'rate',
+            'Expected quantity turn to keep FAQ Normal Urad and advance to rate: ' . json_encode($c123Qty));
+
+        // 3. Lorry arrival with STT "FAQ order" + 30 tons (Chat 124 repro)
+        $poFaq = Purchase::create([
+            'party_ledger_id' => (int)$sup['id'], 'item_id' => $oridId,
+            'order_date' => date('Y-m-d'), 'qty_kg' => 60000, 'rate_input' => 91, 'rate_unit' => 'kg',
+            'delivery_place' => 'theni', 'payment_terms' => 'credit', 'credit_days' => 15,
+        ]);
+        [$sChat124] = startAuditVoice();
+        $c124Arr = LiveVoice::tool($sChat124 + [
+            'id' => 'vg-c124-arr',
+            'name' => 'draft_lorry_arrival',
+            'user_words' => 'Enakku 30 tons of FAQ order vandhirukku.',
+            'args' => ['commodity' => 'FAQ order', 'theni_net_kg' => 30000],
+        ]);
+        $c124Lines = array_column($c124Arr['card']['lines'] ?? [], 1, 0);
+        verify(($c124Arr['card']['type'] ?? null) === 'confirm'
+            && ($c124Arr['card']['title'] ?? null) === 'Use this purchase order for the arrival?'
+            && ($c124Lines['Ref'] ?? null) === (string)$poFaq['ref_no']
+            && ($c124Lines['Commodity'] ?? null) === $oridName
+            && ($c124Lines['Receiving'] ?? null) === '30 t'
+            && empty($c124Arr['card']['check']),
+            'Expected STT "FAQ order" + 30t arrival to match open FAQ PO cleanly: ' . json_encode($c124Arr));
+
+        // Even with a second open FAQ PO ("FAQ Normal Urad"), "FAQ normal order" narrows cleanly without "order" interfering
+        $poNormal = Purchase::create([
+            'party_ledger_id' => (int)$sup['id'], 'item_id' => $normalId,
+            'order_date' => date('Y-m-d'), 'qty_kg' => 60000, 'rate_input' => 92, 'rate_unit' => 'kg',
+            'delivery_place' => 'theni', 'payment_terms' => 'credit', 'credit_days' => 15,
+        ]);
+        [$sChat124Multi] = startAuditVoice();
+        $c124NormArr = LiveVoice::tool($sChat124Multi + [
+            'id' => 'vg-c124-norm-arr',
+            'name' => 'draft_lorry_arrival',
+            'user_words' => 'Enakku 30 tons of FAQ normal order vandhirukku.',
+            'args' => ['commodity' => 'FAQ order', 'theni_net_kg' => 30000],
+        ]);
+        $c124NormLines = array_column($c124NormArr['card']['lines'] ?? [], 1, 0);
+        verify(($c124NormArr['card']['type'] ?? null) === 'confirm'
+            && ($c124NormLines['Ref'] ?? null) === (string)$poNormal['ref_no']
+            && ($c124NormLines['Commodity'] ?? null) === $normalName,
+            'Expected "FAQ normal order" to narrow past "order" to FAQ Normal Urad PO: ' . json_encode($c124NormArr));
+    });
 } catch (Throwable $e) {
     $failures++;
     echo "FAIL audit setup: {$e->getMessage()}\n";

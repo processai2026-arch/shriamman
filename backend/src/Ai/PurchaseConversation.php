@@ -453,6 +453,13 @@ final class PurchaseConversation
             unset($provided['text'], $provided['skip'], $provided['start_new']);
             $provided = array_filter($provided, fn($v) => is_scalar($v) && $v !== '' && $v !== null);
             if ($name === 'draft_purchase_order' && array_key_exists('delivery_plans', $a)) $provided['delivery_plans'] = $a['delivery_plans'];
+            // Reject hallucinated/ungrounded grade values that do not appear in the user's words.
+            if (isset($provided['grade']) && $words !== '') {
+                $gradeWord = trim(mb_strtolower((string)$provided['grade']));
+                if ($gradeWord === '' || !preg_match('/(?<![\pL\pN])' . preg_quote($gradeWord, '/') . '(?![\pL\pN])/u', mb_strtolower($words))) {
+                    unset($provided['grade']);
+                }
+            }
             $notHeard = [];
             if ($name === 'draft_vendor') {
                 // A private value must come from the user, not the model. Spoken digits and spelled codes count.
@@ -593,6 +600,29 @@ final class PurchaseConversation
             }
             if (isset($provided['rate_input']) && (float)($fields['rate_input'] ?? -1) !== (float)$provided['rate_input']
                 && !isset($provided['rate_unit'])) unset($fields['rate_unit']);
+            if ($words !== '') {
+                $latestLow = mb_strtolower(trim((string)array_slice(explode("\n", trim($words)), -1)[0]));
+                if ($name === 'draft_purchase_order' && isset($provided['commodity'], $fields['commodity'])) {
+                    $prevItems = self::items((string)$fields['commodity'], null);
+                    if (count($prevItems) === 1 && strcasecmp((string)$provided['commodity'], (string)$prevItems[0]['name']) !== 0) {
+                        $nextItems = self::items((string)$provided['commodity'], $provided['grade'] ?? null, $words);
+                        $commWords = [...array_merge(...array_values(Meta::glossary()['commodities'])), ...Meta::words('grades')];
+                        $hasSpokenCommodity = preg_match('/(?<![\pL\pN])(?:' . Meta::alternation($commWords) . ')(?![\pL\pN])/iu', $latestLow) === 1;
+                        if (!$hasSpokenCommodity && count($nextItems) > 1
+                            && in_array((int)$prevItems[0]['id'], array_column($nextItems, 'id'), true)) {
+                            unset($provided['commodity']);
+                        }
+                    }
+                }
+                if (isset($fields['grade'])
+                    && preg_match_all('/(?<![\pL\pN])(' . Meta::alternation(Meta::words('grades')) . ')(?![\pL\pN])/iu', $latestLow, $gm)) {
+                    $spokenGrades = array_map('mb_strtolower', $gm[1]);
+                    $prevGrade = mb_strtolower(trim((string)$fields['grade']));
+                    if ($prevGrade !== '' && !in_array($prevGrade, $spokenGrades, true)) {
+                        unset($fields['grade']);
+                    }
+                }
+            }
             if (isset($provided['commodity']) && strcasecmp((string)($fields['commodity'] ?? ''), (string)$provided['commodity']) !== 0) unset($fields['grade']);
             if (($provided['eta'] ?? null) === 'unknown') unset($fields['delivery_from'], $fields['delivery_to']);
             if (($provided['eta'] ?? null) === 'window' && isset($provided['delivery_from']) && !isset($provided['delivery_to'])) unset($fields['delivery_to']);
@@ -623,7 +653,7 @@ final class PurchaseConversation
             }
             $fields = array_replace($fields, $provided);
             $draft['fields'] = $fields;
-            $draft['_turn'] = ['previous_question' => $previous['question'] ?? null];
+            $draft['_turn'] = ['previous_question' => $previous['question'] ?? null, 'words' => $words];
             $skip = array_fill_keys($draft['skip'] ?? [], true);
             $optional = self::optionalFields($name);
             $requested = is_array($a['skip'] ?? null) ? implode(',', array_filter($a['skip'], 'is_string')) : (string)($a['skip'] ?? '');
@@ -1072,7 +1102,7 @@ final class PurchaseConversation
                 'party' => (($p = V::str($f, 'party', false, 120)) !== null && (isset($draft['supplier']) || count(self::parties($p)) === 1))
                     ? (string)($draft['supplier']['name'] ?? $p) : null,
                 'commodity' => ((V::str($f, 'commodity', false, 120) !== null || V::str($f, 'grade', false, 120) !== null)
-                    && count($items = self::items(V::str($f, 'commodity', false, 120), V::str($f, 'grade', false, 120))) === 1)
+                    && count($items = self::items(V::str($f, 'commodity', false, 120), V::str($f, 'grade', false, 120), (string)($draft['_turn']['words'] ?? ''))) === 1)
                     ? (string)$items[0]['name'] : null,
                 'quantity' => self::stepQtyValue($f),
                 'rate' => self::stepRateValue($f),
@@ -1610,7 +1640,7 @@ final class PurchaseConversation
         return null;
     }
 
-    private static function items(?string $commodity, ?string $grade): array
+    private static function items(?string $commodity, ?string $grade, string $words = ''): array
     {
         $rows = DB::all("SELECT id, name, commodity, grade, pack_kg FROM stock_items WHERE kind = 'raw' AND is_active ORDER BY name");
         if (!$commodity && !$grade) return [];
@@ -1641,17 +1671,44 @@ final class PurchaseConversation
         }));
         if (count($matches) <= 1) return $matches;
 
-        // Disambiguate multiple matches (e.g. "50kgs Faq Orid" vs "FAQ Normal Urad") using distinctive tokens the user spoke.
-        $saidTokens = preg_split('/[^\pL\pN]+/u', $said, -1, PREG_SPLIT_NO_EMPTY) ?: [];
-        $generic = array_flip(['kg', 'kgs', 'kilogram', 'kilo', 'bag', 'bags', 'raw', 'urad', 'orid', 'orad', 'oraid', 'urid', 'urud', 'dal', 'dhall', 'ulundhu', 'ulunthu', 'read', 'rate', 'la', 'in', 'of']);
+        // Disambiguate multiple matches (e.g. "50kgs Faq Orid" vs "FAQ Normal Urad") using distinctive tokens from
+        // both the tool args ($said) and the latest line of the user's spoken words ($words).
+        $latestWords = $words === '' ? '' : mb_strtolower(trim((string)array_slice(explode("\n", trim($words)), -1)[0]));
+        if ($matchedGrade === '' && $latestWords !== ''
+            && preg_match_all('/(?<!\pL)(' . Meta::alternation(Meta::words('grades')) . ')(?!\pL)/u', $latestWords, $gm)) {
+            $spokenGrades = array_values(array_unique(array_map('mb_strtolower', $gm[1])));
+            if (count($spokenGrades) === 1 && !Meta::negated([$spokenGrades[0]], $latestWords)) {
+                $gWord = $spokenGrades[0];
+                $byGrade = array_values(array_filter($matches, fn($r) => mb_strtolower($r['grade'] ?? '') === $gWord
+                    || preg_match('/(?<!\pL)' . preg_quote($gWord, '/') . '(?!\pL)/iu', $r['name'])));
+                if ($byGrade) {
+                    $matches = $byGrade;
+                    if (count($matches) === 1) return $matches;
+                }
+            }
+        }
+
+        $disambigText = trim($said . ' ' . $latestWords);
+        $saidTokens = preg_split('/[^\pL\pN]+/u', $disambigText, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        $generic = array_flip([
+            'kg', 'kgs', 'kilogram', 'kilograms', 'kilo', 'kilos', 'bag', 'bags',
+            'ton', 'tons', 'tonne', 'tonnes', 'qtl', 'quintal', 'quintals',
+            'raw', 'urad', 'orid', 'orad', 'oraid', 'urid', 'urud', 'dal', 'dhall',
+            'ulundu', 'ulundhu', 'ulunthu', 'toor', 'tur', 'moong', 'pasi',
+            'read', 'rate', 'order', 'purchase', 'rupee', 'rupees', 'per', 'for', 'the', 'and', 'with', 'from', 'la', 'in', 'of',
+        ]);
         $gradeWords = array_flip(array_map('mb_strtolower', Meta::words('grades')));
         $alphaExtra = [];
-        $packWanted = preg_match('/\b(\d{1,3})\s*k?g?s?\b/i', $said, $pm) ? (float)$pm[1] : null;
+        $packWanted = preg_match('/\b(\d{1,3})\s*k?g?s?\b/i', $said, $pm)
+            ? (float)$pm[1]
+            : ($latestWords !== '' && preg_match('/(?<!per\s)(?<!\/)(?<![\pL\pN.])(\d{1,3})\s*(?:kgs?|kilos?|kilograms?)(?![\pL\pN])/iu', $latestWords, $pm)
+                ? (float)$pm[1] : null);
         foreach ($saidTokens as $tok) {
             if (mb_strlen($tok) < 3 || is_numeric($tok) || isset($generic[$tok]) || isset($gradeWords[$tok])) continue;
             if (preg_match('/^\d+k?g?s?$/i', $tok)) continue;
             $alphaExtra[] = $tok;
         }
+        $alphaExtra = array_values(array_unique($alphaExtra));
         if ($alphaExtra) {
             $byWord = array_values(array_filter($matches, function ($r) use ($alphaExtra) {
                 $nameLow = mb_strtolower($r['name']);
@@ -1696,10 +1753,11 @@ final class PurchaseConversation
         self::learnSaid($draft, 'party', $parties[0]);
         $draft['fields']['party'] = $parties[0]['name'];
         $draft['supplier'] = ['id' => (int)$parties[0]['id'], 'name' => $parties[0]['name']];
-        $items = self::items(V::str($f, 'commodity', false, 120), V::str($f, 'grade', false, 120));
+        $items = self::items(V::str($f, 'commodity', false, 120), V::str($f, 'grade', false, 120), (string)($draft['_turn']['words'] ?? ''));
         if (count($items) !== 1) return self::question('commodity', $items ? 'Which stock item and grade?' : Meta::ask('draft_purchase_order', 'commodity'),
             self::choices($items), false, $items ? ['narrow_choices' => true] : []);
         $item = $items[0];
+        $draft['fields']['commodity'] = $item['name'];
         $qty = self::quantity($f, $item);
         if ($qty === null) return self::question('quantity', Meta::ask('draft_purchase_order', 'qty_input'));
         $rate = self::number($f, 'rate_input', 0.01, 9999999999.9999, 4);
@@ -2023,7 +2081,7 @@ final class PurchaseConversation
         $ref = V::int($f, 'ref_no', false);
         $commodity = V::str($f, 'commodity', false, 120);
         $grade = V::str($f, 'grade', false, 120);
-        $items = self::items($commodity, $grade);
+        $items = self::items($commodity, $grade, (string)($draft['_turn']['words'] ?? ''));
         $vendor = V::str($f, 'vendor', false, 120);
         $parties = $vendor ? self::parties($vendor) : [];
         $vehicle = V::vehicle(V::str($f, 'vehicle_no', false, 30));

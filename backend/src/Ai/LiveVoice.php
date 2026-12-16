@@ -492,6 +492,7 @@ final class LiveVoice
             if ($phrase !== null) $result['voice_confirmation'] = $phrase;
             $voiceLang = Meta::resolveVoiceLanguage($words);
             $erpState = AgentState::snapshot($cid);
+            $spoken = '';
             if (($card['type'] ?? null) === 'purchase_question' && is_string($card['text'] ?? null) && trim($card['text']) !== '') {
                 $spoken = Meta::spokenQuestion($card, $words);
                 if (!isset($result['say']) || trim((string)$result['say']) === '') {
@@ -505,6 +506,17 @@ final class LiveVoice
                 }
             } elseif ($action && (!isset($result['say']) || trim((string)$result['say']) === '')) {
                 $result['say'] = Meta::line('review_card', $voiceLang);
+            }
+            if ($voiceLang !== 'english') {
+                if (!empty($result['not_heard']) && is_array($result['not_heard'])) {
+                    $joined = implode(', ', array_map('strval', $result['not_heard']));
+                    $readBack = ($card['type'] ?? null) === 'confirm' && !empty($result['check_values'])
+                        && is_string($result['say'] ?? null) && preg_match('/Read back .+$/s', $result['say'], $rb)
+                        ? ' ' . $rb[0] : '';
+                    $result['say'] = self::localizedNotHeard($voiceLang, $joined, $spoken) . $readBack;
+                } elseif (is_string($result['say'] ?? null) && str_contains($result['say'], 'not skipped automatically')) {
+                    $result['say'] = self::localizedAutoSkipRefusal($voiceLang);
+                }
             }
             $result['reply_language'] = $voiceLang;
             $result['erp_state'] = $erpState;
@@ -1199,20 +1211,36 @@ final class LiveVoice
         $voiceSample = $spokenWords !== '' ? $spokenWords : $request;
         $voiceLang = Meta::resolveVoiceLanguage($voiceSample);
         $erpState = AgentState::snapshot($cid);
-        $say = trim((string)($answer['message']['content'] ?? ''));
+        $rawSay = trim((string)($answer['message']['content'] ?? ''));
+        $say = $rawSay;
+        $spokenQuestion = '';
         if (($card['type'] ?? null) === 'purchase_question' && is_string($card['text'] ?? null) && trim($card['text']) !== '') {
             $spokenQuestion = Meta::spokenQuestion($card, $voiceSample);
             if ($voiceLang !== 'english' && isset($erpState['question']['text'])) {
                 $erpState['question']['text'] = $spokenQuestion;
             }
-            if ($say === '') {
-                $say = $spokenQuestion;
+        }
+        $notHeardList = !empty($answer['not_heard']) && is_array($answer['not_heard'])
+            ? $answer['not_heard']
+            : (!empty($answer['result']['not_heard']) && is_array($answer['result']['not_heard']) ? $answer['result']['not_heard'] : null);
+        $cardNote = is_string($card['note'] ?? null) ? trim($card['note']) : '';
+        if ($voiceLang !== 'english') {
+            if ($notHeardList) {
+                $say = self::localizedNotHeard($voiceLang, implode(', ', array_map('strval', $notHeardList)), $spokenQuestion);
+            } elseif (($rawSay === '' || str_contains($rawSay, 'did not catch'))
+                && preg_match('/^(?:Not heard|Not added because I did not hear it):\s*([^.]+)/u', $cardNote, $nm)) {
+                $say = self::localizedNotHeard($voiceLang, trim($nm[1]), $spokenQuestion);
+            } elseif (preg_match('/I did not catch (.+?) in what you said/iu', $rawSay, $sm)) {
+                $say = self::localizedNotHeard($voiceLang, trim($sm[1]), $spokenQuestion);
+            } elseif (str_contains($rawSay, 'not skipped automatically')) {
+                $say = self::localizedAutoSkipRefusal($voiceLang);
             }
-        } elseif ($say === '' && $card) {
-            if ($confirm) {
-                $say = Meta::line('review_card', $voiceLang);
-            } else {
-                $say = Meta::line('on_screen', $voiceLang);
+        }
+        if ($say === '') {
+            if ($spokenQuestion !== '') {
+                $say = $spokenQuestion;
+            } elseif ($card) {
+                $say = Meta::line($confirm ? 'review_card' : 'on_screen', $voiceLang);
             }
         }
         $result = ['say' => $say, 'reply_language' => $voiceLang,
@@ -1244,6 +1272,21 @@ final class LiveVoice
                 + ($clientSeq !== null ? ['client_seq' => $clientSeq] : []));
             return $response;
         });
+    }
+
+    private static function localizedNotHeard(string $voiceLang, string $joined, string $spoken = ''): string
+    {
+        if ($voiceLang === 'tamil') {
+            return "நீங்கள் சொன்னதில் {$joined} சரியாக கேட்கவில்லை. " . ($spoken !== '' ? $spoken : 'மீண்டும் சொல்லுங்க.');
+        }
+        return "Neenga sonnadhula {$joined} sariyaa kekkala. " . ($spoken !== '' ? $spoken : 'Thirumba sollunga.');
+    }
+
+    private static function localizedAutoSkipRefusal(string $voiceLang): string
+    {
+        return $voiceLang === 'tamil'
+            ? "அது தானாக ஸ்கிப் ஆகவில்லை. ஸ்கிப் பண்ண 'skip' சொல்லுங்க, இல்ல திரையில் Skip தட்டுங்க."
+            : "Adhu automatic-aa skip aagala. Skip pannanum-na 'skip' sollunga, illa screen-la Skip tap pannunga.";
     }
 
     /** Kinds of event the browser may record (the server records tool calls, confirmations and refusals itself). */
