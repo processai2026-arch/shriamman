@@ -1782,19 +1782,25 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
       - **Removed live running transcript box & added Flight-Deck Live Stage:** removed the scrolling `Live captions` box below the orb; after the first turn or task starts (`liveEngaged`), the VoiceOrb docks into a sleek compact 44 px top bar and the main stage below displays the active `WorkflowCard`, `ConfirmCard`, or result card (with a Quick Intent Strip right after greeting when no card is open).
       - **Live Required/Optional Workflow Stepper & Elevated Cards:** `PurchaseConversation::prepare()` now sends `workflow_steps` (with `done` / `current` / `pending` / `skipped` + redacted private values) and `remaining_optional_count` on every `purchase_question` card; `WorkflowCard` displays a live `done / total required` progress bar, required & optional checklists, multi-input voice tip, and `Skip 2` / `Skip rest & review` buttons; `ConfirmCard` and output cards upgraded with crisp icon headers, gradient status strip, and aligned metric rows.
       - **Multi-input & cascading multi-step skip:** reinforced multi-field voice extraction and preservation across disambiguation turns; added `PurchaseConversation::skipCount()` and `remainingOptionalFields()` supporting repeated skip words (`skip skip`, `next next next`, `vendam vendam`) and counted phrases (`skip 2 steps`, `rendu step skip pannu`, `ரெண்டு ஸ்கிப்`) across `LiveVoice::turn()`, `purchase_answer` taps, and tool calls without ever skipping required fields.
+    - **Action-First Live Voice & Double-Speak / STT Grounding Fix (`claude` Opus `xhigh` + `agy2` + `agy3`, `Agent.php`, `Meta.php`, `workflows.json`, `glossary.json`, `LiveVoice.php`, `PurchaseConversation.php`, `liveVoice.ts`):**
+      fixed four real-call bugs from staging Chats `123` and `124`:
+      - **Zero capability lectures / narration / long list readouts:** added strict action-first rules across `LIVE`, `HYBRID_ROUTING`, `TALKER`, and `SYSTEM`, stripped document-extraction prose from `draft_lorry_arrival` tool metadata and `LIVE`, and marked `Meta::capabilities()` internal-only so reports like `"30 tons of FAQ order vandhirukku"` call `draft_lorry_arrival` immediately instead of reciting ERP capabilities or reading 14 suppliers aloud.
+      - **Localized `not_heard` / auto-skip & STT grounding:** localized `not_heard` and auto-skip refusal speech in `LiveVoice::tool()` and `LiveVoice::askErp()` (eliminating English `"I did not catch..."` leaks in Tanglish/Tamil), added phonetic Theni/urad aliases (`thenni`, `theeni`, `theny`, `tenni`, `uradh`, `urath`, `oridh`, `orath`), allowed Tamil/Tanglish filler words (`வந்து`/`vandhu`) in `statedArrivalDelivery()` (`"delivery வந்து Thenni."`), rejected ungrounded hallucinated grades (like `grade: "Nadu"` on `"FAQ normal oriented."`), preserved narrowed commodities across turns, and added `"order"` to item disambiguation stop words so `"FAQ order"` matches open FAQ POs cleanly.
+      - **Eliminated blocking `handled_by_erp` English filler & double-speak:** in blocking Live Voice modes, `liveVoice.ts` now returns the real localized `say`/`text`/`erp_state` payload directly inside the `handled_by_erp` `toolResponse` and cancels that turn's duplicate queued `[ERP update]` (while preserving `non_blocking` `SILENT` flow, secondary `attach_call`/`next_call` updates, and in-flight `confirmation_in_progress`).
 - **Verification:**
-  - `python3 -B scripts/db_scenarios.py .`: **266 / 266** database scenarios passed (`0` files failed).
-  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **57 / 57** Live Talk
+  - `python3 -B scripts/db_scenarios.py .`: **267 / 267** database scenarios passed (`0` files failed).
+  - `cd frontend && npx tsc --noEmit -p tsconfig.app.json && npm run check:live && npm run build`: **59 / 59** Live Talk
     browser checks passed; TypeScript and Vite production build clean.
   - `meta_check.php` OK (20 tools, 71 readable datasets); `agent_eval.php --check` OK (56 cases); secret scan clean; staging
     Android APK (`builds/amman-agent-staging.apk`, gitignored) built and verified.
-- **Deployed to staging (`dallmill-test.kynetropo.com`, 15 Dec 2026):** `da354c5` (migrations `044–049`), `c7ef8e9`
+- **Deployed to staging (`dallmill-test.kynetropo.com`, 16 Dec 2026):** `da354c5` (migrations `044–049`), `c7ef8e9`
   (greeting/pending list), `43d7b11` (broker loop/skip reliability), `e4be337` (272k cap + `#9`/`#8`, migration `050`),
   `8f9607b` (arrival-document auto-extraction + claim guard), `e6a551c` (free-tier Gemini routing), `016b6ac` (first Live
   Voice E2E hardening), `d057b3b` (`agy2`/`agy3` Hydrogen XHigh hardening), `5f907b9` (startup latency & Ready gate),
   Mobile AI Agent UI + Staging Android APK release (`480d52a` + `39208b7`, `v1.0.2`), adaptive Live Talk noise gate (`3a79604`),
-  interactive agent cards & input varieties (`40efc4a`), in-agent AI Assistant Settings (`4cb13ae`), and this full-duplex
-  Dual-Model Talker + Thinker release. Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched; production Android APK
+  interactive agent cards & input varieties (`40efc4a`), in-agent AI Assistant Settings (`4cb13ae`), full-duplex
+  Dual-Model Talker + Thinker + Smart Router (`441c9bb`, `e8f8d8c`), Flight-Deck Live Stage (`84cf7ad`), and this Action-First
+  Voice Grounding & Double-Speak fix. Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched; production Android APK
   remains parked.
 
 

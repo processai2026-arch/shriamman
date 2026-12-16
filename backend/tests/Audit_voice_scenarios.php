@@ -1797,6 +1797,24 @@ try {
         verify(($c123Qty['card']['field'] ?? null) === 'rate',
             'Expected quantity turn to keep FAQ Normal Urad and advance to rate: ' . json_encode($c123Qty));
 
+        // Chat 123 repro: rate -> "delivery வந்து Thenni." (Tamil filler + double-n STT spelling) advances to ETA with zero not_heard
+        $c123Rate = LiveVoice::tool($sChat123 + [
+            'id' => 'vg-c123-rate',
+            'name' => 'draft_purchase_order',
+            'user_words' => '90 rupees per kg',
+            'args' => ['rate_input' => 90, 'rate_unit' => 'kg'],
+        ]);
+        verify(($c123Rate['card']['field'] ?? null) === 'delivery_place',
+            'Expected rate turn to advance to delivery_place: ' . json_encode($c123Rate));
+        $c123Delivery = LiveVoice::tool($sChat123 + [
+            'id' => 'vg-c123-del',
+            'name' => 'draft_purchase_order',
+            'user_words' => 'delivery வந்து Thenni.',
+            'args' => ['delivery_place' => 'theni'],
+        ]);
+        verify(($c123Delivery['card']['field'] ?? null) === 'eta' && empty($c123Delivery['result']['not_heard']),
+            'Expected "delivery வந்து Thenni." to match Theni delivery and advance to eta: ' . json_encode($c123Delivery));
+
         // 3. Lorry arrival with STT "FAQ order" + 30 tons (Chat 124 repro)
         $poFaq = Purchase::create([
             'party_ledger_id' => (int)$sup['id'], 'item_id' => $oridId,

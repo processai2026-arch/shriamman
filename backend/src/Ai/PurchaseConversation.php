@@ -2265,8 +2265,8 @@ final class PurchaseConversation
         $b = '(?<![\p{L}\p{N}])';
         $e = '(?![\p{L}\p{N}])';
         if (Meta::negated(['delivery', 'டெலிவரி'], $words)) return null;
-        // A case ending is allowed on the place ("thenila delivery", "theni-ku delivery", "தேனியில் டெலிவரி").
-        $said = fn(array $place) => preg_match('/' . Meta::termPattern($place) . "\s+(?:delivery(?:-?(?:la|ku|kku|ukku))?|டெலிவரி|pickup){$e}|{$b}delivery(?:\s+(?:place|terms))?(?:\s*(?:is|at|:|-))?\s*(?:"
+        // A case ending or spoken filler is allowed ("thenila delivery", "delivery வந்து Thenni", "தேனியில் டெலிவரி").
+        $said = fn(array $place) => preg_match('/' . Meta::termPattern($place) . "\s+(?:delivery(?:-?(?:la|ku|kku|ukku))?|டெலிவரி|pickup){$e}|{$b}(?:delivery|டெலிவரி)(?:\s+(?:place|terms))?(?:\s+(?:is|at|vandhu|vanthu|vandu|வந்து)){0,2}(?:\s*[:\-])?\s*(?:"
             . Meta::termPattern($place) . ')/u', $words);
         // "spot illa, theni delivery" cancels spot only.
         $theni = $said($theniWords) && !Meta::negated($theniWords, $words);
