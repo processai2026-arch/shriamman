@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Domain;
 
+use App\Ai\PurchaseOrderResolver;
 use App\Core\Auth;
 use App\Core\DB;
 use App\Core\HttpError;
@@ -11,21 +12,22 @@ use App\Core\V;
 /** Resolve and record a payment the mill has already made. */
 final class PurchasePayment
 {
+    /** Orders a payment can be booked against, by vendor, commodity, grade or Ref, with their balance. Empty when none of these is given. */
     public static function options(array $in): array
     {
-        $name = V::str($in, 'vendor', false, 150);
         $ref = V::int($in, 'ref_no', false);
         $amount = V::num($in, 'amount', false, 0.01);
-        if ($name === null && $ref === null) return [];
-        $parties = DB::all("SELECT DISTINCT l.id, l.name FROM ledgers l JOIN purchase_orders p ON p.party_ledger_id = l.id
-            WHERE p.status IN ('open','complete') AND (?::integer IS NULL OR p.ref_no = ?)
-              AND (?::text IS NULL OR strpos(lower(l.name), lower(?)) > 0 OR strpos(lower(COALESCE(l.party_name, '')), lower(?)) > 0)
-            ORDER BY l.name LIMIT 15", [$ref, $ref, $name, $name, $name]);
+        $named = array_filter(array_intersect_key($in, array_flip(['vendor', 'ref_no', 'commodity', 'grade'])), fn($v) => $v !== null && $v !== '');
+        if (!$named) return [];
+        $orders = array_column(PurchaseOrderResolver::find($named, PurchaseOrderResolver::PAYABLE, 500), null, 'id');
+        $parties = array_column($orders, 'party', 'party_ledger_id');
+        asort($parties);
         $matches = [];
-        foreach ($parties as $party) {
-            foreach (Settlement::openFor((int)$party['id']) as $deal) {
-                if ($ref !== null && (int)$deal['ref_no'] !== $ref) continue;
-                $matches[] = $deal + ['party_ledger_id' => (int)$party['id'], 'party' => $party['name'],
+        foreach (array_slice($parties, 0, 15, true) as $partyId => $party) {
+            foreach (Settlement::openFor((int)$partyId) as $deal) {
+                $order = $orders[(int)$deal['id']] ?? null;
+                if ($order === null) continue;
+                $matches[] = $deal + ['party_ledger_id' => (int)$partyId, 'party' => $party, 'label' => $order['label'], 'fuzzy' => $order['fuzzy'],
                     'balance_matches' => $amount !== null && abs($amount - (float)$deal['balance']) < 0.005];
             }
         }

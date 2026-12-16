@@ -211,6 +211,11 @@
       "tanglish": "Screen-la kaattirukken.",
       "tamil": "திரையில் காட்டியிருக்கிறேன்.",
       "english": "It is on the screen."
+    },
+    "use_order": {
+      "tanglish": "Ref {ref}, {party} — indha purchase order-aa? Yes illa No sollunga.",
+      "tamil": "Ref {ref}, {party} — இந்த பர்ச்சேஸ் ஆர்டரா? ஆம் இல்ல இல்லை சொல்லுங்க.",
+      "english": "Ref {ref}, {party}. Is this the purchase order? Say Yes or No."
     }
   },
   "spoken_questions": {
@@ -356,14 +361,14 @@
       "english": "Is the opening balance Dr or Cr?"
     },
     "ref_no": {
-      "tanglish": "Endha purchase Ref number maathanum?",
-      "tamil": "எந்த பர்ச்சேஸ் Ref நம்பர் மாத்தணும்?",
-      "english": "Which purchase Ref are you changing?"
+      "tanglish": "Endha purchase order maathanum? Supplier peru illa Ref number sollunga.",
+      "tamil": "எந்த பர்ச்சேஸ் ஆர்டர் மாத்தணும்? சப்ளையர் பேர் இல்ல Ref நம்பர் சொல்லுங்க.",
+      "english": "Which purchase order are you changing? Say the supplier or the Ref number."
     },
     "change": {
-      "tanglish": "Indha Ref-ku pudhu quantity illa rate evlo podanum? Unit-oda sollunga.",
-      "tamil": "இந்த Ref-க்கு புது அளவு இல்ல விலை எவ்வளவு போடணும்? யூனிட்டோட சொல்லுங்க.",
-      "english": "What new quantity or price should I put on this Ref? Include the unit."
+      "tanglish": "Indha Ref-la enna maathanum? Quantity, rate, payment terms, delivery, ETA, broker illa note-nu sollunga.",
+      "tamil": "இந்த Ref-ல என்ன மாத்தணும்? அளவு, விலை, பேமெண்ட் டேர்ம்ஸ், டெலிவரி, ETA, புரோக்கர் இல்ல நோட்-னு சொல்லுங்க.",
+      "english": "What would you like to change on this Ref? Quantity, rate, payment terms, delivery, ETA, broker or note."
     },
     "reason": {
       "tanglish": "Indha revision-ku enna reason?",

@@ -505,7 +505,7 @@ final class LiveVoice
                     }
                 }
             } elseif ($action && (!isset($result['say']) || trim((string)$result['say']) === '')) {
-                $result['say'] = Meta::line('review_card', $voiceLang);
+                $result['say'] = Meta::spokenApproval($card, $voiceLang);
             }
             if ($voiceLang !== 'english') {
                 if (!empty($result['not_heard']) && is_array($result['not_heard'])) {
@@ -592,9 +592,11 @@ final class LiveVoice
             $response = ['text' => $saved['text'], 'card' => $saved['card'] ?? null,
                 'destination' => $saved['destination'] ?? null, 'declined' => $saved['declined'] ?? false, 'resume_purchase' => $saved['resume_purchase'] ?? false];
             $changed = !isset($calls[$id]['confirmed']);
+            // "Use this purchase order?" picks an order for the open workflow: nothing is saved yet, so nothing may be called saved.
+            $picked = !empty($saved['order_selected']);
             $calls[$id]['confirmed'] = true;
-            $calls[$id]['saved'] = !$response['declined'];
-            $response['status'] = $response['declined'] ? 'declined' : 'saved';
+            $calls[$id]['saved'] = !$response['declined'] && !$picked;
+            $response['status'] = $response['declined'] ? 'declined' : ($picked ? 'selected' : 'saved');
             // Documents uploaded before the arrival: the ERP offered their attach card with the saved arrival. It becomes a
             // call of its own, so a tap or a spoken yes confirms the attach and never replays the arrival's card.
             $attach = $saved['attach'] ?? null;
@@ -633,12 +635,36 @@ final class LiveVoice
                 $response['card'] = null;
                 $response['next_call'] = ['id' => $nextId] + $calls[$nextId]['response'];
             }
+            if ($picked && !empty($saved['card'])) {
+                $response['order_selected'] = true;
+                $next = $saved['card'];
+                $nextLang = Meta::resolveVoiceLanguage($rawSpoken);
+                $response['say'] = $next['type'] === 'confirm' ? Meta::spokenApproval($next, $nextLang) : Meta::spokenQuestion($next, $rawSpoken);
+                if ($next['type'] === 'confirm') {
+                    // Everything was already said, so the change itself is the next card: a call of its own, confirmed like any card.
+                    $nextId = 'next-' . substr(hash('sha256', $id . ':' . $next['token']), 0, 24);
+                    if (!isset($calls[$nextId])) {
+                        $tool = (string)Meta::toolFor((string)Agent::tokenAction($next['token']));
+                        $phrase = Meta::phrase((string)Agent::tokenAction($next['token']));
+                        $result = ['prepared' => true, 'say' => $response['say'], 'review' => $next['lines'], 'confirmation_required' => true,
+                            'voice_confirmation' => $phrase, 'record_saved' => false, 'erp_state' => AgentState::snapshot($cid)]
+                            + (!empty($next['check']) ? ['check_values' => $next['check']] : []);
+                        $calls[$nextId] = ['name' => $tool, 'args' => [],
+                            'response' => ['result' => (new Masker($cid))->maskDeep($result, true), 'card' => $next, 'voice_confirmation' => $phrase,
+                                'sequence' => count(array_filter($calls, fn($c) => empty($c['pending']))) + 1, 'workflow' => true, 'screen' => null],
+                            'tool' => $tool];
+                        $changed = true;
+                    }
+                    $response['card'] = null;
+                    $response['next_call'] = ['id' => $nextId, 'name' => $calls[$nextId]['name']] + $calls[$nextId]['response'];
+                }
+            }
             if ($changed) DB::exec('UPDATE ai_live_sessions SET tool_calls = ? WHERE id = ?', [json_encode((object)$calls, JSON_THROW_ON_ERROR), $s['id']]);
             // One follow-up for Chat and Live Talk, kept in the conversation (quality, then production or storage and its date).
             // While the attach or next card is open it is the one card to answer; the follow-up comes after it.
             $confirmVoiceLang = Meta::resolveVoiceLanguage($rawSpoken);
             $confirmErpState = AgentState::snapshot($cid);
-            if (!isset($response['attach_call']) && !isset($response['next_call']) && ($next = PurchaseConversation::followUp($cid))) {
+            if (!$picked && !isset($response['attach_call']) && !isset($response['next_call']) && ($next = PurchaseConversation::followUp($cid))) {
                 $followSay = Meta::spokenQuestion($next['card'], $rawSpoken);
                 $response['follow_up'] = ['load_id' => $next['load_id'], 'stage' => $next['stage'], 'card' => $next['card'], 'say' => $followSay];
                 if ($confirmVoiceLang !== 'english' && isset($confirmErpState['follow_up']['question'])) {
@@ -1236,11 +1262,15 @@ final class LiveVoice
                 $say = self::localizedAutoSkipRefusal($voiceLang);
             }
         }
+        if ($spokenQuestion !== '' && !$confirm && !$executed && $say === $rawSay && self::claimsApprovalOrSave($say)) {
+            // A question is on screen: nothing can be approved and nothing was saved, whatever the Thinker said.
+            $say = $spokenQuestion;
+        }
         if ($say === '') {
             if ($spokenQuestion !== '') {
                 $say = $spokenQuestion;
             } elseif ($card) {
-                $say = Meta::line($confirm ? 'review_card' : 'on_screen', $voiceLang);
+                $say = $confirm ? Meta::spokenApproval($card, $voiceLang) : Meta::line('on_screen', $voiceLang);
             }
         }
         $result = ['say' => $say, 'reply_language' => $voiceLang,
@@ -1272,6 +1302,16 @@ final class LiveVoice
                 + ($clientSeq !== null ? ['client_seq' => $clientSeq] : []));
             return $response;
         });
+    }
+
+    /** True when a reply tells the user to approve a card, or that a change was made. */
+    private static function claimsApprovalOrSave(string $say): bool
+    {
+        $claims = Meta::claims($say);
+        return $claims['saved'] || $claims['changed'] || preg_match('/approv|confirm|screen-?\s?la\s+irukk?u|finish\s+pann|updated|saved'
+            . '|(?:maath?i|update\s+pann?i|save\s+pann?i)(?:t+en|yach\w*|ach\w*)|(?:update|save|change)\s+aa?[gy]i\w*'
+            . '|அப்ரூவ்|அப்ரூவல்|கன்ஃபர்ம்|கன்ஃபார்ம்|கன்பார்ம்|உறுதி\s*செய்|திரையில்\s+இருக்கு|மாத்தி(?:ட்டேன்|யாச்சு|டுச்சு)|மாற்றிவிட்டேன்'
+            . '|அப்டேட்\s+(?:ஆகி|பண்ணி)|சேவ்\s+(?:ஆகி|பண்ணி)|பதிவாகி/iu', $say);
     }
 
     private static function localizedNotHeard(string $voiceLang, string $joined, string $spoken = ''): string

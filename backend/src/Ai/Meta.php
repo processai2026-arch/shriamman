@@ -145,6 +145,14 @@ final class Meta
         return $line[$chosen] ?? $line['english'];
     }
 
+    /** What to say with a confirmation card: which order it asks about, or to review the details. */
+    public static function spokenApproval(array $card, string $lang): string
+    {
+        $order = $card['order'] ?? null;
+        return $order ? strtr(self::line('use_order', $lang), ['{ref}' => (string)$order['ref_no'], '{party}' => $order['party']])
+            : self::line('review_card', $lang);
+    }
+
     /**
      * Localized spoken question for a purchase_question card in Live Talk.
      * On-screen card text stays strictly in English; this method returns native Tanglish or Tamil speech so
@@ -213,13 +221,13 @@ final class Meta
                     ? 'நீங்கள் சொன்ன ஐட்டம் பொருந்தவில்லை. எந்த ரா ஸ்டாக் ஐட்டம் மற்றும் கிரேடு என்று சொல்லுங்க.'
                     : 'Neenga sonna item match aagala. Endha raw stock item matrum grade sollunga.';
             }
+            if (str_contains($raw, 'receiving') || str_contains($raw, 'purchase Ref')) {
+                return $pick('commodity_arrival') ?? $raw;
+            }
             if (!empty($card['narrow_choices']) && $choiceList !== '') {
                 return $isTamil
                     ? "திரையில் உள்ள {$choiceList} இதில் எந்த ஸ்டாக் ஐட்டம் வேண்டும்?"
                     : "Screen-la irukka {$choiceList} idhula endha stock item venum?";
-            }
-            if (str_contains($raw, 'receiving') || str_contains($raw, 'purchase Ref')) {
-                return $pick('commodity_arrival') ?? $raw;
             }
             return $pick('commodity') ?? $raw;
         }
@@ -265,7 +273,31 @@ final class Meta
                     ? 'நிலுவையில் உள்ள பர்ச்சேஸ் Ref நம்பர் சொல்லுங்க.'
                     : 'Existing unsettled purchase Ref number sollunga.';
             }
-            return $pick('ref_no') ?? $raw;
+            if (str_contains($raw, 'no open purchase orders')) {
+                return $isTamil ? 'மாத்துறதுக்கு ஓப்பன் பர்ச்சேஸ் ஆர்டர் எதுவும் இல்ல.' : 'Maathuradhukku open purchase order edhuvum illa.';
+            }
+            $question = $pick('ref_no') ?? $raw;
+            if (str_contains($raw, 'No purchase order matched')) {
+                $question = ($isTamil ? 'அந்த பேருல பர்ச்சேஸ் ஆர்டர் கிடைக்கல. ' : 'Andha peru-la purchase order kidaikkala. ') . $question;
+            }
+            // Say a few Refs; a longer list stays on screen.
+            $refs = array_filter(array_map([PurchaseOrderResolver::class, 'parseRefFromChoice'], $choices));
+            if (!empty($card['narrow_choices']) && count($refs) >= 2 && count($refs) <= 3) {
+                $list = 'Ref ' . implode(', ', $refs);
+                return ($isTamil ? "திரையில் {$list} இருக்கு. " : "Screen-la {$list} irukku. ") . $question;
+            }
+            return $question;
+        }
+
+        if ($field === 'change') {
+            $why = match (true) {
+                str_contains($raw, 'Cash cutting does not apply') => $isTamil ? 'கிரெடிட்டுக்கு கேஷ் கட்டிங் கிடையாது; முதல்ல பேமெண்ட் டேர்ம்ஸ் மாத்தணும். '
+                    : 'Credit-ku cash cutting kidaiyaadhu; mudhalla payment terms maathanum. ',
+                str_contains($raw, 'already has that') => $isTamil ? 'அது ஏற்கனவே அப்படித்தான் இருக்கு. ' : 'Adhu already appadi dhaan irukku. ',
+                str_starts_with($raw, 'What would you like to change') => '',
+                default => $isTamil ? 'அந்த மதிப்பை எடுத்துக்க முடியல. ' : 'Andha value-ai eduthukka mudiyala. ',
+            };
+            return $why . ($pick('change') ?? $raw);
         }
 
         if ($field === 'theni_net_kg') {
@@ -398,8 +430,22 @@ final class Meta
     public static function toolFor(string $action): ?string
     {
         if (self::isRouteAction($action)) return self::ACTION_TOOL;
-        foreach (self::workflows() as $tool => $w) if (($w['action'] ?? null) === $action) return $tool;
+        foreach (self::workflows() as $tool => $w) {
+            if (($w['action'] ?? null) === $action || ($w['selection']['action'] ?? null) === $action) return $tool;
+        }
         return null;
+    }
+
+    /** The action of a workflow's "Use this purchase order?" card, which picks the order and saves nothing. */
+    public static function selectionAction(string $tool): string
+    {
+        return self::workflow($tool)['selection']['action'] ?? throw new \LogicException("$tool has no selection in workflows.json.");
+    }
+
+    public static function isSelection(string $action): bool
+    {
+        $tool = self::toolFor($action);
+        return $tool !== null && (self::workflow($tool)['selection']['action'] ?? null) === $action;
     }
 
     public static function isConversation(string $tool): bool
@@ -441,13 +487,16 @@ final class Meta
     {
         if (self::isRouteAction($action)) return self::actions()[$action]['approval_phrase'];
         $tool = self::toolFor($action);
-        return $tool ? (self::workflow($tool)['approval_phrase'] ?? null) : null;
+        if ($tool === null) return null;
+        $w = self::workflow($tool);
+        return self::isSelection($action) ? $w['selection']['approval_phrase'] : ($w['approval_phrase'] ?? null);
     }
 
     /** @return string[] every approval phrase */
     public static function phrases(): array
     {
         return [...array_values(array_filter(array_map(fn($w) => $w['approval_phrase'] ?? null, self::workflows()))),
+            ...array_column(array_column(self::workflows(), 'selection'), 'approval_phrase'),
             ...array_column(self::actions(), 'approval_phrase')];
     }
 
@@ -1089,6 +1138,20 @@ final class Meta
                     }
                 }
             }
+            if (isset($w['selection'])) {
+                [$pick, $phrase] = [$w['selection']['action'] ?? '', $w['selection']['approval_phrase'] ?? ''];
+                if ($w['kind'] !== 'conversation' || !isset($w['fields']['ref_no'])) $problems[] = "$at.selection: only a conversation with a ref_no field can pick an order.";
+                if (!is_string($pick) || !str_starts_with($pick, 'select_')) $problems[] = "$at.selection: action must start with select_.";
+                elseif (isset($actions[$pick])) $problems[] = "$at.selection: action $pick is also used by {$actions[$pick]}.";
+                else $actions[$pick] = $tool;
+                if (!is_string($phrase) || $phrase !== mb_strtolower($phrase) || !str_starts_with($phrase, 'confirm ')) {
+                    $problems[] = "$at.selection: approval_phrase must be lower case and start with confirm.";
+                } elseif (isset($phrases[$phrase])) {
+                    $problems[] = "$at.selection: approval phrase \"$phrase\" is also used by {$phrases[$phrase]}.";
+                } else {
+                    $phrases[$phrase] = $tool;
+                }
+            }
             foreach ($w['required'] ?? [] as $req) if (!isset($w['fields'][$req])) $problems[] = "$at: required field $req is not defined.";
             foreach ($w['fields'] ?? [] as $key => $f) {
                 $fa = "$at.fields.$key";
@@ -1208,6 +1271,10 @@ final class Meta
         foreach (['{vehicle}', '{party}', '{ref}'] as $slot) if (!str_contains((string)($pay['question'] ?? ''), $slot)) $problems[] = "agent.payment_follow_up.question must contain $slot.";
         if (!str_contains((string)($pay['balance'] ?? ''), '{amount}') || count($pay['choices'] ?? []) !== 2 || !str_contains((string)($pay['later'] ?? ''), '{ref}')) {
             $problems[] = 'agent.payment_follow_up needs balance with {amount}, two choices (record, later) and later with {ref}.';
+        }
+        $useOrder = $ag['lines']['use_order'] ?? [];
+        foreach (['tanglish', 'tamil', 'english'] as $langKey) {
+            foreach (['{ref}', '{party}'] as $slot) if (!str_contains((string)($useOrder[$langKey] ?? ''), $slot)) $problems[] = "agent.lines.use_order.$langKey must contain $slot.";
         }
         if (isset($ag['spoken_questions']) && is_array($ag['spoken_questions'])) {
             foreach ($ag['spoken_questions'] as $sKey => $entry) {

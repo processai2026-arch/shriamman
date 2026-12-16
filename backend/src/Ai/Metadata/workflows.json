@@ -381,22 +381,41 @@
       "action": "revise_purchase_order",
       "stage": "order",
       "approval_phrase": "confirm purchase change",
+      "selection": {
+        "action": "select_revision_order",
+        "approval_phrase": "confirm revision order"
+      },
       "roles": [
         "manager",
         "accountant"
       ],
-      "description": "Change the quantity or price on an existing saved purchase order, with its Ref and the user’s reason. Call it immediately on the first turn even if the user has not given the Ref yet (pass {}) so the interactive open-PO picker opens right away.",
+      "description": "Revise an existing unsettled purchase order — quantity, rate, payment terms (advance/against LR/CAD/credit), credit days, advance terms, cash cutting %, delivery place (Theni/spot), ETA dates, broker, or note. Identify the PO by ref_no, vendor, commodity, or {} to pick from open POs. Call it on the first turn with only what the user said should change; the ERP asks for the rest.",
       "fields": {
         "ref_no": {
           "type": "integer",
           "label": "Purchase Ref",
           "description": "Ref number of the saved purchase order.",
-          "ask": "Which purchase Ref are you changing?"
+          "ask": "Which purchase order are you changing?"
+        },
+        "vendor": {
+          "type": "string",
+          "label": "Supplier",
+          "description": "Supplier name as the user said it, to find the purchase order when no Ref was given."
+        },
+        "commodity": {
+          "type": "string",
+          "label": "Commodity",
+          "description": "Commodity as the user said it, for example FAQ urad, to find the purchase order."
+        },
+        "grade": {
+          "type": "string",
+          "label": "Grade",
+          "description": "Grade such as FAQ, SQ or Nadu, to find the purchase order, when said separately."
         },
         "qty_input": {
           "type": "number",
           "label": "Quantity",
-          "description": "New quantity number, with qty_unit."
+          "description": "New quantity number, with qty_unit. Leave out when the quantity is not changing."
         },
         "qty_unit": {
           "type": "string",
@@ -418,7 +437,7 @@
         "rate_input": {
           "type": "number",
           "label": "Rate",
-          "description": "New price number, with rate_unit."
+          "description": "New price number, with rate_unit. Leave out when the price is not changing."
         },
         "rate_unit": {
           "type": "string",
@@ -429,6 +448,81 @@
             "mt"
           ],
           "description": "Unit the new price is per."
+        },
+        "payment_terms": {
+          "type": "string",
+          "label": "Payment terms",
+          "enum": [
+            "advance",
+            "against_lr",
+            "cad",
+            "credit"
+          ],
+          "description": "New payment terms: advance, against_lr (against lorry receipt), cad (cash against documents) or credit.",
+          "ask": "What should the new payment terms be?"
+        },
+        "credit_days": {
+          "type": "integer",
+          "label": "Credit days",
+          "min": 0,
+          "max": 36500,
+          "description": "New whole number of credit days, for credit terms."
+        },
+        "advance_terms": {
+          "type": "string",
+          "label": "Advance terms",
+          "description": "New advance amount or timing as the user said it, for example 50% before loading. Not for the payment term itself."
+        },
+        "cd_percent": {
+          "type": "number",
+          "label": "Cash cutting",
+          "min": 0,
+          "max": 10,
+          "description": "New cash cutting percent, 0 for none. Never applies to credit."
+        },
+        "delivery_place": {
+          "type": "string",
+          "label": "Delivery place",
+          "enum": [
+            "theni",
+            "spot"
+          ],
+          "description": "theni: Theni delivery, the supplier pays lorry freight. spot: spot or camp pickup, the mill pays freight.",
+          "ask": "Should delivery be Theni (supplier pays freight) or spot (we pay freight)?"
+        },
+        "spot_location": {
+          "type": "string",
+          "label": "Spot location",
+          "description": "New pickup place for a spot purchase."
+        },
+        "eta": {
+          "type": "string",
+          "label": "ETA",
+          "enum": [
+            "window",
+            "unknown"
+          ],
+          "description": "window with delivery_from and delivery_to; unknown only when the user says the date is no longer known."
+        },
+        "delivery_from": {
+          "type": "string",
+          "label": "Delivery from",
+          "format": "Date YYYY-MM-DD. Use today’s date to resolve words like tomorrow."
+        },
+        "delivery_to": {
+          "type": "string",
+          "label": "Delivery to",
+          "format": "Date YYYY-MM-DD, on or after delivery_from."
+        },
+        "broker": {
+          "type": "string",
+          "label": "Broker",
+          "description": "New broker ledger name, or none to remove the broker."
+        },
+        "note": {
+          "type": "string",
+          "label": "Note",
+          "description": "New deal note, or none to clear it."
         },
         "reason": {
           "type": "string",
@@ -445,6 +539,10 @@
       "action": "record_lorry_arrival",
       "stage": "arrival",
       "approval_phrase": "confirm arrival",
+      "selection": {
+        "action": "select_arrival_order",
+        "approval_phrase": "confirm arrival order"
+      },
       "roles": [
         "manager",
         "accountant",
@@ -556,7 +654,7 @@
         "manager",
         "accountant"
       ],
-      "description": "Find the open purchase for a supplier payment already made (by vendor or Ref and amount) and prepare it for confirmation. Ask whether it is an advance or the final payment. Record only a payment the user says was made; the ERP never transfers money.",
+      "description": "Find the open purchase for a supplier payment already made (by vendor, commodity or Ref, and amount) and prepare it for confirmation. Ask whether it is an advance or the final payment. Record only a payment the user says was made; the ERP never transfers money.",
       "fields": {
         "vendor": {
           "type": "string",
@@ -567,6 +665,16 @@
           "type": "integer",
           "label": "Purchase Ref",
           "description": "Purchase order Ref, if known."
+        },
+        "commodity": {
+          "type": "string",
+          "label": "Commodity",
+          "description": "Commodity of the purchase order, for example FAQ urad, if the user names it."
+        },
+        "grade": {
+          "type": "string",
+          "label": "Grade",
+          "description": "Grade such as FAQ, SQ or Nadu, if said separately."
         },
         "amount": {
           "type": "number",
@@ -1799,7 +1907,7 @@
         "owner"
       ],
       "route": "POST /agent/corrections",
-      "description": "Something the agent cannot do yet, noted for the developers so the next Codex session builds it on the test site. Use only when the owner asks to note it down or says yes to your offer. Put what they want the agent to do, and how it should work (questions to ask, approvals, what to save, which screen) if they said it.",
+      "description": "ONLY use when no existing ERP tool or workflow supports the request — NEVER use for purchase order edits (quantity, rate, payment terms, delivery terms, ETA, broker, note), arrivals, payments, disputes, resale credits, stock, milling, or reports, which the ERP already supports. Notes something the agent cannot do yet for the developers, so the next Codex session builds it on the test site, when the owner asks to note it down or says yes to your offer. Put what they want the agent to do, and how it should work (questions to ask, approvals, what to save, which screen) if they said it.",
       "body": {
         "kind": "capability",
         "source": "chat",

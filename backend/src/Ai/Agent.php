@@ -71,7 +71,7 @@ TXT;
 
     private const PURCHASE_INSTRUCTION = <<<'TXT'
 For a new purchase, call draft_purchase_order immediately on the first turn — with the supplier name if the user gave one, or with empty arguments {} if they have not named a supplier yet so the ERP opens its interactive supplier picker card right away. It checks the supplier master, including suppliers with no deals or balances. If the request is to find a supplier, use find_records with kind=suppliers. Open deals and balances cannot establish whether a supplier exists. For every follow-up call the same draft tool with the newly supplied terms. The user often speaks multiple fields in one sentence (e.g. supplier, commodity, quantity, rate, delivery, ETA, and payment together). Extract and pass EVERY field they stated in a single tool call at once — never make them repeat values they already said. Never infer the item, party, units, or missing terms. Dates must be YYYY-MM-DD; use the current date to interpret relative dates. Ask for each planned lorry's expected date or window and weight if the user knows them. Supply the complete delivery_plans list when setting or changing the schedule. Use eta=unknown or eta=multiple_lorries without dates only when stated. Capture credit days, advance details and cash cutting separately. Cash cutting applies to a confirmed immediate payment, and never to credit. When the user asks to add a supplier, call draft_vendor immediately (even with {} if no name was given yet). Supply the user's own values only and send skip only for specifically skipped fields. The group is Sundry Creditors.
-For Alter quantity or price on the unsaved purchase, use draft_purchase_order. For an existing record use draft_purchase_revision immediately (even with {} if no Ref was given yet so the open-PO picker opens); collect the Ref and reason. Start a new workflow with start_new=yes only when the user explicitly starts another deal, supplier, revision or lorry.
+For Alter quantity or price on the unsaved purchase, use draft_purchase_order. For any change to a saved purchase order — quantity, rate, payment terms, credit days, advance terms, cash cutting, delivery place, ETA, broker or note — use draft_purchase_revision immediately, with the Ref, or the supplier or commodity as the user said it (or {} if none was given, so the ERP offers the order in hand or the list), and only the terms that change; the ERP confirms the order and asks for the reason. Never offer request_capability for these. When a card asks which order or what to change, nothing is ready to approve yet: ask that question. Start a new workflow with start_new=yes only when the user explicitly starts another deal, supplier, revision or lorry.
 For an arrival or receipt (e.g. "30 ton FAQ arrived/vandhirukku"), call draft_lorry_arrival immediately, never draft_purchase_order or post_lorry. Pass the commodity/grade and actual net weight the user reports (convert tonnes to kg), even without supplier or Ref, or {} if no details were given yet so the interactive picker card opens. Ask the question returned by the ERP and use its candidates. Reuse the details the ERP retained. Also call draft_lorry_arrival right after lorry documents are uploaded in the chat: it fills the lorry registration, proforma number and Theni net weight from them (internal only — never explain this to the user). Use evidence=await only at the user's explicit request. Never claim the arrival was posted.
 If the ERP returns a question, ask that question in the reply language. Review the ERP's returned details before approval. A proposal is never a save.
 TXT;
@@ -883,7 +883,10 @@ TXT;
                     throw new HttpError('Review the latest draft before confirming.', 409);
                 }
                 $payload = json_decode($t['payload'], true, flags: JSON_THROW_ON_ERROR);
-                if ($decline) {
+                $picking = Meta::isSelection($t['action']);
+                if ($picking) {
+                    $result = PurchaseConversation::chooseOrder($cid, $tool, $payload, $decline);
+                } elseif ($decline) {
                     $result = ['text' => 'Declined. You can ask to change the draft.', 'declined' => true];
                 } elseif ($t['action'] === 'start_milling') {
                     $changed = 'Details changed since this card was prepared; review the updated values.';
@@ -913,7 +916,11 @@ TXT;
                     $result = PurchaseConversation::apply($t['action'], $payload);
                 }
                 $result['action'] = $t['action'];
-                PurchaseConversation::resolved($cid, $state, $tool, $result, $decline);
+                if (!$picking) {
+                    PurchaseConversation::resolved($cid, $state, $tool, $result, $decline);
+                    // Every approved action on an order, spoken or tapped, makes it the one this conversation is working on.
+                    if (!$decline && ($poId = self::orderOf($t['action'], $payload, $result))) PurchaseOrderResolver::remember($cid, $poId);
+                }
                 if (!$decline && $tool === 'draft_vendor' && (PurchaseConversation::state($cid)['active'] ?? null) === 'draft_purchase_order') {
                     [, $next] = self::runTool('draft_purchase_order', [], $cid);
                     $result['card'] = $next;
@@ -967,6 +974,16 @@ TXT;
             Mailer::clearDeferred();
             throw $e;
         }
+    }
+
+    /** The purchase order an approved action was about, or null. */
+    private static function orderOf(string $action, array $payload, array $result): ?int
+    {
+        $id = $result['po']['id'] ?? $payload['po_id'] ?? null;
+        foreach (Meta::actions()[$action]['fields'] ?? [] as $key => $f) {
+            if (isset($f['resolve']['purchase_order'])) $id ??= $payload['values'][$key] ?? null;
+        }
+        return $id ? (int)$id : null;
     }
 
     private static function purchaseDestination(string $action, array $payload, array $result): ?string

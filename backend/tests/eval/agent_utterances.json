@@ -844,6 +844,43 @@
           "action": "cancel_draft_purchase_order"
         }
       }
+    },
+    {
+      "id": "revise-payment-terms-tamil",
+      "lang": "ta",
+      "state": "none",
+      "say": "எனக்கு எக்ஸிஸ்டிங் பர்சேஸ் ஆர்டர்ல பேமெண்ட் டேர்ம்ஸ் மட்டும் அட்வான்ஸா மாத்தணும்",
+      "expect": {
+        "tool": "draft_purchase_revision",
+        "args": {
+          "payment_terms": "advance"
+        },
+        "forbid_args": [
+          "qty_input",
+          "rate_input"
+        ]
+      },
+      "never": [
+        "draft_erp_action",
+        "draft_purchase_order"
+      ]
+    },
+    {
+      "id": "revise-by-supplier-tanglish",
+      "lang": "tanglish",
+      "state": "none",
+      "say": "Mac Impact-oda purchase order-la delivery spot-ku maathunga",
+      "expect": {
+        "tool": [
+          "draft_purchase_revision",
+          "find_records"
+        ],
+        "args": {}
+      },
+      "never": [
+        "draft_erp_action",
+        "draft_purchase_order"
+      ]
     }
   ]
 }

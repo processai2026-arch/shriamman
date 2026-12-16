@@ -990,6 +990,45 @@ check(dedupConfResp?.response?.status === 'handled_by_erp'
 sDedupConf.stop(); await sleep(20)
 setHandler(handlerRef)
 
+// Conv 129: "Use this purchase order for the revision?" picks an order. Nothing is saved, so nothing may be called saved,
+// and the change that follows is a card of its own that a spoken Yes can confirm.
+const pickStart = sockets.length
+let pickState = {}
+let pickTurns = 0
+const pickCard = { type: 'confirm', token: 'T-PICK', title: 'Use this purchase order for the revision?' }
+setHandler(async (path, body) => {
+  if (path === '/agent/live/tool') return { result: { status: 'awaiting_confirmation' }, card: pickCard, voice_confirmation: 'confirm revision order', sequence: 1, workflow: true }
+  if (path === '/agent/live/turn') {
+    pickTurns++
+    return pickTurns === 1
+      ? { decided: 'confirm', call_id: 'pick-1', result: { text: 'Ref 3796 · Chennai - Mach Impex selected.', say: 'Details-ai screen-la paarunga.', status: 'selected',
+          order_selected: true, declined: false, card: null, next_call: { id: 'next-pick', name: 'draft_purchase_revision',
+            result: { prepared: true, record_saved: false }, card: { type: 'confirm', token: 'T-CHANGE', title: 'Save change to Ref 3796?' },
+            voice_confirmation: 'confirm purchase change', sequence: 2, workflow: true } } }
+      : { decided: null }
+  }
+  return handlerRef(path, body)
+})
+const sPick = new VoiceSession({ state: (v) => { pickState = v }, done() {}, userTurn() {} })
+await sPick.start(null, 'manual'); await sleep(10)
+const wPick = sockets[pickStart]; msg(wPick, { setupComplete: {} }); await sleep(10)
+msg(wPick, { toolCall: { functionCalls: [{ id: 'pick-1', name: 'draft_purchase_revision', args: { vendor: 'Mac Impact' } }] } }); await sleep(30)
+msg(wPick, { serverContent: { turnComplete: true } })
+msg(wPick, { serverContent: { inputTranscription: { text: 'Yes.', finished: true } } })
+msg(wPick, { toolCall: { functionCalls: [{ id: 'pick-model', name: 'draft_purchase_revision', args: {} }] } })
+await sleep(1700)
+const pickResp = wPick.sent.filter((m) => m.toolResponse).flatMap((m) => m.toolResponse.functionResponses).find((r) => r.id === 'pick-model')
+check(pickResp?.response?.confirmation_status === 'order_selected'
+  && pickResp?.response?.record_saved === false
+  && pickResp?.response?.say === 'Details-ai screen-la paarunga.'
+  && pickState.workflowCard?.token === 'T-CHANGE'
+  && pickState.confirmation === 'confirm purchase change'
+  && updates(wPick).some((u) => u.includes('The change is now on a confirmation card on screen'))
+  && !updates(wPick).some((u) => u.includes('milling') || u.includes('Confirmation result (saved)')),
+  'Picking a purchase order by voice reports order_selected (never saved) and makes the change card the one to confirm')
+sPick.stop(); await sleep(20)
+setHandler(handlerRef)
+
 for (const [ok, what] of results) console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`)
 console.log(`${results.filter(([ok]) => ok).length} of ${results.length} browser checks passed`)
 rmSync(out, { recursive: true, force: true })

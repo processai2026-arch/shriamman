@@ -55,6 +55,21 @@ final class PurchaseConversation
             'content' => self::MARKER . json_encode($state, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)]);
     }
 
+    /** Remembers the order this conversation is working on (PurchaseOrderResolver::selected), leaving every draft as it is. */
+    public static function rememberSelectedPo(int $cid, int $poId, int $refNo): void
+    {
+        $state = self::state($cid);
+        $next = self::withSelectedPo($state, $poId, $refNo);
+        if ($next !== $state) self::save($cid, $next);
+    }
+
+    private static function withSelectedPo(array $state, int $poId, int $refNo): array
+    {
+        $state['selected_po_id'] = $poId;
+        $state['last_po_ref'] = $refNo;
+        return $state;
+    }
+
     public static function activate(int $cid, string $tool, ?string $token, ?array $card = null): void
     {
         $state = self::state($cid);
@@ -460,6 +475,7 @@ final class PurchaseConversation
                     unset($provided['grade']);
                 }
             }
+            $provided = self::dropImpossible($provided);
             $notHeard = [];
             if ($name === 'draft_vendor') {
                 // A private value must come from the user, not the model. Spoken digits and spelled codes count.
@@ -520,15 +536,22 @@ final class PurchaseConversation
                 if (isset($provided['advance_terms'])) {
                     $spokenPayment = $words !== '' ? self::statedPayment($words) : null;
                     $effectivePayment = $spokenPayment ?? $provided['payment_terms'] ?? $fields['payment_terms'] ?? null;
-                    $advClean = trim((string)$provided['advance_terms'], " \t\r\n.!?");
-                    if ($effectivePayment === 'advance'
-                        && preg_match('/^(?:advance(?:\s+(?:payment|terms))?|payment\s+terms(?:\s+is|\s*:)?\s*advance|munpanam|அட்வான்ஸ்)$/iu', $advClean)) {
-                        unset($provided['advance_terms']);
-                    }
+                    if ($effectivePayment === 'advance' && self::bareAdvance((string)$provided['advance_terms'])) unset($provided['advance_terms']);
                 }
                 $before = $provided;
                 $provided = self::spokenPurchaseTerms($provided, $words, $draft['question'] ?? null, $fields);
                 foreach (array_diff_key($before, $provided) as $key => $_) $notHeard[] = Meta::label($name, $key);
+            }
+            if ($name === 'draft_purchase_revision') {
+                // "advance" is the payment term itself, never an amount or timing.
+                if (isset($provided['advance_terms']) && self::bareAdvance((string)$provided['advance_terms'])) unset($provided['advance_terms']);
+                if ($source === 'voice' && $words !== '') {
+                    $before = $provided;
+                    $provided = self::spokenRevisionTerms($provided, $words, $draft['question'] ?? null, $fields);
+                    foreach (array_diff_key($before, $provided) as $key => $_) $notHeard[] = Meta::label($name, $key);
+                }
+                // Terms said in this turn, for when the tool call leaves them out. revision() uses them only if nothing else changes.
+                if ($said = self::revisionTermsSaid((string)array_slice(explode("\n", trim($words)), -1)[0])) $draft['said_terms'] = $said;
             }
             // Ground proforma_no on draft_lorry_arrival: never accept an invented unheard proforma number unless heard in
             // words, already on this draft, read from a matching doc in this conversation, or on the matched PO/lorry.
@@ -578,7 +601,7 @@ final class PurchaseConversation
             if (isset($provided['qty_input'])) unset($fields['qty_kg']);
             if (isset($provided['qty_kg'])) unset($fields['qty_input'], $fields['qty_unit']);
             if ($name === 'draft_lorry_arrival') {
-                if (isset($provided['ref_no']) && !isset($provided['vendor'])) unset($fields['vendor']);
+                if (isset($provided['ref_no'])) $fields = array_diff_key($fields, array_flip(array_diff(self::ORDER_WORDS, array_keys($provided))));
                 $plate = fn($value) => strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string)$value));
                 if (isset($fields['vehicle_no'], $provided['vehicle_no']) && $plate($fields['vehicle_no']) !== $plate($provided['vehicle_no'])) {
                     unset($fields['delivery_place']);
@@ -603,9 +626,9 @@ final class PurchaseConversation
             if ($words !== '') {
                 $latestLow = mb_strtolower(trim((string)array_slice(explode("\n", trim($words)), -1)[0]));
                 if ($name === 'draft_purchase_order' && isset($provided['commodity'], $fields['commodity'])) {
-                    $prevItems = self::items((string)$fields['commodity'], null);
+                    $prevItems = self::matchRawItems((string)$fields['commodity'], null);
                     if (count($prevItems) === 1 && strcasecmp((string)$provided['commodity'], (string)$prevItems[0]['name']) !== 0) {
-                        $nextItems = self::items((string)$provided['commodity'], $provided['grade'] ?? null, $words);
+                        $nextItems = self::matchRawItems((string)$provided['commodity'], $provided['grade'] ?? null, $words);
                         $commWords = [...array_merge(...array_values(Meta::glossary()['commodities'])), ...Meta::words('grades')];
                         $hasSpokenCommodity = preg_match('/(?<![\pL\pN])(?:' . Meta::alternation($commWords) . ')(?![\pL\pN])/iu', $latestLow) === 1;
                         if (!$hasSpokenCommodity && count($nextItems) > 1
@@ -629,10 +652,21 @@ final class PurchaseConversation
             if (isset($provided['delivery_from']) || isset($provided['delivery_to'])) {
                 if (($fields['eta'] ?? '') === 'unknown') unset($fields['eta']);
             }
-            if ($name === 'draft_purchase_revision' && isset($provided['ref_no'], $fields['ref_no']) && $provided['ref_no'] !== $fields['ref_no']) {
+            if ($name === 'draft_purchase_revision' && isset($provided['ref_no'], $fields['ref_no']) && (int)$provided['ref_no'] !== (int)$fields['ref_no']) {
                 $fields = [];
             }
-            foreach (['vendor', 'commodity', 'grade', 'ref_no'] as $selector) {
+            $orderWords = array_intersect_key($provided, array_flip(self::ORDER_WORDS));
+            if ($orderWords || isset($provided['ref_no'])) unset($draft['list_orders']);
+            // Saying the same supplier or item again keeps the chosen order; another supplier or item drops it and its Ref.
+            $keepOrder = isset($draft['po_id']) && $orderWords && !isset($provided['ref_no'])
+                && PurchaseOrderResolver::find(['po_id' => (int)$draft['po_id'], 'words' => $words] + $orderWords, self::orderStatuses($name), 1);
+            if ($keepOrder) {
+                if ($name === 'draft_purchase_revision') $provided = array_diff_key($provided, $orderWords);
+            } elseif (isset($draft['po_id']) && $orderWords && !isset($provided['ref_no'])) {
+                // Changes noted for one order never move to another.
+                $fields = $name === 'draft_purchase_revision' ? [] : array_diff_key($fields, ['ref_no' => true]);
+            }
+            foreach ($keepOrder ? [] : [...self::ORDER_WORDS, 'ref_no'] as $selector) {
                 if (isset($provided[$selector]) && (string)$provided[$selector] !== (string)($fields[$selector] ?? '')) {
                     if ($name === 'draft_lorry_arrival' && isset($draft['po_id'])) unset($fields['delivery_place']);
                     unset($draft['po_id'], $draft['mapped']);
@@ -651,6 +685,7 @@ final class PurchaseConversation
                 && strcasecmp((string)$provided['broker'], (string)($fields['broker'] ?? '')) !== 0) {
                 unset($draft['said']['broker']);
             }
+            $kept = array_replace($fields, array_intersect_key($provided, array_flip([...self::ORDER_WORDS, 'ref_no'])));
             $fields = array_replace($fields, $provided);
             $draft['fields'] = $fields;
             $draft['_turn'] = ['previous_question' => $previous['question'] ?? null, 'words' => $words];
@@ -679,13 +714,16 @@ final class PurchaseConversation
                     'draft_lorry_arrival' => self::arrival($draft),
                 };
             } catch (HttpError $e) {
-                $proposal = self::question($previous['question'] ?? '', $e->getMessage());
+                // A value the order cannot take is not kept, so it does not stop the next change.
+                $revising = $name === 'draft_purchase_revision';
+                if ($revising) $draft['fields'] = $kept;
+                $proposal = self::question($revising ? 'change' : ($previous['question'] ?? ''), $e->getMessage());
             }
             if ($name === 'draft_purchase_order' && isset($draft['supplier'])) {
                 $proposal['result']['supplier'] = $draft['supplier'];
             }
             if ($phoneDecision === 'yes') $proposal['result']['draft_field_confirmed'] = 'Phone';
-            $action = Meta::action($name);
+            $action = $proposal['action'] ?? Meta::action($name);
             $payload = $proposal['payload'] ?? null;
             if ($notHeard) {
                 $proposal['result']['not_heard'] = $notHeard;
@@ -754,7 +792,8 @@ final class PurchaseConversation
             // A follow-up or a switch of task supersedes the previous approval, even when it needs more details.
             if (($old = $state['active'] ?? null) && $old !== $name) unset($state[$old]['token']);
             $state['active'] = $name;
-            unset($draft['_turn']);
+            if (isset($draft['remember'])) $state = self::withSelectedPo($state, ...$draft['remember']);
+            unset($draft['_turn'], $draft['remember']);
             $draft['card'] = $card;
             $state[$name] = $draft;
             self::save($cid, $state);
@@ -769,6 +808,33 @@ final class PurchaseConversation
         'draft_purchase_revision' => ['qty_input' => 'Quantity', 'qty_kg' => 'Quantity', 'rate_input' => 'Rate'],
         'draft_lorry_arrival' => ['theni_net_kg' => 'Received on this lorry'],
     ];
+
+    /** What names an order besides its Ref. */
+    private const ORDER_WORDS = ['vendor', 'commodity', 'grade'];
+
+    /** @return string[] order statuses a workflow can work on */
+    private static function orderStatuses(string $tool): array
+    {
+        return $tool === 'draft_purchase_revision' ? PurchaseOrderResolver::UNSETTLED : ['open'];
+    }
+
+    /** Leaves out numbers no order can have: a model filling a required-looking field with -1 or 0 must not spoil the draft. */
+    private static function dropImpossible(array $provided): array
+    {
+        $bad = fn(string $key, bool $zero) => is_numeric($provided[$key] ?? null) && ($zero ? (float)$provided[$key] <= 0 : (float)$provided[$key] < 0);
+        foreach (['qty_input' => 'qty_unit', 'rate_input' => 'rate_unit', 'qty_kg' => null, 'theni_net_kg' => null] as $key => $unit) {
+            if ($bad($key, true)) unset($provided[$key], $provided[(string)$unit]);
+        }
+        foreach (['credit_days', 'cd_percent'] as $key) if ($bad($key, false)) unset($provided[$key]);
+        return $provided;
+    }
+
+    /** "advance" or "payment terms advance" said as an advance amount: it only repeats the payment term. */
+    private static function bareAdvance(string $terms): bool
+    {
+        return (bool)preg_match('/^(?:advance(?:\s+(?:payment|terms))?|payment\s+terms(?:\s+is|\s*:)?\s*advance|munpanam|அட்வான்ஸ்)$/iu',
+            trim($terms, " \t\r\n.!?"));
+    }
 
     /** Unit-aware & negation-aware heard check: "25 kg" never passes for 25,000 kg, and negated/dropped-decimal numbers never count. */
     private static function heardNumber(float $value, string $words, ?string $expectedUnit = null, string $fieldKey = ''): bool
@@ -884,7 +950,38 @@ final class PurchaseConversation
             }
             if ($rateUnit !== $provided['rate_unit']) unset($provided['rate_unit']);
         }
+        return self::spokenDealTerms($provided, $words, $question, $existing);
+    }
 
+    /**
+     * A revision often names the old term with the new one ("credit-lerundhu advance-ku"), so a payment term or delivery
+     * place from the model stands when the user mentioned it at all; the card shows old and new to approve.
+     */
+    private static function spokenRevisionTerms(array $provided, string $words, ?string $question, array $existing): array
+    {
+        $low = mb_strtolower($words);
+        $new = fn(string $key) => isset($provided[$key]) && $provided[$key] !== ($existing[$key] ?? null);
+        if ($new('payment_terms') && !in_array($provided['payment_terms'], self::paymentsSaid($words), true)) unset($provided['payment_terms']);
+        if ($new('delivery_place')) {
+            $place = Meta::words('delivery', (string)$provided['delivery_place']);
+            if (!$place || !preg_match('/' . Meta::termPattern($place) . '/u', $low) || Meta::negated($place, $low)) unset($provided['delivery_place']);
+        }
+        // "broker vendam": taking the broker or note off the order is a change too.
+        $removed = array_filter(array_intersect_key($provided, ['broker' => true, 'note' => true]), fn($v) => self::isRemoval((string)$v));
+        if (!Meta::says('none', $words) && !preg_match('/\b(?:remove|clear|delete|eduthu\w*|eduththu\w*)\b/iu', $low)) {
+            [$provided, $removed] = [array_diff_key($provided, $removed), []];
+        }
+        return self::spokenDealTerms(array_diff_key($provided, $removed), $words, $question, $existing) + $removed;
+    }
+
+    private static function isRemoval(string $value): bool
+    {
+        return in_array(mb_strtolower(trim($value, " \t\r\n.!?")), ['none', 'no', 'nil', 'no broker', 'no note', 'remove', 'clear', 'direct'], true);
+    }
+
+    /** Deal terms the model sent that are in the user's own words: places, names, notes, credit days, cash cutting, unknown ETA. */
+    private static function spokenDealTerms(array $provided, string $words, ?string $question, array $existing): array
+    {
         $spoken = mb_strtolower(trim(Meta::spoken($words)));
         foreach (['spot_location', 'advance_terms', 'broker', 'note'] as $field) {
             if (!isset($provided[$field])) continue;
@@ -895,10 +992,11 @@ final class PurchaseConversation
                 unset($provided[$field]);
             }
         }
-        foreach (['credit_days' => 'days?', 'cd_percent' => '%|percent|சதவீதம்'] as $field => $unit) {
+        foreach (['credit_days' => 'days?|naal|நாள்|நாட்கள்|நாளைக்கு', 'cd_percent' => '%|percent|சதவீதம்'] as $field => $unit) {
             if (!isset($provided[$field])) continue;
             $value = preg_quote((string)$provided[$field], '/');
             if (!preg_match('/(?<![\d.,])' . $value . '\s*(?:' . $unit . ')(?!\w)/iu', $spoken)
+                && !($field === 'credit_days' && preg_match('/(?<!\w)(?:credit|கிரெடிட்)\s+(?:days?\s+)?(?:to\s+|is\s+)?' . $value . '(?![\d.,])(?!\s*(?:ton|kg|qtl|%))/iu', $spoken))
                 && !((float)$provided[$field] == 0.0 && Meta::says('none', $words))
                 && !($question === $field && (self::answer($field, $words, false, 'draft_purchase_order')[$field] ?? null) == $provided[$field])) {
                 unset($provided[$field]);
@@ -910,23 +1008,20 @@ final class PurchaseConversation
         return $provided;
     }
 
-    /** The one payment term the words state (glossary.payment_terms), or null when none or several. */
+    /** @return string[] payment terms the words mention (glossary.payment_terms), leaving out a cancelled one ("no advance", "advance illa") */
+    private static function paymentsSaid(string $words): array
+    {
+        $text = str_replace('.', '', mb_strtolower($words));
+        return array_keys(array_filter(Meta::glossary()['payment_terms'],
+            fn($list) => preg_match('/' . Meta::termPattern($list) . '/u', $text) && !Meta::negated($list, $text)));
+    }
+
+    /** The one payment term the words state, or null when none or several. "creditla" and "credit-la" still say credit. */
     private static function statedPayment(string $words): ?string
     {
         $rawLower = mb_strtolower(trim($words, " \t\r\n.!?"));
         if ($rawLower === '') return null;
-        $terms = Meta::glossary()['payment_terms'];
-        $scan = static function (string $text) use ($terms): array {
-            $found = [];
-            foreach ($terms as $term => $list) {
-                if (preg_match('/' . Meta::termPattern($list) . '/u', $text) && !Meta::negated($list, $text)) {
-                    $found[] = $term;
-                }
-            }
-            return $found;
-        };
-        // "no advance" and "advance illa" cancel that term only; "creditla" and "credit-la" still say credit.
-        $matches = $scan(str_replace('.', '', $rawLower));
+        $matches = self::paymentsSaid($rawLower);
         if (count($matches) <= 1) {
             return count($matches) === 1 ? $matches[0] : null;
         }
@@ -934,12 +1029,12 @@ final class PurchaseConversation
         $sentenceText = (string)preg_replace('/(?<=[\pL])(?<![\pL]{2})\.(?=[\pL](?![\pL]))/u', '', $rawLower);
         $cueRx = '/(?<![\pL\pN\pM])(?:optional|skip|theriyadhu|theriyala|theriyathu|vendam|venda|vendaa|venam|venaam|illa|illai|mattha|matha|maththa|micha|meedhi|baki|baaki|don\'?t\s+know|nothing\s+else)(?![\pL\pN\pM])'
             . '|(?<![\pL\pN\pM])(?:மத்த|மற்ற|மீதி|பாக்கி|தெரியாது|தெரியல|ஸ்கிப்|வேண்டாம்|வேணாம்|இல்ல|இல்லை)(?![\pL\pN\pM])/iu';
-        $scanPositive = static function (string $splitRx) use ($sentenceText, $cueRx, $scan): array {
+        $scanPositive = static function (string $splitRx) use ($sentenceText, $cueRx): array {
             $positive = [];
             foreach (preg_split($splitRx, $sentenceText, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $chunk) {
                 $chunk = trim(str_replace('.', '', $chunk));
                 if ($chunk === '' || preg_match($cueRx, $chunk)) continue;
-                foreach ($scan($chunk) as $term) $positive[$term] = true;
+                foreach (self::paymentsSaid($chunk) as $term) $positive[$term] = true;
             }
             return array_keys($positive);
         };
@@ -1176,7 +1271,8 @@ final class PurchaseConversation
             ],
             'draft_purchase_revision' => [
                 ['ref_no', 'Purchase Ref', true, ['ref_no']],
-                ['change', 'New qty / rate', true, ['change', 'quantity', 'rate', 'rate_unit']],
+                ['change', 'What changes', true, ['change', 'quantity', 'rate', 'rate_unit', 'payment_terms', 'credit_days', 'cd_percent',
+                    'delivery_place', 'eta', 'broker']],
                 ['reason', 'Reason', true, ['reason']],
             ],
             default => [],
@@ -1216,7 +1312,7 @@ final class PurchaseConversation
                 'party' => (($p = V::str($f, 'party', false, 120)) !== null && (isset($draft['supplier']) || count(self::parties($p)) === 1))
                     ? (string)($draft['supplier']['name'] ?? $p) : null,
                 'commodity' => ((V::str($f, 'commodity', false, 120) !== null || V::str($f, 'grade', false, 120) !== null)
-                    && count($items = self::items(V::str($f, 'commodity', false, 120), V::str($f, 'grade', false, 120), (string)($draft['_turn']['words'] ?? ''))) === 1)
+                    && count($items = self::matchRawItems(V::str($f, 'commodity', false, 120), V::str($f, 'grade', false, 120), (string)($draft['_turn']['words'] ?? ''))) === 1)
                     ? (string)$items[0]['name'] : null,
                 'quantity' => self::stepQtyValue($f),
                 'rate' => self::stepRateValue($f),
@@ -1283,7 +1379,11 @@ final class PurchaseConversation
         if ($tool === 'draft_purchase_revision') {
             return match ($key) {
                 'ref_no' => ($ref = V::int($f, 'ref_no', false)) ? "Ref $ref" : null,
-                'change' => ($parts = array_filter([self::stepQtyValue($f), self::stepRateValue($f)])) ? implode(' · ', $parts) : null,
+                'change' => implode(' · ', array_filter([self::stepQtyValue($f), self::stepRateValue($f),
+                    self::PAY[$f['payment_terms'] ?? ''] ?? null, isset($f['credit_days']) ? "{$f['credit_days']} days" : null,
+                    match ($f['delivery_place'] ?? null) { 'spot' => 'Spot delivery', 'theni' => 'Theni delivery', default => null },
+                    ($eta = self::stepEtaValue($f)) !== null ? "ETA $eta" : null, isset($f['cd_percent']) ? "Cash cutting {$f['cd_percent']}%" : null,
+                    isset($f['advance_terms']) ? 'Advance terms' : null, isset($f['broker']) ? 'Broker' : null, isset($f['note']) ? 'Note' : null])) ?: null,
                 'reason' => ($r = V::str($f, 'reason', false)) !== null ? (mb_strlen($r) > 40 ? mb_substr($r, 0, 39) . '…' : $r) : null,
                 default => null,
             };
@@ -1403,8 +1503,11 @@ final class PurchaseConversation
         $keys = match ($name) {
             'draft_vendor' => ['name', 'place', 'gst_status', 'gstin', 'pan', 'phone', 'email', 'address', 'state_name', 'opening_balance'],
             'draft_lorry_arrival' => ['ref_no', 'vendor', 'commodity', 'grade', 'theni_net_kg', 'vehicle_no', 'proforma_no', 'delivery_place', 'delivery_plan_no'],
-            'draft_purchase_order', 'draft_purchase_revision' => ['ref_no', 'party', 'commodity', 'grade', 'qty_kg', 'qty_input', 'qty_unit',
+            'draft_purchase_order' => ['ref_no', 'party', 'commodity', 'grade', 'qty_kg', 'qty_input', 'qty_unit',
                 'rate_input', 'rate_unit', 'delivery_place', 'delivery_from', 'delivery_to', 'payment_terms', 'credit_days', 'broker'],
+            'draft_purchase_revision' => ['ref_no', 'vendor', 'commodity', 'grade', 'qty_kg', 'qty_input', 'qty_unit', 'rate_input', 'rate_unit',
+                'payment_terms', 'credit_days', 'advance_terms', 'cd_percent', 'delivery_place', 'spot_location', 'eta', 'delivery_from',
+                'delivery_to', 'broker', 'note'],
         };
         $private = self::privateFields($name);
         $lines = [];
@@ -1567,7 +1670,7 @@ final class PurchaseConversation
             ],
             'change' => [
                 'input_kind' => 'text',
-                'placeholder' => 'e.g. 50 ton or ₹92 per kg',
+                'placeholder' => 'e.g. 50 ton, ₹92 per kg or advance payment',
             ],
             default => [],
         };
@@ -1688,7 +1791,7 @@ final class PurchaseConversation
             'result' => ['prepared' => true, 'review' => $spokenLines ?? $lines], 'payload' => $payload];
     }
 
-    private static function weight(float $kg): string
+    public static function weight(float $kg): string
     {
         return $kg >= 1000 ? self::decimal($kg / 1000, 6) . ' t' : self::decimal($kg, 3) . ' kg';
     }
@@ -1759,7 +1862,8 @@ final class PurchaseConversation
         return null;
     }
 
-    private static function items(?string $commodity, ?string $grade, string $words = ''): array
+    /** Active raw items for a commodity and grade as said; the words tell apart items that share both. Also used by PurchaseOrderResolver. */
+    public static function matchRawItems(?string $commodity, ?string $grade, string $words = ''): array
     {
         $rows = DB::all("SELECT id, name, commodity, grade, pack_kg FROM stock_items WHERE kind = 'raw' AND is_active ORDER BY name");
         if (!$commodity && !$grade) return [];
@@ -1872,7 +1976,7 @@ final class PurchaseConversation
         self::learnSaid($draft, 'party', $parties[0]);
         $draft['fields']['party'] = $parties[0]['name'];
         $draft['supplier'] = ['id' => (int)$parties[0]['id'], 'name' => $parties[0]['name']];
-        $items = self::items(V::str($f, 'commodity', false, 120), V::str($f, 'grade', false, 120), (string)($draft['_turn']['words'] ?? ''));
+        $items = self::matchRawItems(V::str($f, 'commodity', false, 120), V::str($f, 'grade', false, 120), (string)($draft['_turn']['words'] ?? ''));
         if (count($items) !== 1) return self::question('commodity', $items ? 'Which stock item and grade?' : Meta::ask('draft_purchase_order', 'commodity'),
             self::choices($items), false, $items ? ['narrow_choices' => true] : []);
         $item = $items[0];
@@ -1946,15 +2050,15 @@ final class PurchaseConversation
             $window = $plan['expected_from'] ? implode(' to ', array_unique(array_filter([$plan['expected_from'], $plan['expected_to']]))) : 'Date pending';
             $planLines[] = ['Planned lorry ' . ($i + 1), $window . ($plan['qty_kg'] === null ? '' : ' · ' . self::weight($plan['qty_kg']))];
         }
-        $notes = array_filter([$note, $advance ? "Advance terms: $advance" : null,
-            in_array($eta, ['unknown', 'multiple_lorries'], true) ? "ETA: $etaLabel" : null]);
+        $notes = self::dealNote(['note' => $note, 'advance' => $advance,
+            'eta' => in_array($eta, ['unknown', 'multiple_lorries'], true) ? $etaLabel : null]);
         $po = ['party_ledger_id' => (int)$parties[0]['id'], 'item_id' => (int)$item['id'], 'qty_kg' => $qty,
             'rate_input' => $rate, 'rate_unit' => $unit, 'delivery_place' => $delivery, 'spot_location' => $spot,
             'delivery_from' => $from, 'delivery_to' => $to, 'delivery_mode' => $mode, 'payment_terms' => $payment, 'credit_days' => $days,
             'cd_percent' => $cd ?? 0, 'cash_discount_mode' => ($cd ?? 0) > 0 ? 'payment' : 'off',
             'delivery_plans' => $plans,
             'broker_ledger_id' => $brokers ? (int)$brokers[0]['id'] : null,
-            'order_date' => $date, 'note' => $notes ? implode("\n", $notes) : null, 'source' => $draft['source']];
+            'order_date' => $date, 'note' => $notes, 'source' => $draft['source']];
         Purchase::clean($po);
         return self::approval('Save purchase order?', [['Supplier', $parties[0]['name']], ['Commodity', $item['name']],
             ['Deal date', $date], ['Order quantity', self::weight($qty)], ['Rate', self::rateLabel($rate, $unit)],
@@ -2057,42 +2161,329 @@ final class PurchaseConversation
             FROM loads WHERE po_id = ? AND status <> 'rejected' AND id IS DISTINCT FROM ?", [$poId, $exclude]);
     }
 
-    private static function revision(array $draft): array
+    /** The order's columns a revision may change, with what identifies it; the approval is refused if any moved since the review. */
+    private const REVISION_COLUMNS = ['status', 'party_ledger_id', 'item_id', 'qty_kg', 'rate_input', 'rate_unit', 'rate_per_kg', 'payment_terms',
+        'credit_days', 'cd_percent', 'delivery_place', 'spot_location', 'delivery_from', 'delivery_to', 'broker_ledger_id', 'note'];
+
+    private static function revision(array &$draft): array
+    {
+        [$po, $ask] = self::revisionOrder($draft);
+        if ($ask !== null) return $ask;
+        [$changes, $lines, $ask] = self::revisionChanges($po, $draft);
+        if (!$changes && in_array($ask['card']['field'] ?? null, [null, 'payment_terms'], true) && ($said = $draft['said_terms'] ?? null)) {
+            // "credit-lerundhu advance-ku": of the terms said, the new one is the one the order does not have yet.
+            $new = array_values(array_diff($said['payment_terms'] ?? [], [$po['payment_terms']]));
+            $said = ['payment_terms' => count($new) === 1 ? $new[0] : null] + $said;
+            $draft['fields'] = array_replace($draft['fields'], array_filter($said, fn($v) => $v !== null));
+            [$changes, $lines, $ask] = self::revisionChanges($po, $draft);
+        }
+        unset($draft['said_terms']);
+        if ($ask !== null) return $ask;
+        if (!$changes) {
+            $same = array_diff_key($draft['fields'], array_flip(['ref_no', 'reason', ...self::ORDER_WORDS]));
+            return self::question('change', ($same ? "Ref {$po['ref_no']} already has that. " : '')
+                . "What would you like to change on Ref {$po['ref_no']}? (Quantity, rate, payment terms, delivery terms, ETA, broker, or note)");
+        }
+        Purchase::clean($changes, true);
+        $reason = V::str($draft['fields'], 'reason', false);
+        if (!$reason) return self::question('reason', Meta::ask('draft_purchase_revision', 'reason'));
+        return self::approval("Save change to Ref {$po['ref_no']}?", [['Supplier', $po['party']], ...$lines, ['Reason', $reason]],
+            ['po_id' => (int)$po['id'], 'changes' => $changes, 'reason' => $reason, 'before' => self::revisionBase($po)]);
+    }
+
+    /**
+     * The order being revised: the one already chosen, an exact Ref, or the one match for what the user said or last worked
+     * on, which is confirmed first. @return array{0: ?array, 1: ?array} the order, or the question to ask
+     */
+    private static function revisionOrder(array &$draft): array
+    {
+        $tool = 'draft_purchase_revision';
+        $f = $draft['fields'];
+        $title = 'Use this purchase order for the revision?';
+        $ask = fn(string $text, array $orders) => [null, self::orderQuestion($text, $orders)];
+        $ref = V::int($f, 'ref_no', false);
+        if (isset($draft['po_id']) || $ref) {
+            $po = DB::one('SELECT p.*, l.name AS party, b.name AS broker, i.pack_kg FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id
+                JOIN stock_items i ON i.id = p.item_id LEFT JOIN ledgers b ON b.id = p.broker_ledger_id
+                WHERE p.status = ANY(?::text[]) AND ' . (isset($draft['po_id']) ? 'p.id = ?' : 'p.ref_no = ?'),
+                [DB::arr(PurchaseOrderResolver::UNSETTLED), $draft['po_id'] ?? $ref]);
+            if ($po) {
+                $draft['po_id'] = (int)$po['id'];
+                $draft['fields']['ref_no'] = (int)$po['ref_no'];
+                $draft['remember'] = [(int)$po['id'], (int)$po['ref_no']];
+                return [$po, null];
+            }
+            unset($draft['po_id'], $draft['fields']['ref_no']);
+            return $ask('Choose an existing, unsettled purchase Ref.', PurchaseOrderResolver::find([], PurchaseOrderResolver::UNSETTLED, 21));
+        }
+        if ($said = array_intersect_key($f, array_flip(self::ORDER_WORDS))) {
+            $orders = PurchaseOrderResolver::find($said + ['words' => (string)($draft['_turn']['words'] ?? '')], PurchaseOrderResolver::UNSETTLED, 21);
+            if (count($orders) === 1) return [null, self::orderCard($tool, $orders[0], $title, [], $said['vendor'] ?? null)];
+            if ($orders) return $ask('Which purchase order are you changing?', $orders);
+            $draft['fields'] = array_diff_key($f, $said);
+            $orders = PurchaseOrderResolver::find([], PurchaseOrderResolver::UNSETTLED, 21);
+            return $ask($orders ? 'No purchase order matched that name. Which purchase order are you changing?' : 'There are no open purchase orders to revise.', $orders);
+        }
+        $listed = !empty($draft['list_orders']);
+        $last = $listed ? null : PurchaseOrderResolver::selected((int)$draft['cid'], PurchaseOrderResolver::UNSETTLED);
+        if ($last) return [null, self::orderCard($tool, $last, $title)];
+        $orders = PurchaseOrderResolver::find([], PurchaseOrderResolver::UNSETTLED, 21);
+        if (count($orders) === 1 && !$listed) return [null, self::orderCard($tool, $orders[0], $title)];
+        return $ask($orders ? Meta::ask($tool, 'ref_no') : 'There are no open purchase orders to revise.', $orders);
+    }
+
+    /** Which order, with a button for each while they fit on a card; the open-order picker has the rest. */
+    private static function orderQuestion(string $text, array $orders, string $field = 'ref_no', array $extra = []): array
+    {
+        return self::question($field, $text, self::choices($orders, 'label'), false, $extra + ($orders && count($orders) <= 8 ? ['narrow_choices' => true] : []));
+    }
+
+    /** "Use this purchase order?": Yes picks it for the workflow, No lists the others (chooseOrder). Nothing is saved. */
+    private static function orderCard(string $tool, array $po, string $title, array $lines = [], ?string $said = null): array
+    {
+        $proposal = self::approval($title, $lines ?: PurchaseOrderResolver::confirmLines($po), ['po_id' => $po['id'], 'ref_no' => $po['ref_no'],
+            // A supplier recognised only by sound: Yes teaches the ERP that name.
+            'said' => $po['fuzzy'] && $po['matched_by'] === 'vendor' ? $said : null]);
+        $proposal['card']['button'] = $tool === 'draft_purchase_revision' ? 'Yes, revise this order' : 'Yes, use this order';
+        $proposal['card']['order'] = ['ref_no' => $po['ref_no'], 'party' => $po['party']];
+        return $proposal + ['action' => Meta::selectionAction($tool)];
+    }
+
+    /** The answer to "Use this purchase order?": keeps or drops the order and returns the workflow's next card. */
+    public static function chooseOrder(int $cid, string $tool, array $payload, bool $decline): array
+    {
+        $po = DB::one('SELECT p.ref_no, p.party_ledger_id, l.name AS party FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id
+            WHERE p.id = ?', [(int)$payload['po_id']]) ?? throw new HttpError('That purchase order is unavailable.', 409);
+        $state = self::state($cid);
+        $draft = array_diff_key($state[$tool] ?? [], array_flip(['token', 'card', 'question', 'list_orders', 'po_id', 'mapped']));
+        $draft['fields'] = array_diff_key($draft['fields'] ?? [], array_flip([...self::ORDER_WORDS, 'ref_no']));
+        if ($decline) {
+            $draft['list_orders'] = true;
+        } else {
+            $draft['po_id'] = (int)$payload['po_id'];
+            $draft['mapped'] = true;
+            $draft['fields']['ref_no'] = (int)$po['ref_no'];
+            $state = self::withSelectedPo($state, (int)$payload['po_id'], (int)$po['ref_no']);
+            if (!empty($payload['said'])) Ledgers::learnAlias((int)$po['party_ledger_id'], (string)$payload['said']);
+        }
+        $state['active'] = $tool;
+        $state[$tool] = $draft;
+        self::save($cid, $state);
+        [, $card] = self::prepare($tool, [], $cid, (string)($draft['source'] ?? 'agent'), '');
+        return ['text' => $decline ? "Not Ref {$po['ref_no']}. Nothing was changed." : "Ref {$po['ref_no']} · {$po['party']} selected.",
+            'order_selected' => true, 'card' => $card] + ($decline ? ['declined' => true] : []);
+    }
+
+    /**
+     * What differs from the order, as columns to update and "old → new" lines.
+     * @return array{0: array, 1: array, 2: ?array} changes, lines, and a question when a value needs one first
+     */
+    private static function revisionChanges(array $po, array &$draft): array
     {
         $f = $draft['fields'];
-        $ref = V::int($f, 'ref_no', false);
-        if (!$ref) return self::question('ref_no', 'Which purchase Ref are you changing?');
-        $po = DB::one('SELECT p.*, l.name AS party, i.pack_kg FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id
-            JOIN stock_items i ON i.id = p.item_id WHERE p.ref_no = ?', [$ref]);
-        if (!$po || in_array($po['status'], ['settled', 'cancelled'], true)) return self::question('ref_no', 'Choose an existing, unsettled purchase Ref.');
+        $ref = $po['ref_no'];
+        $changes = [];
+        $lines = [];
+        $ask = fn(string $field, string $text, array $choices = []) => [[], [], self::question($field, $text, $choices)];
+        $show = fn(string $label, ?string $old, ?string $new) => [$label, ($old ?? '—') . ' → ' . ($new ?? '—')];
+
         $qty = self::quantity($f, $po);
         $rate = self::number($f, 'rate_input', 0.01, 9999999999.9999, 4);
         $unit = V::oneOf($f, 'rate_unit', ['kg', 'qtl', 'mt']);
-        if (isset($f['qty_input']) && $qty === null) return self::question('quantity', 'What unit is the new quantity in?');
-        if ($rate !== null && !$unit) return self::question('rate_unit', 'Is the new price per kg, per quintal or per tonne?', ['kg', 'qtl', 'mt']);
-        $changes = [];
-        $lines = [['Supplier', $po['party']]];
+        if (isset($f['qty_input']) && $qty === null) return $ask('quantity', 'What unit is the new quantity in?');
+        if ($rate !== null && !$unit) return $ask('rate_unit', 'Is the new price per kg, per quintal or per tonne?', ['kg', 'qtl', 'mt']);
         if ($qty !== null && $qty !== (float)$po['qty_kg']) {
-            if ($qty < self::assignedKg((int)$po['id'])) return self::question('quantity', 'The new quantity is below the weight already assigned to lorries. What quantity should the revised order cover?');
+            if ($qty < self::assignedKg((int)$po['id'])) {
+                $draft['fields'] = array_diff_key($f, array_flip(['qty_input', 'qty_unit', 'qty_kg']));
+                return $ask('quantity', 'The new quantity is below the weight already assigned to lorries. What quantity should the revised order cover?');
+            }
             $changes['qty_kg'] = $qty;
-            $lines[] = ['Quantity', self::weight((float)$po['qty_kg']) . ' → ' . self::weight($qty)];
+            $lines[] = $show('Quantity', self::weight((float)$po['qty_kg']), self::weight($qty));
         }
         if ($rate !== null) self::validateRate($rate, $unit);
         if ($rate !== null && ($rate !== (float)$po['rate_input'] || $unit !== $po['rate_unit'])) {
             $changes += ['rate_input' => $rate, 'rate_unit' => $unit];
-            $old = $po['rate_input'] === null ? self::rateLabel((float)$po['rate_per_kg'], 'kg') : self::rateLabel((float)$po['rate_input'], $po['rate_unit']);
-            $lines[] = ['Rate', $old . ' → ' . self::rateLabel($rate, $unit)];
+            $lines[] = $show('Rate', $po['rate_input'] === null ? self::rateLabel((float)$po['rate_per_kg'], 'kg')
+                : self::rateLabel((float)$po['rate_input'], $po['rate_unit']), self::rateLabel($rate, $unit));
         }
-        if (!$changes) return self::question('change', 'What new quantity or price should I put on this Ref? Include the unit.');
-        $reason = V::str($f, 'reason', false);
-        if (!$reason) return self::question('reason', 'What is the reason for this revision?');
-        return self::approval("Save change to Ref $ref?", [...$lines, ['Reason', $reason]],
-            ['po_id' => (int)$po['id'], 'changes' => $changes, 'reason' => $reason, 'before' => self::revisionBase($po)]);
+
+        $payment = V::oneOf($f, 'payment_terms', array_keys(self::PAY)) ?? $po['payment_terms'];
+        $days = self::number($f, 'credit_days', 0, 36500);
+        $cut = self::number($f, 'cd_percent', 0, 10, 2);
+        $oldDays = $po['credit_days'] === null ? null : (int)$po['credit_days'];
+        $oldCut = $po['cd_percent'] === null ? null : (float)$po['cd_percent'];
+        if ($payment !== $po['payment_terms']) {
+            $changes['payment_terms'] = $payment;
+            $lines[] = $show('Payment terms', self::PAY[$po['payment_terms'] ?? ''] ?? null, self::PAY[$payment]);
+        }
+        if ($payment !== 'credit') {
+            if ($days !== null && !isset($f['payment_terms'])) {
+                return $ask('payment_terms', "Credit days need credit terms, and Ref $ref is on " . (self::PAY[$payment ?? ''] ?? 'no payment terms yet')
+                    . '. What should the new payment terms be?', array_values(self::PAY));
+            }
+            $days = null;
+        } else {
+            if ($days !== null && $days !== floor($days)) return $ask('credit_days', 'Enter a whole number of credit days.');
+            $days ??= $oldDays;
+            if ($cut !== null && $cut > 0 && !isset($f['payment_terms'])) {
+                throw new HttpError("Cash cutting does not apply to credit, and Ref $ref is on credit. Change the payment terms first.", 422);
+            }
+            // Credit never carries cash cutting (Purchase::create does the same).
+            $cut = isset($changes['payment_terms']) ? 0.0 : null;
+        }
+        if (($days === null ? null : (int)$days) !== $oldDays) {
+            $changes['credit_days'] = $days === null ? null : (int)$days;
+            $lines[] = $show('Credit days', $oldDays === null ? null : (string)$oldDays, $days === null ? null : (string)(int)$days);
+        }
+        if ($cut !== null && $cut !== $oldCut) {
+            $changes['cd_percent'] = $cut;
+            $lines[] = $show('Cash cutting', $oldCut === null ? null : self::decimal($oldCut, 2) . '%', self::decimal($cut, 2) . '%');
+        }
+
+        $place = V::oneOf($f, 'delivery_place', ['theni', 'spot']) ?? $po['delivery_place'];
+        $spot = V::str($f, 'spot_location', false, 120);
+        if ($place !== 'spot') {
+            if ($spot !== null && !isset($f['delivery_place'])) {
+                return $ask('delivery_place', "Ref $ref is not a spot purchase. " . Meta::ask('draft_purchase_revision', 'delivery_place'), ['theni', 'spot']);
+            }
+            $spot = null;
+        } else {
+            $spot ??= $po['spot_location'];
+        }
+        if ($place !== $po['delivery_place']) {
+            $changes['delivery_place'] = $place;
+            $lines[] = $show('Delivery', $po['delivery_place'] === null ? null : self::deliveryLabel($po['delivery_place']), self::deliveryLabel($place));
+            $lines[] = ['Lorry freight', $place === 'theni' ? 'Supplier pays' : 'Mill pays'];
+        }
+        if ($spot !== $po['spot_location']) {
+            $changes['spot_location'] = $spot;
+            $lines[] = $show('Spot location', $po['spot_location'], $spot);
+        }
+
+        $old = self::dealNoteParts($po['note']);
+        $note = $old;
+        $from = V::date($f, 'delivery_from', false);
+        $to = V::date($f, 'delivery_to', false);
+        $eta = V::oneOf($f, 'eta', ['window', 'unknown']);
+        if ($from !== null || $to !== null) {
+            if ($from !== null && $to !== null && $from > $to) return $ask('eta', 'Give an ETA end date on or after the start date.');
+            // One date alone is the whole ETA; an end date alone keeps the start the order has.
+            $from ??= $po['delivery_from'] !== null && $po['delivery_from'] <= $to ? $po['delivery_from'] : $to;
+            $to ??= $from;
+            $note['eta'] = null;
+        } elseif ($eta === 'window') {
+            return $ask('eta', 'What date or date window should we expect now?', ['unknown']);
+        } elseif ($eta === 'unknown') {
+            $note['eta'] = 'Unknown';
+        } else {
+            [$from, $to] = [$po['delivery_from'], $po['delivery_to']];
+        }
+        if ($from !== $po['delivery_from'] || $to !== $po['delivery_to'] || $note['eta'] !== $old['eta']) {
+            if ($from !== $po['delivery_from']) $changes['delivery_from'] = $from;
+            if ($to !== $po['delivery_to']) $changes['delivery_to'] = $to;
+            $window = fn(?string $a, ?string $b, ?string $noted) => implode(' to ', array_unique(array_filter([$a, $b]))) ?: $noted;
+            $lines[] = $show('ETA', $window($po['delivery_from'], $po['delivery_to'], $old['eta']), $window($from, $to, $note['eta']));
+        }
+
+        $broker = V::str($f, 'broker', false, 120);
+        if ($broker !== null) {
+            $found = self::isRemoval($broker) ? [] : self::parties($broker, true);
+            if (!self::isRemoval($broker) && count($found) !== 1) {
+                unset($draft['fields']['broker']);
+                $near = $found ?: Ledgers::candidates('broker', $broker);
+                if (!$found && $near) $draft['said']['broker'] = ['said' => $broker, 'candidates' => array_column($near, 'id')];
+                return [[], [], self::question('broker', match (true) {
+                    (bool)$found => 'Which active broker ledger should I use?',
+                    (bool)$near => "I couldn’t find the broker $broker exactly. Did you mean one of these?",
+                    default => "I could not find an active broker ledger named \"$broker\". Give the broker ledger name.",
+                }, self::choices($near), false, $near ? ['narrow_choices' => true] : [])];
+            }
+            if ($found) self::learnSaid($draft, 'broker', $found[0]);
+            $id = $found ? (int)$found[0]['id'] : null;
+            if ($id !== ($po['broker_ledger_id'] === null ? null : (int)$po['broker_ledger_id'])) {
+                $changes['broker_ledger_id'] = $id;
+                $lines[] = $show('Broker', $po['broker'], $found[0]['name'] ?? null);
+            }
+        }
+
+        foreach (['advance_terms' => ['advance', 'Advance terms', 200], 'note' => ['note', 'Note', 500]] as $key => [$part, $label, $max]) {
+            $text = V::str($f, $key, false, $max);
+            if ($text === null) continue;
+            $note[$part] = self::isRemoval($text) ? null : $text;
+            if ($note[$part] !== $old[$part]) $lines[] = $show($label, $old[$part], $note[$part]);
+        }
+        if ($note !== $old) $changes['note'] = self::dealNote($note);
+        return [$changes, $lines, null];
+    }
+
+    /** The deal note as the purchase screen shows it: the user's note, then advance terms and an open ETA on lines of their own. */
+    private static function dealNote(array $parts): ?string
+    {
+        return implode("\n", array_filter([$parts['note'], $parts['advance'] ? "Advance terms: {$parts['advance']}" : null,
+            $parts['eta'] ? "ETA: {$parts['eta']}" : null])) ?: null;
+    }
+
+    /** @return array{note: ?string, advance: ?string, eta: ?string} */
+    private static function dealNoteParts(?string $note): array
+    {
+        $parts = ['note' => null, 'advance' => null, 'eta' => null];
+        $free = [];
+        foreach (explode("\n", (string)$note) as $line) {
+            if (preg_match('/^(Advance terms|ETA): (.+)$/u', trim($line), $m)) $parts[$m[1] === 'ETA' ? 'eta' : 'advance'] = $m[2];
+            else $free[] = $line;
+        }
+        $parts['note'] = trim(implode("\n", $free)) ?: null;
+        return $parts;
+    }
+
+    /** Terms the words plainly state, for a revision whose tool call left them out. Questions state nothing. */
+    private static function revisionTermsSaid(string $words): array
+    {
+        if (trim($words) === '' || Meta::isInterrogative($words)) return [];
+        return array_filter(['payment_terms' => self::paymentsSaid($words)] + array_intersect_key(self::revisionText($words),
+            array_flip(['delivery_place', 'credit_days', 'cd_percent', 'eta', 'delivery_from', 'delivery_to'])), fn($v) => $v !== []);
+    }
+
+    /** True when nothing is left of a reply once its deal terms, their figures and words like "change" and "please" are taken out. */
+    private static function onlyDealTerms(string $words): bool
+    {
+        $g = Meta::glossary();
+        $flat = fn(array $lists) => array_merge(...array_values($lists));
+        $units = Meta::alternation([...$flat($g['units']['quantity']), ...$flat($g['units']['rate']), 'days', 'day', 'naal', 'நாள்', 'நாட்கள்', '%', 'percent', 'சதவீதம்']);
+        $months = Meta::alternation($flat($g['spoken_dates']['months']));
+        $rest = preg_replace(['/\d{4}-\d{2}-\d{2}/', '/(?:' . $months . ')\s*\d{1,2}(?!\d)|(?<!\d)\d{1,2}\s*(?:' . $months . ')/u',
+            '/(?:₹\s*|\brs\.?\s*|\b(?:rate|price|vilai)\s+(?:to\s+|is\s+)?)\d[\d,.]*/u',
+            '/(?<![\d.,])\d[\d,.]*\s*(?:(?:rupees?|rubai|ரூபாய்)\s*)?(?:per\s+|\/\s*)?(?:' . $units . ')(?![\pL\pM\pN])/u',
+            '/(?<=credit\s)(?:days?\s+)?(?:to\s+|is\s+)?\d{1,3}(?![\d.,])/u', '/(?<=cutting\s|discount\s|\bcd\s)\d{1,2}(?:\.\d+)?(?![\d,])/u'], ' ', Meta::spoken($words));
+        $known = [...$flat($g['payment_terms']), ...$flat($g['delivery']), ...$flat($g['units']['rate']), ...$flat($g['spoken_dates']['relative']), ...$g['unknown'],
+            'payment', 'terms', 'term', 'credit days', 'days', 'cash cutting', 'cash discount', 'cd', 'eta', 'delivery', 'date', 'place', 'rate', 'price', 'vilai',
+            'qty', 'quantity', 'rupees', 'per', 'to', 'from', 'is', 'at', 'on', 'the', 'a', 'it', 'and', 'make', 'set', 'new', 'change', 'only', 'instead', 'of', 'please', 'sir',
+            'mattum', 'maathu', 'maathunga', 'maathanum', 'maathidunga', 'pannu', 'pannunga', 'podu', 'podunga', 'venum', 'aakku', 'aakunga', 'lerundhu', 'irundhu',
+            'டெலிவரி', 'மட்டும்', 'மாத்து', 'மாத்துங்க', 'மாத்தணும்', 'பண்ணு', 'பண்ணுங்க', 'போடு', 'போடுங்க', 'வேணும்'];
+        return !preg_match('/[\pL\pN]/u', preg_replace('/' . Meta::termPattern($known) . '/u', ' ', mb_strtolower($rest)));
+    }
+
+    /** New terms typed or said in one reply: "payment advance", "credit 30 days", "spot delivery", "50 ton", "ETA 2026-12-25". */
+    private static function revisionText(string $words): array
+    {
+        $fields = array_diff_key(self::purchaseText($words), ['commodity' => true, 'party' => true]);
+        if (($fields['eta'] ?? null) === 'multiple_lorries') unset($fields['eta']);
+        if (!isset($fields['credit_days']) && preg_match('/\bcredit\s+(?:days?\s*)?(?:to\s+|is\s+|:\s*)?(\d{1,3})(?![\d.,])(?!\s*(?:ton|kg|qtl|%))/iu', $words, $m)) {
+            $fields['credit_days'] = (int)$m[1];
+        }
+        if (!isset($fields['eta']) && preg_match('/^.*?(?:\beta\b|\bdelivery\s+date\b|\barriv\w*|டெலிவரி\s+தேதி)\s*(?:is|to|on|:)?\s*(.+)$/iu', $words, $m)
+            && ($date = Meta::spokenDate($m[1])) !== null) {
+            $fields += ['eta' => 'window', 'delivery_from' => $date, 'delivery_to' => $date];
+        }
+        foreach (['broker', 'note'] as $key) {
+            if (preg_match('/^' . $key . '\s*(?:is\s|to\s|:|-)\s*(.+)$/iu', trim($words, " \t\r\n.!?"), $m)) $fields[$key] = trim($m[1]);
+        }
+        return $fields;
     }
 
     private static function revisionBase(array $po): array
     {
-        return array_intersect_key($po, array_flip(['status', 'party_ledger_id', 'item_id', 'qty_kg', 'rate_input', 'rate_unit', 'rate_per_kg']));
+        return array_intersect_key($po, array_flip(self::REVISION_COLUMNS));
     }
 
     /**
@@ -2200,7 +2591,8 @@ final class PurchaseConversation
         $ref = V::int($f, 'ref_no', false);
         $commodity = V::str($f, 'commodity', false, 120);
         $grade = V::str($f, 'grade', false, 120);
-        $items = self::items($commodity, $grade, (string)($draft['_turn']['words'] ?? ''));
+        $words = (string)($draft['_turn']['words'] ?? '');
+        $items = self::matchRawItems($commodity, $grade, $words);
         $vendor = V::str($f, 'vendor', false, 120);
         $parties = $vendor ? self::parties($vendor) : [];
         $vehicle = V::vehicle(V::str($f, 'vehicle_no', false, 30));
@@ -2236,19 +2628,33 @@ final class PurchaseConversation
         }
 
         if (($commodity || $grade) && !$items) return self::question('commodity', 'Which raw stock item and grade are you receiving? I couldn’t match the item you gave.');
-        if ($vendor && !$parties && ($near = Ledgers::candidates('supplier', $vendor))) {
-            $draft['said']['vendor'] = ['said' => $vendor, 'candidates' => array_column($near, 'id')];
-            return self::question('vendor', "I couldn’t find $vendor exactly. Did you mean one of these? Or give the purchase Ref.",
-                self::choices($near), false, ['narrow_choices' => true, 'suggested_new' => $vendor]);
-        }
-        if ($vendor && !$parties) return self::question('vendor', 'I couldn’t match that supplier. Give the supplier ledger name or the purchase Ref.', [], false, ['suggested_new' => $vendor]);
         if ($parties && count($parties) === 1) self::learnSaid($draft, 'vendor', $parties[0]);
-        if (!$items && !$ref && !$vendor && !isset($draft['po_id'])) {
-            return self::question('commodity', 'Which raw stock item and grade are you receiving, or what is the purchase Ref?', [], false,
+        $locked = isset($draft['po_id']);
+        // Nothing names an order: offer the one this conversation last worked on, or the open ones.
+        $hasRoom = fn(array $po) => $po['remaining_kg'] > 0 && ($kg ?? 0) <= $po['remaining_kg'];
+        $openOrders = fn() => array_filter(PurchaseOrderResolver::find([], ['open'], 60), $hasRoom);
+        $unnamed = !$items && !$ref && !$vendor && !$locked;
+        $recalled = $unnamed && empty($draft['list_orders']) ? PurchaseOrderResolver::selected($cid, ['open']) : null;
+        if ($recalled && !$hasRoom($recalled)) $recalled = null;
+        if ($unnamed && !$recalled) {
+            return self::orderQuestion('Which raw stock item and grade are you receiving, or what is the purchase Ref?', $openOrders(), 'commodity',
                 ['secondary_picker' => 'open_pos', 'secondary_picker_label' => 'List open POs', 'secondary_submit_prefix' => 'Ref ']);
         }
 
-        $orders = self::openOrders($draft['po_id'] ?? null, $ref, array_column($items, 'id'), array_column($parties, 'id'));
+        $criteria = match (true) {
+            $locked => ['po_id' => (int)$draft['po_id']],
+            $recalled !== null => ['po_id' => $recalled['id']],
+            default => ['ref_no' => $ref, 'vendor' => $vendor, 'commodity' => $commodity, 'grade' => $grade, 'words' => $words],
+        };
+        $near = $vendor && !$parties && !$locked ? Ledgers::candidates('supplier', $vendor) : [];
+        // Oldest order first: a supplier's lorries fill the earlier order before the next one.
+        $orders = $near && !$ref ? [] : array_reverse(PurchaseOrderResolver::find($criteria, ['open'], 500));
+        if (!$orders && $vendor && !$parties) {
+            if ($near) $draft['said']['vendor'] = ['said' => $vendor, 'candidates' => array_column($near, 'id')];
+            return self::question('vendor', $near ? "I couldn’t find $vendor exactly. Did you mean one of these? Or give the purchase Ref."
+                : 'I couldn’t match that supplier. Give the supplier ledger name or the purchase Ref.', self::choices($near), false,
+                ($near ? ['narrow_choices' => true] : []) + ['suggested_new' => $vendor]);
+        }
         $candidates = [];
         foreach ($orders as $order) {
             $id = (int)$order['id'];
@@ -2256,12 +2662,12 @@ final class PurchaseConversation
             // Include the identified lorry's previous reservation when reviewing a completion or retry.
             $remaining = round((float)$order['qty_kg'] - self::assignedKg($id, $load ? (int)$load['id'] : null), 3);
             if ($remaining <= 0 || ($kg !== null && $kg > $remaining)) continue;
-            $candidates[] = $order + ['remaining_kg' => $remaining, 'load' => $load];
+            $candidates[] = ['remaining_kg' => $remaining, 'load' => $load] + $order;
         }
         if (!$candidates) {
             $prompt = 'No eligible open purchase has enough remaining quantity. Give a valid purchase Ref or check the item, supplier and weight.';
-            if (isset($draft['po_id']) || $ref) $prompt = 'That purchase Ref is no longer eligible for this receipt. Check its remaining quantity or give another Ref.';
-            return self::question('ref_no', $prompt);
+            if ($locked || $ref) $prompt = 'That purchase Ref is no longer eligible for this receipt. Check its remaining quantity or give another Ref.';
+            return self::orderQuestion($prompt, $openOrders());
         }
         $eligibleParties = array_column($candidates, 'party', 'party_ledger_id');
         if (count($eligibleParties) > 1) {
@@ -2271,12 +2677,15 @@ final class PurchaseConversation
         $eligibleItems = array_column($candidates, 'item', 'item_id');
         if (count($eligibleItems) > 1) return self::question('commodity', 'Which stock item or grade is on this lorry?', $eligibleItems, false, ['narrow_choices' => true]);
         $order = $candidates[0];
-        $draft['po_id'] = $id = (int)$order['id'];
+        $id = (int)$order['id'];
         $ref = (int)$order['ref_no'];
+        // An order remembered, or whose supplier was recognised only by sound, is confirmed before anything is filled in for it.
+        $confirmFirst = empty($draft['mapped']) && ($recalled !== null || $order['fuzzy']);
+        if (!$confirmFirst) $draft['po_id'] = $id;
         $load = $order['load'];
         $before = $order['remaining_kg'];
         // Pass 2: Now that the purchase order & supplier are uniquely resolved, re-scan uploaded documents scoped to this PO.
-        if ($cid > 0 && (!$vehicle || !$proforma || $kg === null)) {
+        if ($cid > 0 && !$confirmFirst && (!$vehicle || !$proforma || $kg === null)) {
             $orderScope = array_filter([
                 'po_id' => $id,
                 'ref_no' => $ref,
@@ -2301,13 +2710,11 @@ final class PurchaseConversation
                 $before = round((float)$order['qty_kg'] - self::assignedKg($id, $load ? (int)$load['id'] : null), 3);
             }
         }
-        if (!$vehicle && $kg !== null && empty($draft['mapped'])) {
-            return self::approval('Use this purchase order for the arrival?',
-                [['Ref', (string)$ref], ['Supplier', $order['party']], ['Commodity', $order['item']],
+        if ($confirmFirst || (!$vehicle && $kg !== null && empty($draft['mapped']))) {
+            return self::orderCard('draft_lorry_arrival', $order, 'Use this purchase order for the arrival?', $kg === null ? []
+                : [['Ref', (string)$ref], ['Supplier', $order['party']], ['Commodity', $order['item']],
                     ['Ordered', self::weight((float)$order['qty_kg'])], ['Remaining before this lorry', self::weight($before)],
-                    ['Receiving', self::weight($kg)], ['Remaining after this lorry', self::weight($before - $kg)]],
-                ['po_id' => $id, 'vehicle_no' => null, 'theni_net_kg' => $kg, 'ordered_kg' => (float)$order['qty_kg'],
-                    'remaining_kg' => $before, 'party_ledger_id' => (int)$order['party_ledger_id'], 'item_id' => (int)$order['item_id']]);
+                    ['Receiving', self::weight($kg)], ['Remaining after this lorry', self::weight($before - $kg)]], $vendor);
         }
         if (!$vehicle) return self::question('vehicle_no', "Ref $ref · {$order['party']}. What is the lorry registration, or attach the proforma, LR, or weighbridge slip so I can read it directly?");
         self::checkArrivalLoad($load, $vehicle, $proforma, $kg);
@@ -2393,16 +2800,6 @@ final class PurchaseConversation
         return $spot === $theni ? null : ($spot ? 'spot' : 'theni');
     }
 
-    private static function openOrders(?int $id, ?int $ref, array $items, array $parties): array
-    {
-        return DB::all("SELECT p.id, p.ref_no, p.qty_kg, p.party_ledger_id, p.item_id, p.delivery_place, l.name AS party, l.party_name, i.name AS item
-            FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id JOIN stock_items i ON i.id = p.item_id
-            WHERE p.status = 'open' AND (?::bigint IS NULL OR p.id = ?) AND (?::bigint IS NULL OR p.ref_no = ?)
-            AND (cardinality(?::bigint[]) = 0 OR p.item_id = ANY(?::bigint[]))
-            AND (cardinality(?::bigint[]) = 0 OR p.party_ledger_id = ANY(?::bigint[]))
-            ORDER BY p.created_at, p.id", [$id, $id, $ref, $ref, DB::arr($items), DB::arr($items), DB::arr($parties), DB::arr($parties)]);
-    }
-
     private static function arrivalLoad(int $id, ?string $vehicle, ?string $proforma): ?array
     {
         if (!$vehicle && !$proforma) return null;
@@ -2467,15 +2864,6 @@ final class PurchaseConversation
             || (int)$po['item_id'] !== $p['item_id'] || (float)$po['qty_kg'] !== (float)$p['ordered_kg']) {
             throw new HttpError('The purchase changed after review. Check the receipt again.', 409);
         }
-        if ($p['vehicle_no'] === null) {
-            $remaining = round((float)$po['qty_kg'] - self::assignedKg($id), 3);
-            if (abs($remaining - $p['remaining_kg']) >= 0.0005 || $p['theni_net_kg'] > $remaining) {
-                throw new HttpError('The remaining quantity changed. Review the arrival again.', 409);
-            }
-            $prompt = 'What is the lorry registration? The order is selected and the lorry receipt is pending.';
-            return ['text' => "Ref {$po['ref_no']} selected for " . self::weight($p['theni_net_kg']) . '.',
-                'card' => self::question('vehicle_no', $prompt)['card'], 'await_evidence' => true, 'arrival_order_selected' => true];
-        }
         if (!isset($p['arrival_delivery_place'])) {
             throw new HttpError('Confirm the delivery terms for this lorry on a fresh arrival card.', 409);
         }
@@ -2532,11 +2920,6 @@ final class PurchaseConversation
             if (isset($result['po']['ref_no'])) $state['last_po_ref'] = (int)$result['po']['ref_no'];
             if ($tool === 'draft_lorry_arrival' && $result['await_evidence']) {
                 $state['active'] = $tool;
-                if ($result['arrival_order_selected'] ?? false) {
-                    $state[$tool]['mapped'] = true;
-                    $state[$tool]['question'] = 'vehicle_no';
-                    $state[$tool]['card'] = $result['card'];
-                }
             } else {
                 unset($state[$tool]);
             }
@@ -2616,26 +2999,28 @@ final class PurchaseConversation
         $explicit = $field && preg_match('/^([a-z_ ]+)\s*:\s*(.+)$/isu', $words, $m)
             && (strcasecmp(trim($m[1]), $field) === 0 || strcasecmp(trim($m[1]), self::replyLabel($field)) === 0);
         if ($explicit) $words = trim($m[2]);
-        if ($tool === 'draft_lorry_arrival' && preg_match('/^ref\s*#?\s*(\d+)$/i', $words, $m)) return [$tool, ['ref_no' => (int)$m[1]]];
+        if ($tool === 'draft_lorry_arrival' && preg_match('/^ref\b/i', $words) && ($ref = PurchaseOrderResolver::parseRefFromChoice($words))) {
+            return [$tool, ['ref_no' => $ref]];
+        }
         if (!$field) return null;
         // Single-candidate fuzzy did-you-mean ("Did you mean Chennai - Mach Impex?"): confirm deterministically on Yes.
         $card = $state[$tool]['card'] ?? self::currentCard($cid);
         $choices = array_values(array_filter($card['choices'] ?? [], fn($c) => is_string($c) && trim($c) !== ''));
         if (empty($state[$tool]['phone_review']) && empty($state[$tool]['token'])
             && ($card['type'] ?? null) === 'purchase_question' && ($card['field'] ?? null) === $field
-            && in_array($field, ['party', 'vendor'], true)
+            && in_array($field, ['party', 'vendor', 'ref_no'], true)
             && count($choices) === 1 && Meta::approval($words) === 'yes') {
-            return [$tool, [$field => $choices[0]]];
+            return [$tool, $field === 'ref_no' ? self::answer($field, $choices[0], false, $tool) : [$field => $choices[0]]];
         }
         if ($tool === 'draft_purchase_order' && !$explicit) {
-            if ($field === 'commodity' && count(self::items($words, null)) === 1) {
+            if ($field === 'commodity' && count(self::matchRawItems($words, null)) === 1) {
                 return [$tool, ['commodity' => $words]];
             }
             $structured = ['party', 'commodity', 'quantity', 'rate', 'rate_unit', 'delivery_place', 'eta', 'payment_terms', 'credit_days', 'cd_percent'];
             if (in_array($field, $structured, true)) {
                 $multi = self::purchaseText($words);
                 $primary = self::answer($field, $words, false, $tool);
-                if ($field === 'commodity' && isset($multi['commodity']) && self::items($multi['commodity'], null)) {
+                if ($field === 'commodity' && isset($multi['commodity']) && self::matchRawItems($multi['commodity'], null)) {
                     $primary = ['commodity' => $multi['commodity']];
                 }
                 if ($primary) {
@@ -2888,9 +3273,20 @@ final class PurchaseConversation
             && in_array($field, self::optionalFields($tool), true)) {
             return ['skip' => $field];
         }
-        if (in_array($tool, ['draft_lorry_arrival', 'draft_purchase_order'], true) && $field === 'delivery_place') {
+        if ($field === 'ref_no') {
+            if ($ref = PurchaseOrderResolver::parseRefFromChoice($words)) return [$field => $ref];
+            // A supplier or item instead of a Ref: the workflow finds the order by it.
+            return !Meta::isInterrogative($words) && !in_array(Meta::approval($words), ['yes', 'no'], true)
+                && PurchaseOrderResolver::find(['query' => $words], self::orderStatuses($tool), 1) ? ['vendor' => $words] : [];
+        }
+        if ($field === 'change') {
+            // Anything said besides deal terms may be another task ("resale credit 5000", "advance 50000 kuduthen"): the model reads it.
+            if (Meta::isInterrogative($words) || (!$explicit && !self::onlyDealTerms($words))) return [];
+            return self::revisionText($words) ?: ($explicit ? self::purchaseText($words, 'rate') : []);
+        }
+        if (in_array($tool, ['draft_lorry_arrival', 'draft_purchase_order', 'draft_purchase_revision'], true) && $field === 'delivery_place') {
             $delivery = self::statedArrivalDelivery($words);
-            if ($delivery === null && $tool === 'draft_purchase_order' && !Meta::isInterrogative($words)) {
+            if ($delivery === null && $tool !== 'draft_lorry_arrival' && !Meta::isInterrogative($words)) {
                 $theniPat = Meta::alternation(Meta::words('delivery', 'theni'));
                 $spotPat = Meta::alternation(Meta::words('delivery', 'spot'));
                 if (preg_match('/^(?:' . $theniPat . ')(?:\s+delivery)?(?:\s*[,;]|$)/iu', $lower)) $delivery = 'theni';
@@ -2898,14 +3294,11 @@ final class PurchaseConversation
             }
             return $delivery ? [$field => $delivery] : [];
         }
-        if (in_array($field, ['quantity', 'theni_net_kg', 'change'], true)) {
+        if (in_array($field, ['quantity', 'theni_net_kg'], true)) {
             $q = self::purchaseText($words, 'quantity');
             if ($field === 'quantity') return $q;
-            if ($field === 'theni_net_kg') {
-                $kg = in_array($q['qty_unit'] ?? null, ['kg', 'ton', 'qtl'], true) ? Drafts::quantityKg($q) : null;
-                return $kg === null ? [] : [$field => $kg];
-            }
-            return $q ?: ($explicit ? self::purchaseText($words, 'rate') : []);
+            $kg = in_array($q['qty_unit'] ?? null, ['kg', 'ton', 'qtl'], true) ? Drafts::quantityKg($q) : null;
+            return $kg === null ? [] : [$field => $kg];
         }
         if ($field === 'rate') return self::purchaseText($words, 'rate');
         if ($field === 'rate_unit') {
@@ -2916,7 +3309,8 @@ final class PurchaseConversation
             return $unit ? [$field => $unit] : [];
         }
         if ($field === 'eta' && !Meta::isInterrogative($words)) {
-            if (preg_match('/^(unknown|multiple lorries)(?:\s*[,;]|$)/u', $lower, $em)) {
+            if (preg_match('/^(unknown|multiple lorries)(?:\s*[,;]|$)/u', $lower, $em)
+                && ($em[1] === 'unknown' || $tool !== 'draft_purchase_revision')) {
                 return ['eta' => str_replace(' ', '_', $em[1])];
             }
             if (preg_match('/^(\d{4}-\d{2}-\d{2})(?:\s+(?:to|through)\s+(\d{4}-\d{2}-\d{2}))?(?:\s*[,;]|$)/i', $lower, $m)) {
@@ -2934,13 +3328,13 @@ final class PurchaseConversation
             $options = ['delivery_place' => ['theni', 'spot'], 'gst_status' => ['registered', 'unregistered'], 'opening_side' => ['dr', 'cr']];
             if (in_array($lower, $options[$field], true)) return [$field => $lower];
         }
-        if (in_array($field, ['credit_days', 'cd_percent', 'opening_balance', 'ref_no', 'delivery_plan_no'], true)
+        if (in_array($field, ['credit_days', 'cd_percent', 'opening_balance', 'delivery_plan_no'], true)
             && preg_match('/^(?:₹\s*)?([\d,]+(?:\.\d+)?)(?:\s*(%|days|dr|cr))?$/i', $lower, $m)) {
             return [$field => (float)str_replace(',', '', $m[1])] + (in_array($m[2] ?? '', ['dr', 'cr'], true) ? ['opening_side' => $m[2]] : []);
         }
         if ($field === 'vehicle_no' && preg_match('/^[A-Z]{2}\s*\d{1,2}\s*[A-Z]{0,3}\s*\d{1,4}$/i', $words)) return [$field => $words];
         if (in_array($field, ['party', 'vendor', 'broker'], true) && ($explicit || count(self::parties($words, $field === 'broker')) === 1)) return [$field => $words];
-        if ($field === 'commodity' && ($explicit || self::items($words, null))) return [$field => $words];
+        if ($field === 'commodity' && ($explicit || self::matchRawItems($words, null))) return [$field => $words];
         if ($explicit && in_array($field, ['name', 'place', ...self::privateFields('draft_vendor'), 'spot_location',
             'advance_terms', 'note', 'reason', 'proforma_no'], true)) return [$field => $words];
         return [];

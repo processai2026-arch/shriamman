@@ -34,14 +34,23 @@ final class RouteActions
         foreach ($def['fields'] as $key => $f) {
             $raw = $a[$key] ?? null;
             if (is_string($raw)) $raw = trim($raw);
+            $isOrder = isset($f['resolve']['purchase_order']);
             if ($raw === null || $raw === '') {
-                if (!empty($f['required'])) $missing[] = $f['label'];
+                // The order this conversation is working on stands in for one not named; the card shows it before anything runs.
+                $selected = $isOrder && !empty($f['required']) ? PurchaseOrderResolver::selected($cid, self::orderStatuses($f['resolve'])) : null;
+                if ($selected) {
+                    $values[$key] = $selected['id'];
+                    $lines[] = [$f['label'], $selected['label']];
+                } elseif (!empty($f['required'])) {
+                    $missing[] = $f['label'];
+                }
                 continue;
             }
             if (isset($f['resolve'])) {
                 $found = self::resolve($f['resolve'], $raw);
                 if ($found && !empty($found[0]['fuzzy'])) {
-                    $missing[] = "{$f['label']}: \"$raw\" is not in the master; ask whether they meant one of these";
+                    $missing[] = $isOrder ? "{$f['label']}: no exact match for \"$raw\"; ask whether they meant one of these"
+                        : "{$f['label']}: \"$raw\" is not in the master; ask whether they meant one of these";
                     $choices[$f['label']] = array_column($found, 'name');
                     continue;
                 }
@@ -313,20 +322,8 @@ final class RouteActions
                 ORDER BY v.id DESC LIMIT 20", [$number, $number, $number, $number, $number]));
         }
         if (isset($spec['purchase_order'])) {
-            if ($spec['purchase_order'] === 'payable') {
-                if (!preg_match('/^(?:(?:ref|po)\s*)?#?\s*(\d+)$/i', $q, $m)) return [];
-                $byRef = DB::all("SELECT p.id, 'Ref ' || p.ref_no || ' · ' || l.name AS name
-                    FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id
-                    WHERE p.status IN ('open','complete') AND p.ref_no::text = ?", [$m[1]]);
-                if ($byRef || preg_match('/^ref\b/i', $q)) return $byRef;
-                return DB::all("SELECT p.id, 'Ref ' || p.ref_no || ' · ' || l.name AS name
-                    FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id
-                    WHERE p.status IN ('open','complete') AND p.id::text = ?", [$m[1]]);
-            }
-            $ref = preg_replace('/\D+/', '', $q);
-            return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], DB::all("SELECT p.id, 'Ref ' || p.ref_no || ' · ' || l.name AS name
-                FROM purchase_orders p JOIN ledgers l ON l.id = p.party_ledger_id WHERE p.status IN ('open', 'draft')
-                AND (? = '' OR p.ref_no::text = ? OR strpos(lower(l.name), lower(?)) > 0) ORDER BY p.id DESC LIMIT 20", [$q, $ref === '' ? '-' : $ref, $q]));
+            return array_map(fn($po) => ['id' => $po['id'], 'name' => $po['label'], 'fuzzy' => $po['fuzzy']],
+                PurchaseOrderResolver::find(['query' => $q, 'allow_id' => $spec['purchase_order'] === 'payable'], self::orderStatuses($spec), 20));
         }
         if (isset($spec['claim'])) {
             return array_map(fn($r) => ['id' => (int)$r['id'], 'name' => $r['name']], DB::all("SELECT id, initcap(replace(kind, '_', ' ')) || ' #' || id AS name
@@ -354,6 +351,12 @@ final class RouteActions
                 ORDER BY r.id DESC LIMIT 20", [$q, $q, $plate, $plate, $q]));
         }
         throw new HttpError('This action cannot look up that kind of record.', 500);
+    }
+
+    /** @return string[] statuses an action may use: "payable" orders can be paid or credited, others are still being agreed or delivered */
+    private static function orderStatuses(array $spec): array
+    {
+        return $spec['purchase_order'] === 'payable' ? PurchaseOrderResolver::PAYABLE : ['open', 'draft'];
     }
 
     /** SQL requiring every word inside the letters and digits of $column. @return array{0: string, 1: string[]} */

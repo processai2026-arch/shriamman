@@ -65,12 +65,16 @@ type TurnDecisionState = {
 }
 type ArrivalFollowUp = { load_id: number; stage: 'evidence' | 'planning'; card: Card; say?: string }
 type ApprovalResult = {
+  /** What to say in the reply language when the answer picked an order instead of saving. */
+  say?: string
+  /** "Use this purchase order?" was answered: the workflow moved on, and nothing is saved yet. */
+  order_selected?: boolean
   text: string; destination?: string | null; card?: Card | null; declined?: boolean; resume_purchase?: boolean; follow_up?: ArrivalFollowUp
   erp_state?: Record<string, unknown>
   /** The attach card for documents uploaded before the arrival: a call of its own, confirmed like any card. */
   attach_call?: ToolReply & { id: string }
-  /** A chained confirmation card queued immediately after saving (e.g. Start milling after immediate plan). */
-  next_call?: ToolReply & { id: string }
+  /** A chained confirmation card queued immediately after the answer (e.g. Start milling after immediate plan). */
+  next_call?: ToolReply & { id: string; name?: string }
 }
 /** Uploaded documents waiting for one lorry: Live Talk asks for the attach card itself instead of waiting on the model. */
 type AttachSuggestion = { load_id: number; document_ids: number[]; count: number }
@@ -1164,10 +1168,10 @@ export class VoiceSession {
   /** Builds the direct blocking toolResponse payload when /turn confirms or declines an approval card. */
   private buildConfirmHandledPayload(result: ApprovalResult): Record<string, unknown> {
     const payload: Record<string, unknown> = {
-      confirmation_status: result.declined ? 'declined' : 'saved',
-      record_saved: !result.declined,
+      confirmation_status: result.declined ? 'declined' : result.order_selected ? 'order_selected' : 'saved',
+      record_saved: !result.declined && !result.order_selected,
       text: result.text,
-      say: result.follow_up?.say ?? result.text,
+      say: result.follow_up?.say ?? result.say ?? result.text,
       erp_state: result.erp_state ?? null,
     }
     if (result.resume_purchase) payload.resume_purchase = result.resume_purchase
@@ -1474,7 +1478,7 @@ export class VoiceSession {
   private showApproval(id: string, result: ApprovalResult, turnId?: string) {
     // A marker the server checks against its own record of the call, for the end-of-call claim check.
     this.transcript.push({ role: 'tool', id: `confirm-${id}`, name: 'confirm' })
-    if (!result.declined) this.turnSaved = true
+    if (!result.declined && !result.order_selected) this.turnSaved = true
     this.turnTool = true
     const cards = this.state.cards.filter((entry) => entry.id !== id)
     if (result.card) cards.push({ id, card: result.card })
@@ -1489,8 +1493,10 @@ export class VoiceSession {
         : ' Continue the pending purchase by calling draft_purchase_order with no new terms.')
       : ''
     const followText = result.follow_up?.say || result.follow_up?.card.text || ''
-    const question = result.follow_up ? ` Next ERP question for lorry ${result.follow_up.load_id}: ${followText}` : ''
-    this.erpUpdate(`Confirmation result (${result.declined ? 'declined, nothing saved' : 'saved'}): ${result.text}${followUp}${question} ${JSON.stringify({ erp_state: result.erp_state ?? null })}`, turnId)
+    const question = result.follow_up ? ` Next ERP question for lorry ${result.follow_up.load_id}: ${followText}`
+      : result.order_selected && result.say && !result.next_call ? ` Next ERP question: ${result.say}` : ''
+    const outcome = result.declined ? 'declined, nothing saved' : result.order_selected ? 'order selected, nothing saved yet' : 'saved'
+    this.erpUpdate(`Confirmation result (${outcome}): ${result.text}${followUp}${question} ${JSON.stringify({ erp_state: result.erp_state ?? null })}`, turnId)
     if (result.attach_call && !result.declined && !this.stopping) {
       // Documents uploaded before this arrival: their attach card is now the card to answer, by tap or by voice.
       const { id: attachId, ...reply } = result.attach_call
@@ -1501,12 +1507,14 @@ export class VoiceSession {
         + 'do not say they are attached until the ERP confirms. ' + JSON.stringify(reply.result))
     }
     if (result.next_call && !result.declined && !this.stopping) {
-      const { id: nextId, ...reply } = result.next_call
-      this.transcript.push({ role: 'tool', id: nextId, name: 'start_milling' })
+      const { id: nextId, name: nextName = 'start_milling', ...reply } = result.next_call
+      this.transcript.push({ role: 'tool', id: nextId, name: nextName })
       this.calls.add(nextId)
       this.showTool(nextId, reply)
-      this.erpUpdate('A start milling confirmation card is now on screen. Ask the user to confirm it with yes; '
-        + 'do not say milling started until the ERP confirms. ' + JSON.stringify(reply.result))
+      this.erpUpdate((nextName === 'start_milling'
+        ? 'A start milling confirmation card is now on screen. Ask the user to confirm it with yes; do not say milling started until the ERP confirms. '
+        : 'The change is now on a confirmation card on screen. Read back its review and ask the user to confirm it with yes; do not say it is saved until the ERP confirms. ')
+        + JSON.stringify(reply.result))
     }
   }
 

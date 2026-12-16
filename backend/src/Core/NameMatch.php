@@ -64,6 +64,27 @@ final class NameMatch
         return $sum / count($a);
     }
 
+    /**
+     * How close a misheard name is to the real one, 0 to 1. Speech recognition swaps a word for one that sounds near it
+     * ("Mac Impact", "மார்க் எம்டெக்ஸ்" for "Mach Impex"), which shares too few trigrams for score(). Every word said
+     * must be at least half right against some word of the name; the result is their average by edit distance.
+     */
+    public static function misheard(string $said, string $name): float
+    {
+        $a = array_filter(explode(' ', self::key($said)), fn($w) => strlen($w) >= 3);
+        $b = array_filter(explode(' ', self::key($name)), fn($w) => strlen($w) >= 3);
+        // A name of a few letters ("SMI") is near too many others to say anything.
+        if (strlen(implode('', $a)) < 5 || !$b) return 0.0;
+        $sum = 0.0;
+        foreach ($a as $word) {
+            $best = 0.0;
+            foreach ($b as $other) $best = max($best, 1 - levenshtein($word, $other) / max(strlen($word), strlen($other)));
+            if ($best < 0.5) return 0.0;
+            $sum += $best;
+        }
+        return $sum / count($a);
+    }
+
     private static function trigrams(string $a, string $b): float
     {
         $grams = function (string $s): array {

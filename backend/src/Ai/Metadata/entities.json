@@ -487,16 +487,18 @@
       "label": "Purchase order",
       "route": "/purchase/deals/{id}",
       "params": [
-        "id"
+        "id",
+        "ref_no"
       ],
       "link": "/purchase/deals/{id}",
-      "description": "One purchase order by id: terms, checklist, lorries and revisions."
+      "description": "One purchase order by ref_no (or id): terms, checklist, lorries and revisions."
     },
     "purchase_clearance": {
       "label": "Purchase clearance",
       "route": "/purchase/deals/{id}/clearance",
       "params": [
-        "id"
+        "id",
+        "ref_no"
       ],
       "link": "/purchase/deals/{id}?tab=clearance",
       "description": "Clearance sheet of one purchase order: billed, paid, TDS, freight, deductions and balance."
@@ -505,7 +507,8 @@
       "label": "Purchase verification",
       "route": "/purchase/deals/{id}/verification",
       "params": [
-        "id"
+        "id",
+        "ref_no"
       ],
       "link": "/purchase/deals/{id}?tab=verification",
       "description": "Verification status of one purchase order: lorry evidence, weights, claims and payable."
@@ -514,7 +517,8 @@
       "label": "Settlement chart",
       "route": "/purchase/deals/{id}/settlement",
       "params": [
-        "id"
+        "id",
+        "ref_no"
       ],
       "link": "/purchase/deals/{id}?tab=settlement",
       "description": "Settlement chart of one purchase order with deduction lines and approval."
@@ -523,7 +527,8 @@
       "label": "Delivery schedule",
       "route": "/purchase/deals/{id}/delivery-schedule",
       "params": [
-        "id"
+        "id",
+        "ref_no"
       ],
       "link": "/purchase/deals/{id}",
       "description": "Planned lorries and their expected dates for one purchase order."

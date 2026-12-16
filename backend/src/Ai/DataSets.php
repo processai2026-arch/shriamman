@@ -59,12 +59,15 @@ final class DataSets
         };
     }
 
+    /** Datasets about one purchase order, read by its record id. */
+    private const ORDER_SETS = ['purchase_order', 'purchase_clearance', 'purchase_verification', 'purchase_settlement', 'purchase_delivery_schedule'];
+
     private static function normalizeFilters(string $set, array $f): array
     {
+        if (in_array($set, [...self::ORDER_SETS, 'purchase_checklist', 'deal'], true)) return self::orderFilters($set, $f);
         if (isset($f['id']) && $f['id'] !== '' && $f['id'] !== null) return $f;
         $aliases = match ($set) {
             'supplier_position', 'ledger_statement' => ['party_ledger_id', 'supplier_id', 'ledger_id'],
-            'purchase_order', 'purchase_clearance', 'purchase_verification', 'purchase_settlement', 'purchase_delivery_schedule' => ['po_id'],
             default => [],
         };
         foreach ($aliases as $key) {
@@ -74,6 +77,28 @@ final class DataSets
             }
         }
         return $f;
+    }
+
+    /**
+     * One order by its Ref or record id, whichever filter it came in: people and the agent say the Ref (3796), screens use
+     * the id (22). An id that is no order's is read as a Ref.
+     */
+    private static function orderFilters(string $set, array $f): array
+    {
+        $value = fn(string ...$keys) => array_values(array_filter(array_map(fn($k) => $f[$k] ?? null, $keys), fn($v) => $v !== null && $v !== ''))[0] ?? null;
+        $number = fn(mixed $v) => is_scalar($v) ? PurchaseOrderResolver::parseRefFromChoice((string)$v) : null;
+        [$saidRef, $saidId] = [$value('ref_no'), $value('id', 'po_id')];
+        $byRef = fn(?int $ref) => $ref === null ? null : DB::one('SELECT id, ref_no FROM purchase_orders WHERE ref_no = ?', [$ref]);
+        $po = $byRef($number($saidRef))
+            ?? (($id = $number($saidId)) === null ? null : (DB::one('SELECT id, ref_no FROM purchase_orders WHERE id = ?', [$id]) ?? $byRef($id)));
+        if ($po === null) {
+            if ($saidRef !== null && $saidId === null && in_array($set, self::ORDER_SETS, true)) {
+                throw new HttpError("No purchase order with Ref $saidRef. Use find_records to look it up by supplier or item.", 404);
+            }
+            return in_array($set, self::ORDER_SETS, true) && $saidId !== null ? ['id' => $saidId] + $f : $f;
+        }
+        $f = array_diff_key($f, ['id' => true, 'po_id' => true, 'ref_no' => true]);
+        return $f + (in_array($set, self::ORDER_SETS, true) ? ['id' => (int)$po['id']] : ['ref_no' => (int)$po['ref_no']]);
     }
 
     /**

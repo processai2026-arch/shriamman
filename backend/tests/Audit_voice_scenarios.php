@@ -8,12 +8,16 @@ require __DIR__ . '/../src/bootstrap.php';
 
 use App\Ai\Agent;
 use App\Ai\AgentPreferences;
+use App\Ai\AgentState;
 use App\Ai\DataSets;
 use App\Ai\LiveVoice;
 use App\Ai\Meta;
 use App\Ai\Providers\GeminiLive;
 use App\Ai\Providers\Http;
 use App\Ai\PurchaseConversation;
+use App\Ai\PurchaseOrderResolver;
+use App\Ai\RecordFinder;
+use App\Ai\RouteActions;
 use App\Core\Auth;
 use App\Core\DB;
 use App\Core\HttpError;
@@ -22,6 +26,7 @@ use App\Domain\Books;
 use App\Domain\Ledgers;
 use App\Domain\Loads;
 use App\Domain\Purchase;
+use App\Domain\PurchasePayment;
 use App\Domain\QualityControl;
 
 function verify(bool $ok, string $reason): void
@@ -2077,6 +2082,394 @@ try {
         verify(($ambigPay['card']['type'] ?? null) === 'purchase_question'
             && ($ambigPay['card']['field'] ?? null) === 'payment_terms',
             'Ambiguous "Credit or advance" must stay on payment_terms: ' . json_encode($ambigPay));
+    });
+
+    // ── Conversations 128 and 129 (16 Dec 2026): one purchase order resolver, every term revisable ──────────────
+
+    $supplierNamed = fn(string $name): array => DB::one('SELECT * FROM ledgers WHERE name = ?', [$name])
+        ?? Ledgers::create(['name' => $name, 'group' => 'Sundry Creditors']);
+    $rawItem = fn(string $name, string $grade): int => (int)(DB::value('SELECT id FROM stock_items WHERE name = ?', [$name])
+        ?? DB::insert('stock_items', ['name' => $name, 'kind' => 'raw', 'commodity' => 'Urad', 'grade' => $grade, 'pack_kg' => null,
+            'unit_id' => DB::value("SELECT id FROM units WHERE symbol = 'Bag'")]));
+    /** Mach Impex (credit, 60 days) as the only live order, with Balaji's SQ order when asked for. */
+    $orders = function (bool $second = false) use ($supplierNamed, $rawItem): array {
+        DB::exec("UPDATE purchase_orders SET status = 'cancelled' WHERE status <> 'cancelled'");
+        $mach = $supplierNamed('Chennai - Mach Impex');
+        $base = ['order_date' => date('Y-m-d'), 'rate_input' => 90, 'rate_unit' => 'kg', 'delivery_place' => 'theni'];
+        $po = Purchase::create($base + ['party_ledger_id' => (int)$mach['id'], 'item_id' => $rawItem('FAQ Normal Urad', 'FAQ'), 'qty_kg' => 120000,
+            'payment_terms' => 'credit', 'credit_days' => 60]);
+        $other = $second ? Purchase::create($base + ['party_ledger_id' => (int)$supplierNamed('Theni - Sri Balaji Traders')['id'],
+            'item_id' => $rawItem('SQ Urad Conv 129', 'SQ'), 'qty_kg' => 50000, 'payment_terms' => 'advance', 'cd_percent' => 0]) : null;
+        return [$po, $other];
+    };
+    $lines = fn(?array $card): array => array_column($card['lines'] ?? [], 1, 0);
+    $say = fn(string $text) => Http::setTransport(fn() => ['candidates' => [['finishReason' => 'STOP',
+        'content' => ['parts' => [['text' => $text]]]]], 'usageMetadata' => []]);
+
+    $scenario('Conv 128: one resolver finds a purchase order by exact, misheard or learned supplier, commodity, both, or Ref', function () use ($orders) {
+        [$po, $other] = $orders(true);
+        $ref = (int)$po['ref_no'];
+        $found = fn(array $criteria, array $statuses = ['open']) => array_map(fn($r) => [$r['ref_no'], $r['fuzzy']], PurchaseOrderResolver::find($criteria, $statuses));
+        foreach (['Mac Impact', 'Mac Impacts', 'Mark Impex', 'Max Impex', 'மார்க் எம்டெக்ஸ்'] as $heard) {
+            verify($found(['vendor' => $heard]) === [[$ref, true]], "\"$heard\" did not find Mach Impex as a vendor");
+            verify($found(['query' => $heard]) === [[$ref, true]], "\"$heard\" did not find Mach Impex as free text");
+        }
+        foreach (['Chennai - Mach Impex', 'Mach Impex', 'mach impex faq', 'FAQ urad', 'FAQ order', 'faq ulundhu', "Ref $ref", "PO #$ref", (string)$ref,
+            "Mach Impex ref $ref", "Mach Impex $ref", '120 ton urad'] as $exact) {
+            verify($found(['query' => $exact]) === [[$ref, false]], "\"$exact\" did not find exactly Ref $ref: " . json_encode($found(['query' => $exact])));
+        }
+        verify($found(['query' => 'Max Impex FAQ']) === [[$ref, true]], 'A misheard supplier with a grade was not found');
+        verify($found(['vendor' => 'Mach Impex FAQ']) === [[$ref, false]] && $found(['vendor' => 'Mark Impex', 'commodity' => 'urad', 'grade' => 'FAQ']) === [[$ref, true]],
+            'Supplier and commodity together did not find the order');
+        verify($found(['query' => 'Mach Impex SQ']) === [] && $found(['query' => 'Nobody Agencies']) === [] && $found(['vendor' => 'Imaginary supplier']) === [],
+            'An order nobody named was returned');
+        verify($found(['ref_no' => $ref, 'vendor' => 'Sri Balaji']) === [], 'A Ref and another supplier were treated as a match');
+        verify(count($found([])) === 2 && $found(['query' => 'urad', 'qty_kg' => 50000]) === [[(int)$other['ref_no'], false]], 'Listing or narrowing by size failed');
+
+        // A record id is accepted only where the caller allows it, and never for "Ref N".
+        verify($found(['query' => (string)$po['id'], 'allow_id' => true]) === [[$ref, false]] && $found(['query' => (string)$po['id']]) === []
+            && $found(['query' => "Ref {$po['id']}", 'allow_id' => true]) === [], 'Record id fallback is wrong');
+        DB::update('purchase_orders', (int)$po['id'], ['status' => 'settled']);
+        verify($found(['query' => 'Mach Impex']) === [] && $found(['query' => 'Mark Impex'], ['settled']) === [[$ref, true]], 'Statuses were not respected');
+        DB::update('purchase_orders', (int)$po['id'], ['status' => 'open']);
+
+        $row = PurchaseOrderResolver::find(['ref_no' => $ref])[0];
+        verify($row['label'] === "Ref $ref · Chennai - Mach Impex · FAQ Normal Urad · 120 t" && $row['matched_by'] === 'ref'
+            && $row['id'] === (int)$po['id'] && $row['remaining_kg'] === 120000.0, 'Unexpected row: ' . json_encode($row));
+        Loads::create((int)$po['id'], ['vehicle_no' => 'TN30CV1290', 'theni_net_kg' => 30000]);
+        $row = PurchaseOrderResolver::find(['ref_no' => $ref])[0];
+        verify($row['assigned_kg'] === 30000.0 && $row['remaining_kg'] === 90000.0 && str_ends_with($row['label'], '· 120 t (90 t left)'),
+            'Assigned lorries are missing from the order: ' . json_encode($row));
+        foreach ([$row['label'], "Ref $ref", "PO #$ref", (string)$ref] as $text) {
+            verify(PurchaseOrderResolver::parseRefFromChoice($text) === $ref, "Ref not read from \"$text\"");
+        }
+        foreach (['Mach Impex', "Ref $ref payment advance", '120 ton', ''] as $text) {
+            verify(PurchaseOrderResolver::parseRefFromChoice($text) === null, "A Ref was read from \"$text\"");
+        }
+
+        $search = RecordFinder::search(['kind' => 'purchase_orders', 'query' => 'Mark Impex'])['result']['records'];
+        verify(count($search) === 1 && $search[0]['id'] === (int)$po['id'] && str_starts_with($search[0]['name'], "Ref $ref ·")
+            && str_contains($search[0]['detail'], 'did you mean this?'), 'find_records did not find the misheard supplier: ' . json_encode($search));
+        $search = RecordFinder::search(['kind' => 'purchase_orders', 'query' => 'Mach Impex FAQ'])['result']['records'];
+        verify(array_column($search, 'id') === [(int)$po['id']] && $search[0]['detail'] === 'open', 'find_records missed supplier plus grade: ' . json_encode($search));
+        verify(in_array((int)$po['id'], array_column(RecordFinder::search(['kind' => 'purchase_orders', 'query' => substr((string)$ref, 0, 3)])['result']['records'], 'id'), true),
+            'Part of a Ref no longer finds orders in the header search');
+    });
+
+    $scenario('Conv 128/129: changing only the payment terms of a misheard supplier\'s order, start to finish by voice', function () use ($orders, $lines) {
+        [$po] = $orders();
+        $ref = (int)$po['ref_no'];
+        AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_design' => 'hybrid']);
+        Http::setTransport(function () { throw new RuntimeException('A purchase order revision must not need a model call'); });
+        [$s] = startAuditVoice();
+        $cid = (int)$s['conversation_id'];
+
+        // The real call: no Ref, a misheard supplier, and -1 for the numbers that are not changing.
+        $start = LiveVoice::tool($s + ['id' => 'c129-start', 'name' => 'draft_purchase_revision',
+            'user_words' => 'Mac Impact-oda existing purchase order-la payment terms mattum advance-a maathanum',
+            'args' => ['vendor' => 'Mac Impact', 'qty_input' => -1, 'rate_input' => -1]]);
+        $l = $lines($start['card']);
+        verify(($start['card']['title'] ?? null) === 'Use this purchase order for the revision?' && $start['card']['button'] === 'Yes, revise this order'
+            && $l['Supplier'] === 'Chennai - Mach Impex' && $l['Ref'] === (string)$ref && $l['Commodity'] === 'FAQ Normal Urad' && $l['Order quantity'] === '120 t'
+            && $start['result']['status'] === 'awaiting_confirmation', 'The order was not offered for confirmation: ' . json_encode($start));
+        verify(str_contains($start['result']['say'], "Ref $ref") && str_contains($start['result']['say'], 'indha purchase order'),
+            'The voice does not ask which order it means: ' . $start['result']['say']);
+        $fields = PurchaseConversation::state($cid)['draft_purchase_revision']['fields'];
+        verify(!isset($fields['qty_input']) && !isset($fields['rate_input']), 'Impossible numbers were kept in the draft: ' . json_encode($fields));
+
+        $yes = LiveVoice::turn($s + ['turn_id' => 'c129-yes', 'text' => 'Aama.', 'card_token' => $start['card']['token']]);
+        $picked = $yes['result'];
+        verify($yes['decided'] === 'confirm' && $picked['status'] === 'selected' && $picked['order_selected'] === true && !isset($picked['next_call']),
+            'Picking the order was not its own outcome: ' . json_encode($picked));
+        verify($picked['card']['field'] === 'reason' && $picked['say'] === 'Indha revision-ku enna reason?',
+            'The terms already said were asked again instead of the reason: ' . json_encode($picked));
+        verify(!isset(AgentState::snapshot($cid)['last_saved']), 'Choosing an order was reported as a save');
+        verify((PurchaseConversation::state($cid)['selected_po_id'] ?? null) === (int)$po['id'], 'The chosen order was not remembered');
+        verify(count(\App\Domain\Ledgers::findParties('supplier', 'Mac Impact')) === 1, 'Confirming the misheard name did not teach it');
+
+        $review = LiveVoice::tool($s + ['id' => 'c129-reason', 'name' => 'draft_purchase_revision', 'user_words' => 'Supplier advance ketkuraanga',
+            'args' => ['reason' => 'Supplier asked for advance']]);
+        $l = $lines($review['card']);
+        verify($review['card']['title'] === "Save change to Ref $ref?" && $l['Payment terms'] === 'Credit → Advance' && $l['Credit days'] === '60 → —'
+            && $l['Reason'] === 'Supplier asked for advance' && !isset($l['Quantity']) && !isset($l['Rate']), 'Unexpected review: ' . json_encode($review));
+        verify(Purchase::get((int)$po['id'])['payment_terms'] === 'credit', 'The proposal changed the order');
+        $saved = LiveVoice::turn($s + ['turn_id' => 'c129-save', 'text' => 'Yes.', 'card_token' => $review['card']['token']])['result'];
+        $now = Purchase::get((int)$po['id']);
+        verify($saved['status'] === 'saved' && $now['payment_terms'] === 'advance' && $now['credit_days'] === null && (float)$now['qty_kg'] === 120000.0
+            && (float)$now['rate_input'] === 90.0, 'Only the payment terms should have changed: ' . json_encode($saved));
+        $log = array_column(DB::all('SELECT field, old_value, new_value, reason FROM po_revisions WHERE po_id = ? ORDER BY id', [$po['id']]), null, 'field');
+        verify(array_keys($log) === ['payment_terms', 'credit_days'] && $log['payment_terms']['old_value'] === 'credit' && $log['payment_terms']['new_value'] === 'advance'
+            && $log['credit_days']['old_value'] === '60' && $log['payment_terms']['reason'] === 'Supplier asked for advance', 'Revision history is wrong: ' . json_encode($log));
+        Http::setTransport(null);
+    });
+
+    $scenario('Conv 129: everything said at once goes from picking the order to its change card, and impossible numbers never stick', function () use ($orders, $lines) {
+        [$po] = $orders();
+        $ref = (int)$po['ref_no'];
+        AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_design' => 'hybrid']);
+        [$s] = startAuditVoice();
+        $start = LiveVoice::tool($s + ['id' => 'c129-once', 'name' => 'draft_purchase_revision', 'user_words' => 'Mark Impex credit-lerundhu advance-ku maathunga, supplier ketaanga',
+            'args' => ['vendor' => 'Mark Impex', 'payment_terms' => 'advance', 'reason' => 'Supplier asked']]);
+        $picked = LiveVoice::confirm($s + ['id' => 'c129-once', 'spoken' => 'yes', 'token' => $start['card']['token']]);
+        $next = $picked['next_call'] ?? [];
+        verify(($next['name'] ?? null) === 'draft_purchase_revision' && $next['card']['title'] === "Save change to Ref $ref?" && $picked['card'] === null
+            && $next['voice_confirmation'] === 'confirm purchase change' && $next['result']['record_saved'] === false,
+            'The change card was not chained after picking the order: ' . json_encode($picked));
+        verify($picked == LiveVoice::confirm($s + ['id' => 'c129-once', 'spoken' => 'yes', 'token' => $start['card']['token']]), 'Retrying the pick gave another result');
+        $saved = LiveVoice::turn($s + ['turn_id' => 'c129-once-yes', 'text' => 'Yes.', 'card_token' => $next['card']['token']]);
+        verify($saved['decided'] === 'confirm' && $saved['result']['status'] === 'saved' && Purchase::get((int)$po['id'])['payment_terms'] === 'advance',
+            'A spoken Yes could not save the chained change: ' . json_encode($saved));
+
+        $cid = newConv();
+        foreach ([['qty_input' => -1, 'rate_input' => -1], ['qty_kg' => -1], ['qty_input' => 0, 'qty_unit' => 'ton', 'rate_input' => 0, 'rate_unit' => 'kg', 'credit_days' => -5]] as $bad) {
+            [, $card] = Agent::runTool('draft_purchase_revision', ['ref_no' => $ref] + $bad, $cid, 'voice', "Ref $ref maathanum");
+            verify($card['field'] === 'change' && str_starts_with($card['text'], "What would you like to change on Ref $ref?") && str_contains($card['text'], 'payment terms'),
+                'Impossible numbers stopped the revision: ' . json_encode($card));
+            verify(array_keys(PurchaseConversation::state($cid)['draft_purchase_revision']['fields']) === ['ref_no'], 'An impossible number was stored');
+        }
+        // A value the order cannot take is refused once and then forgotten.
+        [, $card] = Agent::runTool('draft_purchase_revision', ['rate_input' => 99999999999, 'rate_unit' => 'kg'], $cid, 'agent');
+        verify($card['field'] === 'change' && str_contains($card['text'], 'valid value'), 'An out-of-range rate was accepted');
+        [, $card] = Agent::runTool('draft_purchase_revision', ['credit_days' => 45, 'reason' => 'Agreed'], $cid, 'agent', 'credit 45 days');
+        verify($lines($card) === ['Supplier' => 'Chennai - Mach Impex', 'Payment terms' => 'Advance → Credit', 'Credit days' => '— → 45', 'Reason' => 'Agreed'],
+            'The refused rate blocked the next change, or "credit" was asked for again: ' . json_encode($card));
+        [, $card] = Agent::runTool('draft_purchase_revision', ['ref_no' => $ref, 'credit_days' => 45, 'reason' => 'Agreed'], newConv(), 'agent', '45 days');
+        verify($card['field'] === 'payment_terms' && str_contains($card['text'], 'is on Advance'), 'Credit days were accepted on advance terms: ' . json_encode($card));
+
+        // Answering the open question without a model: payment, days, delivery, ETA.
+        DB::update('purchase_orders', (int)$po['id'], ['payment_terms' => 'credit', 'credit_days' => 60]);
+        $cid = newConv();
+        Agent::runTool('draft_purchase_revision', ['ref_no' => $ref], $cid, 'agent', "Ref $ref");
+        foreach (['Payment terms → advance' => ['payment_terms' => 'advance'], 'credit 30 days' => ['payment_terms' => 'credit', 'credit_days' => 30],
+            'Theni delivery' => ['delivery_place' => 'theni'], 'spot delivery' => ['delivery_place' => 'spot'], '2% cash cutting' => ['cd_percent' => 2.0],
+            'ETA 2026-12-28' => ['eta' => 'window', 'delivery_from' => '2026-12-28', 'delivery_to' => '2026-12-28']] as $text => $want) {
+            verify(PurchaseConversation::input($cid, $text) == ['draft_purchase_revision', $want], "\"$text\" was read as " . json_encode(PurchaseConversation::input($cid, $text)));
+        }
+        verify(PurchaseConversation::input($cid, 'What are the payment terms now, credit?') === null, 'A question was taken as a change');
+        foreach (['Resale credit 5000 podu', 'Advance 50000 kuduthen', 'credit note 250 podanum', 'Mach Impex-ku advance payment 50000', '30 ton FAQ vandhirukku', 'broker commission pay pannu'] as $other) {
+            verify(PurchaseConversation::input($cid, $other) === null, "\"$other\" is another task, but was read as " . json_encode(PurchaseConversation::input($cid, $other)));
+        }
+        $answered = Agent::message($cid, 'Payment terms → advance');
+        verify($answered['model'] === null && $answered['workflow_card']['field'] === 'reason', 'Typing the new terms did not move to the reason: ' . json_encode($answered['workflow_card']));
+    });
+
+    $scenario('Every deal term can be revised, with old and new on the card, and a stale review is refused', function () use ($orders, $lines, $supplierNamed) {
+        [$po] = $orders();
+        $id = (int)$po['id'];
+        $revise = function (array $changes, string $words = '') use ($po): array {
+            [, $card] = Agent::runTool('draft_purchase_revision', ['ref_no' => (int)$po['ref_no'], 'reason' => 'Renegotiated', 'start_new' => 'yes'] + $changes, newConv(), 'agent', $words);
+            return $card;
+        };
+        $broker = Ledgers::create(['name' => 'Theni - Conv129 Broker', 'group' => 'Sundry Creditors', 'is_broker' => true]);
+
+        $card = $revise(['payment_terms' => 'advance', 'advance_terms' => '50% before loading', 'cd_percent' => 2, 'delivery_place' => 'spot', 'spot_location' => 'Chennai camp',
+            'delivery_from' => '2026-12-25', 'delivery_to' => '2026-12-28', 'broker' => 'Theni - Conv129 Broker', 'note' => 'Call before loading']);
+        verify($lines($card) === ['Supplier' => 'Chennai - Mach Impex', 'Payment terms' => 'Credit → Advance', 'Credit days' => '60 → —', 'Cash cutting' => '0% → 2%',
+            'Delivery' => 'Theni delivery → Spot delivery', 'Lorry freight' => 'Mill pays', 'Spot location' => '— → Chennai camp', 'ETA' => '— → 2026-12-25 to 2026-12-28',
+            'Broker' => '— → Theni - Conv129 Broker', 'Advance terms' => '— → 50% before loading', 'Note' => '— → Call before loading', 'Reason' => 'Renegotiated'],
+            'Unexpected lines: ' . json_encode($lines($card), JSON_UNESCAPED_UNICODE));
+        Agent::execute($card['token']);
+        $now = Purchase::get($id);
+        verify([$now['payment_terms'], $now['credit_days'], (float)$now['cd_percent'], $now['delivery_place'], $now['spot_location'], $now['delivery_from'], $now['delivery_to'],
+            (int)$now['broker_ledger_id'], $now['note']] === ['advance', null, 2.0, 'spot', 'Chennai camp', '2026-12-25', '2026-12-28', (int)$broker['id'],
+            "Call before loading\nAdvance terms: 50% before loading"], 'The terms were not saved: ' . json_encode($now));
+        $checklist = array_column($now['checklist'], 'value', 'key');
+        verify($now['cash_discount_mode'] === 'payment' && str_contains($checklist['cash_discount'], '2.00% on confirmed immediate payments')
+            && str_contains($checklist['delivery_place'], 'Spot - Chennai camp'), 'The new cash cutting would never be taken: ' . json_encode($checklist));
+
+        // Back to credit and Theni: what belongs to the old terms goes with them; advance terms stay on the note until changed.
+        $card = $revise(['payment_terms' => 'credit', 'credit_days' => 30, 'delivery_place' => 'theni', 'eta' => 'unknown', 'broker' => 'none', 'advance_terms' => 'none']);
+        $l = $lines($card);
+        verify($l['Payment terms'] === 'Advance → Credit' && $l['Credit days'] === '— → 30' && $l['Cash cutting'] === '2% → 0%' && $l['Spot location'] === 'Chennai camp → —'
+            && $l['ETA'] === '2026-12-25 to 2026-12-28 → Unknown' && $l['Broker'] === 'Theni - Conv129 Broker → —' && $l['Advance terms'] === '50% before loading → —',
+            'Unexpected lines: ' . json_encode($l, JSON_UNESCAPED_UNICODE));
+        $stale = $revise(['note' => 'A change reviewed earlier']);
+        Agent::execute($card['token']);
+        $now = Purchase::get($id);
+        verify([$now['payment_terms'], (int)$now['credit_days'], (float)$now['cd_percent'], $now['cash_discount_mode'], $now['delivery_place'], $now['spot_location'],
+            $now['delivery_from'], $now['broker_ledger_id'], $now['note']] === ['credit', 30, 0.0, 'off', 'theni', null, null, null, "Call before loading\nETA: Unknown"],
+            'The second revision is wrong: ' . json_encode($now));
+        refused(fn() => Agent::execute($stale['token']), 409, 'changed after review');
+
+        // Terms that contradict each other are asked about, not saved or silently dropped.
+        $card = $revise(['cd_percent' => 2]);
+        verify($card['field'] === 'change' && str_contains($card['text'], 'Cash cutting does not apply to credit'), 'Cash cutting was accepted on credit: ' . json_encode($card));
+        verify($revise(['spot_location' => 'Chennai'])['field'] === 'delivery_place', 'A spot place was accepted on a Theni order');
+        verify($revise(['delivery_from' => '2026-12-28', 'delivery_to' => '2026-12-25'])['field'] === 'eta', 'A backwards ETA was accepted');
+        verify($revise(['broker' => 'Nobody Broker Xyz'])['field'] === 'broker', 'An unknown broker was accepted');
+        $card = $revise(['payment_terms' => 'credit']);
+        verify($card['field'] === 'change' && str_contains($card['text'], 'already has that'), 'A change to the same terms was offered: ' . json_encode($card));
+
+        // In voice a term nobody mentioned is not taken, and one named beside the old term is.
+        [$result, $card] = Agent::runTool('draft_purchase_revision', ['ref_no' => (int)$po['ref_no'], 'payment_terms' => 'advance', 'credit_days' => 90], newConv(), 'voice', "Ref {$po['ref_no']} maathanum");
+        verify($card['field'] === 'change' && $result['not_heard'] === ['Payment terms', 'Credit days'], 'Invented terms were taken: ' . json_encode($result));
+        [, $card] = Agent::runTool('draft_purchase_revision', ['ref_no' => (int)$po['ref_no'], 'reason' => 'x'], newConv(), 'voice', 'credit-lerundhu advance-ku maathunga');
+        verify($lines($card)['Payment terms'] === 'Credit → Advance', 'The new term named after the old one was missed: ' . json_encode($card));
+    });
+
+    $scenario('Several purchase orders: choices to pick from, No lists the rest, and a saved or chosen order carries across workflows', function () use ($orders, $lines, $supplierNamed) {
+        [$po, $other] = $orders(true);
+        [$ref, $otherRef] = [(int)$po['ref_no'], (int)$other['ref_no']];
+        $label = "Ref $ref · Chennai - Mach Impex · FAQ Normal Urad · 120 t";
+        $otherLabel = "Ref $otherRef · Theni - Sri Balaji Traders · SQ Urad Conv 129 · 50 t";
+        $cid = newConv();
+        [, $card] = Agent::runTool('draft_purchase_revision', [], $cid, 'agent');
+        verify($card['field'] === 'ref_no' && $card['choices'] === [$otherLabel, $label] && !empty($card['narrow_choices']), 'The open orders were not listed: ' . json_encode($card));
+        $picked = Agent::message($cid, "Purchase Ref: $label");
+        verify($picked['model'] === null && str_contains($picked['workflow_card']['text'], "What would you like to change on Ref $ref?"), 'Tapping an order did not pick it: ' . json_encode($picked['workflow_card']));
+        verify(PurchaseOrderResolver::selected($cid)['ref_no'] === $ref, 'A Ref given for a revision was not remembered');
+
+        // The answer can be a supplier or an item instead of a Ref.
+        $cid = newConv();
+        Agent::runTool('draft_purchase_revision', [], $cid, 'agent');
+        verify(Agent::message($cid, 'Mark Impex')['workflow_card']['title'] === 'Use this purchase order for the revision?', 'A supplier was not accepted as the answer');
+        $no = Agent::execute(PurchaseConversation::currentCard($cid)['token'], ['decline' => true]);
+        $draft = PurchaseConversation::state($cid)['draft_purchase_revision'];
+        verify($no['declined'] && $no['card']['field'] === 'ref_no' && count($no['card']['choices']) === 2 && !isset($draft['po_id']) && $draft['fields'] === [],
+            'Declining did not list the orders: ' . json_encode($no));
+        [, $card] = Agent::runTool('draft_purchase_revision', ['vendor' => 'Nobody Agencies'], $cid, 'agent', 'Nobody Agencies');
+        verify($card['text'] === 'No purchase order matched that name. Which purchase order are you changing?' && count($card['choices']) === 2, 'An unknown supplier left no way on: ' . json_encode($card));
+
+        // Creating an order makes it the one in hand for the next revision, arrival, payment and ERP action.
+        $cid = newConv();
+        [, $card] = Agent::runTool('draft_purchase_order', ['party' => 'Chennai - Mach Impex', 'commodity' => 'FAQ Normal Urad', 'qty_kg' => 70000, 'rate_input' => 91, 'rate_unit' => 'kg',
+            'delivery_place' => 'theni', 'eta' => 'unknown', 'payment_terms' => 'advance', 'skip' => ['advance_terms', 'cd_percent', 'broker', 'note']], $cid, 'agent', 'skip optional');
+        $new = (int)Agent::execute($card['token'])['po']['ref_no'];
+        verify(PurchaseOrderResolver::selected($cid)['ref_no'] === $new, 'A saved order was not remembered');
+        foreach (['draft_purchase_revision' => 'revision', 'draft_lorry_arrival' => 'arrival'] as $tool => $what) {
+            [, $card] = Agent::runTool($tool, [], $cid, 'agent');
+            verify($card['title'] === "Use this purchase order for the $what?" && $lines($card)['Ref'] === (string)$new, "$tool asked for the Ref again: " . json_encode($card));
+        }
+        [$result] = Agent::runTool('draft_purchase_payment', ['amount' => 10000], $cid, 'agent');
+        verify((int)$result['deal']['ref_no'] === $new, 'The payment asked for the Ref again: ' . json_encode($result));
+        [$result, $card] = Agent::runTool(Meta::ACTION_TOOL, ['action' => 'record_purchase_adjustment', 'profit_credit_inr' => 5000], $cid, 'agent');
+        verify(str_starts_with($lines($card)['Purchase order'] ?? '', "Ref $new ·"), 'The ERP action asked for the Ref again: ' . json_encode($result));
+        Agent::execute($card['token']);
+
+        // Naming another supplier wins over the remembered order, and approving its action remembers that one instead.
+        [, $card] = Agent::runTool('draft_purchase_revision', ['vendor' => 'Sri Balaji', 'rate_input' => 93, 'rate_unit' => 'kg', 'reason' => 'x'], $cid, 'agent', 'Sri Balaji 93 per kg');
+        verify($lines($card)['Ref'] === (string)$otherRef, 'The remembered order overrode the supplier that was named: ' . json_encode($card));
+        $change = Agent::execute($card['token'])['card'];
+        verify($change['title'] === "Save change to Ref $otherRef?", 'Confirming the order did not go on to the change: ' . json_encode($change));
+        [, $card] = Agent::runTool('draft_purchase_revision', ['vendor' => 'Mach Impex', 'commodity' => 'FAQ Normal Urad'], $cid, 'agent', 'illa, Mach Impex FAQ Normal Urad');
+        verify($card['field'] === 'ref_no' && !isset(PurchaseConversation::state($cid)['draft_purchase_revision']['fields']['rate_input']),
+            'A rate noted for one order moved to another: ' . json_encode($card));
+        verify(PurchaseOrderResolver::selected($cid)['ref_no'] === $otherRef, 'The chosen order was not remembered');
+        // Never stale: a settled order is no longer offered.
+        DB::update('purchase_orders', (int)$other['id'], ['status' => 'settled']);
+        verify(PurchaseOrderResolver::selected($cid, PurchaseOrderResolver::UNSETTLED) === null, 'A settled order was still offered');
+    });
+
+    $scenario('Arrivals, payments, ERP actions and datasets find an order the same way', function () use ($orders, $lines) {
+        [$po, $other] = $orders(true);
+        [$ref, $id] = [(int)$po['ref_no'], (int)$po['id']];
+        $cid = newConv();
+        [, $card] = Agent::runTool('draft_lorry_arrival', ['vendor' => 'Mac Impacts', 'theni_net_kg' => 30000, 'vehicle_no' => 'TN30CV1291'], $cid, 'agent', 'Mac Impacts 30 ton TN30CV1291');
+        verify($card['title'] === 'Use this purchase order for the arrival?' && $lines($card)['Ref'] === (string)$ref && $lines($card)['Receiving'] === '30 t',
+            'A misheard supplier was assumed or not found for an arrival: ' . json_encode($card));
+        $next = Agent::execute($card['token']);
+        verify($next['card']['field'] === 'proforma_no' && !isset($next['destination']) && !isset(PurchaseConversation::state($cid)['last_saved']), 'Picking the order lost the arrival details: ' . json_encode($next));
+        [, $card] = Agent::runTool('draft_lorry_arrival', ['vendor' => 'Mach Impex', 'proforma_no' => 'PF-129', 'delivery_place' => 'theni'], $cid, 'agent', 'Mach Impex, Theni delivery, PF-129');
+        verify($card['title'] === 'Record lorry arrival?' && $lines($card)['Ref'] === (string)$ref, 'Saying the supplier again dropped the chosen order: ' . json_encode($card));
+
+        [, $card] = Agent::runTool('draft_lorry_arrival', [], newConv(), 'agent');
+        verify($card['field'] === 'commodity' && count($card['choices']) === 2 && str_starts_with($card['choices'][1], "Ref $ref ·") && $card['secondary_picker'] === 'open_pos',
+            'An arrival with nothing said does not list the open orders: ' . json_encode($card));
+        verify(Meta::spokenQuestion($card, 'vanakkam') !== '' && !str_contains(Meta::spokenQuestion($card), 'Balaji'), 'The order list would be read aloud');
+        Auth::actAs('mill');
+        $millCid = newConv();
+        PurchaseOrderResolver::remember($millCid, $id);
+        [, $card] = Agent::runTool('draft_lorry_arrival', [], $millCid, 'agent');
+        verify($lines($card)['Ref'] === (string)$ref && !isset($lines($card)['Rate']) && !str_contains(json_encode($card, JSON_UNESCAPED_UNICODE), '₹'), 'Mill staff were shown the rate');
+        Auth::actAs('owner');
+
+        // Confirming the arrival above taught the ERP "Mac Impacts"; names it has not been taught are still only offered.
+        foreach (['Mac Impacts' => false, 'Mac Impact' => true, 'Mark Impex FAQ' => true, 'FAQ Normal Urad' => false, 'Mach Impex FAQ' => false, (string)$ref => false] as $query => $fuzzy) {
+            foreach (['open', 'payable'] as $mode) {
+                verify(RouteActions::resolve(['purchase_order' => $mode], $query) === [['id' => $id, 'name' => "Ref $ref · Chennai - Mach Impex · FAQ Normal Urad · 120 t", 'fuzzy' => $fuzzy]],
+                    "$mode actions did not resolve \"$query\": " . json_encode(RouteActions::resolve(['purchase_order' => $mode], $query)));
+            }
+        }
+        verify(array_column(RouteActions::resolve(['purchase_order' => 'payable'], (string)$id), 'id') === [$id] && RouteActions::resolve(['purchase_order' => 'open'], (string)$id) === [],
+            'The record id fallback changed');
+        [$result, $card] = Agent::runTool(Meta::ACTION_TOOL, ['action' => 'record_purchase_adjustment', 'po_id' => 'Mark Impex', 'profit_credit_inr' => 5000], newConv(), 'agent');
+        verify($card === null && str_contains($result['missing'][0], 'ask whether they meant') && count($result['choices']['Purchase order']) === 1, 'A credit was prepared on a guessed order: ' . json_encode($result));
+
+        foreach ([['vendor' => 'Mac Impact'], ['commodity' => 'FAQ urad'], ['vendor' => 'Mach Impex', 'grade' => 'FAQ'], ['ref_no' => $ref]] as $by) {
+            verify(array_column(PurchasePayment::options($by), 'ref_no') === [$ref], 'Payment did not find the order by ' . json_encode($by));
+        }
+        verify(PurchasePayment::options(['amount' => 5000]) === [], 'A payment matched an order nobody named');
+        [$result] = Agent::runTool('draft_purchase_payment', ['commodity' => 'urad', 'amount' => 5000], newConv(), 'agent');
+        verify($result['missing'] === ['Choose a purchase Ref'] && count($result['choices']) === 2 && isset($result['matching_deals'][0]['label']) && str_contains($result['say'], 'Which one'),
+            'Several payable orders were not offered: ' . json_encode($result));
+        [$result] = Agent::runTool('draft_purchase_payment', ['amount' => 5000], newConv(), 'agent');
+        verify($result['missing'] === ['Supplier or open purchase Ref'] && count($result['choices']) === 2, 'A payment with no order named was not asked about: ' . json_encode($result));
+        $bank = Books::ledgerId('Conv129 Bank', 'Bank Accounts');
+        [$result, $card] = Agent::runTool('draft_purchase_payment', ['vendor' => 'Max Impex', 'amount' => 5000, 'bank_ledger_id' => $bank, 'voucher_date' => date('Y-m-d'),
+            'payment_reference' => 'CV129', 'payment_kind' => 'advance'], $cid = newConv(), 'agent');
+        verify(str_contains($card['note'] ?? '', 'Check that Chennai - Mach Impex is the right supplier') && $result['say'] === $card['note'], 'A payment to a guessed supplier was not flagged: ' . json_encode($card));
+        Agent::execute($card['token']);
+        verify(PurchaseOrderResolver::selected($cid)['ref_no'] === $ref, 'Paying for an order did not remember it');
+
+        // 3796 is what people call the order; 22 is its record id. Both read it, in either filter.
+        foreach ([['id' => $ref], ['ref_no' => $ref], ['po_id' => $ref], ['id' => $id], ['po_id' => $id], ['id' => $id, 'ref_no' => $ref]] as $filter) {
+            foreach (['purchase_order', 'purchase_clearance', 'purchase_verification', 'purchase_delivery_schedule'] as $set) {
+                DataSets::read($set, $filter);
+            }
+            verify((int)DataSets::read('purchase_order', $filter)['result']['record']['ref_no'] === $ref, 'purchase_order read the wrong deal for ' . json_encode($filter));
+            verify(array_unique(array_column(DataSets::read('purchase_checklist', $filter)['result']['tasks'], 'ref_no')) === [$ref], 'purchase_checklist ignored ' . json_encode($filter));
+            verify((int)DataSets::read('deal', $filter)['result']['ref_no'] === $ref, 'deal read the wrong order for ' . json_encode($filter));
+        }
+        refused(fn() => DataSets::read('purchase_order', ['ref_no' => 99999999]), 404, 'No purchase order with Ref 99999999');
+    });
+
+    $scenario('Conv 129: while a question is on screen the voice asks it, whatever the Thinker claims', function () use ($orders, $say) {
+        [$po] = $orders();
+        $ref = (int)$po['ref_no'];
+        AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_design' => 'hybrid']);
+        [$s] = startAuditVoice();
+        $cid = (int)$s['conversation_id'];
+        $ask = fn(string $id, string $request = 'Payment terms enna aachu?') => LiveVoice::tool($s + ['id' => $id, 'name' => 'ask_erp', 'args' => ['request' => $request], 'user_words' => $request]);
+        $card = LiveVoice::tool($s + ['id' => 'guard-open', 'name' => 'draft_purchase_revision', 'args' => ['ref_no' => $ref], 'user_words' => "Ref $ref"])['card'];
+        $question = Meta::spokenQuestion($card);
+        verify($card['field'] === 'change' && $question === 'Indha Ref-la enna maathanum? Quantity, rate, payment terms, delivery, ETA, broker illa note-nu sollunga.', "Unexpected question: $question");
+        foreach (["Ref $ref-oda payment terms-ah advance-a update panna card screen-la irukku, approve pannunga.", 'Payment terms updated.', 'Adhu maathitten.', 'Save pannitten.',
+            'Please confirm the card.', 'அப்ரூவ் பண்ணுங்க.', 'மாத்திட்டேன்.'] as $i => $claim) {
+            $say($claim);
+            $reply = $ask("guard-$i");
+            verify($reply['result']['say'] === $question && $reply['result']['status'] === 'question' && $reply['card']['field'] === 'change' && $reply['result']['record_saved'] === false
+                && $reply['voice_confirmation'] === null, "\"$claim\" was spoken while a question was open: " . json_encode($reply['result'], JSON_UNESCAPED_UNICODE));
+        }
+        $say("Ref $ref ippo credit 60 days-la irukku.");
+        verify($ask('guard-fact')['result']['say'] === "Ref $ref ippo credit 60 days-la irukku.", 'A plain answer was replaced by the question');
+
+        // Another task's approval card wins over the question left open, and is the one to confirm.
+        Http::setTransport(fn() => ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [['functionCall' => ['name' => 'draft_erp_action',
+            'args' => ['action' => 'record_purchase_adjustment', 'profit_credit_inr' => 5000]]]]]]], 'usageMetadata' => []]);
+        $switch = $ask('guard-switch', 'Resale credit 5000 podu');
+        verify($switch['result']['status'] === 'awaiting_confirmation' && $switch['card']['title'] === 'Approve this rate or resale credit?'
+            && $switch['voice_confirmation'] === 'confirm purchase credit' && PurchaseConversation::currentCard($cid)['token'] === $switch['card']['token'],
+            'Switching tasks left the old question on screen: ' . json_encode($switch));
+        $say('Card screen-la irukku, approve pannunga.');
+        verify($ask('guard-real')['result']['say'] === 'Card screen-la irukku, approve pannunga.', 'A true approval prompt was replaced');
+
+        // The order picked by "Use this purchase order?" is asked about by name, in the Thinker path too.
+        Http::setTransport(fn() => ['candidates' => [['finishReason' => 'STOP', 'content' => ['parts' => [['functionCall' => ['name' => 'draft_purchase_revision',
+            'args' => ['vendor' => 'Mac Impact', 'start_new' => 'yes']]]]]]], 'usageMetadata' => []]);
+        [$s2] = startAuditVoice();
+        $pick = LiveVoice::tool($s2 + ['id' => 'guard-pick', 'name' => 'ask_erp', 'args' => ['request' => 'Mac Impact order maathanum'], 'user_words' => 'Mac Impact order maathanum']);
+        verify($pick['result']['status'] === 'awaiting_confirmation' && str_contains($pick['result']['say'], "Ref $ref, "), 'The Thinker path does not name the order: ' . json_encode($pick['result']));
+
+        // Nothing on offer suggests the ERP cannot do this.
+        $tools = array_column(Agent::tools(), 'description', 'name');
+        verify(str_contains($tools['draft_purchase_revision'], 'payment terms (advance/against LR/CAD/credit)') && str_contains($tools[Meta::ACTION_TOOL], 'NEVER use for purchase order edits'),
+            'The tools do not say that saved orders can be changed');
+        foreach (['manual', 'auto'] as $mode) verify(strlen(Agent::liveInstruction($mode)) < 9000, 'The Live instruction is over 9,000 bytes');
+        foreach (['tanglish' => 'Credit-ku cash cutting kidaiyaadhu', 'tamil' => 'கிரெடிட்டுக்கு கேஷ் கட்டிங் கிடையாது'] as $lang => $why) {
+            AgentPreferences::save(['reply_language' => $lang, 'live_voice' => '', 'live_design' => 'hybrid']);
+            [, $card] = Agent::runTool('draft_purchase_revision', ['ref_no' => $ref, 'cd_percent' => 2], newConv(), 'agent', '2% cash cutting');
+            verify(str_starts_with(Meta::spokenQuestion($card), $why), "The $lang voice does not say why a term was refused: " . Meta::spokenQuestion($card));
+        }
     });
 } catch (Throwable $e) {
     $failures++;

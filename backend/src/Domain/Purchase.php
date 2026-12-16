@@ -136,6 +136,10 @@ final class Purchase
             }
             if ($draft && array_key_exists('cd_percent', $in) && in_array($in['cd_percent'], ['', null], true)) $row['cd_percent'] = null;
             if (isset($row['cd_percent']) && $row['cd_percent'] > 10) throw new HttpError('Enter a cash discount between 0% and 10%.', 422);
+            if (!$draft && $po['cash_discount_mode'] !== 'deal' && isset($row['cd_percent']) && $row['cd_percent'] !== (float)$po['cd_percent']) {
+                // A newly agreed rate takes effect on the next payment, as on a new deal; otherwise a deal made without cash cutting stays off.
+                $row['cash_discount_mode'] = $row['cd_percent'] > 0 && $terms['payment_terms'] !== 'credit' ? 'payment' : 'off';
+            }
             foreach ($row as $k => $v) {
                 if ((string)$po[$k] === (string)$v) { unset($row[$k]); continue; }
                 DB::insert('po_revisions', ['po_id' => $id, 'field' => $k, 'old_value' => $po[$k], 'new_value' => $v, 'reason' => $reason, 'by_user' => Auth::id()]);

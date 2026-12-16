@@ -257,12 +257,22 @@ TXT;
                 'say' => 'Voucher #' . $document . ' disagrees with the entered payment details (' . implode('; ', $disagreements) . '). Ask the user which values are right.',
             ], null, false];
         }
+        $named = array_filter(array_intersect_key($a, array_flip(['vendor', 'ref_no', 'commodity', 'grade'])), fn($v) => $v !== null && $v !== '');
+        if (!$named && ($order = PurchaseOrderResolver::selected($cid, PurchaseOrderResolver::PAYABLE))) $a['ref_no'] = $order['ref_no'];
         $matches = PurchasePayment::options($a);
-        if (count($matches) !== 1) return [[
-            'missing' => [count($matches) > 1 ? 'Choose a purchase Ref' : 'Supplier or open purchase Ref'],
-            'matching_deals' => $matches,
-        ], null, false];
+        if (count($matches) !== 1) {
+            $choices = array_column($matches ?: PurchaseOrderResolver::find([], PurchaseOrderResolver::PAYABLE, 15), 'label');
+            $say = match (true) {
+                !$choices => 'There is no open purchase order to pay.',
+                (bool)$matches => 'More than one purchase order matches. Which one is this payment for?',
+                (bool)$named => 'No open purchase order matched that. Which purchase order is this payment for?',
+                default => 'Which purchase order is this payment for? Give the supplier or the Ref.',
+            };
+            return [['missing' => [$matches ? 'Choose a purchase Ref' : 'Supplier or open purchase Ref'],
+                'matching_deals' => $matches, 'choices' => $choices, 'say' => $say], null, false];
+        }
         $deal = $matches[0];
+        $heardAs = $deal['fuzzy'] ? "You said “{$a['vendor']}”. Check that {$deal['party']} is the right supplier." : null;
         $amount = V::num($a, 'amount', false, 0.01);
         $date = V::date($a, 'voucher_date', false);
         $reference = V::str($a, 'payment_reference', false, 100);
@@ -315,7 +325,8 @@ TXT;
         if ($disagreements) $lines[] = ['Voucher OCR override', implode('; ', $disagreements) . ($ocrReason ? " ($ocrReason)" : '')];
         if ($reason) $lines[] = ['Reason for additional payment', $reason];
         if ($document !== null) $lines[] = ['Evidence', "Supplier payment voucher #$document"];
-        return self::card('record_purchase_payment', $fields, $cid, 'Record supplier payment', $lines);
+        return self::card('record_purchase_payment', $fields, $cid, 'Record supplier payment', $lines, note: $heardAs,
+            extraResult: $heardAs ? ['say' => $heardAs] : []);
     }
 
     private static function readPaymentDocument(int $cid, int $id): array

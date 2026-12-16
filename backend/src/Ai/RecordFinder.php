@@ -30,7 +30,7 @@ final class RecordFinder
     public static function tool(): array
     {
         return ['name' => 'find_records',
-            'description' => 'Find active suppliers, customers, brokers, stock items and godowns, or find purchase orders, lorries, sales orders, vouchers, milling batches and linked purchase documents by reference. A supplier can exist without orders, payments or a balance. Use business reports separately for totals.',
+            'description' => 'Find active suppliers, customers, brokers, stock items and godowns, or find purchase orders by Ref, supplier or item, and lorries, sales orders, vouchers, milling batches and linked purchase documents by reference. A supplier can exist without orders, payments or a balance. Use business reports separately for totals.',
             'schema' => ['type' => 'object', 'properties' => [
                 'kind' => ['type' => 'string', 'enum' => array_keys(self::TYPES)],
                 'query' => ['type' => 'string', 'description' => 'Business name, document or order reference, item name, or vehicle registration. Omit for a short list.'],
@@ -48,6 +48,7 @@ final class RecordFinder
             'suppliers', 'brokers', 'customers' => self::parties($kind, $query),
             'sales_orders' => SalesOrders::findForAgent($query),
             'documents' => self::documents($query),
+            'purchase_orders' => self::purchaseOrders($query),
             default => self::records($kind, $query),
         };
         $records = array_map(function ($row) use ($kind, $path) {
@@ -107,6 +108,15 @@ final class RecordFinder
             return array_map(fn($row) => $row + ['detail' => ($row['place'] ?? '') . ' · did you mean this?', 'did_you_mean' => true], Ledgers::candidates($party, $query));
         }
         return array_map(fn($row) => $row + ['detail' => $row['place']], $rows);
+    }
+
+    private static function purchaseOrders(?string $query): array
+    {
+        $rows = array_map(fn($po) => ['id' => $po['id'], 'name' => $po['label'],
+            'detail' => $po['status'] . ($po['fuzzy'] ? ' · did you mean this?' : '')],
+            PurchaseOrderResolver::find(['query' => $query ?? ''], [...PurchaseOrderResolver::UNSETTLED, 'settled'], 21));
+        // Part of a Ref typed in the header search, or the Ref of a cancelled order.
+        return $rows || !preg_match('/\d/', $query ?? '') ? $rows : self::records('purchase_orders', $query);
     }
 
     private static function records(string $kind, ?string $query): array
