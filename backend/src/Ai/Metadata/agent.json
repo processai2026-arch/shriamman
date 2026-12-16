@@ -216,6 +216,16 @@
       "tanglish": "Ref {ref}, {party} — indha purchase order-aa? Yes illa No sollunga.",
       "tamil": "Ref {ref}, {party} — இந்த பர்ச்சேஸ் ஆர்டரா? ஆம் இல்ல இல்லை சொல்லுங்க.",
       "english": "Ref {ref}, {party}. Is this the purchase order? Say Yes or No."
+    },
+    "not_saved_confirm": {
+      "tanglish": "Innum save aagala. Screen-la irukkura card-ai paarthu, sari-na \"Yes\" sollunga.",
+      "tamil": "இன்னும் சேவ் ஆகல. திரையில் உள்ள கார்டைப் பார்த்து, சரி என்றால் \"Yes\" சொல்லுங்க.",
+      "english": "Not saved yet. Check the card on screen and say \"Yes\" to save it."
+    },
+    "not_saved_question": {
+      "tanglish": "Innum edhuvum save aagala. Screen-la irukkura kelvikku badhil sollunga.",
+      "tamil": "இன்னும் எதுவும் சேவ் ஆகல. திரையில் உள்ள கேள்விக்கு பதில் சொல்லுங்க.",
+      "english": "Nothing is saved yet. Answer the question on screen first."
     }
   },
   "spoken_questions": {
@@ -371,9 +381,9 @@
       "english": "What would you like to change on this Ref? Quantity, rate, payment terms, delivery, ETA, broker or note."
     },
     "reason": {
-      "tanglish": "Indha revision-ku enna reason?",
-      "tamil": "இந்த மாற்றத்திற்கு என்ன காரணம்?",
-      "english": "What is the reason for this revision?"
+      "tanglish": "Indha revision-ku enna reason? Illa-na skip sollunga.",
+      "tamil": "இந்த மாற்றத்திற்கு என்ன காரணம்? இல்லன்னா ஸ்கிப் சொல்லுங்க.",
+      "english": "What is the reason for this revision? You can skip it."
     },
     "vehicle_no": {
       "tanglish": "Lorry number sollunga, illa proforma, LR, weighbridge slip attach pannunga — naane read panniduven.",
@@ -419,6 +429,12 @@
       "tanglish": "Indha lorry documents ellam verify aagi purchase book aagiduchu. Ippo supplier-ku payment record pannalaama, illa apram pannalaama?",
       "tamil": "இந்த லாரி ஆவணங்கள் எல்லாம் சரிபார்த்து பர்ச்சேஸ் பதிவாகிவிட்டது. இப்போ சப்ளையருக்கு பேமெண்ட் பதிவு செய்யலாமா, இல்ல அப்புறம் செய்யலாமா?",
       "english": "All documents are verified and the purchase is booked. Shall I record the payment now or later?"
+    },
+    "change_term": {
+      "about": "Asked when the user named the term to change but not its new value. {ref} is the purchase Ref, {term} the term, {now} its present value.",
+      "tanglish": "Ref {ref}-ku pudhu {term} enna? Ippo {now}.",
+      "tamil": "Ref {ref}-க்கு புது {term} என்ன? இப்போ {now}.",
+      "english": "What should the new {term} be for Ref {ref}? It is {now} now."
     }
   }
 }

@@ -453,6 +453,11 @@ TXT;
             }
         }
 
+        // Nothing is ever saved on the model's own path: a "saved" or "updated" said while the card it needs is still open is corrected.
+        if ($honest = self::correctedClaim($cid, $reply, $text, $source)) {
+            $reply = $honest;
+            $steps[] = ['kind' => 'check', 'label' => 'Nothing was saved yet'];
+        }
         // A figure the model said that is not on the chart it just showed triggers one strict rewrite; if still mismatched, flag under the reply.
         if ($unknown = Views::unknownNumbers($reply, $cards)) {
             if (($model['kind'] ?? '') !== 'scripted' && trim($reply) !== '') {
@@ -475,6 +480,20 @@ TXT;
         // The context meter counts all that was sent: instruction, tool schemas and messages.
         return self::reply($cid, $reply, $masker, $cards, $steps, $model, $charge, (int)(strlen(json_encode([$system, $tools, $messages])) / 4), $persist, false)
             + ($screen ? ['screen' => $screen] : []);
+    }
+
+    /** What to say instead of a save the model only claimed, or null when its reply is fine. */
+    private static function correctedClaim(int $cid, string $reply, string $asked, string $source): ?string
+    {
+        $claims = Meta::claims($reply);
+        if (!$claims['saved'] && !$claims['changed']) return null;
+        $card = PurchaseConversation::currentCard($cid);
+        $confirm = ($card['type'] ?? null) === 'confirm' && isset($card['token']);
+        // With a question open, the draft itself may well have changed ("Ref 3796 selected"); only a save is impossible.
+        if (!$confirm && (($card['type'] ?? null) !== 'purchase_question' || !$claims['saved'])) return null;
+        // Asked about an earlier save that is still in the ERP state, the model may say so.
+        if (Meta::isInterrogative($asked) && !empty(AgentState::snapshot($cid)['last_saved']['saved'])) return null;
+        return Meta::line($confirm ? 'not_saved_confirm' : 'not_saved_question', $source === 'voice' ? Meta::resolveVoiceLanguage($asked) : null);
     }
 
     private static function purchaseReply(int $cid, string $text, ?array $input, bool $allowExecute = true, string|false|null $cardToken = false, string $source = 'agent', bool $persist = true, ?string $questionStep = null, string $spokenWords = ''): ?array

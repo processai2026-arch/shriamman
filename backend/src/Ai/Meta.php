@@ -174,6 +174,11 @@ final class Meta
         if (!empty($card['phone_review'])) {
             return $pick('phone_review') ?? $raw;
         }
+        if (is_array($card['change_term'] ?? null) && ($line = $pick('change_term')) !== null) {
+            $t = $card['change_term'];
+            return (str_contains($raw, 'already has that') ? ($isTamil ? 'அது ஏற்கனவே அப்படித்தான் இருக்கு. ' : 'Adhu already appadi dhaan irukku. ') : '')
+                . strtr($line, ['{ref}' => (string)$t['ref'], '{term}' => mb_strtolower($t['term']) === 'eta' ? 'ETA' : mb_strtolower($t['term']), '{now}' => $t['now']]);
+        }
 
         // Preserve "Ref 1234 · Party." context prefix on lorry arrival questions so the user hears which PO matched.
         $refPrefix = '';

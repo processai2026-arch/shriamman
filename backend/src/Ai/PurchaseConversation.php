@@ -717,7 +717,7 @@ final class PurchaseConversation
                 // A value the order cannot take is not kept, so it does not stop the next change.
                 $revising = $name === 'draft_purchase_revision';
                 if ($revising) $draft['fields'] = $kept;
-                $proposal = self::question($revising ? 'change' : ($previous['question'] ?? ''), $e->getMessage());
+                $proposal = self::question($revising ? 'change' : ($previous['question'] ?? ''), $e->getMessage(), $revising ? array_keys(self::CHANGE_TERMS) : []);
             }
             if ($name === 'draft_purchase_order' && isset($draft['supplier'])) {
                 $proposal['result']['supplier'] = $draft['supplier'];
@@ -1273,7 +1273,7 @@ final class PurchaseConversation
                 ['ref_no', 'Purchase Ref', true, ['ref_no']],
                 ['change', 'What changes', true, ['change', 'quantity', 'rate', 'rate_unit', 'payment_terms', 'credit_days', 'cd_percent',
                     'delivery_place', 'eta', 'broker']],
-                ['reason', 'Reason', true, ['reason']],
+                ['reason', 'Reason', false, ['reason']],
             ],
             default => [],
         };
@@ -1461,6 +1461,7 @@ final class PurchaseConversation
             $optional,
             static fn(string $k): bool => $k === $question || !isset($draft['fields'][$k])
         ));
+        if ($tool === 'draft_purchase_revision' && $question === 'reason' && Meta::approval($latest) === 'yes') return ['reason'];
         if (preg_match('/(?:skip|omit)\s+(?:all\s+)?(?:the\s+)?optional/u', $lower)) return $remaining();
         if (self::hasExplicitSkipAll($latest) && ($question === null || in_array($question, $optional, true) || $hasProvided)) return $remaining();
         if ($question !== null && in_array($question, $optional, true) && self::isFinishOptional($latest)) return $remaining();
@@ -1675,6 +1676,7 @@ final class PurchaseConversation
             default => [],
         };
         if (!empty($extra['narrow_choices'])) $hints['narrow_choices'] = true;
+        if (is_array($extra['change_term'] ?? null)) $hints['change_term'] = $extra['change_term'];
         if (!empty($extra['new_party']) && is_string($extra['new_party'])) $hints['suggested_new'] = $extra['new_party'];
         if (!empty($extra['suggested_new']) && is_string($extra['suggested_new'])) $hints['suggested_new'] = $extra['suggested_new'];
         if (!empty($extra['secondary_picker'])) {
@@ -2167,6 +2169,8 @@ final class PurchaseConversation
 
     private static function revision(array &$draft): array
     {
+        // "Payment terms mattum maathanum": the term is remembered while the order is being picked, then asked for by name.
+        if ($term = self::changeTerm((string)($draft['_turn']['words'] ?? ''))) $draft['change_term'] = $term;
         [$po, $ask] = self::revisionOrder($draft);
         if ($ask !== null) return $ask;
         [$changes, $lines, $ask] = self::revisionChanges($po, $draft);
@@ -2181,14 +2185,94 @@ final class PurchaseConversation
         if ($ask !== null) return $ask;
         if (!$changes) {
             $same = array_diff_key($draft['fields'], array_flip(['ref_no', 'reason', ...self::ORDER_WORDS]));
-            return self::question('change', ($same ? "Ref {$po['ref_no']} already has that. " : '')
-                . "What would you like to change on Ref {$po['ref_no']}? (Quantity, rate, payment terms, delivery terms, ETA, broker, or note)");
+            $already = $same ? "Ref {$po['ref_no']} already has that. " : '';
+            if (isset($draft['change_term'])) return self::termQuestion($draft['change_term'], $po, $already);
+            return self::question('change', $already
+                . "What would you like to change on Ref {$po['ref_no']}? (Quantity, rate, payment terms, delivery terms, ETA, broker, or note)",
+                array_keys(self::CHANGE_TERMS));
         }
+        unset($draft['change_term']);
         Purchase::clean($changes, true);
         $reason = V::str($draft['fields'], 'reason', false);
-        if (!$reason) return self::question('reason', Meta::ask('draft_purchase_revision', 'reason'));
-        return self::approval("Save change to Ref {$po['ref_no']}?", [['Supplier', $po['party']], ...$lines, ['Reason', $reason]],
+        if (!$reason && !in_array('reason', $draft['skip'] ?? [], true)) {
+            return self::question('reason', Meta::ask('draft_purchase_revision', 'reason'), self::CHANGE_REASONS, true);
+        }
+        return self::approval("Save change to Ref {$po['ref_no']}?", [['Supplier', $po['party']], ...$lines, ['Reason', $reason ?? 'Not given']],
             ['po_id' => (int)$po['id'], 'changes' => $changes, 'reason' => $reason, 'before' => self::revisionBase($po)]);
+    }
+
+    /** The terms a revision offers as buttons, and the question each one leads to. */
+    private const CHANGE_TERMS = ['Payment terms' => 'payment_terms', 'Quantity' => 'quantity', 'Rate' => 'rate', 'Delivery' => 'delivery_place',
+        'ETA' => 'eta', 'Credit days' => 'credit_days', 'Cash cutting' => 'cd_percent', 'Broker' => 'broker', 'Note' => 'note'];
+    private const CHANGE_REASONS = ['Supplier asked for it', 'Agreed on the phone', 'Entered wrongly'];
+
+    /**
+     * The one deal term the user's latest line names without ruling it out: "quantity illa, payment terms mattum" is
+     * payment_terms; "same price, same quantity", a question, or two terms is null (glossary.json deal_terms).
+     */
+    private static function changeTerm(string $words): ?string
+    {
+        $line = mb_strtolower(trim((string)array_slice(explode("\n", trim($words)), -1)[0]));
+        if ($line === '' || Meta::isInterrogative($line)) return null;
+        $names = array_diff_key(Meta::glossary()['deal_terms'], array_flip(['about', 'only', 'same']));
+        $phrases = [];
+        foreach ($names as $field => $list) foreach ($list as $phrase) $phrases[$phrase] = $field;
+        uksort($phrases, fn($a, $b) => mb_strlen($b) <=> mb_strlen($a)); // "delivery date" before "delivery"
+        $line = preg_replace_callback('/' . Meta::termPattern(array_keys($phrases)) . '/u', function (array $m) use ($phrases): string {
+            foreach ($phrases as $phrase => $field) if (str_starts_with($m[0], $phrase)) return "<$field>";
+            return $m[0];
+        }, $line);
+        $only = Meta::alternation(Meta::glossary()['deal_terms']['only']);
+        $n = Meta::glossary()['negation'];
+        $run = '<[a-z_]+>(?:[\s,]*(?:(?:and|um|matrum|illa|மற்றும்)\s+)?<[a-z_]+>)*';
+        $picked = preg_match_all('/<([a-z_]+)>\s*(?:' . $only . ')(?![\pL\pM\pN])|(?<![\pL\pM\pN])(?:' . $only . ')\s+<([a-z_]+)>/u', $line, $m)
+            ? array_unique(array_filter([...$m[1], ...$m[2]])) : [];
+        if (count($picked) === 1) return reset($picked);
+        // Terms ruled out together go together: "quantity rate kidaiyaathu", "no quantity", "same price".
+        $line = preg_replace(['/' . $run . '\s*(?:' . Meta::alternation($n['after']) . ')(?![\pL\pM\pN])/u',
+            '/(?<![\pL\pM\pN])(?:' . Meta::alternation([...$n['before'], ...Meta::glossary()['deal_terms']['same']]) . ')\s+(?:the\s+)?' . $run . '/u'], ' ', $line);
+        preg_match_all('/<([a-z_]+)>/', $line, $m);
+        $left = array_unique($m[1]);
+        return count($left) === 1 ? reset($left) : null;
+    }
+
+    /** True when these words alone answer the open revision question: its value, a named term, or Yes to the optional reason. */
+    public static function answersRevision(int $cid, string $text): bool
+    {
+        $state = self::state($cid);
+        $field = $state['draft_purchase_revision']['question'] ?? null;
+        if (($state['active'] ?? null) !== 'draft_purchase_revision' || !is_string($field) || Meta::isInterrogative($text)) return false;
+        if (!in_array($field, ['change', 'reason', 'rate_unit', ...self::CHANGE_TERMS], true)) return false;
+        // Names and free text (a broker, a note, a reason) are the model's to read; terms and figures are not.
+        if ($field !== 'reason' && !self::onlyDealTerms($text)) return false;
+        return self::input($cid, $text) !== null;
+    }
+
+    /** Asks for the new value of the one term the user named, showing what the order has now. */
+    private static function termQuestion(string $term, array $po, string $already = ''): array
+    {
+        $now = match ($term) {
+            'payment_terms' => (self::PAY[$po['payment_terms'] ?? ''] ?? null)
+                . ($po['payment_terms'] === 'credit' && $po['credit_days'] !== null ? ", {$po['credit_days']} days" : ''),
+            'quantity' => self::weight((float)$po['qty_kg']),
+            'rate' => $po['rate_input'] === null ? self::rateLabel((float)$po['rate_per_kg'], 'kg') : self::rateLabel((float)$po['rate_input'], $po['rate_unit']),
+            'credit_days' => $po['credit_days'] === null ? null : "{$po['credit_days']} days",
+            'cd_percent' => $po['cd_percent'] === null ? null : self::decimal((float)$po['cd_percent'], 2) . '%',
+            'delivery_place' => $po['delivery_place'] === null ? null : self::deliveryLabel($po['delivery_place']),
+            'eta' => implode(' to ', array_unique(array_filter([$po['delivery_from'], $po['delivery_to']]))) ?: self::dealNoteParts($po['note'])['eta'],
+            'broker' => $po['broker'] ?? null,
+            default => null,
+        } ?: 'not set';
+        $label = array_search($term, self::CHANGE_TERMS, true);
+        $choices = match ($term) {
+            'payment_terms' => array_values(array_diff_key(self::PAY, [$po['payment_terms'] ?? '' => true])),
+            'delivery_place' => array_values(array_diff(['theni', 'spot'], [$po['delivery_place']])),
+            'eta' => ['unknown'],
+            default => [],
+        };
+        $name = $term === 'eta' || $term === 'delivery_place' ? $label : mb_strtolower($label);
+        return self::question($term, "{$already}What should the new $name be for Ref {$po['ref_no']}? Now: $now.", $choices, false,
+            ['change_term' => ['ref' => (int)$po['ref_no'], 'term' => $label, 'now' => $now]]);
     }
 
     /**
@@ -2459,7 +2543,9 @@ final class PurchaseConversation
             'payment', 'terms', 'term', 'credit days', 'days', 'cash cutting', 'cash discount', 'cd', 'eta', 'delivery', 'date', 'place', 'rate', 'price', 'vilai',
             'qty', 'quantity', 'rupees', 'per', 'to', 'from', 'is', 'at', 'on', 'the', 'a', 'it', 'and', 'make', 'set', 'new', 'change', 'only', 'instead', 'of', 'please', 'sir',
             'mattum', 'maathu', 'maathunga', 'maathanum', 'maathidunga', 'pannu', 'pannunga', 'podu', 'podunga', 'venum', 'aakku', 'aakunga', 'lerundhu', 'irundhu',
-            'டெலிவரி', 'மட்டும்', 'மாத்து', 'மாத்துங்க', 'மாத்தணும்', 'பண்ணு', 'பண்ணுங்க', 'போடு', 'போடுங்க', 'வேணும்'];
+            'டெலிவரி', 'மட்டும்', 'மாத்து', 'மாத்துங்க', 'மாத்தணும்', 'பண்ணு', 'பண்ணுங்க', 'போடு', 'போடுங்க', 'வேணும்',
+            ...$flat(array_diff_key($g['deal_terms'], ['about' => true])), ...$g['negation']['before'], ...$g['negation']['after'],
+            'purchase', 'enakku', 'matrum', 'um', 'my', 'i', 'want', 'எனக்கு', 'பர்சேஸ்', 'பர்ச்சேஸ்', 'டேர்ம்ஸ்', 'மற்றும்'];
         return !preg_match('/[\pL\pN]/u', preg_replace('/' . Meta::termPattern($known) . '/u', ' ', mb_strtolower($rest)));
     }
 
@@ -3031,6 +3117,14 @@ final class PurchaseConversation
             }
         }
         $answer = self::answer($field, $words, (bool)$explicit, $tool);
+        if (!$answer && $tool === 'draft_purchase_revision' && !Meta::isInterrogative($words)) {
+            // A term named without its value, or only words about the terms ("purchase terms mattum"): ask for it, or show the terms.
+            if ($field === 'change' && ($explicit || self::onlyDealTerms($words))) return [$tool, []];
+            // "Yes" or "Approve" to the optional reason means go ahead: it opens the review card, it saves nothing.
+            if ($field === 'reason' && Meta::approval($words) === 'yes') return [$tool, ['skip' => 'reason']];
+            // Another term named at a term's question moves to that one.
+            if (in_array($field, self::CHANGE_TERMS, true) && ($term = self::changeTerm($words)) && $term !== $field && self::onlyDealTerms($words)) return [$tool, []];
+        }
         return $answer ? [$tool, $answer] : null;
     }
 

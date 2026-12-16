@@ -527,8 +527,9 @@
         "reason": {
           "type": "string",
           "label": "Reason",
-          "description": "Why the order is changing, for example renegotiated with the supplier.",
-          "ask": "What is the reason for this revision?"
+          "description": "Why the order is changing, in the user's own words, for example renegotiated with the supplier. Leave it out when the user gave no reason.",
+          "ask": "What is the reason for this revision?",
+          "optional": true
         }
       }
     },

@@ -1814,4 +1814,22 @@ requirements across three parallel tracks (`cx poiuhjkl0197@gmail.com` on `gpt-6
   and Unified PO Resolver + Full PO Term Revisions (`4b9f9bd`). Production (`amman.kynetropo.com` @ `9ba9e08`) is untouched;
   production Android APK remains parked.
 
+## BC. Replaying the owner's real calls (16 Dec 2026)
+
+Conversations 127 to 129 were fixed in `4b9f9bd` with scripted tests only. Replaying the owner's own sentences against
+the deployed code with the real model (rolled back) found what the scripts had missed:
+- **"Approve" was not an approval word**, though the agent tells the user to say it. Added with its Tanglish and Tamil
+  forms (`glossary.json` approval).
+- **Naming a term without its value looped** on "What would you like to change?". `PurchaseConversation::changeTerm`
+  reads the one term the latest line names and ignores the ones ruled out ("quantity illa, payment terms mattum",
+  "same price"; word lists in `glossary.json` deal_terms). The revision then asks for that term, showing its present
+  value and the other choices, and remembers it while the order is being picked. The change question offers the terms
+  as buttons.
+- **The reason was a dead end.** It is optional now: suggested answers, skip, and Yes or Approve opens the review. A
+  reason nobody gave is stored as null and shown as "Not given".
+- **No model for these turns.** The Live turn decider answers a revision's questions itself when the words are only
+  that answer (`answersRevision`); chat does the same.
+- **False claims in chat.** `Agent::correctedClaim` replaces a "saved" or "updated" said while the card it needs is
+  still open, in chat and for the Thinker, as Live Talk already did for questions.
+- **Busy models.** After one model fails, the next gets 15 seconds, not 35 (`ModelRouter::FALLBACK_TIMEOUT`).
 

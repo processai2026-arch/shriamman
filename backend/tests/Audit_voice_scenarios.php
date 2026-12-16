@@ -2181,7 +2181,7 @@ try {
         $picked = $yes['result'];
         verify($yes['decided'] === 'confirm' && $picked['status'] === 'selected' && $picked['order_selected'] === true && !isset($picked['next_call']),
             'Picking the order was not its own outcome: ' . json_encode($picked));
-        verify($picked['card']['field'] === 'reason' && $picked['say'] === 'Indha revision-ku enna reason?',
+        verify($picked['card']['field'] === 'reason' && $picked['say'] === 'Indha revision-ku enna reason? Illa-na skip sollunga.',
             'The terms already said were asked again instead of the reason: ' . json_encode($picked));
         verify(!isset(AgentState::snapshot($cid)['last_saved']), 'Choosing an order was reported as a save');
         verify((PurchaseConversation::state($cid)['selected_po_id'] ?? null) === (int)$po['id'], 'The chosen order was not remembered');
@@ -2421,6 +2421,64 @@ try {
             verify((int)DataSets::read('deal', $filter)['result']['ref_no'] === $ref, 'deal read the wrong order for ' . json_encode($filter));
         }
         refused(fn() => DataSets::read('purchase_order', ['ref_no' => 99999999]), 404, 'No purchase order with Ref 99999999');
+    });
+
+    $scenario('Conv 128/129 in the owner’s own words: a named term is asked for, the reason can be skipped, and "Approve" saves, with no model', function () use ($orders, $lines, $say) {
+        [$po] = $orders();
+        $ref = (int)$po['ref_no'];
+        AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_design' => 'hybrid']);
+        Http::setTransport(function () { throw new RuntimeException('Naming a term, its value, a skip and an approval must not need a model'); });
+        $term = new ReflectionMethod(PurchaseConversation::class, 'changeTerm');
+        foreach (['எனக்கு குவாண்டிட்டி இல்லை. பேமெண்ட் டேர்ம்ஸ் மட்டும் மாத்தணும்.' => 'payment_terms', 'Payment terms.' => 'payment_terms', 'payment terms mattum maathanum' => 'payment_terms',
+            'quantity illa, rate mattum' => 'rate', 'delivery date maathanum' => 'eta', 'குவாண்டிட்டி ரேட் கிடையாது. வெறும் பர்சேஸ் டேர்ம்ஸ்.' => null, 'Same price, same quantity.' => null,
+            'purchase terms only' => null, 'rate and quantity maathanum' => null, 'Payment terms enna irukku?' => null] as $said => $want) {
+            verify($term->invoke(null, $said) === $want, "\"$said\" named " . json_encode($term->invoke(null, $said)));
+        }
+
+        // By voice: the server decides every turn from the card on screen.
+        [$s] = startAuditVoice();
+        $cid = (int)$s['conversation_id'];
+        $n = 0;
+        $turn = function (string $text, ?array $card) use ($s, &$n): array {
+            return LiveVoice::turn($s + ['turn_id' => 'own-words-' . ++$n, 'text' => $text, 'card_token' => $card['token'] ?? null, 'question_step' => $card['step_id'] ?? null]);
+        };
+        $start = LiveVoice::tool($s + ['id' => 'own-start', 'name' => 'draft_purchase_revision', 'args' => ['vendor' => 'Mac Impact'],
+            'user_words' => 'Last-a Mac Impact-ku place panna purchase order-la payment terms mattum maathanum'])['card'];
+        verify($start['title'] === 'Use this purchase order for the revision?', 'The order was not offered: ' . json_encode($start));
+        $picked = $turn('Approve.', $start);
+        $q = $picked['result']['card'] ?? [];
+        verify($picked['decided'] === 'confirm' && ($q['field'] ?? null) === 'payment_terms' && str_contains($q['text'], 'Now: Credit, 60 days') && !in_array('Credit', $q['choices'], true)
+            && $picked['result']['say'] === "Ref $ref-ku pudhu payment terms enna? Ippo Credit, 60 days.", 'The term named before picking the order was forgotten: ' . json_encode($picked, JSON_UNESCAPED_UNICODE));
+        $reason = $turn('advance', $q);
+        verify($reason['decided'] === 'answer' && $reason['reply']['card']['field'] === 'reason' && $reason['reply']['card']['skip'] === true
+            && $reason['reply']['card']['choices'] !== [], 'The new value did not move on to an optional reason: ' . json_encode($reason));
+        $review = $turn('Yes.', $reason['reply']['card']);
+        $card = $review['reply']['card'] ?? [];
+        verify($review['decided'] === 'answer' && ($card['title'] ?? null) === "Save change to Ref $ref?" && $lines($card)['Payment terms'] === 'Credit → Advance' && $lines($card)['Reason'] === 'Not given'
+            && Purchase::get((int)$po['id'])['payment_terms'] === 'credit', 'Yes to the reason did not open the review, or saved it: ' . json_encode($review));
+        $saved = $turn('Approve.', $card);
+        verify($saved['decided'] === 'confirm' && $saved['result']['status'] === 'saved' && Purchase::get((int)$po['id'])['payment_terms'] === 'advance', '"Approve" did not save the review: ' . json_encode($saved));
+        verify(DB::value('SELECT reason FROM po_revisions WHERE po_id = ? ORDER BY id DESC LIMIT 1', [$po['id']]) === null, 'A reason nobody gave was recorded');
+
+        // By chat: the same words, the same cards.
+        DB::update('purchase_orders', (int)$po['id'], ['payment_terms' => 'credit', 'credit_days' => 60]);
+        $cid = newConv();
+        Agent::runTool('draft_purchase_revision', ['ref_no' => $ref], $cid, 'agent', "Ref $ref");
+        $card = fn(string $text) => Agent::message($cid, $text)['workflow_card'];
+        $ask = $card('purchase terms only');
+        verify($ask['field'] === 'change' && in_array('Payment terms', $ask['choices'], true), 'The terms were not offered: ' . json_encode($ask));
+        verify($card('எனக்கு குவாண்டிட்டி இல்லை. பேமெண்ட் டேர்ம்ஸ் மட்டும் மாத்தணும்.')['field'] === 'payment_terms', 'The Tamil answer was not understood');
+        verify($card('Rate mattum')['field'] === 'rate' && $card('Payment terms')['field'] === 'payment_terms', 'Naming another term did not move to it');
+        verify($card('Payment terms: Advance')['field'] === 'reason' && $card('skip all optional')['title'] === "Save change to Ref $ref?", 'The reason could not be skipped');
+
+        // A model that claims the save while the review is still open is corrected; a true answer is left alone.
+        $say("Ref $ref-oda payment terms advance-a update panniyachu.");
+        $lie = Agent::message($cid, 'Adhu ennaachu sollu');
+        verify($lie['message']['content'] === Meta::line('not_saved_confirm') && Purchase::get((int)$po['id'])['payment_terms'] === 'credit',
+            'A false "updated" reached the user: ' . json_encode($lie['message']['content']));
+        $say("Ref $ref ippo credit 60 days-la irukku.");
+        verify(Agent::message($cid, 'Ippo enna terms?')['message']['content'] === "Ref $ref ippo credit 60 days-la irukku.", 'A plain answer was replaced');
+        Http::setTransport(null);
     });
 
     $scenario('Conv 129: while a question is on screen the voice asks it, whatever the Thinker claims', function () use ($orders, $say) {

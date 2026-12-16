@@ -1073,6 +1073,12 @@ final class LiveVoice
             if (in_array($words, $list('skip'), true) || Meta::isSkip($text)) return "$label: skip";
             if ($cid !== null && PurchaseConversation::skipInput($cid, $text) !== null) return trim($text);
         }
+        // A revision's questions are answered here when the words are only that answer ("advance", "payment terms mattum"),
+        // so a spoken change never waits on a model; anything longer stays the model's turn.
+        if ($cid !== null && ($card['workflow'] ?? null) === Meta::workflow('draft_purchase_revision')['label']
+            && PurchaseConversation::answersRevision($cid, $text)) {
+            return ($card['field'] ?? null) === 'reason' && $approval === 'yes' ? "$label: skip" : trim($text);
+        }
         $unknown = array_values(array_filter($card['choices'] ?? [], fn($c) => preg_match('/^(unknown|date undecided|undecided)$/i', (string)$c)))[0] ?? null;
         if ($unknown !== null && in_array($words, $list('unknown'), true)) return "$label: $unknown";
         if (in_array($card['field'] ?? null, ['Material plan', 'Plan date'], true)

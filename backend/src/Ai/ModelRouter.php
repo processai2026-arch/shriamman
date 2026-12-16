@@ -20,6 +20,9 @@ use App\Core\HttpError;
  */
 final class ModelRouter
 {
+    /** Seconds a second model may take when the first failed and a person is waiting. */
+    private const FALLBACK_TIMEOUT = 15;
+
     /** True when the given routing task exists in ai_routes. */
     public static function hasRoute(string $task): bool
     {
@@ -80,6 +83,8 @@ final class ModelRouter
                 $req['models_failed'] = $failed;
             }
             $lastError = null;
+            // Someone is waiting on this reply: once one model has failed, the next gets a short wait, not another full one.
+            if ($failed && in_array($task, ['agent_chat', 'voice_thinker'], true)) $req['timeout'] = self::FALLBACK_TIMEOUT;
             foreach ($m['kind'] === 'scripted' ? [''] : $keys as $key) {
                 $reserved = 0.0;
                 if ($paid) {

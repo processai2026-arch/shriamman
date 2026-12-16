@@ -180,7 +180,7 @@ final class GeminiProvider implements Provider
         $url = self::url($this->baseUrl, $apiKey, $model['model_id'], $preferAiStudio);
         $task = (string)($req['task'] ?? '');
         $isAudio = $task === 'voice_transcribe';
-        $timeout = self::timeoutFor($task);
+        $timeout = min(self::timeoutFor($task), (int)($req['timeout'] ?? PHP_INT_MAX));
         try {
             $res = Http::postJson($url, $body, ['x-goog-api-key: ' . $apiKey], $timeout);
         } catch (ProviderError $e) {

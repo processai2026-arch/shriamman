@@ -55,7 +55,23 @@
       "கன்பார்ம் இட்",
       "கன்பார்ம் பண்ணு",
       "கன்பார்ம் பண்ணுங்க",
-      "கன்பார்ம் பண்றேன்"
+      "கன்பார்ம் பண்றேன்",
+      "approve",
+      "approved",
+      "approve it",
+      "approve pannu",
+      "approve pannunga",
+      "approve panren",
+      "approve pannuren",
+      "approve panniko",
+      "accept",
+      "accepted",
+      "agreed",
+      "அப்ரூவ்",
+      "அப்ரூவ்ட்",
+      "அப்ரூவ் பண்ணு",
+      "அப்ரூவ் பண்ணுங்க",
+      "அப்ரூவ் பண்றேன்"
     ],
     "no": [
       "no",
@@ -1047,5 +1063,93 @@
         "டிசம்பர்"
       ]
     }
+  },
+  "deal_terms": {
+    "about": "The words that name a deal term without giving its value (\"payment terms mattum maathanum\"). A purchase revision then asks for that term. A term that is ruled out (\"quantity illa\", \"same price\") is not asked about.",
+    "payment_terms": [
+      "payment terms",
+      "payment term",
+      "payment",
+      "பேமெண்ட் டேர்ம்ஸ்",
+      "பேமென்ட் டேர்ம்ஸ்",
+      "பேமண்ட் டேர்ம்ஸ்",
+      "பேமெண்ட்",
+      "பேமென்ட்",
+      "பேமண்ட்"
+    ],
+    "quantity": [
+      "quantity",
+      "qty",
+      "weight",
+      "alavu",
+      "அளவு",
+      "குவாண்டிட்டி",
+      "குவான்டிட்டி",
+      "குவாண்டிடி",
+      "எடை"
+    ],
+    "rate": [
+      "rate",
+      "price",
+      "vilai",
+      "விலை",
+      "ரேட்",
+      "ரேட்டு",
+      "பிரைஸ்",
+      "ப்ரைஸ்"
+    ],
+    "credit_days": [
+      "credit days",
+      "கிரெடிட் டேஸ்",
+      "கிரெடிட் நாட்கள்"
+    ],
+    "cd_percent": [
+      "cash cutting",
+      "cash discount",
+      "கேஷ் கட்டிங்",
+      "கேஷ் டிஸ்கவுண்ட்"
+    ],
+    "delivery_place": [
+      "delivery place",
+      "delivery terms",
+      "delivery",
+      "டெலிவரி இடம்",
+      "டெலிவரி"
+    ],
+    "eta": [
+      "eta",
+      "delivery date",
+      "arrival date",
+      "டெலிவரி தேதி",
+      "தேதி"
+    ],
+    "broker": [
+      "broker",
+      "தரகர்",
+      "புரோக்கர்",
+      "ப்ரோக்கர்"
+    ],
+    "note": [
+      "deal note",
+      "note",
+      "நோட்",
+      "குறிப்பு"
+    ],
+    "only": [
+      "only",
+      "just",
+      "mattum",
+      "mattume",
+      "verum",
+      "மட்டும்",
+      "மட்டுமே",
+      "வெறும்"
+    ],
+    "same": [
+      "same",
+      "adhe",
+      "athe",
+      "அதே"
+    ]
   }
 }
