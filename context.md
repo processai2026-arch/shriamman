@@ -1836,4 +1836,11 @@ the deployed code with the real model (rolled back) found what the scripts had m
   the voice model first announced "Confirmation result (pending)" and corrected itself 8 seconds later. With a card
   open, the model's own reply to a turn is now held until the turn decider answers (at most 1.5 s): dropped when the ERP
   handled the turn, so only the real result is spoken, and spoken as usual when it did not. 65 browser checks.
+- **A second free model that answers (migration 052).** On the free key Gemini 3.5 Flash refused or timed out on every
+  probe (and both real fallbacks of 15 Dec cost 35 s and failed), so one busy moment of 3.5 Flash-Lite became "The AI
+  models are busy". Gemini 3.1 Flash-Lite is on the same key with its own quota: 25 of the 27 eval sentences it answered
+  were right, about 1.5 s each. It now sits right after 3.5 Flash-Lite in every free chain and in the Free preset. No
+  paid key. Gemini 2.5 is 404 on this key; 3.6 and 3.8 Flash time out.
+- **Measuring inside one transaction:** `now()` stands still there, so a 60 s model rest never ends and later calls look
+  "busy". Rolled-back replays must clear `ai_cooldowns` themselves.
 

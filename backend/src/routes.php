@@ -787,11 +787,11 @@ $router->post('/ai/providers/{key}/test', fn($p) => Response::json(ModelRouter::
 $router->put('/ai/preset', function () {
     $preset = V::oneOf(Request::body(), 'preset', ['free', 'quality']);
     $chains = $preset === 'free' ? [
-        'agent_chat' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'],
-        'voice_thinker' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'],
-        'extract_entities' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'],
-        'ocr_document' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash'], 'voice_transcribe' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash'],
-        'digest' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'], 'bank_categorise' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'], 'compact' => ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'],
+        'agent_chat' => ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'],
+        'voice_thinker' => ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'],
+        'extract_entities' => ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'],
+        'ocr_document' => ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.5-flash'], 'voice_transcribe' => ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.5-flash'],
+        'digest' => ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'], 'bank_categorise' => ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'], 'compact' => ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.5-flash', 'openai/gpt-oss-120b'],
     ] : [
         // Best quality: Gemini 3.8 Flash on the paid Google key for every task, Claude next when connected. Live Talk keeps its own route.
         'agent_chat' => ['gemini-3.8-flash', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'gemini-3.5-flash'],

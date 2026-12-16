@@ -361,6 +361,12 @@ try {
         $live = DB::value("SELECT model_ids FROM ai_routes WHERE task = 'voice_live'");
         $first = fn() => DB::all("SELECT r.task, m.model_id, p.key AS provider FROM ai_routes r JOIN ai_models m ON m.id = r.model_ids[1]
             JOIN ai_providers p ON p.id = m.provider_id WHERE r.task <> 'voice_live' ORDER BY r.task");
+        // The installed free chains already have the second free model right after the first (migration 052).
+        $apart = DB::all("SELECT r.task FROM ai_routes r, ai_models a, ai_models b WHERE r.task <> 'voice_live' AND a.model_id = 'gemini-3.5-flash-lite'
+            AND b.model_id = 'gemini-3.1-flash-lite' AND a.id = ANY(r.model_ids)
+            AND array_position(r.model_ids, b.id) IS DISTINCT FROM array_position(r.model_ids, a.id) + 1");
+        check(!$apart && DB::value("SELECT is_free_tier AND in_usd = 0 FROM ai_models WHERE model_id = 'gemini-3.1-flash-lite'"),
+            'These free chains have no second free model: ' . implode(', ', array_column($apart, 'task')));
         Router::call('PUT', '/ai/preset', [], ['preset' => 'quality']);
         $quality = $first();
         check(count($quality) === 8 && !array_filter($quality, fn($r) => $r['model_id'] !== 'gemini-3.8-flash' || $r['provider'] !== 'gemini_paid'),
@@ -370,6 +376,12 @@ try {
         Router::call('PUT', '/ai/preset', [], ['preset' => 'free']);
         check((int)DB::value("SELECT count(*) FROM ai_routes r JOIN ai_models m ON m.id = ANY(r.model_ids) JOIN ai_providers p ON p.id = m.provider_id
             WHERE p.key = 'gemini_paid'") === 0, 'The free preset still uses the paid Google key.');
+        foreach (['agent_chat', 'voice_thinker', 'ocr_document'] as $task) {
+            $chain = array_column(DB::all('SELECT m.model_id FROM ai_routes r, unnest(r.model_ids) WITH ORDINALITY u(id, o) JOIN ai_models m ON m.id = u.id
+                WHERE r.task = ? ORDER BY u.o', [$task]), 'model_id');
+            check(array_slice($chain, 0, 2) === ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'] && end($chain) === 'scripted-v1',
+                "The free $task chain has no second free model: " . implode(', ', $chain));
+        }
         check(DB::value("SELECT model_ids FROM ai_routes WHERE task = 'voice_live'") === $live, 'Changing the preset changed Live Talk.');
     });
 
