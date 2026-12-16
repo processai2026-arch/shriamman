@@ -1856,6 +1856,228 @@ try {
             && ($c124NormLines['Commodity'] ?? null) === $normalName,
             'Expected "FAQ normal order" to narrow past "order" to FAQ Normal Urad PO: ' . json_encode($c124NormArr));
     });
+
+    $scenario('Conv 127: Tanglish/Tamil/English skip-all-optional & payment + skip-all grounding', function () {
+        $tag = bin2hex(random_bytes(3));
+        AgentPreferences::save(['reply_language' => 'tanglish', 'live_voice' => '', 'live_design' => 'hybrid']);
+        $sup = Ledgers::create(['name' => "Theni - SkipAll Sup $tag", 'group' => 'Sundry Creditors']);
+        $bagUnit = DB::value("SELECT id FROM units WHERE symbol = 'Bag'");
+        DB::exec("UPDATE stock_items SET is_active = false WHERE kind = 'raw' AND name ILIKE '%faq%'");
+        $itemName = "FAQ Normal Urad SkipAll $tag";
+        DB::insert('stock_items', ['name' => $itemName, 'kind' => 'raw', 'commodity' => 'Urad', 'grade' => 'FAQ', 'pack_kg' => null, 'unit_id' => $bagUnit]);
+
+        // 1. Unit checks for hasExplicitSkipAll() and isFinishOptional()
+        foreach ([
+            'Illa, mattha ella fields-um skip pannru.',
+            'Theriyadhu theriyadhu. Mattha ella options-um skip pannru.',
+            'other all fields skip',
+            'all other fields skip',
+            'skip all',
+            'skip rest',
+            'skip the rest',
+            'skip remaining',
+            'skip others',
+            'skip all fields',
+            'skip all other fields',
+            'skip all remaining fields',
+            'skip all options',
+            'skip all steps',
+            'skip everything',
+            'skip everything else',
+            'skip optional',
+            'skip all optional',
+            'all fields skip',
+            'all options skip',
+            'remaining fields skip',
+            'rest all skip',
+            'all optional skip',
+            'all skip',
+            'rest skip',
+            'everything else skip',
+            'Mattha ellam skip pannu',
+            'Mattha ellam skip',
+            'Ella fields-um skip',
+            'Ellame skip',
+            'Micha ellam skip',
+            'Meedhi ellam skip',
+            'Baki ellam skip',
+            'Mattha edhume theriyadhu',
+            'Mattha edhuvum illa',
+            'Mattha edhuvum vendam',
+            'Credit. Other optional advance, cash cutting, mattha edhume theriyadhu.',
+            'மத்த எல்லா பீல்டும் ஸ்கிப் பண்ணு',
+        ] as $phrase) {
+            verify(PurchaseConversation::hasExplicitSkipAll($phrase), "hasExplicitSkipAll missed '$phrase'");
+            verify(PurchaseConversation::isFinishOptional($phrase), "isFinishOptional missed '$phrase'");
+        }
+        foreach ([
+            'skip',
+            'skip field',
+            'skip broker',
+            'skip 2 steps',
+            'skip skip',
+            "don't skip all",
+            'do not skip',
+            'skip pannadha',
+            'skip vendam',
+            'ஸ்கிப் பண்ணாத',
+            'no',
+            'illa',
+            'Theriyadhu.',
+            'What are the optional fields?',
+            'balance theriyadhu',
+            'Credit or advance',
+        ] as $nonSkipAll) {
+            verify(!PurchaseConversation::hasExplicitSkipAll($nonSkipAll), "hasExplicitSkipAll wrongly matched '$nonSkipAll'");
+            verify(!PurchaseConversation::isFinishOptional($nonSkipAll), "isFinishOptional wrongly matched '$nonSkipAll'");
+        }
+
+        // 2. End-to-end Conv 127 Seq 24: on optional advance_terms, "Illa, mattha ella fields-um skip pannru." via LiveVoice::turn()
+        //    skips advance_terms, cd_percent, broker, note in one go straight to Save purchase order? (0 LLM calls)
+        [$sSeq24] = startAuditVoice();
+        $advCard1 = LiveVoice::tool($sSeq24 + [
+            'id' => 'c127-s24-start',
+            'name' => 'draft_purchase_order',
+            'user_words' => "{$sup['name']} $itemName 120 ton 90 per kg Theni delivery 2026-12-20 advance",
+            'args' => [
+                'party' => $sup['name'], 'commodity' => $itemName,
+                'qty_input' => 120, 'qty_unit' => 'ton', 'rate_input' => 90, 'rate_unit' => 'kg',
+                'delivery_place' => 'theni', 'delivery_from' => '2026-12-20', 'delivery_to' => '2026-12-20',
+                'payment_terms' => 'advance',
+            ],
+        ]);
+        verify(($advCard1['card']['field'] ?? null) === 'advance_terms'
+            && ($advCard1['card']['remaining_optional_count'] ?? -1) === 4,
+            'Expected advance_terms with 4 remaining optional fields: ' . json_encode($advCard1));
+
+        Http::setTransport(function () {
+            throw new RuntimeException('LLM must NOT be called for LiveVoice::turn skip-all');
+        });
+        $turnSeq24 = LiveVoice::turn($sSeq24 + [
+            'turn_id' => 'c127-s24-turn',
+            'text' => 'Illa, mattha ella fields-um skip pannru.',
+            'question_step' => $advCard1['card']['step_id'],
+        ]);
+        Http::setTransport(null);
+        $seq24Lines = array_column($turnSeq24['reply']['card']['lines'] ?? [], 1, 0);
+        verify(($turnSeq24['decided'] ?? null) === 'answer'
+            && ($turnSeq24['reply']['card']['type'] ?? null) === 'confirm'
+            && ($turnSeq24['reply']['card']['title'] ?? null) === 'Save purchase order?'
+            && ($seq24Lines['Advance terms'] ?? null) === '—'
+            && ($seq24Lines['Broker'] ?? null) === '—'
+            && ($seq24Lines['Note'] ?? null) === '—',
+            'Expected Seq 24 Tanglish skip-all to jump straight to Save purchase order? confirm card: ' . json_encode($turnSeq24));
+
+        // 2b. Also verify direct LiveVoice::tool(draft_purchase_order) fallback on advance_terms when model sends partial skip=['advance_terms']
+        [$sSeq24Tool] = startAuditVoice();
+        $advToolStart = LiveVoice::tool($sSeq24Tool + [
+            'id' => 'c127-s24t-start',
+            'name' => 'draft_purchase_order',
+            'user_words' => "{$sup['name']} $itemName 120 ton 90 per kg Theni delivery 2026-12-20 advance",
+            'args' => [
+                'party' => $sup['name'], 'commodity' => $itemName,
+                'qty_input' => 120, 'qty_unit' => 'ton', 'rate_input' => 90, 'rate_unit' => 'kg',
+                'delivery_place' => 'theni', 'delivery_from' => '2026-12-20', 'delivery_to' => '2026-12-20',
+                'payment_terms' => 'advance',
+            ],
+        ]);
+        verify(($advToolStart['card']['field'] ?? null) === 'advance_terms', 'Expected advance_terms before tool fallback test');
+        $toolSeq24 = LiveVoice::tool($sSeq24Tool + [
+            'id' => 'c127-s24t-skip',
+            'name' => 'draft_purchase_order',
+            'user_words' => 'Illa, mattha ella fields-um skip pannru.',
+            'args' => ['skip' => ['advance_terms']],
+        ]);
+        verify(($toolSeq24['card']['type'] ?? null) === 'confirm'
+            && ($toolSeq24['card']['title'] ?? null) === 'Save purchase order?',
+            'Expected draft_purchase_order tool fallback with Tanglish skip-all to skip broker/note to confirm card: ' . json_encode($toolSeq24));
+
+        // 3. On optional advance_terms, "other all fields skip" via LiveVoice::turn() also jumps straight to Save purchase order?
+        [$sOtherAll] = startAuditVoice();
+        $advCard2 = LiveVoice::tool($sOtherAll + [
+            'id' => 'c127-other-start',
+            'name' => 'draft_purchase_order',
+            'user_words' => "{$sup['name']} $itemName 120 ton 90 per kg Theni delivery 2026-12-20 advance",
+            'args' => [
+                'party' => $sup['name'], 'commodity' => $itemName,
+                'qty_input' => 120, 'qty_unit' => 'ton', 'rate_input' => 90, 'rate_unit' => 'kg',
+                'delivery_place' => 'theni', 'delivery_from' => '2026-12-20', 'delivery_to' => '2026-12-20',
+                'payment_terms' => 'advance',
+            ],
+        ]);
+        verify(($advCard2['card']['field'] ?? null) === 'advance_terms', 'Expected advance_terms card');
+        Http::setTransport(function () {
+            throw new RuntimeException('LLM must NOT be called for "other all fields skip"');
+        });
+        $turnOtherAll = LiveVoice::turn($sOtherAll + [
+            'turn_id' => 'c127-other-turn',
+            'text' => 'other all fields skip',
+            'question_step' => $advCard2['card']['step_id'],
+        ]);
+        Http::setTransport(null);
+        verify(($turnOtherAll['decided'] ?? null) === 'answer'
+            && ($turnOtherAll['reply']['card']['type'] ?? null) === 'confirm'
+            && ($turnOtherAll['reply']['card']['title'] ?? null) === 'Save purchase order?',
+            'Expected "other all fields skip" to jump straight to Save purchase order? confirm card: ' . json_encode($turnOtherAll));
+
+        // 4. End-to-end Conv 127 Seq 13: on required payment_terms, "Credit. Other optional advance, cash cutting, mattha edhume theriyadhu."
+        //    captures payment_terms='credit' AND skips all remaining optional fields straight to Save purchase order?
+        [$sSeq13] = startAuditVoice();
+        $payCard = LiveVoice::tool($sSeq13 + [
+            'id' => 'c127-s13-start',
+            'name' => 'draft_purchase_order',
+            'user_words' => "{$sup['name']} $itemName 120 ton 90 per kg Theni delivery ETA unknown",
+            'args' => [
+                'party' => $sup['name'], 'commodity' => $itemName,
+                'qty_input' => 120, 'qty_unit' => 'ton', 'rate_input' => 90, 'rate_unit' => 'kg',
+                'delivery_place' => 'theni', 'eta' => 'unknown',
+            ],
+        ]);
+        verify(($payCard['card']['field'] ?? null) === 'payment_terms', 'Expected required payment_terms question');
+        $turnSeq13 = LiveVoice::turn($sSeq13 + [
+            'turn_id' => 'c127-s13-turn',
+            'text' => 'Credit. Other optional advance, cash cutting, mattha edhume theriyadhu.',
+            'question_step' => $payCard['card']['step_id'],
+        ]);
+        verify(($turnSeq13['decided'] ?? null) === null, 'Required payment_terms turn should route through draft_purchase_order');
+        $toolSeq13 = LiveVoice::tool($sSeq13 + [
+            'id' => 'c127-s13-pay',
+            'name' => 'draft_purchase_order',
+            'user_words' => 'Credit. Other optional advance, cash cutting, mattha edhume theriyadhu.',
+            'args' => ['payment_terms' => 'credit'],
+        ]);
+        $seq13Lines = array_column($toolSeq13['card']['lines'] ?? [], 1, 0);
+        verify(($toolSeq13['card']['type'] ?? null) === 'confirm'
+            && ($toolSeq13['card']['title'] ?? null) === 'Save purchase order?'
+            && ($seq13Lines['Payment'] ?? null) === 'Credit'
+            && ($seq13Lines['Advance terms'] ?? null) === '—'
+            && ($seq13Lines['Broker'] ?? null) === '—'
+            && ($seq13Lines['Note'] ?? null) === '—',
+            'Expected Seq 13 credit + skip-all to capture Credit and jump straight to Save purchase order?: ' . json_encode($toolSeq13));
+
+        // 5. True ambiguity "Credit or advance" on payment_terms still stays on payment_terms (does NOT pick one)
+        [$sAmbigPay] = startAuditVoice();
+        $ambigStart = LiveVoice::tool($sAmbigPay + [
+            'id' => 'c127-ambig-start',
+            'name' => 'draft_purchase_order',
+            'user_words' => "{$sup['name']} $itemName 120 ton 90 per kg Theni delivery ETA unknown",
+            'args' => [
+                'party' => $sup['name'], 'commodity' => $itemName,
+                'qty_input' => 120, 'qty_unit' => 'ton', 'rate_input' => 90, 'rate_unit' => 'kg',
+                'delivery_place' => 'theni', 'eta' => 'unknown',
+            ],
+        ]);
+        verify(($ambigStart['card']['field'] ?? null) === 'payment_terms', 'Expected payment_terms question');
+        $ambigPay = LiveVoice::tool($sAmbigPay + [
+            'id' => 'c127-ambig-pay',
+            'name' => 'draft_purchase_order',
+            'user_words' => 'Credit or advance',
+            'args' => ['payment_terms' => 'credit'],
+        ]);
+        verify(($ambigPay['card']['type'] ?? null) === 'purchase_question'
+            && ($ambigPay['card']['field'] ?? null) === 'payment_terms',
+            'Ambiguous "Credit or advance" must stay on payment_terms: ' . json_encode($ambigPay));
+    });
 } catch (Throwable $e) {
     $failures++;
     echo "FAIL audit setup: {$e->getMessage()}\n";

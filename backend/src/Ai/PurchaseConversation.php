@@ -657,7 +657,9 @@ final class PurchaseConversation
             $skip = array_fill_keys($draft['skip'] ?? [], true);
             $optional = self::optionalFields($name);
             $requested = is_array($a['skip'] ?? null) ? implode(',', array_filter($a['skip'], 'is_string')) : (string)($a['skip'] ?? '');
-            $explicitSkips = $phoneDecision === null ? self::explicitSkips($name, $requested, $words, $previous['question'] ?? null, $optional, $draft) : [];
+            $explicitSkips = $phoneDecision === null
+                ? self::explicitSkips($name, $requested, $words, $previous['question'] ?? null, $optional, $draft, !empty($provided))
+                : [];
             foreach ($explicitSkips as $key) {
                 if (in_array($key, $optional, true) && !isset($provided[$key])) {
                     unset($fields[$key]);
@@ -911,26 +913,138 @@ final class PurchaseConversation
     /** The one payment term the words state (glossary.payment_terms), or null when none or several. */
     private static function statedPayment(string $words): ?string
     {
-        $words = str_replace('.', '', mb_strtolower(trim($words, " \t\r\n.!?")));
+        $rawLower = mb_strtolower(trim($words, " \t\r\n.!?"));
+        if ($rawLower === '') return null;
+        $terms = Meta::glossary()['payment_terms'];
+        $scan = static function (string $text) use ($terms): array {
+            $found = [];
+            foreach ($terms as $term => $list) {
+                if (preg_match('/' . Meta::termPattern($list) . '/u', $text) && !Meta::negated($list, $text)) {
+                    $found[] = $term;
+                }
+            }
+            return $found;
+        };
         // "no advance" and "advance illa" cancel that term only; "creditla" and "credit-la" still say credit.
-        $matches = [];
-        foreach (Meta::glossary()['payment_terms'] as $term => $list) {
-            if (preg_match('/' . Meta::termPattern($list) . '/u', $words) && !Meta::negated($list, $words)) $matches[] = $term;
+        $matches = $scan(str_replace('.', '', $rawLower));
+        if (count($matches) <= 1) {
+            return count($matches) === 1 ? $matches[0] : null;
         }
-        return count($matches) === 1 ? $matches[0] : null;
+        // Keep sentence boundaries intact while joining dotted abbreviations like "L.R." into "lr".
+        $sentenceText = (string)preg_replace('/(?<=[\pL])(?<![\pL]{2})\.(?=[\pL](?![\pL]))/u', '', $rawLower);
+        $cueRx = '/(?<![\pL\pN\pM])(?:optional|skip|theriyadhu|theriyala|theriyathu|vendam|venda|vendaa|venam|venaam|illa|illai|mattha|matha|maththa|micha|meedhi|baki|baaki|don\'?t\s+know|nothing\s+else)(?![\pL\pN\pM])'
+            . '|(?<![\pL\pN\pM])(?:மத்த|மற்ற|மீதி|பாக்கி|தெரியாது|தெரியல|ஸ்கிப்|வேண்டாம்|வேணாம்|இல்ல|இல்லை)(?![\pL\pN\pM])/iu';
+        $scanPositive = static function (string $splitRx) use ($sentenceText, $cueRx, $scan): array {
+            $positive = [];
+            foreach (preg_split($splitRx, $sentenceText, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $chunk) {
+                $chunk = trim(str_replace('.', '', $chunk));
+                if ($chunk === '' || preg_match($cueRx, $chunk)) continue;
+                foreach ($scan($chunk) as $term) $positive[$term] = true;
+            }
+            return array_keys($positive);
+        };
+        $positive = $scanPositive('/[.!?\n]+/u');
+        if (!$positive) $positive = $scanPositive('/[.!?\n,;]+/u');
+        return count($positive) === 1 ? $positive[0] : null;
+    }
+
+    /** True when the user unambiguously asks to skip all other/remaining/optional fields (never single-field, counted, or negated skips). */
+    public static function hasExplicitSkipAll(string $words): bool
+    {
+        $trimmed = trim($words);
+        if ($trimmed === '' || str_contains($trimmed, '?') || str_contains($trimmed, '？') || Meta::isInterrogative($trimmed)) {
+            return false;
+        }
+        $negSkipRx = '/(?<![\pL\pN\pM])(?:don\'?t|do\s+not|never|not\s+to)\s+(?:skip|omit|leave)(?![\pL\pN\pM])'
+            . '|(?<![\pL\pN\pM])(?:skip|omit|leave|ஸ்கிப்)\s*(?:pannadha|pannadhe|pannathe|pannadhinga|pannathinga|panna\s+vendam|panna\s+koodadhu|vendam|venda|vendaa|venam|venaam|பண்ணாத|பண்ணாதே|பண்ணாதீங்க|பண்ண\s*வேண்டாம்|வேண்டாம்)(?![\pL\pN\pM])/iu';
+        if (preg_match($negSkipRx, $trimmed)) {
+            return false;
+        }
+
+        $prefix = '(?:(?:no|illa|illai|theriyadhu|theriyala|theriyathu|sari|seri|ok|okay|please|இல்ல|இல்லை|தெரியாது|தெரியல|சரி)(?:\s*,\s*|\s+))*';
+        $pannuTail = '(?:pannru|panniru|pannidunga|pannunga|pannu|panu|panni|panniko|pannirunga|pannidalam)';
+        $tamilPannu = '(?:பண்ணுங்க|பண்ணிரு|பண்ணு|பண்ணிடு|பண்ணிடுங்க|பண்ணிக்கோ|பண்ணி)';
+        $politeEnd = '(?:\s+(?:please|sir|ji|for\s+now))?';
+        $nouns = '(?:fields?|options?|details?|steps?|questions?)';
+
+        // 1. English verb-first: require an explicit all/other/remaining/rest/optional/everything quantifier.
+        $engVerbRx = '/^' . $prefix . '(?:skip|omit|leave)\s+'
+            . '(?:'
+            .   'all(?:\s+of)?(?:\s+(?:the|other|others|remaining|rest|optional))*(?:\s+(?:' . $nouns . '|it|them|these|those))?'
+            .   '|(?:the\s+)?(?:remaining|rest(?:\s+of(?:\s+the)?)?|other|optional)\s+(?:(?:the|other|all|remaining|optional)\s+)*(?:' . $nouns . '|all|optional|remaining|rest|others)'
+            .   '|(?:the\s+)?(?:rest|remaining|others|optional|everything(?:\s+else)?)(?:\s+of\s+(?:the\s+)?' . $nouns . '|\s+of\s+(?:it|them|these|those))?'
+            . ')'
+            . '(?:\s+' . $pannuTail . ')?' . $politeEnd . '$/u';
+
+        // 2. English / Indian-English noun-first: "other all fields skip", "all other fields skip", "all fields skip", etc.
+        $nounUm = '(?:fields?(?:(?:-|\s+)?um)?|options?(?:(?:-|\s+)?um)?|details?(?:(?:-|\s+)?um)?|steps?(?:(?:-|\s+)?um)?|questions?(?:(?:-|\s+)?um)?)';
+        $engNounRx = '/^' . $prefix . '(?:the\s+)?'
+            . '(?:(?:all|remaining|rest|optional|everything)\s+|other\s+(?:(?:all|remaining|rest|optional|ellam|ella)\s+|(?:' . $nounUm . '\s+)))'
+            . '(?:(?:the|other|all|remaining|optional|else|ellam|ella)\s+)*'
+            . '(?:' . $nounUm . '\s+)?'
+            . '(?:skip|omit)(?:\s+' . $pannuTail . ')?' . $politeEnd . '$/u';
+
+        // 3. Tanglish: "mattha ella fields-um skip pannru", "mattha edhume theriyadhu", "ellame skip", "vera edhuvum illa", etc.
+        $tanHeadAll = '(?:mattha|matha|maththa|matthadhu|matthadhum|matthadhulam|matthadhellam|micha|micham|meedhi|meedhiyum|medi|baki|baaki|ella|ellam|ellaam|ellame|ellaame|ellathaiyum|ellathayum|ellathaiyume|ellathayume|ellathukum)';
+        $tanHeadRel = '(?:vera|balance)';
+        $tanMid = '(?:ella|ellam|ellaam|ellame|ellaame|all|other|others|remaining|rest|optional|' . $nounUm . '|optional(?:(?:-|\s+)?um)?|edhume|edhuvum|edhuvume|ethume|ethuvum|ethuvume|onnum|onnume|ondrum|ondrume|yedhum|yedhume|yedhuvum|yaedhum|yaedhume)';
+        $tanClose = '(?:skip(?:\s+' . $pannuTail . ')?|omit|vendam|venda|vendaa|venam|venaam|illa|illai|theriyadhu|theriyathu|theriyala|podhum|pothum)';
+        $tanglishRx = '/^' . $prefix
+            . '(?:' . $tanHeadAll . '(?:\s+' . $tanMid . ')*|' . $tanHeadRel . '(?:\s+' . $tanMid . ')+)'
+            . '\s+' . $tanClose . $politeEnd . '$/u';
+
+        // 4. Tamil script (plus mixed Tamil-English STT): "மத்த எல்லா பீல்டும் ஸ்கிப் பண்ணு", "மத்த எதுவும் தெரியாது", etc.
+        $tamHeadAll = '(?:மத்த|மற்ற|மத்தது|மத்ததும்|மத்ததெல்லாம்|மீதி|எல்லா|எல்லாம்|எல்லாமே|எல்லாத்தையும்|எல்லாவற்றையும்)';
+        $tamHeadRel = '(?:பாக்கி|வேற)';
+        $tamMid = '(?:எல்லா|எல்லாம்|எல்லாமே|பீல்டும்|பீல்டு|பீல்ட்|பீல்டுகளும்|ஃபீல்டும்|ஃபீல்டு|ஃபீல்ட்|ஃபீல்டுகளும்|பீல்ட்ஸ்|பீல்ட்ஸும்|ஆப்ஷனும்|ஆப்ஷன்|ஆப்ஷன்கள்|ஆப்ஷன்களும்|விவரங்களும்|விவரமும்|ஸ்டெப்ஸ்|ஸ்டெப்பும்|எதுவும்|எதுவுமே|ஒன்னும்|ஒன்றும்|fields?(?:(?:-|\s+)?(?:um|உம்|ம்))?|options?(?:(?:-|\s+)?(?:um|உம்|ம்))?|details?(?:(?:-|\s+)?(?:um|உம்|ம்))?|optional|all|other|remaining)';
+        $tamClose = '(?:ஸ்கிப்(?:\s*' . $tamilPannu . '|\s+' . $pannuTail . ')?|skip(?:\s+' . $pannuTail . '|\s*' . $tamilPannu . ')?|வேண்டாம்|வேண்டா|வேணாம்|இல்ல|இல்லை|தெரியாது|தெரியல|போதும்)';
+        $tamilRx = '/^' . $prefix
+            . '(?:' . $tamHeadAll . '(?:\s+' . $tamMid . ')*|' . $tamHeadRel . '(?:\s+' . $tamMid . ')+)'
+            . '\s+' . $tamClose . $politeEnd . '$/u';
+
+        $matchesCandidate = static function (string $part) use ($engVerbRx, $engNounRx, $tanglishRx, $tamilRx): bool {
+            $clean = mb_strtolower(trim((string)preg_replace('/\s+/u', ' ', $part), " \t\r\n.!?,;:-–—\"'"));
+            if ($clean === '') return false;
+            return (bool)(preg_match($engVerbRx, $clean)
+                || preg_match($engNounRx, $clean)
+                || preg_match($tanglishRx, $clean)
+                || preg_match($tamilRx, $clean));
+        };
+
+        $norm = trim((string)preg_replace('/[ \t\r]+/u', ' ', $trimmed));
+        $lines = array_values(array_filter(array_map('trim', explode("\n", $norm)), static fn($l) => $l !== ''));
+        $latest = $lines ? (string)end($lines) : $norm;
+        $sentences = preg_split('/[.!?\n]+/u', $norm, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        if ($latest !== '' && !in_array($latest, $sentences, true)) {
+            array_unshift($sentences, $latest);
+        }
+        foreach ($sentences as $sentence) {
+            $s = trim($sentence, " \t\r\n.!?,;:-–—\"'");
+            if ($s === '' || Meta::isInterrogative($s) || preg_match($negSkipRx, $s)) continue;
+            if ($matchesCandidate($s)) return true;
+            foreach (preg_split('/[,;]+/u', $s, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $clause) {
+                $c = trim($clause, " \t\r\n.!?,;:-–—\"'");
+                if ($c !== '' && !Meta::isInterrogative($c) && $matchesCandidate($c)) return true;
+            }
+        }
+        return false;
     }
 
     /** True when the user wants to skip any remaining optional fields and move straight to the confirmation card. */
     public static function isFinishOptional(string $words): bool
     {
-        $clean = trim(mb_strtolower(preg_replace('/\s+/u', ' ', $words)), " \t\r\n.!?,");
-        if ($clean === '' || str_contains($words, '?') || Meta::isInterrogative($words)) return false;
-        return (bool)preg_match(
-            '/^(?:(?:please\s+)?(?:skip|omit)\s+(?:all\s+)?(?:the\s+)?(?:optional(?:\s+(?:fields|details))?|remaining|rest|others?)'
+        if (self::hasExplicitSkipAll($words)) return true;
+        $trimmed = trim($words);
+        if ($trimmed === '' || str_contains($trimmed, '?') || str_contains($trimmed, '？') || Meta::isInterrogative($trimmed)) return false;
+        $rx = '/^(?:(?:please\s+)?(?:skip|omit)\s+(?:all\s+)?(?:the\s+)?(?:optional(?:\s+(?:fields|details))?|remaining|rest|others?)'
             . '|(?:(?:no|illa|illai|இல்ல|இல்லை)[,\s]+)?(?:nothing else|no more|vera (?:edhuvum|ethuvum|onnum) illa(?:i)?|வேற (?:எதுவும்|ஒன்னும்) இல்ல(?:ை)?)'
-            . '|(?:(?:no|illa|illai|இல்ல|இல்லை|sari|seri|ok|okay|சரி)[,\s]+)*(?:generate pannalam|generate pannu|create pannu|create pannunga|complete panniko|complete pannu|complete pannunga|கம்ப்ளீட் பண்ணிக்கோ|கம்ப்ளீட் பண்ணு|கம்ப்ளீட் பண்ணுங்க|proceed to confirm|show confirm(?:ation)?|ready to confirm))$/u',
-            $clean
-        );
+            . '|(?:(?:no|illa|illai|இல்ல|இல்லை|sari|seri|ok|okay|சரி)[,\s]+)*(?:generate pannalam|generate pannu|create pannu|create pannunga|complete panniko|complete pannu|complete pannunga|கம்ப்ளீட் பண்ணிக்கோ|கம்ப்ளீட் பண்ணு|கம்ப்ளீட் பண்ணுங்க|proceed to confirm|show confirm(?:ation)?|ready to confirm))$/u';
+        $normalize = static fn(string $s): string => trim(mb_strtolower((string)preg_replace('/\s+/u', ' ', $s)), " \t\r\n.!?,");
+        $clean = $normalize($trimmed);
+        if ($clean !== '' && preg_match($rx, $clean)) return true;
+        $latest = trim((string)array_slice(explode("\n", $trimmed), -1)[0]);
+        $cleanLatest = $normalize($latest);
+        return $cleanLatest !== '' && $cleanLatest !== $clean && (bool)preg_match($rx, $cleanLatest);
     }
 
     /** Count how many consecutive optional steps to skip (e.g. "skip 2 steps", "skip skip", "next next", "rendu step skip pannu"). */
@@ -1238,13 +1352,18 @@ final class PurchaseConversation
     }
 
     /** Optional fields the user explicitly skipped: by name, the question on screen, or a skip the model sent with skip words. */
-    private static function explicitSkips(string $tool, string $requested, string $words, ?string $question, array $optional, array $draft = []): array
+    private static function explicitSkips(string $tool, string $requested, string $words, ?string $question, array $optional, array $draft = [], bool $hasProvided = false): array
     {
         $lower = mb_strtolower($words);
-        $skip = Meta::alternation([...Meta::words('skip'), 'no', 'unknown', 'leave out']);
-        if (preg_match('/(?:skip|omit)\s+(?:all\s+)?(?:the\s+)?optional/u', $lower)) return $optional;
-        if ($question !== null && in_array($question, $optional, true) && self::isFinishOptional($words)) return $optional;
         $latest = trim((string)array_slice(explode("\n", trim($words)), -1)[0]);
+        $skip = Meta::alternation([...Meta::words('skip'), 'no', 'unknown', 'leave out']);
+        $remaining = static fn(): array => array_values(array_filter(
+            $optional,
+            static fn(string $k): bool => $k === $question || !isset($draft['fields'][$k])
+        ));
+        if (preg_match('/(?:skip|omit)\s+(?:all\s+)?(?:the\s+)?optional/u', $lower)) return $remaining();
+        if (self::hasExplicitSkipAll($latest) && ($question === null || in_array($question, $optional, true) || $hasProvided)) return $remaining();
+        if ($question !== null && in_array($question, $optional, true) && self::isFinishOptional($latest)) return $remaining();
         if ($question !== null && in_array($question, $optional, true) && ($n = self::skipCount($latest)) >= 1) {
             return array_slice(self::remainingOptionalFields($tool, $draft, $question), 0, $n);
         }
