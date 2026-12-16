@@ -85,7 +85,12 @@
 @media (prefers-reduced-motion: reduce) {
   .ai-fade-in, .ai-stage-enter, .vo-dock-bar, .vo-dock, .ai-panel-in { animation: none !important; transition: none !important; }
 }
-.ai-scroll { scrollbar-width: thin; }
+.ai-scroll {
+  scrollbar-width: thin;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
+}
 
 /* Grid columns may shrink below their content's width (long names, button rows), so phones never scroll sideways. */
 .grid > * { min-width: 0; }

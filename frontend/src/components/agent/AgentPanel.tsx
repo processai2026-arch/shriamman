@@ -240,6 +240,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   const voiceRef = useRef<VoiceSession | null>(null)
   const lastTalk = useRef(0)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const prevLiveScrollRef = useRef({ cardIds: '', workflowKey: '' })
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const livePhotoInputRef = useRef<HTMLInputElement>(null)
   const chatPhotoInputRef = useRef<HTMLInputElement>(null)
@@ -594,12 +595,25 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
   const liveEngaged = !!voice && !voiceConnecting && (
     !!currentWorkflow || liveShownCards.length > 0 || !!receipt || !!voice.user || !!voice.assistant
   )
-  const liveWorkflowKey = currentWorkflow?.step_id ?? currentWorkflow?.token ?? ''
+  const voiceActive = !!voice
+  const liveCardIds = liveShownCards.map((c) => c.id).join(',')
+  const liveCardCount = liveShownCards.length
+  const liveWorkflowKey = currentWorkflow
+    ? `${currentWorkflow.type ?? ''}:${currentWorkflow.step_id ?? ''}:${currentWorkflow.token ?? ''}:${currentWorkflow.field ?? ''}:${currentWorkflow.title ?? ''}`
+    : ''
   useEffect(() => {
-    if (!voice) return
-    if (liveShownCards.length > 1) scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
-    else if (currentWorkflow && liveShownCards.length === 0) scrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
-  }, [voice, liveShownCards.length, liveWorkflowKey, currentWorkflow])
+    if (!voiceActive) {
+      prevLiveScrollRef.current = { cardIds: '', workflowKey: '' }
+      return
+    }
+    const prev = prevLiveScrollRef.current
+    prevLiveScrollRef.current = { cardIds: liveCardIds, workflowKey: liveWorkflowKey }
+    if (liveCardIds !== prev.cardIds && liveCardCount > 1) {
+      scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
+    } else if (liveWorkflowKey !== prev.workflowKey && liveWorkflowKey !== '' && liveCardCount === 0) {
+      scrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+    }
+  }, [voiceActive, liveCardIds, liveCardCount, liveWorkflowKey])
   const canEvidence = voiceReady && (isOwner || ['manager', 'accountant', 'mill', 'store'].includes(me?.role ?? ''))
   const stopButton = voice && (voice.phase === 'retry'
     ? <Button size={standalone ? 'default' : 'sm'} className={standalone ? 'h-11 rounded-full px-5' : undefined} onClick={() => voiceRef.current?.retry()}>Retry</Button>
@@ -809,8 +823,8 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
           </div>
         )}
 
-        <div ref={scrollRef} className="ai-scroll min-h-0 flex-1 overflow-y-auto">
-          <div className={cn('flex min-h-full flex-col', standalone ? 'mx-auto w-full max-w-2xl' : full && 'mx-auto w-full max-w-3xl')}>
+        <div ref={scrollRef} className="ai-scroll min-h-0 flex-1 overflow-y-auto overscroll-y-contain">
+          <div className={cn('flex flex-col', !liveEngaged && 'min-h-full', standalone ? 'mx-auto w-full max-w-2xl' : full && 'mx-auto w-full max-w-3xl')}>
             {view === 'files' ? <FilesTab onAsk={(t) => { setView('chat'); void send(t) }} />
               : view === 'skills' ? <SkillsTab onTry={(t) => { setView('chat'); if (t.endsWith(': ')) { setText(t); inputRef.current?.focus() } else void send(t) }} />
               : view === 'jobs' ? <JobsTab />
@@ -819,7 +833,7 @@ export function AgentPanel({ open, onClose, full, onToggleFull, question, talkRe
               : loadingConv ? <SectionLoader label="Opening chat" />
               : voice ? (
                 liveEngaged ? (
-                  <div className={cn('flex min-h-full flex-col', standalone ? 'px-3.5 pb-4 pt-2' : 'px-4 pb-4 pt-2')}>
+                  <div className={cn('flex flex-col', standalone ? 'px-3.5 pb-6 pt-2' : 'px-4 pb-6 pt-2')}>
                     <div className="sticky top-0 z-20 -mx-1 bg-gradient-to-b from-background via-background/95 to-transparent px-1 pb-2.5 pt-1">
                       <div className="vo-dock-bar flex items-center gap-3 rounded-2xl border border-border/80 bg-card/95 px-3 py-2 shadow-sm backdrop-blur-sm">
                         <VoiceOrb size={44} level={voice.level} speaking={voice.speaking} mood={mood} />

@@ -419,7 +419,7 @@ function ConfirmCard({ c, act, embedded }: { c: Card; act: CardActions; embedded
   }
   const lines: [string, string][] = c.lines ?? []
   return (
-    <div className={cn(embedded ? 'overflow-hidden bg-card' : cn(shell, 'border-primary/40'))}>
+    <div className={cn(embedded ? 'overflow-x-hidden bg-card' : cn(shell, 'border-primary/40'))}>
       <div
         aria-hidden
         className={cn(
@@ -547,7 +547,7 @@ export function WorkflowCard({ card, act, onClose, stage }: { card: Card; act: C
       aria-label="Current ERP step"
       className={cn(
         'rounded-2xl border border-primary/25 bg-card shadow-md ai-fade-in',
-        stage ? 'overflow-hidden' : 'max-h-[56vh] overflow-y-auto ai-scroll',
+        stage ? 'overflow-x-hidden' : 'max-h-[56dvh] overflow-y-auto overscroll-y-contain ai-scroll',
       )}
     >
       <div className={cn(
